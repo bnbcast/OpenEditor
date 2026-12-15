@@ -9655,6 +9655,7 @@ mod tests {
     fn sample_multicam_source() -> crate::multicam::MulticamSource {
         let angle = |id: &str, name: &str, media_id: &str, offset: f64| {
             crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                 id: id.to_string(),
                 name: name.to_string(),
                 media_id: media_id.to_string(),

@@ -51,7 +51,12 @@
 //!   These are the producers of the `audio_offset` values
 //!   [`compute_angle_offsets`]' Audio branch consumes; nothing
 //!   here decodes media (see below).
-//!
+//! - Drift persistence (T2524): [`apply_drift_analysis`] stores an
+//!   [`analyze_multicam_drift`] result on the target
+//!   [`MulticamAngle`], and the drift-aware
+//!   [`multicam_offset_at_angle`] / [`multicam_offset_at_source`] /
+//!   [`media_time_at_angle`] / [`shared_time_at_angle`] /
+//!   [`shared_time_at_timeline_with_angle`] mappings consume it.
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
 //! the record/insert-time rebuild invocations
 //! web makes internally (`source.ts:365,486-489`) — those stay an
@@ -262,6 +267,25 @@
 //!   Non-positive/non-finite rates or windows, which JS turns
 //!   into NaN/Infinity-length loops, yield empty/zero/`None`
 //!   here instead.
+//! - Drift-storage deviations (T2524): web's Premiere
+//!   `MulticamSource`/`MulticamAngle` (`source.ts:80-104`) carry no
+//!   drift at all; the only persisted web drift slope is legacy
+//!   `CameraAngle.driftSecondsPerSecond` (`multicam-engine.ts:12-21`),
+//!   per angle, set from a per-angle
+//!   `Record<angleId, MulticamDriftModel>` (`MultiCameraPanel.tsx:1044-1046`;
+//!   ORMA artifacts likewise carry a per-angle record, `orma.ts:30`),
+//!   with its intercept folded into legacy `angle.offset`
+//!   (`multicam-workflow.ts:255`). Native therefore stores drift per
+//!   angle on [`MulticamAngle`] (wire `driftInterceptSeconds` /
+//!   `driftSecondsPerSecond`, both omitted when zero), negated into
+//!   the Premiere offset convention — but [`apply_drift_analysis`]
+//!   does not fold the intercept into [`MulticamAngle::offset`] as
+//!   the legacy workflow does, so the stored drift is a correction
+//!   layered on `offset`: applying an analysis whose intercept was
+//!   already folded into `offset` would double-count it. The slope
+//!   is evaluated at shared time (web `multicamOffsetAt`'s
+//!   `timelineTime`, `drift.ts:173-178`); the retarget/switch
+//!   helpers remain constant-offset.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -324,7 +348,15 @@ impl ClipMulticamTag {
     }
 }
 
-/// `MulticamAngle` (`source.ts:80-89`, spec §3.1).
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// `MulticamAngle` (`source.ts:80-89`, spec §3.1), plus the native
+/// drift extension below: web's Premiere angle carries no drift
+/// (see module deviations, T2524), but its legacy counterpart
+/// `CameraAngle` persists `driftSecondsPerSecond` per angle
+/// (`multicam-engine.ts:20`), so the slope keeps that wire name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MulticamAngle {
@@ -333,6 +365,21 @@ pub struct MulticamAngle {
     pub media_id: String,
     /// Shared-timeline time at which this media's time 0 plays (seconds).
     pub offset: f64,
+    /// Drift intercept in the offset convention (`a - b`): the
+    /// negated [`MulticamDriftModel::intercept_seconds`] stored by
+    /// [`apply_drift_analysis`]. Layered on `offset` by
+    /// [`multicam_offset_at_angle`]; omitted from JSON when zero so
+    /// pre-drift fixtures stay byte-stable.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub drift_intercept_seconds: f64,
+    /// Drift slope in the offset convention: additional offset
+    /// seconds per shared second, the negated
+    /// [`MulticamDriftModel::seconds_per_second`] (×10^6 is the
+    /// negated `parts_per_million`). Wire-checked against web
+    /// legacy `CameraAngle.driftSecondsPerSecond`; omitted when
+    /// zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub drift_seconds_per_second: f64,
     /// Media duration (seconds).
     pub duration: f64,
     pub color: String,
@@ -535,6 +582,70 @@ pub fn shared_time_at_timeline(
     offset: f64,
 ) -> f64 {
     in_point + (time - clip_start_time) + offset
+}
+
+/// Effective offset of `angle` at `shared_time`: the constant
+/// `offset` plus the stored drift correction
+/// (`drift_intercept + drift_slope * shared_time`, T2524),
+/// mirroring web `multicamOffsetAt(model, timelineTime)`
+/// (`drift.ts:173-178`) composed onto the Premiere angle offset.
+/// With no stored drift both fields are zero and this falls back
+/// to the constant `angle.offset` exactly.
+pub fn multicam_offset_at_angle(angle: &MulticamAngle, shared_time: f64) -> f64 {
+    angle.offset
+        + angle.drift_intercept_seconds
+        + angle.drift_seconds_per_second * shared_time
+}
+
+/// [`multicam_offset_at_angle`] by angle id within `source`
+/// (web's drift model is per reference-vs-one-angle pair, so the
+/// angle must be named; `None` when the source has no such angle).
+pub fn multicam_offset_at_source(
+    source: &MulticamSource,
+    angle_id: &str,
+    shared_time: f64,
+) -> Option<f64> {
+    let angle = source.angles.iter().find(|angle| angle.id == angle_id)?;
+    Some(multicam_offset_at_angle(angle, shared_time))
+}
+
+/// Media time at a shared time under the angle's stored drift:
+/// `shared_time - multicam_offset_at_angle(angle, shared_time)`.
+/// The drift-aware counterpart of [`media_time_at`].
+pub fn media_time_at_angle(angle: &MulticamAngle, shared_time: f64) -> f64 {
+    shared_time - multicam_offset_at_angle(angle, shared_time)
+}
+
+/// Shared time of a media time under the angle's stored drift:
+/// solves `shared = media + offset(shared)` for the linear model,
+/// `shared = (media + offset + drift_intercept) /
+/// (1 - drift_slope)`. The drift-aware counterpart of
+/// [`shared_time_at`]; a slope of exactly 1 (a degenerate 2x clock
+/// in lag terms) falls back to the un-scaled sum rather than
+/// dividing by zero.
+pub fn shared_time_at_angle(angle: &MulticamAngle, media_time: f64) -> f64 {
+    let base = media_time + angle.offset + angle.drift_intercept_seconds;
+    let denominator = 1.0 - angle.drift_seconds_per_second;
+    if denominator == 0.0 {
+        base
+    } else {
+        base / denominator
+    }
+}
+
+/// Shared time shown by a linear (1x, forward) clip at timeline
+/// `time` through `angle`'s drift-aware mapping: the clip's media
+/// time at `time` (`in_point + (time - clip_start_time)`) mapped
+/// by [`shared_time_at_angle`]. The drift-aware counterpart of
+/// [`shared_time_at_timeline`]; identical to it when the angle
+/// carries no drift.
+pub fn shared_time_at_timeline_with_angle(
+    angle: &MulticamAngle,
+    in_point: f64,
+    clip_start_time: f64,
+    time: f64,
+) -> f64 {
+    shared_time_at_angle(angle, in_point + (time - clip_start_time))
 }
 
 /// New in-point after switching angle: `in_point + from_offset -
@@ -823,11 +934,13 @@ pub fn multicam_clip_at_time<'a>(
         }
     }
     best.map(|clip_ref| MulticamClipAtTime {
-        shared_time: shared_time_at_timeline(
+        // Drift-aware (T2524): identical to the constant-offset
+        // `shared_time_at_timeline` when the angle carries no drift.
+        shared_time: shared_time_at_timeline_with_angle(
+            clip_ref.angle,
             clip_ref.clip.in_point,
             clip_ref.clip.start_time,
             time,
-            clip_ref.angle.offset,
         ),
         clip_ref,
     })
@@ -1178,6 +1291,8 @@ pub fn create_multicam_source(
             name,
             media_id: media.id.clone(),
             offset: entry.offset,
+            drift_intercept_seconds: 0.0,
+            drift_seconds_per_second: 0.0,
             duration: media.duration,
             color: MULTICAM_ANGLE_COLORS[index % MULTICAM_ANGLE_COLORS.len()].to_string(),
             extra: BTreeMap::new(),
@@ -2856,6 +2971,57 @@ pub fn analyze_multicam_drift(
     fit_multicam_drift_model(&observations)
 }
 
+/// Store a drift analysis on one angle of `source` (T2524): the
+/// analysis is per pair — reference angle vs the named target
+/// angle, as web builds its per-angle drift record
+/// (`multicam-workflow.ts:172,210`) — so `angle_id` selects the
+/// angle whose clock was measured against the reference.
+///
+/// Sign conversion (see module deviations): the analysis lag is
+/// `b - a` (target media time minus reference media time of one
+/// sound, `drift.ts:119-122`), while [`MulticamAngle::offset`] is
+/// `a - b`, so both stored fields are negated:
+/// `drift_intercept_seconds = -intercept_seconds` and
+/// `drift_seconds_per_second = -seconds_per_second` (the model's
+/// `parts_per_million` is derived from the latter and not stored).
+/// Afterwards [`multicam_offset_at_source`] yields the correct
+/// shared->media mapping: e.g. web's fixed-lag vector (target
+/// delayed 0.2 s, `drift.test.ts:37-45`) stores `-0.2`, so media
+/// time at shared `t` is `t + 0.2` — the delayed angle's own clock.
+///
+/// `angle.offset` is left untouched: the stored drift is layered
+/// on it by [`multicam_offset_at_angle`], so the caller must not
+/// also fold the same intercept into `offset` (the legacy web
+/// workflow does fold it, `multicam-workflow.ts:255` — see module
+/// deviations). Refusals, in order: unknown angle, then an
+/// analysis with non-finite intercept/slope or no usable
+/// observations (`confidence <= 0`, the zero model
+/// [`fit_multicam_drift_model`] returns when nothing valid was
+/// measured); on refusal the source is untouched. Web has no
+/// equivalent op on the Premiere source (its panel writes the
+/// slope onto legacy `CameraAngle`s, `MultiCameraPanel.tsx:1044-1046`).
+pub fn apply_drift_analysis(
+    source: &mut MulticamSource,
+    angle_id: &str,
+    analysis: &MulticamDriftModel,
+) -> Result<(), String> {
+    let angle = source
+        .angles
+        .iter_mut()
+        .find(|angle| angle.id == angle_id)
+        .ok_or_else(|| "That angle is not part of the multicam source.".to_string())?;
+    if !analysis.intercept_seconds.is_finite()
+        || !analysis.seconds_per_second.is_finite()
+        || !analysis.confidence.is_finite()
+        || analysis.confidence <= 0.0
+    {
+        return Err("The drift analysis has no usable observations.".to_string());
+    }
+    angle.drift_intercept_seconds = -analysis.intercept_seconds;
+    angle.drift_seconds_per_second = -analysis.seconds_per_second;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2867,6 +3033,8 @@ mod tests {
             name: format!("Angle {id}"),
             media_id: media_id.into(),
             offset,
+            drift_intercept_seconds: 0.0,
+            drift_seconds_per_second: 0.0,
             duration,
             color: "#ef4444".into(),
             extra: BTreeMap::new(),
@@ -5219,5 +5387,158 @@ mod tests {
         assert_eq!(silent.confidence, 0.0);
         assert_eq!(silent.intercept_seconds, 0.0);
         assert!(silent.observations.is_empty());
+    }
+
+    // --- Stored angle drift (T2524) ---
+
+    #[test]
+    fn drift_fields_default_when_absent_and_skip_when_zero() {
+        let absent: MulticamAngle = serde_json::from_value(json!({
+            "id": "a2",
+            "name": "Cam 2",
+            "mediaId": "cam2",
+            "offset": 1.5,
+            "duration": 20.0,
+            "color": "#f97316"
+        }))
+        .unwrap();
+        assert_eq!(absent.drift_intercept_seconds, 0.0);
+        assert_eq!(absent.drift_seconds_per_second, 0.0);
+        let value = serde_json::to_value(&absent).unwrap();
+        assert!(value.get("driftInterceptSeconds").is_none());
+        assert!(value.get("driftSecondsPerSecond").is_none());
+        // Pre-drift source fixtures stay byte-stable at source level too.
+        let source_value = serde_json::to_value(take1()).unwrap();
+        assert!(source_value["angles"][0].get("driftInterceptSeconds").is_none());
+        assert!(source_value["angles"][0].get("driftSecondsPerSecond").is_none());
+    }
+
+    #[test]
+    fn drift_fields_round_trip_when_set() {
+        let mut stored = angle("a2", "cam2", 1.5, 20.0);
+        stored.drift_intercept_seconds = -0.1;
+        stored.drift_seconds_per_second = -0.00005;
+        let value = serde_json::to_value(&stored).unwrap();
+        assert_eq!(value["driftInterceptSeconds"], json!(-0.1));
+        assert_eq!(value["driftSecondsPerSecond"], json!(-0.00005));
+        let back: MulticamAngle = serde_json::from_value(value).unwrap();
+        assert_eq!(back, stored);
+    }
+
+    #[test]
+    fn drift_offset_falls_back_to_constant_angle_offset() {
+        let source = take1();
+        let angle = &source.angles[1];
+        assert_eq!(angle.offset, 1.5);
+        assert_eq!(multicam_offset_at_source(&source, "a2", 123.0), Some(1.5));
+        assert_eq!(media_time_at_angle(angle, 123.0), 121.5);
+        assert_eq!(shared_time_at_angle(angle, 121.5), 123.0);
+        assert_eq!(shared_time_at_timeline_with_angle(angle, 0.0, 0.0, 3.0), 4.5);
+        assert_eq!(multicam_offset_at_source(&source, "nope", 0.0), None);
+    }
+
+    #[test]
+    fn apply_drift_analysis_negates_sloped_fit_like_web() {
+        // `drift.test.ts:10-21`: intercept 0.1, 50 ppm slope;
+        // multicamOffsetAt(3600) = 0.28, multicamSourceTime(100) = 100.105
+        // in the lag (`b - a`) convention. Stored negated, the same
+        // vectors read offset -0.28 at shared 3600 and media 100.105 at
+        // shared 100 through the angle mapping.
+        let model = fit_multicam_drift_model(&[
+            drift_observation(0.0, 0.1, 1.0),
+            drift_observation(1800.0, 0.19, 0.9),
+            drift_observation(3600.0, 0.28, 1.0),
+        ]);
+        let mut source = take1();
+        source.angles[1].offset = 0.0;
+        apply_drift_analysis(&mut source, "a2", &model).unwrap();
+        let angle = &source.angles[1];
+        assert!((angle.drift_intercept_seconds - -0.1).abs() < 1e-6);
+        assert!((angle.drift_seconds_per_second * 1_000_000.0 - -50.0).abs() < 0.01);
+        assert!((multicam_offset_at_source(&source, "a2", 3600.0).unwrap() - -0.28).abs() < 1e-6);
+        assert!((media_time_at_angle(angle, 100.0) - 100.105).abs() < 1e-6);
+        assert!((shared_time_at_angle(angle, 100.105) - 100.0).abs() < 1e-6);
+        // Applying must not rewrite the constant offset (see deviations).
+        assert_eq!(angle.offset, 0.0);
+    }
+
+    #[test]
+    fn apply_drift_analysis_negates_fixed_offset_like_web() {
+        // `drift.test.ts:23-46` (same signals as the analyze test
+        // above): a target delayed by 0.2 s fits intercept +0.2 in
+        // lag terms, so the stored angle offset is -0.2 and a sound
+        // at shared 5.0 sits at target media 5.2.
+        let sample_rate = 1000.0;
+        let reference: Vec<f32> = (0..12_000_usize)
+            .map(|index| {
+                ((index as f64 * 0.071).sin() * 0.6 + (index as f64 * 0.019).sin() * 0.3) as f32
+            })
+            .collect();
+        let mut target = vec![0.0_f32; reference.len()];
+        target[200..].copy_from_slice(&reference[..reference.len() - 200]);
+        let options = MulticamDriftAnalysisOptions {
+            block_seconds: Some(2.0),
+            interval_seconds: Some(3.0),
+            max_offset_seconds: Some(0.5),
+            analysis_sample_rate: Some(250.0),
+        };
+        let model = analyze_multicam_drift(&reference, &target, sample_rate, &options);
+        let mut source = take1();
+        source.angles[1].offset = 0.0;
+        apply_drift_analysis(&mut source, "a2", &model).unwrap();
+        let angle = &source.angles[1];
+        assert!(
+            (angle.drift_intercept_seconds - -0.2).abs() < 0.005,
+            "got {angle:?}"
+        );
+        assert!((multicam_offset_at_source(&source, "a2", 37.0).unwrap() - -0.2).abs() < 0.01);
+        assert!((media_time_at_angle(angle, 5.0) - 5.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn apply_drift_analysis_refusals_leave_source_untouched() {
+        let model = fit_multicam_drift_model(&[drift_observation(0.0, 0.1, 1.0)]);
+        let mut source = take1();
+        source.angles[1].drift_intercept_seconds = 9.0;
+        assert_eq!(
+            apply_drift_analysis(&mut source, "nope", &model).unwrap_err(),
+            "That angle is not part of the multicam source.".to_string()
+        );
+        // The zero model (no valid observations) must not clear drift.
+        let empty = fit_multicam_drift_model(&[]);
+        assert_eq!(
+            apply_drift_analysis(&mut source, "a2", &empty).unwrap_err(),
+            "The drift analysis has no usable observations.".to_string()
+        );
+        let nan = MulticamDriftModel {
+            intercept_seconds: f64::NAN,
+            seconds_per_second: 0.0,
+            parts_per_million: 0.0,
+            confidence: 1.0,
+            observations: Vec::new(),
+        };
+        assert_eq!(
+            apply_drift_analysis(&mut source, "a2", &nan).unwrap_err(),
+            "The drift analysis has no usable observations.".to_string()
+        );
+        assert_eq!(source.angles[1].drift_intercept_seconds, 9.0);
+    }
+
+    #[test]
+    fn multicam_clip_at_time_uses_stored_drift() {
+        let model = fit_multicam_drift_model(&[
+            drift_observation(0.0, 0.1, 1.0),
+            drift_observation(1800.0, 0.19, 0.9),
+            drift_observation(3600.0, 0.28, 1.0),
+        ]);
+        let clips = vec![tagged_clip("c2", "cam2", "a2", 0.0, 10.0, 0.0)];
+        let mut sources = vec![take1()];
+        // No drift: constant-offset mapping, unchanged (0 + 5 + 1.5).
+        let at = multicam_clip_at_time(&clips, &sources, 5.0).unwrap();
+        assert_eq!(at.shared_time, 6.5);
+        sources[0].angles[1].offset = 0.0;
+        apply_drift_analysis(&mut sources[0], "a2", &model).unwrap();
+        let at = multicam_clip_at_time(&clips, &sources, 5.0).unwrap();
+        assert!((at.shared_time - 4.9 / 1.00005).abs() < 1e-6, "got {}", at.shared_time);
     }
 }

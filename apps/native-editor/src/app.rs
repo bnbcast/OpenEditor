@@ -2551,18 +2551,18 @@ pub(crate) fn multicam_tile_angles(
     clip: &MulticamPaneClip,
     playhead_sec: f64,
 ) -> Vec<MulticamTileAngle> {
-    let shared_time = crate::multicam::shared_time_at_timeline(
+    let shared_time = crate::multicam::shared_time_at_timeline_with_angle(
+        &clip.angle,
         clip.in_point,
         clip.start_time,
         playhead_sec,
-        clip.angle.offset,
     );
     clip.source
         .angles
         .iter()
         .map(|angle| MulticamTileAngle {
             is_active: angle.id == clip.angle.id,
-            media_time_sec: crate::multicam::media_time_at(shared_time, angle.offset).max(0.0),
+            media_time_sec: crate::multicam::media_time_at_angle(angle, shared_time).max(0.0),
             angle: angle.clone(),
         })
         .collect()
@@ -2779,6 +2779,269 @@ fn decode_mono_f32(path: &std::path::Path, max_seconds: f64, rate: u32) -> Optio
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect(),
     )
+}
+
+/// One angle row of the multicam create-source dialog (T2525):
+/// the chosen media id (`None` until picked) plus the manual sync
+/// offset in seconds (shared time of that media's time 0). The
+/// offset is shown/collected for every row but only consumed when
+/// the dialog's sync is manual (or audio sync falls back to it).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamAngleDraft {
+    pub media_id: Option<String>,
+    pub offset_sec: f64,
+}
+
+impl MulticamAngleDraft {
+    fn empty() -> Self {
+        Self {
+            media_id: None,
+            offset_sec: 0.0,
+        }
+    }
+}
+
+/// Sync choice of the multicam create-source dialog (T2525).
+/// Web's dialog offers audio/timecode/in-points/markers
+/// (`MulticamSourceDialog.tsx:36-41`, `Method` excludes manual);
+/// this dialog keeps only manual offsets and audio sync (the
+/// T2521 decode + GCC-PHAT path), so timecode/in-point/marker
+/// evidence entry is excluded — see the dialog window docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MulticamCreateSync {
+    #[default]
+    Manual,
+    Audio,
+}
+
+/// Create-source dialog state (T2525, MIGRATION 3.5.8): web
+/// `MulticamSourceDialog.tsx` field mapping — included: name,
+/// per-angle media + offset, sync selector, fixed-audio angle.
+/// Excluded: timecode inputs, in-points, markers, the separate
+/// Analyze-audio step + confidence preview (audio runs at create
+/// time and is gated by [`audio_sync_offsets_or_fallback`]), and
+/// place-at-playhead (the created source is unplaced; the T2516
+/// Place action puts it on the timeline afterwards).
+/// `audio_angle` is a *media id* (`None` = audio follows the
+/// active angle, web's unfixed default); creation converts it to
+/// `NewMulticamAudioMode::Fixed` by media id exactly as web
+/// (`MulticamSourceDialog.tsx:157`), and `create_multicam_source`
+/// falls back to the first angle when it is not among the rows.
+/// Seeded (and reset after a successful create / on project
+/// rebuild) as a blank name with two empty angle rows, manual
+/// sync, and follow audio.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamCreateDialogState {
+    pub name: String,
+    pub angles: Vec<MulticamAngleDraft>,
+    pub audio_angle: Option<String>,
+    pub sync: MulticamCreateSync,
+}
+
+impl Default for MulticamCreateDialogState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            angles: vec![MulticamAngleDraft::empty(), MulticamAngleDraft::empty()],
+            audio_angle: None,
+            sync: MulticamCreateSync::Manual,
+        }
+    }
+}
+
+impl MulticamCreateDialogState {
+    /// This dialog's create gate (see
+    /// [`multicam_create_dialog_validation`]).
+    pub(crate) fn validation_error(&self) -> Option<String> {
+        multicam_create_dialog_validation(
+            &self.name,
+            &self
+                .angles
+                .iter()
+                .map(|angle| angle.media_id.as_deref())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Append one empty angle row when below `max_rows` (the
+    /// window caps it at the candidate count and web's
+    /// `MAX_MULTICAM_ANGLES`). Returns whether a row was added.
+    pub(crate) fn add_angle(&mut self, max_rows: usize) -> bool {
+        if self.angles.len() >= max_rows {
+            return false;
+        }
+        self.angles.push(MulticamAngleDraft::empty());
+        true
+    }
+
+    /// Remove the row at `index`, enforcing the two-row minimum
+    /// (and bounds). When the removed row was the sole holder of
+    /// the fixed audio angle, `audio_angle` is cleared rather
+    /// than left pointing at a media no longer chosen. Returns
+    /// whether a row was removed.
+    pub(crate) fn remove_angle(&mut self, index: usize) -> bool {
+        if self.angles.len() <= 2 || index >= self.angles.len() {
+            return false;
+        }
+        let removed = self.angles.remove(index);
+        if let Some(audio_angle) = self.audio_angle.clone() {
+            if removed.media_id.as_deref() == Some(audio_angle.as_str())
+                && !self
+                    .angles
+                    .iter()
+                    .any(|angle| angle.media_id == removed.media_id)
+            {
+                self.audio_angle = None;
+            }
+        }
+        true
+    }
+}
+
+/// Pure create gate for the multicam create-source dialog
+/// (T2525): a non-blank (trimmed) name, 2..=
+/// `MAX_MULTICAM_ANGLES` rows, a media chosen on every row, and
+/// distinct media per row. Stricter than web on the name (web
+/// allows blank and defaults `Multicam N`,
+/// `MulticamSourceDialog.tsx:153`): this dialog's Create button
+/// stays disabled until named. Row-count and duplicate refusals
+/// word their conditions like `create_multicam_source`'s own
+/// messages; that op's verbatim errors (non-video, unknown
+/// duration, no overlap, invalid offset) still surface at
+/// create time for anything this gate passes.
+pub(crate) fn multicam_create_dialog_validation(
+    name: &str,
+    media_ids: &[Option<&str>],
+) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("A multi-camera source needs a name.".to_string());
+    }
+    if media_ids.len() < 2 {
+        return Some("A multi-camera source needs at least two angles.".to_string());
+    }
+    if media_ids.len() > crate::multicam::MAX_MULTICAM_ANGLES {
+        return Some(format!(
+            "A multi-camera source supports at most {} angles (one per number key).",
+            crate::multicam::MAX_MULTICAM_ANGLES
+        ));
+    }
+    for (index, media_id) in media_ids.iter().enumerate() {
+        match media_id {
+            Some(media_id) if !media_id.trim().is_empty() => {}
+            _ => return Some(format!("Angle {}: choose a media item.", index + 1)),
+        }
+    }
+    let chosen: Vec<&str> = media_ids.iter().filter_map(|media_id| *media_id).collect();
+    for (index, media_id) in chosen.iter().enumerate() {
+        if chosen[..index].contains(media_id) {
+            return Some("Each angle must use a different media item.".to_string());
+        }
+    }
+    None
+}
+
+/// Shared T2521 audio-sync attempt for both create flows
+/// (create-from-selection and the T2525 dialog): decode each
+/// path from media time 0 (180 s cap, mono 8 kHz — see
+/// [`decode_mono_f32`]), correlate against the first path with
+/// web's defaults, and accept only when every confidence clears
+/// [`audio_sync_offsets_or_fallback`]'s gate. Returns
+/// `(offsets, confidences)` per angle in path order (reference
+/// first), or `None` when any path is missing/undecodable
+/// (ffmpeg absent included) or the gate refuses — callers then
+/// fall back to their manual inputs and say so. Accepted offsets
+/// are a-b (`audio-sync.ts:11-14`), exactly the
+/// `MulticamAngle::offset` convention, fed verbatim with no
+/// negation. Runs synchronously on the caller's thread, like
+/// the T2521 block it factors out of create-from-selection.
+pub(crate) fn multicam_audio_sync_attempt(
+    paths: &[Option<PathBuf>],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let reference_path = paths.first().and_then(|path| path.as_ref())?;
+    let reference_samples = decode_mono_f32(
+        reference_path,
+        MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
+        MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
+    )?;
+    let mut results: Vec<(f64, f64)> = vec![(0.0, 1.0)];
+    for path in paths.iter().skip(1) {
+        let path = path.as_ref()?;
+        let samples = decode_mono_f32(
+            path,
+            MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
+            MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
+        )?;
+        let result = crate::multicam::find_audio_offset_with_options(
+            &reference_samples,
+            f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
+            &samples,
+            f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
+            &crate::multicam::AudioOffsetOptions::default(),
+        );
+        results.push((result.offset_seconds, result.confidence));
+    }
+    let offsets = audio_sync_offsets_or_fallback(&results)?;
+    let confidences = results.iter().map(|(_, confidence)| *confidence).collect();
+    Some((offsets, confidences))
+}
+
+/// Shared create-tail mapping for both create flows (T2525):
+/// per-angle `NewMulticamAngle`s from parallel media/angle-id/
+/// offset slices (callers build equal lengths; zip truncates to
+/// the shortest), a trimmed non-blank `name` (`None`/blank keeps
+/// the op's `Multicam N` default), `confidence` in per-angle
+/// index order (reference first; the op keys it by angle id),
+/// and `audio_media_id` as `Fixed{media_id}` (by media id,
+/// because angle ids are caller-minted here; `None` leaves the
+/// op's follow default). Pure.
+pub(crate) fn multicam_create_options(
+    name: Option<String>,
+    sync_method: &str,
+    media_ids: &[String],
+    angle_ids: &[String],
+    offsets: &[f64],
+    confidence: Option<Vec<f64>>,
+    audio_media_id: Option<&str>,
+) -> crate::multicam::CreateMulticamSourceOptions {
+    let angles: Vec<crate::multicam::NewMulticamAngle> = media_ids
+        .iter()
+        .zip(angle_ids.iter())
+        .zip(offsets.iter())
+        .map(|((media_id, angle_id), offset)| crate::multicam::NewMulticamAngle {
+            id: angle_id.clone(),
+            media_id: media_id.clone(),
+            name: None,
+            offset: *offset,
+            extra: BTreeMap::new(),
+        })
+        .collect();
+    let mut options = crate::multicam::CreateMulticamSourceOptions::new(sync_method, angles);
+    options.name = name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    options.confidence = confidence;
+    options.audio = audio_media_id.map(|media_id| {
+        crate::multicam::NewMulticamAudioMode::Fixed {
+            media_id: media_id.to_string(),
+        }
+    });
+    options
+}
+
+/// One choosable media row for the create-source dialog
+/// (T2525): the canonical model media id (typed library id when
+/// the pool item resolves to one, else the stringified pool id),
+/// its path label for the ComboBox, and the `PlainMedia` fields
+/// creation reads. Built by
+/// `NativeEditorApp::multicam_dialog_media_candidates`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamDialogMedia {
+    pub media_id: String,
+    pub label: String,
+    pub name: String,
+    pub is_video: bool,
+    pub duration: f64,
+    pub path: Option<PathBuf>,
 }
 
 /// Waveform-strip source for the preview tab (T2459, closing the
@@ -3063,6 +3326,17 @@ pub struct NativeEditorApp {
     /// chosen source is deleted and on `rebuild_from_project`.
     /// Not persisted.
     multicam_chosen_source: Option<String>,
+    /// Multicam create-source dialog state (T2525, MIGRATION
+    /// 3.5.8): drafts for the `multicam_source_window` (name,
+    /// angle rows, sync choice, fixed audio angle). Blank-seeded
+    /// (two empty rows, manual sync) in `blank`, reset after a
+    /// successful create and on `rebuild_from_project` (the
+    /// drafts name the replaced project's media). Not persisted.
+    multicam_create_dialog: MulticamCreateDialogState,
+    /// Whether the toggled multicam-source create window is
+    /// showing (View/Window menus, `WINDOW_TOGGLE_DEFS`); closed
+    /// by default in `blank`, like `speed_open`.
+    multicam_source_open: bool,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -3650,6 +3924,7 @@ enum WindowToggle {
     Templates,
     History,
     Shapes,
+    MulticamSource,
 }
 
 /// `(i18n key, toggle)` pairs in the View menu's original order
@@ -3657,7 +3932,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 17] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 18] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -3675,6 +3950,9 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 17] = [
     ("Templates", WindowToggle::Templates),
     ("History", WindowToggle::History),
     ("Shapes", WindowToggle::Shapes),
+    // T2525: multicam create-source dialog (MIGRATION 3.5.8),
+    // appended so the original View-menu order is preserved.
+    ("Multicam source", WindowToggle::MulticamSource),
 ];
 
 /// Pure single source for the window-toggle items shared by the
@@ -3735,6 +4013,10 @@ impl NativeEditorApp {
             multicam_delete_armed_for: None,
             // T2516: no chosen multicam source at construction.
             multicam_chosen_source: None,
+            // T2525: blank-seeded create dialog (two empty angle
+            // rows, manual sync), window closed.
+            multicam_create_dialog: MulticamCreateDialogState::default(),
+            multicam_source_open: false,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -4769,6 +5051,7 @@ impl NativeEditorApp {
             WindowToggle::Templates => &mut self.templates_open,
             WindowToggle::History => &mut self.history_open,
             WindowToggle::Shapes => &mut self.shapes_open,
+            WindowToggle::MulticamSource => &mut self.multicam_source_open,
         }
     }
 
@@ -9506,7 +9789,7 @@ impl NativeEditorApp {
             return false;
         };
         let shared_start =
-            crate::multicam::shared_time_at(row_clip.in_point, row_clip.angle.offset);
+            crate::multicam::shared_time_at_angle(&row_clip.angle, row_clip.in_point);
         let options = crate::multicam::InsertMulticamClipOptions {
             source_id: source_id.to_string(),
             start_time: self.transport.playhead_sec,
@@ -10303,55 +10586,16 @@ impl NativeEditorApp {
             );
         }
         // T2521: try audio sync against the first pick before falling
-        // back to the placement-derived manual inputs above. Any
-        // missing path, failed decode (ffmpeg absent included), or
-        // sub-gate confidence leaves `accepted_audio_offsets` None
-        // and the manual inputs untouched. Accepted GCC-PHAT offsets
-        // are a-b (`audio-sync.ts:11-14`) — the `MulticamAngle::offset`
-        // convention — so they replace `audio_offset` verbatim, no
-        // negation (negation belongs to the legacy drift intercept,
-        // not this estimator; see the doc comment).
-        let mut accepted_audio_offsets: Option<Vec<f64>> = None;
-        let mut audio_confidences: Option<Vec<f64>> = None;
-        if let Some(reference_path) = pick_paths.first().and_then(|path| path.as_ref()) {
-            if let Some(reference_samples) = decode_mono_f32(
-                reference_path,
-                MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
-                MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
-            ) {
-                let mut results: Vec<(f64, f64)> = vec![(0.0, 1.0)];
-                let mut decode_ok = true;
-                for path in pick_paths.iter().skip(1) {
-                    let Some(path) = path.as_ref() else {
-                        decode_ok = false;
-                        break;
-                    };
-                    let Some(samples) = decode_mono_f32(
-                        path,
-                        MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
-                        MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
-                    ) else {
-                        decode_ok = false;
-                        break;
-                    };
-                    let result = crate::multicam::find_audio_offset_with_options(
-                        &reference_samples,
-                        f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
-                        &samples,
-                        f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
-                        &crate::multicam::AudioOffsetOptions::default(),
-                    );
-                    results.push((result.offset_seconds, result.confidence));
-                }
-                if decode_ok {
-                    if let Some(audio_offsets) = audio_sync_offsets_or_fallback(&results) {
-                        audio_confidences =
-                            Some(results.iter().map(|(_, confidence)| *confidence).collect());
-                        accepted_audio_offsets = Some(audio_offsets);
-                    }
-                }
-            }
-        }
+        // back to the placement-derived manual inputs above. The
+        // decode + gate live in `multicam_audio_sync_attempt`
+        // (shared with the T2525 dialog; its doc carries the a-b
+        // sign convention). Any refusal leaves the manual inputs
+        // untouched.
+        let (accepted_audio_offsets, audio_confidences) =
+            match multicam_audio_sync_attempt(&pick_paths) {
+                Some((offsets, confidences)) => (Some(offsets), Some(confidences)),
+                None => (None, None),
+            };
         let use_audio_sync = accepted_audio_offsets.is_some();
         if let Some(audio_offsets) = &accepted_audio_offsets {
             for (input, offset) in inputs.iter_mut().zip(audio_offsets.iter()) {
@@ -10372,32 +10616,36 @@ impl NativeEditorApp {
                 return false;
             }
         };
-        let angles: Vec<crate::multicam::NewMulticamAngle> = picks
+        // Shared T2525 tail mapping (`multicam_create_options`):
+        // offsets in pick order keyed by the angle ids minted
+        // above (the lookup always lands), confidence per-angle
+        // index order (reference 1.0 first), no requested name
+        // (the op defaults `Multicam N`) and no fixed audio.
+        let offsets_in_order: Vec<f64> = angle_ids
             .iter()
-            .zip(angle_ids.iter())
-            .map(|(pick, angle_id)| crate::multicam::NewMulticamAngle {
-                id: angle_id.clone(),
-                media_id: pick.media_id.clone(),
-                name: None,
-                // Keyed by the angle ids minted above, so the
-                // lookup always lands.
-                offset: offsets
+            .map(|angle_id| {
+                offsets
                     .iter()
                     .find(|offset| &offset.angle_id == angle_id)
                     .map(|offset| offset.offset_sec)
-                    .unwrap_or(0.0),
-                extra: BTreeMap::new(),
+                    .unwrap_or(0.0)
             })
             .collect();
-        // `confidence` is per-angle index order (reference 1.0 first);
-        // `create_multicam_source` keys it by the created angle ids.
-        let mut options = crate::multicam::CreateMulticamSourceOptions::new(
+        let pick_media_ids: Vec<String> =
+            picks.iter().map(|pick| pick.media_id.clone()).collect();
+        let options = multicam_create_options(
+            None,
             if use_audio_sync { "audio" } else { "manual" },
-            angles,
+            &pick_media_ids,
+            &angle_ids,
+            &offsets_in_order,
+            if use_audio_sync {
+                audio_confidences
+            } else {
+                None
+            },
+            None,
         );
-        if use_audio_sync {
-            options.confidence = audio_confidences;
-        }
         let source = match crate::multicam::create_multicam_source(
             &media,
             &existing_sources,
@@ -10479,6 +10727,507 @@ impl NativeEditorApp {
             )
         };
         true
+    }
+
+    /// Choosable media for the create-source dialog (T2525):
+    /// media-pool items first (the dialog's picker source), each
+    /// resolved to its canonical typed-library id when it matches
+    /// one (by stringified pool id, else by path — the
+    /// create-from-selection resolution order, reversed), then
+    /// any typed-library items the pool does not carry (a loaded
+    /// project whose pool was not rebuilt). Deduped by canonical
+    /// id. Name/duration/is-video prefer the typed row, then the
+    /// pool row; an unknown duration stays `0.0` so the create
+    /// op refuses with its verbatim "has no known duration."
+    /// Unlike web (video items only, `MulticamSourceDialog.tsx:72`)
+    /// every candidate is listed; a non-video pick is refused by
+    /// the create op's verbatim message at create time.
+    fn multicam_dialog_media_candidates(&self) -> Vec<MulticamDialogMedia> {
+        let typed: Vec<&model::MediaItem> = self
+            .project_file
+            .as_ref()
+            .map(|file| file.project.media_library.items.iter().collect())
+            .unwrap_or_default();
+        let mut candidates: Vec<MulticamDialogMedia> = Vec::new();
+        for pool_item in self.media_pool.items() {
+            let pool_id = format!("{}", pool_item.id);
+            let typed_item = typed
+                .iter()
+                .find(|item| {
+                    item.id == pool_id || media_path(item) == Some(pool_item.path.clone())
+                })
+                .copied();
+            let media_id = typed_item
+                .map(|item| item.id.clone())
+                .unwrap_or_else(|| pool_id.clone());
+            if candidates
+                .iter()
+                .any(|candidate| candidate.media_id == media_id)
+            {
+                continue;
+            }
+            let typed_name = typed_item
+                .map(|item| item.name.clone())
+                .filter(|name| !name.trim().is_empty());
+            let name = typed_name.unwrap_or_else(|| {
+                if pool_item.name.trim().is_empty() {
+                    media_id.clone()
+                } else {
+                    pool_item.name.clone()
+                }
+            });
+            let is_video = typed_item
+                .map(|item| item.media_type == model::MediaType::Video)
+                .unwrap_or(pool_item.kind == media_pool::MediaKind::Video);
+            let typed_duration = typed_item
+                .and_then(|item| {
+                    (item.metadata.duration.is_finite() && item.metadata.duration > 0.0)
+                        .then_some(item.metadata.duration)
+                })
+                .unwrap_or(0.0);
+            let pool_duration = pool_item
+                .duration_sec
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+                .unwrap_or(0.0);
+            let duration = preview_source_duration_sec(
+                Some(pool_duration).filter(|duration| *duration > 0.0),
+                typed_duration,
+            );
+            let path = typed_item
+                .and_then(media_path)
+                .or(Some(pool_item.path.clone()));
+            let label = path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| name.clone());
+            candidates.push(MulticamDialogMedia {
+                media_id,
+                label,
+                name,
+                is_video,
+                duration,
+                path,
+            });
+        }
+        for typed_item in typed {
+            if candidates
+                .iter()
+                .any(|candidate| candidate.media_id == typed_item.id)
+            {
+                continue;
+            }
+            let name = if typed_item.name.trim().is_empty() {
+                typed_item.id.clone()
+            } else {
+                typed_item.name.clone()
+            };
+            let duration = if typed_item.metadata.duration.is_finite()
+                && typed_item.metadata.duration > 0.0
+            {
+                typed_item.metadata.duration
+            } else {
+                0.0
+            };
+            let path = media_path(typed_item);
+            let label = path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| name.clone());
+            candidates.push(MulticamDialogMedia {
+                media_id: typed_item.id.clone(),
+                label,
+                name,
+                is_video: typed_item.media_type == model::MediaType::Video,
+                duration,
+                path,
+            });
+        }
+        candidates
+    }
+
+    /// Create a multicam source from the dialog drafts (T2525;
+    /// MIGRATION 3.5.8): the dialog counterpart of
+    /// `create_multicam_source_from_selection`, sharing its tail
+    /// (`multicam_audio_sync_attempt` + `compute_angle_offsets` +
+    /// `multicam_create_options` + `create_multicam_source`).
+    ///
+    /// Differences from create-from-selection are contractual:
+    /// the name is the dialog's (required non-blank — stricter
+    /// than web's optional name), manual offsets are the rows'
+    /// own (not placement-derived), audio sync runs only when
+    /// the dialog selects it (a refusal falls back to the manual
+    /// rows with an honest status suffix), a fixed audio angle
+    /// may be requested by media id, and — unlike
+    /// create-from-selection — no timeline clips are tagged:
+    /// this flow has no representative clips, so the source
+    /// exists unplaced until the T2516 Place action inserts it.
+    /// Derived-audio rebuild is likewise not run at creation
+    /// (nothing is placed to derive from; the switch/place paths
+    /// own it).
+    ///
+    /// Commit (only after the op succeeds): append to
+    /// `project.multicam_sources`, set `multicam_chosen_source`
+    /// to the new id (the T2516 picker then resolves it, which
+    /// is what Place consumes), reset the drafts and close the
+    /// dialog, `mark_dirty`, success status. Every refusal —
+    /// dialog gate, missing candidate, `compute_angle_offsets`,
+    /// or the create op — lands its message verbatim in
+    /// `status_line`, writes nothing, dirties nothing, and
+    /// leaves the dialog open with its drafts intact. Returns
+    /// whether a source was created.
+    fn create_multicam_source_from_dialog(&mut self) -> bool {
+        if let Some(message) = self.multicam_create_dialog.validation_error() {
+            self.status_line = message;
+            return false;
+        }
+        let Some(file) = self.project_file.as_ref() else {
+            self.status_line =
+                "Open a project before creating a multicam source.".to_string();
+            return false;
+        };
+        let existing_sources = file.project.multicam_sources.clone();
+        let candidates = self.multicam_dialog_media_candidates();
+        let drafts = self.multicam_create_dialog.angles.clone();
+        let mut media: Vec<crate::multicam::PlainMedia> = Vec::with_capacity(drafts.len());
+        let mut inputs: Vec<crate::multicam::AngleSyncInput> = Vec::with_capacity(drafts.len());
+        let mut angle_ids: Vec<String> = Vec::with_capacity(drafts.len());
+        let mut media_ids: Vec<String> = Vec::with_capacity(drafts.len());
+        let mut media_paths: Vec<Option<PathBuf>> = Vec::with_capacity(drafts.len());
+        for (index, draft) in drafts.iter().enumerate() {
+            // The validation gate above guarantees a chosen id.
+            let chosen = draft.media_id.clone().unwrap_or_default();
+            let Some(candidate) = candidates
+                .iter()
+                .find(|candidate| candidate.media_id == chosen)
+            else {
+                // Stale pick (media left the pool/library since
+                // it was chosen): the create op's own wording.
+                self.status_line = format!("Angle {}: its media is missing.", index + 1);
+                return false;
+            };
+            let angle_id = project_io::fresh_id("angle");
+            media.push(crate::multicam::PlainMedia {
+                id: candidate.media_id.clone(),
+                name: candidate.name.clone(),
+                is_video: candidate.is_video,
+                duration: candidate.duration,
+            });
+            let mut input = crate::multicam::AngleSyncInput::new(candidate.media_id.clone());
+            input.angle_id = Some(angle_id.clone());
+            input.audio_offset = Some(draft.offset_sec);
+            inputs.push(input);
+            angle_ids.push(angle_id);
+            media_ids.push(candidate.media_id.clone());
+            media_paths.push(candidate.path.clone());
+        }
+        // Audio only when the dialog selects it (shared T2521
+        // attempt); a refusal keeps the manual row offsets.
+        let requested_audio = self.multicam_create_dialog.sync == MulticamCreateSync::Audio;
+        let mut use_audio_sync = false;
+        let mut audio_confidences: Option<Vec<f64>> = None;
+        if requested_audio {
+            if let Some((audio_offsets, confidences)) =
+                multicam_audio_sync_attempt(&media_paths)
+            {
+                for (input, offset) in inputs.iter_mut().zip(audio_offsets.iter()) {
+                    input.audio_offset = Some(*offset);
+                }
+                audio_confidences = Some(confidences);
+                use_audio_sync = true;
+            }
+        }
+        let offsets = match crate::multicam::compute_angle_offsets(
+            if use_audio_sync {
+                crate::multicam::MulticamSyncMethod::Audio
+            } else {
+                crate::multicam::MulticamSyncMethod::Manual
+            },
+            &inputs,
+        ) {
+            Ok(offsets) => offsets,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let offsets_in_order: Vec<f64> = angle_ids
+            .iter()
+            .map(|angle_id| {
+                offsets
+                    .iter()
+                    .find(|offset| &offset.angle_id == angle_id)
+                    .map(|offset| offset.offset_sec)
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let options = multicam_create_options(
+            Some(self.multicam_create_dialog.name.clone()),
+            if use_audio_sync { "audio" } else { "manual" },
+            &media_ids,
+            &angle_ids,
+            &offsets_in_order,
+            if use_audio_sync {
+                audio_confidences
+            } else {
+                None
+            },
+            self.multicam_create_dialog.audio_angle.as_deref(),
+        );
+        let source = match crate::multicam::create_multicam_source(
+            &media,
+            &existing_sources,
+            &options,
+            &project_io::fresh_id("multicam"),
+            now_unix_secs(),
+        ) {
+            Ok(source) => source,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let source_name = source.name.clone();
+        let source_id = source.id.clone();
+        let Some(file) = self.project_file.as_mut() else {
+            return false;
+        };
+        file.project.multicam_sources.push(source);
+        self.multicam_chosen_source = Some(source_id);
+        self.multicam_create_dialog = MulticamCreateDialogState::default();
+        self.multicam_source_open = false;
+        self.mark_dirty();
+        self.status_line = if requested_audio && !use_audio_sync {
+            format!(
+                "Created multicam source {source_name} \
+                 (audio sync unavailable — manual offsets used)"
+            )
+        } else {
+            format!("Created multicam source {source_name}")
+        };
+        true
+    }
+
+    /// Multicam create-source dialog window (T2525; MIGRATION
+    /// 3.5.8): toggled `egui::Window` (View/Window "Multicam
+    /// source") hosting `multicam_create_dialog` — the native
+    /// counterpart of web `MulticamSourceDialog.tsx`. Included
+    /// vs web: name field, per-angle media picker, manual
+    /// offsets, audio-sync attempt, fixed audio angle. Excluded:
+    /// timecode entry, in-points, markers, the separate
+    /// Analyze-audio/confidence preview (audio runs at create
+    /// and falls back honestly), and place-at-playhead (the
+    /// source is created unplaced; T2516 Place inserts it —
+    /// labelled in the window). Create/Cancel act after the
+    /// render closure (the `templates_window` pattern), so the
+    /// create call never runs mid-UI.
+    fn multicam_source_window(&mut self, ctx: &egui::Context) {
+        if !self.multicam_source_open {
+            return;
+        }
+        let candidates = self.multicam_dialog_media_candidates();
+        let add_max = candidates
+            .len()
+            .min(crate::multicam::MAX_MULTICAM_ANGLES)
+            .max(2);
+        let mut open = self.multicam_source_open;
+        let mut create_requested = false;
+        let mut cancel_requested = false;
+        egui::Window::new(self.i18n.t("Multicam source", &[]))
+            .id(egui::Id::new("openeditor.multicam-source"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.multicam_create_dialog.name)
+                        .hint_text("Multicam 1"),
+                );
+                ui.separator();
+                ui.label(format!(
+                    "Angles ({}/{}) · the first is the sync reference",
+                    self.multicam_create_dialog.angles.len(),
+                    crate::multicam::MAX_MULTICAM_ANGLES
+                ));
+                if candidates.is_empty() {
+                    ui.label("Import media clips first.");
+                }
+                let mut remove_requested: Option<usize> = None;
+                for index in 0..self.multicam_create_dialog.angles.len() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Angle {}", index + 1));
+                        let chosen_id =
+                            self.multicam_create_dialog.angles[index].media_id.clone();
+                        let chosen_label = chosen_id
+                            .as_deref()
+                            .and_then(|id| {
+                                candidates
+                                    .iter()
+                                    .find(|candidate| candidate.media_id == id)
+                            })
+                            .map(|candidate| candidate.label.clone())
+                            .unwrap_or_else(|| "Choose media".to_string());
+                        let mut picked: Option<String> = None;
+                        egui::ComboBox::from_id_salt(format!(
+                            "multicam-create-angle-{index}"
+                        ))
+                        .selected_text(chosen_label)
+                        .show_ui(ui, |ui| {
+                            for candidate in &candidates {
+                                if ui
+                                    .selectable_label(
+                                        chosen_id.as_deref() == Some(candidate.media_id.as_str()),
+                                        &candidate.label,
+                                    )
+                                    .clicked()
+                                {
+                                    picked = Some(candidate.media_id.clone());
+                                }
+                            }
+                        });
+                        if let Some(media_id) = picked {
+                            self.multicam_create_dialog.angles[index].media_id = Some(media_id);
+                        }
+                        ui.label("Offset (s)");
+                        ui.add(
+                            egui::DragValue::new(
+                                &mut self.multicam_create_dialog.angles[index].offset_sec,
+                            )
+                            .speed(0.1),
+                        );
+                        let can_remove = self.multicam_create_dialog.angles.len() > 2;
+                        if ui
+                            .add_enabled(can_remove, egui::Button::new("Remove"))
+                            .clicked()
+                        {
+                            remove_requested = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove_requested {
+                    self.multicam_create_dialog.remove_angle(index);
+                }
+                if ui
+                    .add_enabled(
+                        self.multicam_create_dialog.angles.len() < add_max,
+                        egui::Button::new("Add angle"),
+                    )
+                    .clicked()
+                {
+                    self.multicam_create_dialog.add_angle(add_max);
+                }
+                ui.separator();
+                ui.label("Synchronize by");
+                ui.radio_value(
+                    &mut self.multicam_create_dialog.sync,
+                    MulticamCreateSync::Manual,
+                    "Manual offsets",
+                );
+                ui.radio_value(
+                    &mut self.multicam_create_dialog.sync,
+                    MulticamCreateSync::Audio,
+                    "Audio sync",
+                );
+                ui.separator();
+                ui.label("Audio");
+                let mut fixed = self.multicam_create_dialog.audio_angle.is_some();
+                if ui.checkbox(&mut fixed, "Fixed audio angle").changed() {
+                    if fixed {
+                        // Needs a chosen angle to fix to; with
+                        // none picked yet this stays follow (and
+                        // the checkbox reads unchecked next frame).
+                        self.multicam_create_dialog.audio_angle = self
+                            .multicam_create_dialog
+                            .angles
+                            .iter()
+                            .filter_map(|angle| angle.media_id.clone())
+                            .next();
+                    } else {
+                        self.multicam_create_dialog.audio_angle = None;
+                    }
+                }
+                if self.multicam_create_dialog.audio_angle.is_some() {
+                    let chosen = self.multicam_create_dialog.audio_angle.clone();
+                    let chosen_label = chosen
+                        .as_deref()
+                        .and_then(|id| {
+                            candidates
+                                .iter()
+                                .find(|candidate| candidate.media_id == id)
+                        })
+                        .map(|candidate| candidate.label.clone())
+                        .unwrap_or_else(|| "Choose angle".to_string());
+                    // Precomputed so the ComboBox closure captures
+                    // only locals, not `self`.
+                    let audio_choices: Vec<(String, String)> = self
+                        .multicam_create_dialog
+                        .angles
+                        .iter()
+                        .filter_map(|angle| angle.media_id.as_deref())
+                        .map(|media_id| {
+                            let label = candidates
+                                .iter()
+                                .find(|candidate| candidate.media_id == media_id)
+                                .map(|candidate| candidate.label.clone())
+                                .unwrap_or_else(|| media_id.to_string());
+                            (media_id.to_string(), label)
+                        })
+                        .collect();
+                    let mut picked: Option<String> = None;
+                    egui::ComboBox::from_id_salt("multicam-create-audio-angle")
+                        .selected_text(chosen_label)
+                        .show_ui(ui, |ui| {
+                            for (media_id, label) in &audio_choices {
+                                if ui
+                                    .selectable_label(
+                                        chosen.as_deref() == Some(media_id.as_str()),
+                                        label.clone(),
+                                    )
+                                    .clicked()
+                                {
+                                    picked = Some(media_id.clone());
+                                }
+                            }
+                        });
+                    if let Some(media_id) = picked {
+                        self.multicam_create_dialog.audio_angle = Some(media_id);
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Audio follows the active video angle.").weak(),
+                    );
+                }
+                if let Some(message) = self.multicam_create_dialog.validation_error() {
+                    ui.label(egui::RichText::new(message).weak());
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Creates an unplaced source; no clips are tagged. \
+                         Place it on the timeline afterwards.",
+                    )
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel_requested = true;
+                    }
+                    let valid = self.multicam_create_dialog.validation_error().is_none();
+                    if ui
+                        .add_enabled(valid, egui::Button::new("Create source"))
+                        .clicked()
+                    {
+                        create_requested = true;
+                    }
+                });
+            });
+        self.multicam_source_open = open;
+        if cancel_requested {
+            self.multicam_source_open = false;
+        } else if create_requested {
+            // The create call closes the window + resets the
+            // drafts on success and leaves both intact on refusal.
+            self.create_multicam_source_from_dialog();
+        }
     }
 
     /// AI chat panel (T757 + T1209/T1300/T1490): toggled window
@@ -13923,6 +14672,10 @@ impl NativeEditorApp {
         // T2516: a rebuilt project drops the tab's chosen source
         // (it belonged to the replaced project's source list).
         self.multicam_chosen_source = None;
+        // T2525: likewise the create-dialog drafts (they name the
+        // replaced project's media); the window's open flag is
+        // kept, matching the other toggled windows.
+        self.multicam_create_dialog = MulticamCreateDialogState::default();
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
@@ -14878,11 +15631,11 @@ impl NativeEditorApp {
                     // snapshot still carries the committed angle.
                     let effective_angle =
                         recording_angle_for(&clip.source).unwrap_or_else(|| clip.angle.clone());
-                    let shared_time = crate::multicam::shared_time_at_timeline(
+                    let shared_time = crate::multicam::shared_time_at_timeline_with_angle(
+                        &clip.angle,
                         clip.in_point,
                         clip.start_time,
                         self.transport.playhead_sec,
-                        clip.angle.offset,
                     );
                     (clip, effective_angle, shared_time)
                 }
@@ -14940,7 +15693,7 @@ impl NativeEditorApp {
         let (composition_w, composition_h) = self.composition_dims();
         let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
         let media_time_sec =
-            crate::multicam::media_time_at(shared_time, effective_angle.offset).max(0.0);
+            crate::multicam::media_time_at_angle(&effective_angle, shared_time).max(0.0);
         let clip_duration_sec = clip.duration_sec;
         Some(MulticamPaneTarget {
             clip,
@@ -17934,6 +18687,8 @@ impl NativeEditorApp {
         self.templates_window(ctx);
         self.history_window(ctx);
         self.shapes_window(ctx);
+        // T2525: multicam create-source dialog (MIGRATION 3.5.8).
+        self.multicam_source_window(ctx);
 
         // Bottom status bar (T2245, audit finding (d)): `status_line`
         // on the left, project/dirty + clip count on the right. Shown
@@ -21000,7 +21755,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 17] = [
+        let expected: [(&str, WindowToggle); 18] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -21018,6 +21773,7 @@ mod tests {
             ("Templates", WindowToggle::Templates),
             ("History", WindowToggle::History),
             ("Shapes", WindowToggle::Shapes),
+            ("Multicam source", WindowToggle::MulticamSource),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
         // No duplicated label or variant (a duplicate would render
@@ -21070,6 +21826,7 @@ mod tests {
                 WindowToggle::Templates => assert!(app.templates_open),
                 WindowToggle::History => assert!(app.history_open),
                 WindowToggle::Shapes => assert!(app.shapes_open),
+                WindowToggle::MulticamSource => assert!(app.multicam_source_open),
             }
         }
     }
@@ -28277,6 +29034,7 @@ mod tests {
             name: "Take 1".to_string(),
             angles: vec![
                 crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                     id: "a1".to_string(),
                     name: "Cam 1".to_string(),
                     media_id: "media-cam1".to_string(),
@@ -28286,6 +29044,7 @@ mod tests {
                     extra: BTreeMap::new(),
                 },
                 crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                     id: "a2".to_string(),
                     name: "Cam 2".to_string(),
                     media_id: "media-cam2".to_string(),
@@ -29428,6 +30187,7 @@ mod tests {
                 name: "Take 2".to_string(),
                 angles: vec![
                     crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                         id: "b1".to_string(),
                         name: "Cam 2".to_string(),
                         media_id: "media-cam2".to_string(),
@@ -29437,6 +30197,7 @@ mod tests {
                         extra: BTreeMap::new(),
                     },
                     crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                         id: "b2".to_string(),
                         name: "Cam 1".to_string(),
                         media_id: "media-cam1".to_string(),
@@ -30148,6 +30909,7 @@ mod tests {
                 id: "old-src".to_string(),
                 name: "Old".to_string(),
                 angles: vec![crate::multicam::MulticamAngle {
+                drift_intercept_seconds: 0.0, drift_seconds_per_second: 0.0,
                     id: "old-a".to_string(),
                     name: "Cam 1".to_string(),
                     media_id: "media-cam1".to_string(),
@@ -30220,6 +30982,354 @@ mod tests {
                 .expect("old tag retained");
         assert_eq!(tag_c.source_id, "old-src");
         assert_eq!(tag_c.angle_id, "old-a");
+    }
+
+    #[test]
+    fn multicam_create_dialog_seed_defaults() {
+        // T2525: blank seed is a blank name with two empty angle
+        // rows, manual sync, follow audio, and a closed window —
+        // in the state default and in a blank app alike.
+        let state = MulticamCreateDialogState::default();
+        assert_eq!(state.name, "");
+        assert_eq!(state.angles.len(), 2);
+        for angle in &state.angles {
+            assert_eq!(angle.media_id, None);
+            assert_eq!(angle.offset_sec, 0.0);
+        }
+        assert_eq!(state.audio_angle, None);
+        assert_eq!(state.sync, MulticamCreateSync::Manual);
+
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.multicam_create_dialog, state);
+        assert!(!app.multicam_source_open);
+    }
+
+    #[test]
+    fn multicam_create_dialog_validation_table() {
+        // T2525 pure gate: (name, per-row media, expected error).
+        // The name rule is checked first (stricter than web,
+        // whose blank name defaults at create), then row count,
+        // then per-row choice, then distinctness.
+        let table: Vec<(&str, Vec<Option<&str>>, Option<String>)> = vec![
+            ("Take 1", vec![Some("cam1"), Some("cam2")], None),
+            ("  Take 1  ", vec![Some("cam1"), Some("cam2"), Some("cam3")], None),
+            ("", vec![Some("cam1"), Some("cam2")], Some("A multi-camera source needs a name.".to_string())),
+            ("   ", vec![Some("cam1")], Some("A multi-camera source needs a name.".to_string())),
+            ("Take", vec![], Some("A multi-camera source needs at least two angles.".to_string())),
+            ("Take", vec![Some("cam1")], Some("A multi-camera source needs at least two angles.".to_string())),
+            ("Take", vec![None, Some("cam2")], Some("Angle 1: choose a media item.".to_string())),
+            ("Take", vec![Some("cam1"), None], Some("Angle 2: choose a media item.".to_string())),
+            ("Take", vec![Some("cam1"), Some("")], Some("Angle 2: choose a media item.".to_string())),
+            ("Take", vec![Some("cam1"), Some("  ")], Some("Angle 2: choose a media item.".to_string())),
+            ("Take", vec![Some("cam1"), Some("cam1")], Some("Each angle must use a different media item.".to_string())),
+            (
+                "Take",
+                vec![Some("cam1"), Some("cam2"), Some("cam1")],
+                Some("Each angle must use a different media item.".to_string()),
+            ),
+            (
+                "Take",
+                vec![
+                    Some("a1"), Some("a2"), Some("a3"), Some("a4"), Some("a5"),
+                    Some("a6"), Some("a7"), Some("a8"), Some("a9"),
+                ],
+                None,
+            ),
+            (
+                "Take",
+                vec![
+                    Some("a1"), Some("a2"), Some("a3"), Some("a4"), Some("a5"),
+                    Some("a6"), Some("a7"), Some("a8"), Some("a9"), Some("a10"),
+                ],
+                Some(
+                    "A multi-camera source supports at most 9 angles (one per number key)."
+                        .to_string(),
+                ),
+            ),
+        ];
+        for (name, media_ids, want) in &table {
+            assert_eq!(
+                multicam_create_dialog_validation(name, media_ids),
+                *want,
+                "{name:?} {media_ids:?}"
+            );
+        }
+        // The state method reads its own drafts.
+        let mut state = MulticamCreateDialogState::default();
+        assert_eq!(
+            state.validation_error(),
+            Some("A multi-camera source needs a name.".to_string())
+        );
+        state.name = "Take".to_string();
+        assert_eq!(
+            state.validation_error(),
+            Some("Angle 1: choose a media item.".to_string())
+        );
+        state.angles[0].media_id = Some("cam1".to_string());
+        state.angles[1].media_id = Some("cam2".to_string());
+        assert_eq!(state.validation_error(), None);
+    }
+
+    #[test]
+    fn multicam_create_dialog_add_remove_angle_rows() {
+        // T2525: removal enforces the two-row floor and bounds,
+        // addition enforces the caller's cap, and removing the
+        // sole holder of the fixed audio angle clears it.
+        let mut state = MulticamCreateDialogState::default();
+        assert!(!state.remove_angle(0), "two-row floor");
+        assert_eq!(state.angles.len(), 2);
+        assert!(state.add_angle(3));
+        assert_eq!(state.angles.len(), 3);
+        assert!(!state.add_angle(3), "cap reached");
+        assert!(!state.remove_angle(3), "out of bounds");
+        state.angles[0].media_id = Some("cam1".to_string());
+        state.angles[1].media_id = Some("cam2".to_string());
+        state.angles[2].media_id = Some("cam3".to_string());
+        state.audio_angle = Some("cam2".to_string());
+        assert!(state.remove_angle(1));
+        assert_eq!(state.angles.len(), 2);
+        assert_eq!(state.audio_angle, None, "sole fixed-audio holder removed");
+        // Removing a row whose media is still held by another
+        // row keeps the fixed audio angle (duplicates are a
+        // create-gate refusal, but row edits stay permissive).
+        assert!(state.add_angle(3));
+        state.angles[2].media_id = Some("cam1".to_string());
+        state.audio_angle = Some("cam1".to_string());
+        assert!(state.remove_angle(2));
+        assert_eq!(state.audio_angle.as_deref(), Some("cam1"));
+    }
+
+    #[test]
+    fn multicam_create_options_maps_inputs_name_confidence_and_audio() {
+        // T2525 shared tail: parallel slices become angles in
+        // order, the name trims (blank -> None so the op's
+        // `Multicam N` default applies), confidence passes in
+        // index order, and a fixed audio media id becomes
+        // `Fixed{media_id}` (None leaves follow to the op).
+        let media_ids = vec!["cam1".to_string(), "cam2".to_string()];
+        let angle_ids = vec!["a1".to_string(), "a2".to_string()];
+        let options = multicam_create_options(
+            Some("  Take 9  ".to_string()),
+            "manual",
+            &media_ids,
+            &angle_ids,
+            &[0.0, 0.5],
+            None,
+            None,
+        );
+        assert_eq!(options.name.as_deref(), Some("Take 9"));
+        assert_eq!(options.sync_method, "manual");
+        assert_eq!(options.confidence, None);
+        assert_eq!(options.audio, None);
+        assert_eq!(options.angles.len(), 2);
+        assert_eq!(options.angles[0].id, "a1");
+        assert_eq!(options.angles[0].media_id, "cam1");
+        assert_eq!(options.angles[0].offset, 0.0);
+        assert_eq!(options.angles[1].id, "a2");
+        assert_eq!(options.angles[1].media_id, "cam2");
+        assert_eq!(options.angles[1].offset, 0.5);
+        assert!(options.angles.iter().all(|angle| angle.name.is_none()));
+        assert!(options.angles.iter().all(|angle| angle.extra.is_empty()));
+
+        let audio = multicam_create_options(
+            Some("   ".to_string()),
+            "audio",
+            &media_ids,
+            &angle_ids,
+            &[0.0, 1.25],
+            Some(vec![1.0, 0.9]),
+            Some("cam2"),
+        );
+        assert_eq!(audio.name, None, "blank name keeps the Multicam N default");
+        assert_eq!(audio.sync_method, "audio");
+        assert_eq!(audio.confidence, Some(vec![1.0, 0.9]));
+        assert_eq!(
+            audio.audio,
+            Some(crate::multicam::NewMulticamAudioMode::Fixed {
+                media_id: "cam2".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_creates_unplaced_source_and_chooses_it() {
+        // T2525: manual rows [0.25, 0.75] normalise to [0, 0.5];
+        // a fixed audio media id lands on that angle; no
+        // timeline clip is tagged (the source is unplaced), the
+        // project is dirty, the chosen source is the new one,
+        // the dialog resets/closes, and the status line is the
+        // plain created line. The T2472 fixture's typed media
+        // reach the dialog through its typed-library candidates.
+        let mut app = app_with_selection_clips();
+        app.multicam_source_open = true;
+        app.multicam_create_dialog.name = "Dialog Take".to_string();
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].offset_sec = 0.25;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].offset_sec = 0.75;
+        app.multicam_create_dialog.audio_angle = Some("media-cam2".to_string());
+
+        assert!(app.create_multicam_source_from_dialog());
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.multicam_sources.len(), 1);
+        let source = &file.project.multicam_sources[0];
+        assert_eq!(source.name, "Dialog Take");
+        assert_eq!(source.sync_method, "manual");
+        assert!(source.confidence.is_none());
+        assert_eq!(source.angles.len(), 2);
+        assert_eq!(source.angles[0].media_id, "media-cam1");
+        assert_eq!(source.angles[1].media_id, "media-cam2");
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 0.5);
+        assert_eq!(source.angles[0].duration, 20.0);
+        assert_eq!(
+            source.audio,
+            crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: source.angles[1].id.clone()
+            }
+        );
+        // No representative clips exist in this flow: nothing tagged.
+        for clip in &file.project.timeline.tracks[0].clips {
+            let tagged = clip
+                .metadata
+                .as_ref()
+                .and_then(|metadata| crate::multicam::clip_multicam_tag(metadata));
+            assert!(
+                tagged.is_none(),
+                "dialog creation must not tag timeline clips"
+            );
+        }
+        assert!(app.dirty, "a landed creation is an edit");
+        assert_eq!(app.status_line, "Created multicam source Dialog Take");
+        assert_eq!(app.multicam_chosen_source.as_deref(), Some(source.id.as_str()));
+        assert!(!app.multicam_source_open, "success closes the dialog");
+        assert_eq!(
+            app.multicam_create_dialog,
+            MulticamCreateDialogState::default(),
+            "success resets the drafts"
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_audio_falls_back_to_manual() {
+        // T2525/T2521: with audio sync selected but the fixture
+        // media files absent on disk, the shared attempt refuses
+        // and creation falls back to the manual row offsets with
+        // the honest suffix (sync_method stays "manual").
+        let mut app = app_with_selection_clips();
+        app.multicam_create_dialog.name = "Fallback Take".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::Audio;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].offset_sec = 0.25;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].offset_sec = 0.75;
+
+        assert!(app.create_multicam_source_from_dialog());
+
+        let source = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .multicam_sources[0];
+        assert_eq!(source.sync_method, "manual");
+        assert!(source.confidence.is_none());
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 0.5);
+        assert_eq!(
+            app.status_line,
+            "Created multicam source Fallback Take \
+             (audio sync unavailable — manual offsets used)"
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_refusals_write_nothing() {
+        // T2525 gate refusals (blank name; duplicate media) land
+        // in `status_line`, write no source, never dirty, and
+        // keep the dialog open with its drafts intact.
+        let mut app = app_with_selection_clips();
+        app.multicam_source_open = true;
+        app.multicam_create_dialog.name = "   ".to_string();
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        assert!(!app.create_multicam_source_from_dialog());
+        assert_eq!(
+            app.status_line, "A multi-camera source needs a name."
+        );
+        assert!(app.project_file.as_ref().expect("typed project").project.multicam_sources.is_empty());
+        assert!(!app.dirty);
+        assert!(app.multicam_source_open);
+        assert_eq!(app.multicam_create_dialog.angles[0].media_id.as_deref(), Some("media-cam1"));
+
+        let mut app = app_with_selection_clips();
+        app.multicam_create_dialog.name = "Dup Take".to_string();
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam1".to_string());
+        assert!(!app.create_multicam_source_from_dialog());
+        assert_eq!(
+            app.status_line, "Each angle must use a different media item."
+        );
+        assert!(app.project_file.as_ref().expect("typed project").project.multicam_sources.is_empty());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn multicam_dialog_candidates_resolve_pool_to_typed_ids() {
+        // T2525: a pool item at a typed item's path resolves to
+        // the canonical typed id (typed name/duration win);
+        // typed items the pool does not carry still appear.
+        let mut app = app_with_selection_clips();
+        app.media_pool.add_path("cam1.mov");
+        let candidates = app.multicam_dialog_media_candidates();
+        let ids: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.media_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-cam1", "media-cam2"]);
+        let cam1 = &candidates[0];
+        assert_eq!(cam1.name, "Cam 1");
+        assert!(cam1.is_video);
+        assert_eq!(cam1.duration, 20.0);
+        assert_eq!(cam1.label, "cam1.mov");
+        let cam2 = &candidates[1];
+        assert_eq!(cam2.name, "Cam 2");
+        assert_eq!(cam2.label, "cam2.mov");
+    }
+
+    #[test]
+    fn multicam_source_window_smoke_closed_and_open() {
+        // T2525 headless smoke (the `ctx.run` render pattern):
+        // closed returns without touching state; open renders
+        // and stays open with the drafts untouched (no close or
+        // create click is injected).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.multicam_source_open);
+        app.multicam_source_window(&egui::Context::default());
+        assert!(!app.multicam_source_open);
+        assert_eq!(
+            app.multicam_create_dialog,
+            MulticamCreateDialogState::default()
+        );
+
+        app.multicam_source_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.multicam_source_window(ctx),
+        );
+        assert!(app.multicam_source_open, "render keeps the window open");
+        assert_eq!(
+            app.multicam_create_dialog,
+            MulticamCreateDialogState::default()
+        );
     }
 
     #[test]
