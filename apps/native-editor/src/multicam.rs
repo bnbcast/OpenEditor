@@ -1928,7 +1928,9 @@ mod tests {
         assert_eq!(clip.out_point, 18.5);
         assert_eq!(clip.start_time, 0.0);
         assert_eq!(clip.track_id, "track1");
-        let refs = list_multicam_clips(&[clip], &[source], None);
+        let clips = [clip];
+        let sources = [source];
+        let refs = list_multicam_clips(&clips, &sources, None);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].angle.id, "a2");
     }
