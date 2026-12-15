@@ -9181,6 +9181,13 @@ pub struct NativeEditorApp {
     /// record no snapshot — see `expand_graphic_instance`,
     /// `delete_graphic_instance`, `ungroup_graphic_instance`).
     graphic_instances_open: bool,
+    /// Linked-master draft (T2823, audit T2815 slice 1): the
+    /// master template clone opened via a row's Open master
+    /// button, edited in the Graphics window's master section
+    /// and mirrored to every linked instance on Apply. `None`
+    /// until opened; cleared on every `rebuild_from_project`
+    /// (it names the replaced project's master).
+    linked_master_draft: Option<LinkedMasterDraft>,
     /// Shapes-panel selection (index into `shape_overlay_clips`),
     /// owned by the caller per `render_shapes_panel_with_zorder`;
     /// reset on project rebuild.
@@ -9550,6 +9557,282 @@ struct GraphicParamEdit {
     value: Value,
 }
 
+/// Web refusal when a linked master no longer exists in the
+/// project (`linked-comps.ts:302`, `editLinkedComposition`).
+const LINKED_MASTER_MISSING: &str = "That composition no longer exists.";
+
+/// Web revision-mismatch rejection (`linked-comps.ts:305`): the
+/// draft was built on a revision the master has since moved past.
+const LINKED_MASTER_CHANGED: &str = "The composition changed in the editor while you were editing it, so your last change was not applied.";
+
+/// In-progress linked-master edit (T2823, audit T2815 slice 1):
+/// a clone of the master template taken when Open master was
+/// clicked, plus the master `revision` it was taken at
+/// (`base_revision`). Graphics-window editors mutate only this
+/// draft; Apply guards `base_revision` against the live master
+/// and only then mirrors the draft via
+/// [`crate::graphic_instances::sync_all_linked_instances`].
+#[derive(Debug, Clone, PartialEq)]
+struct LinkedMasterDraft {
+    comp_id: String,
+    base_revision: i64,
+    template: model::GraphicTemplate,
+}
+
+/// One pending linked-master draft edit (T2823): an editor in
+/// the Graphics master section changed this frame; recorded
+/// inside the window render closure and applied to the draft
+/// after it closes (collect-then-act, first edit wins — the
+/// [`GraphicParamEdit`] pattern).
+#[derive(Debug, Clone, PartialEq)]
+enum LinkedMasterDraftEdit {
+    /// A parameter's `defaultValue` was edited.
+    ParamDefault { param_id: String, value: Value },
+    /// A text/shape layer's `visible` flag was toggled.
+    LayerVisible { layer_id: String, visible: bool },
+    /// A text layer's `content.text` was edited.
+    LayerText { layer_id: String, text: String },
+}
+
+/// Open the linked-master draft for `instance_id` (T2823):
+/// resolve the instance's `linked_composition_id`, then clone
+/// the live master's template + revision
+/// ([`model::Project::get_linked_composition`]). Refusals:
+/// unknown instance / unlinked instance by name, and a missing
+/// master by the exact web string ([`LINKED_MASTER_MISSING`]).
+/// Pure — reads `project` only.
+fn linked_master_draft_for_instance(
+    project: &model::Project,
+    instance_id: &str,
+) -> Result<LinkedMasterDraft, String> {
+    let Some(instance) = project.get_graphic_instance(instance_id) else {
+        return Err(format!(
+            "open master instance {instance_id}: no such graphic instance"
+        ));
+    };
+    let Some(comp_id) = instance.linked_composition_id.clone() else {
+        return Err(format!(
+            "open master instance {instance_id}: instance is not linked to a composition"
+        ));
+    };
+    let Some(master) = project.get_linked_composition(&comp_id) else {
+        return Err(LINKED_MASTER_MISSING.to_string());
+    };
+    Ok(LinkedMasterDraft {
+        comp_id,
+        base_revision: master.revision,
+        template: master.template.clone(),
+    })
+}
+
+/// Parameter rows over a draft template's definitions (T2823),
+/// shaped like [`crate::graphic_instances::instance_parameters`]
+/// rows but with `current_value` = the definition's
+/// `defaultValue` — the value the master editors seed from and
+/// write back to `default_value`. Pure.
+fn linked_master_param_rows(
+    template: &model::GraphicTemplate,
+) -> Vec<crate::graphic_instances::ParamRow> {
+    template
+        .parameters
+        .iter()
+        .map(|definition| crate::graphic_instances::ParamRow {
+            id: definition.id.clone(),
+            label: definition.label.clone(),
+            param_type: definition.param_type.clone(),
+            current_value: definition.default_value.clone(),
+            definition: definition.clone(),
+        })
+        .collect()
+}
+
+/// Named reasons a draft template sits outside the expansion
+/// subset (T2823), mirroring [`crate::graphic_instances::expand_instance`]'s
+/// refusals over the template alone: effective `motionIn` /
+/// `motionOut`, non-empty layer `keyframes`, a non-`"none"`
+/// `textAnimation`, effective text `runs`, and *visible*
+/// svg/image layers (invisible svg/image layers produce no
+/// clip and do not refuse, exactly as in expansion — and the
+/// editor offers them no visibility toggle to make them
+/// visible). Each reason names its layer and feature. Pure.
+fn linked_master_template_unsupported_reasons(
+    template: &model::GraphicTemplate,
+) -> Vec<String> {
+    fn motion_is_effective(motion: &model::GraphicMotion) -> bool {
+        motion.motion_type != "none" && motion.duration.is_finite() && motion.duration > 0.0
+    }
+    fn runs_are_effective(runs: Option<&Value>) -> bool {
+        match runs {
+            None => false,
+            Some(Value::Array(items)) => !items.is_empty(),
+            Some(Value::Null) => false,
+            Some(_) => true,
+        }
+    }
+    let mut reasons = Vec::new();
+    for layer in &template.layers {
+        if let Some(motion) = &layer.motion_in {
+            if motion_is_effective(motion) {
+                reasons.push(format!(
+                    "layer {} has motionIn; rest-state expansion cannot honour motion",
+                    layer.id
+                ));
+            }
+        }
+        if let Some(motion) = &layer.motion_out {
+            if motion_is_effective(motion) {
+                reasons.push(format!(
+                    "layer {} has motionOut; rest-state expansion cannot honour motion",
+                    layer.id
+                ));
+            }
+        }
+        if matches!(&layer.keyframes, Some(keys) if !keys.is_empty()) {
+            reasons.push(format!(
+                "layer {} has keyframes; rest-state expansion cannot honour keyframed layers",
+                layer.id
+            ));
+        }
+        if let Some(animation) = &layer.text_animation {
+            if animation.preset != "none" {
+                reasons.push(format!(
+                    "layer {} has textAnimation ({}); rest-state expansion cannot honour text animation",
+                    layer.id, animation.preset
+                ));
+            }
+        }
+        if let Some(text) = &layer.text {
+            if runs_are_effective(text.runs.as_ref()) {
+                reasons.push(format!(
+                    "layer {} has text runs; rest-state expansion cannot honour rich-text runs",
+                    layer.id
+                ));
+            }
+        }
+        if layer.visible && matches!(layer.kind.as_str(), "svg" | "image") {
+            reasons.push(format!(
+                "visible {} layer {} is not supported; svg/image expansion is refused whole",
+                layer.kind, layer.id
+            ));
+        }
+    }
+    reasons
+}
+
+/// Record the frame's first master-draft edit (T2823): later
+/// edits in the same frame wait for the next one (one draft
+/// write per frame, like one row action per frame).
+fn record_linked_master_edit(
+    pending: &mut Option<LinkedMasterDraftEdit>,
+    edit: LinkedMasterDraftEdit,
+) {
+    if pending.is_none() {
+        *pending = Some(edit);
+    }
+}
+
+/// Apply one collected master-draft edit to `draft` (T2823):
+/// a parameter default, a text/shape layer's visibility, or a
+/// text layer's `content.text`. An unknown id (a stale edit
+/// naming a layer/parameter the draft no longer carries)
+/// applies nothing. Pure apart from the draft mutation.
+fn apply_linked_master_draft_edit(
+    draft: &mut LinkedMasterDraft,
+    edit: &LinkedMasterDraftEdit,
+) {
+    match edit {
+        LinkedMasterDraftEdit::ParamDefault { param_id, value } => {
+            if let Some(parameter) = draft
+                .template
+                .parameters
+                .iter_mut()
+                .find(|parameter| &parameter.id == param_id)
+            {
+                parameter.default_value = value.clone();
+            }
+        }
+        LinkedMasterDraftEdit::LayerVisible { layer_id, visible } => {
+            if let Some(layer) = draft
+                .template
+                .layers
+                .iter_mut()
+                .find(|layer| &layer.id == layer_id)
+            {
+                layer.visible = *visible;
+            }
+        }
+        LinkedMasterDraftEdit::LayerText { layer_id, text } => {
+            if let Some(layer) = draft
+                .template
+                .layers
+                .iter_mut()
+                .find(|layer| &layer.id == layer_id)
+            {
+                if let Some(content) = &mut layer.text {
+                    content.text = text.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Guard + mirror + bump one linked-master draft onto
+/// `project` (T2823; the pure half of
+/// `NativeEditorApp::apply_linked_master_draft`): returns the
+/// synced instance ids from
+/// [`crate::graphic_instances::sync_all_linked_instances`].
+///
+/// Guards, all `Err` with `project` untouched: master missing
+/// ([`LINKED_MASTER_MISSING`], the web string); live
+/// `revision != draft.base_revision`
+/// ([`LINKED_MASTER_CHANGED`], the web rejection string); or a
+/// template outside the expansion subset (named reasons from
+/// [`linked_master_template_unsupported_reasons`]). A
+/// `sync_all_linked_instances` refusal propagates verbatim.
+///
+/// Bump decision (T2820 decision point, decided HERE): the pure
+/// sync deliberately leaves the master's `revision` /
+/// `modified_at` untouched (web bumps both inside
+/// `editLinkedComposition`), so after its `Ok` — and before the
+/// caller marks dirty — this app-side helper bumps
+/// `revision + 1` and stamps `modified_at = now_ms_value`. The
+/// master record was just looked up by the sync, so the bump
+/// lookup cannot miss in practice.
+fn sync_linked_master_draft(
+    project: &mut model::Project,
+    draft: &LinkedMasterDraft,
+    now_ms_value: i64,
+) -> Result<Vec<String>, String> {
+    let Some(master) = project.get_linked_composition(&draft.comp_id) else {
+        return Err(LINKED_MASTER_MISSING.to_string());
+    };
+    if master.revision != draft.base_revision {
+        return Err(LINKED_MASTER_CHANGED.to_string());
+    }
+    let reasons = linked_master_template_unsupported_reasons(&draft.template);
+    if !reasons.is_empty() {
+        return Err(format!(
+            "apply linked master {}: {}",
+            draft.comp_id,
+            reasons.join("; ")
+        ));
+    }
+    let synced = crate::graphic_instances::sync_all_linked_instances(
+        project,
+        &draft.comp_id,
+        &draft.template,
+    )?;
+    if let Some(master) = project
+        .linked_compositions
+        .as_mut()
+        .and_then(|masters| masters.iter_mut().find(|master| master.id == draft.comp_id))
+    {
+        master.revision += 1;
+        master.modified_at = now_ms_value;
+    }
+    Ok(synced)
+}
+
 /// Which widget family a graphic parameter definition gets in the
 /// Graphics window (T2812): a non-empty `options` list always
 /// wins (the model carries `options: Vec<String>`, so the combo
@@ -9860,6 +10143,127 @@ fn render_graphic_parameter_editors(
     }
 }
 
+/// The linked-master editor section of the Graphics window
+/// (T2823, audit T2815 slice 1): header (master name read-only
+/// — web rename is separate and bumps no revision — plus the
+/// draft's base revision), then the v1 editable subset ONLY:
+///
+/// - per-parameter `defaultValue` editors, REUSING
+///   [`render_graphic_parameter_editors`] over
+///   [`linked_master_param_rows`] (seeded from each definition's
+///   `default_value`; a recorded edit becomes a
+///   [`LinkedMasterDraftEdit::ParamDefault`]);
+/// - layer visibility checkboxes for `text`/`shape` layers
+///   (svg/image layers get none, so they cannot be made
+///   visible here — expansion would refuse them whole);
+/// - a text-content editor (`content.text`) per text layer.
+///
+/// Templates outside the expansion subset (`reasons` non-empty,
+/// from [`linked_master_template_unsupported_reasons`]) show
+/// the named notice and a disabled Apply button with its
+/// reason; otherwise Apply records `apply_clicked`. Nothing
+/// here writes the project (or even the draft): edits are
+/// collected into `pending` (first edit wins) and Apply into
+/// `apply_clicked` for the caller to act on after the window
+/// closes — exactly the parameter-edit pattern.
+fn render_linked_master_editor(
+    ui: &mut egui::Ui,
+    draft: &LinkedMasterDraft,
+    master_name: &str,
+    reasons: &[String],
+    param_rows: &[crate::graphic_instances::ParamRow],
+    pending: &mut Option<LinkedMasterDraftEdit>,
+    apply_clicked: &mut bool,
+) {
+    ui.separator();
+    ui.label(egui::RichText::new("Linked master").strong());
+    ui.label(format!(
+        "Master: {master_name} · Revision {}",
+        draft.base_revision
+    ));
+    ui.label(format!(
+        "Name: {master_name} (read-only here; rename in the web editor)"
+    ));
+    if !param_rows.is_empty() {
+        ui.label("Parameter defaults:");
+        let mut param_edit: Option<GraphicParamEdit> = None;
+        // Reuse the per-instance parameter widgets verbatim,
+        // keyed by comp id so their combo salts stay distinct
+        // from the instance sections above.
+        render_graphic_parameter_editors(ui, &draft.comp_id, param_rows, &mut param_edit);
+        if let Some(edit) = param_edit {
+            record_linked_master_edit(
+                pending,
+                LinkedMasterDraftEdit::ParamDefault {
+                    param_id: edit.param_id,
+                    value: edit.value,
+                },
+            );
+        }
+    }
+    let has_layer_controls = draft
+        .template
+        .layers
+        .iter()
+        .any(|layer| matches!(layer.kind.as_str(), "text" | "shape"));
+    if has_layer_controls {
+        ui.label("Layers:");
+    }
+    for layer in &draft.template.layers {
+        let display = if layer.name.trim().is_empty() {
+            format!("{} ({})", layer.id, layer.kind)
+        } else {
+            format!("{} ({}, {})", layer.name, layer.id, layer.kind)
+        };
+        if matches!(layer.kind.as_str(), "text" | "shape") {
+            let mut visible = layer.visible;
+            if ui.checkbox(&mut visible, display.as_str()).changed() {
+                record_linked_master_edit(
+                    pending,
+                    LinkedMasterDraftEdit::LayerVisible {
+                        layer_id: layer.id.clone(),
+                        visible,
+                    },
+                );
+            }
+        }
+        if layer.kind == "text" {
+            if let Some(content) = &layer.text {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{display} text:"));
+                    let mut text = content.text.clone();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut text).desired_width(220.0))
+                        .changed()
+                    {
+                        record_linked_master_edit(
+                            pending,
+                            LinkedMasterDraftEdit::LayerText {
+                                layer_id: layer.id.clone(),
+                                text,
+                            },
+                        );
+                    }
+                });
+            }
+        }
+    }
+    if reasons.is_empty() {
+        if ui.button("Apply master").clicked() {
+            *apply_clicked = true;
+        }
+    } else {
+        ui.label(format!(
+            "Cannot apply this master template: {}",
+            reasons.join("; ")
+        ));
+        ui.add_enabled(false, egui::Button::new("Apply master"));
+        ui.label(
+            "Apply is disabled until the unsupported features above are removed in the web editor (expansion refuses them whole).",
+        );
+    }
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -10134,6 +10538,7 @@ impl NativeEditorApp {
             shape_overlay_clips: Vec::new(),
             shapes_open: false,
             graphic_instances_open: false,
+            linked_master_draft: None,
             shape_selected: None,
             surface_heal_mask: 0,
             surface_frame_count: 0,
@@ -20549,6 +20954,20 @@ impl NativeEditorApp {
     /// applied first when both land in one frame. Window-hosted
     /// v1: no inspector binding yet (`inspector.rs` untouched,
     /// documented scope).
+    ///
+    /// Linked-master section (T2823, audit T2815 slice 1):
+    /// below the parameter sections, the master editor for the
+    /// open [`LinkedMasterDraft`] (if any), rendered by
+    /// [`render_linked_master_editor`] from a per-frame clone
+    /// snapshot. Its editors only *record* a
+    /// [`LinkedMasterDraftEdit`] (first edit wins) and its Apply
+    /// button only records the click; after the window closes
+    /// the edit mutates the draft, then Apply runs
+    /// [`Self::apply_linked_master_draft`] — one project write
+    /// per Apply click, never during render. A row's Open
+    /// master action ([`crate::graphic_instances::GraphicRowAction::OpenMaster`])
+    /// instead opens a fresh draft via
+    /// [`Self::open_linked_master`].
     fn graphic_instances_window(&mut self, ctx: &egui::Context) {
         if !self.graphic_instances_open {
             return;
@@ -20578,9 +20997,39 @@ impl NativeEditorApp {
                     .collect(),
                 None => Vec::new(),
             };
+        // T2823: linked-master snapshot for this frame (clone —
+        // the render closure mutates nothing; edits are
+        // collected and applied to the real draft after the
+        // window closes). The name resolves from the live
+        // master record, falling back to the draft template's
+        // name (then the comp id) when it does not resolve.
+        let linked_master_snapshot = self.linked_master_draft.clone();
+        let mut linked_master_name = match (&linked_master_snapshot, &self.project_file) {
+            (Some(draft), Some(f)) => match f.project.get_linked_composition(&draft.comp_id) {
+                Some(master) => master.name.clone(),
+                None => draft.template.name.clone(),
+            },
+            (Some(draft), None) => draft.template.name.clone(),
+            (None, _) => String::new(),
+        };
+        if linked_master_name.trim().is_empty() {
+            if let Some(draft) = &linked_master_snapshot {
+                linked_master_name = draft.comp_id.clone();
+            }
+        }
+        let linked_master_reasons: Vec<String> = linked_master_snapshot
+            .as_ref()
+            .map(|draft| linked_master_template_unsupported_reasons(&draft.template))
+            .unwrap_or_default();
+        let linked_master_rows: Vec<crate::graphic_instances::ParamRow> = linked_master_snapshot
+            .as_ref()
+            .map(|draft| linked_master_param_rows(&draft.template))
+            .unwrap_or_default();
         let mut open = self.graphic_instances_open;
         let mut row_action: Option<crate::graphic_instances::GraphicRowAction> = None;
         let mut param_edit: Option<GraphicParamEdit> = None;
+        let mut master_edit: Option<LinkedMasterDraftEdit> = None;
+        let mut master_apply_clicked = false;
         egui::Window::new(self.i18n.t("Graphics", &[]))
             .id(egui::Id::new("openeditor.graphics"))
             .open(&mut open)
@@ -20608,6 +21057,22 @@ impl NativeEditorApp {
                         });
                     }
                 }
+                // T2823: master editor section below the
+                // parameter sections, only while a draft is
+                // open (and a project backs it).
+                if has_project {
+                    if let Some(draft) = &linked_master_snapshot {
+                        render_linked_master_editor(
+                            ui,
+                            draft,
+                            &linked_master_name,
+                            &linked_master_reasons,
+                            &linked_master_rows,
+                            &mut master_edit,
+                            &mut master_apply_clicked,
+                        );
+                    }
+                }
             });
         self.graphic_instances_open = open;
         // T2812: a parameter edit collected this frame applies
@@ -20616,6 +21081,18 @@ impl NativeEditorApp {
         // the same pre-edit rows).
         if let Some(edit) = param_edit {
             self.apply_graphic_parameter_edit(&edit.instance_id, &edit.param_id, &edit.value);
+        }
+        // T2823: a master-draft edit collected this frame
+        // mutates the draft next (draft only — no project
+        // write), then a collected Apply click mirrors the
+        // draft onto the project in the slice's one write.
+        if let Some(edit) = master_edit {
+            if let Some(draft) = &mut self.linked_master_draft {
+                apply_linked_master_draft_edit(draft, &edit);
+            }
+        }
+        if master_apply_clicked {
+            self.apply_linked_master_draft();
         }
         match row_action {
             Some(crate::graphic_instances::GraphicRowAction::Expand(instance_id)) => {
@@ -20626,6 +21103,9 @@ impl NativeEditorApp {
             }
             Some(crate::graphic_instances::GraphicRowAction::Ungroup(instance_id)) => {
                 self.ungroup_graphic_instance(&instance_id);
+            }
+            Some(crate::graphic_instances::GraphicRowAction::OpenMaster(instance_id)) => {
+                self.open_linked_master(&instance_id);
             }
             None => {}
         }
@@ -20916,6 +21396,136 @@ impl NativeEditorApp {
             text_count + shape_count,
             text_count,
             shape_count
+        );
+    }
+
+    /// Open the linked master of `instance_id` for editing
+    /// (T2823, the [`crate::graphic_instances::GraphicRowAction::OpenMaster`]
+    /// dispatch): clone the live master's template + revision
+    /// into `linked_master_draft` via
+    /// [`linked_master_draft_for_instance`] (which resolves the
+    /// instance's `linked_composition_id` through
+    /// [`model::Project::get_linked_composition`]). On success
+    /// the Graphics window's master section renders from the
+    /// draft. On refusal the error lands verbatim on
+    /// `status_line` — a missing master by the exact web string
+    /// ([`LINKED_MASTER_MISSING`]) — and any draft already open
+    /// is left standing; nothing is marked dirty (opening edits
+    /// nothing in the project).
+    fn open_linked_master(&mut self, instance_id: &str) {
+        let outcome = {
+            let Some(f) = &self.project_file else {
+                self.status_line =
+                    format!("open master instance {instance_id}: no project loaded");
+                return;
+            };
+            linked_master_draft_for_instance(&f.project, instance_id)
+        };
+        let draft = match outcome {
+            Ok(draft) => draft,
+            Err(err) => {
+                self.status_line = err;
+                return;
+            }
+        };
+        let master_name = self
+            .project_file
+            .as_ref()
+            .and_then(|f| f.project.get_linked_composition(&draft.comp_id))
+            .map(|master| master.name.clone())
+            .unwrap_or_else(|| draft.template.name.clone());
+        let comp_id = draft.comp_id.clone();
+        let base_revision = draft.base_revision;
+        self.linked_master_draft = Some(draft);
+        self.status_line = format!(
+            "Opened linked master {master_name} ({comp_id}) at revision {base_revision}: \
+             edit parameter defaults, layer visibility and layer text below, then Apply master"
+        );
+    }
+
+    /// Apply the open linked-master draft (T2823): guard +
+    /// mirror + bump via [`sync_linked_master_draft`], which
+    /// refuses (project untouched, no dirty) when the master is
+    /// missing ([`LINKED_MASTER_MISSING`]), when its revision
+    /// moved past the draft's base
+    /// ([`LINKED_MASTER_CHANGED`]), when the draft template is
+    /// outside the expansion subset (named reasons), or when
+    /// [`crate::graphic_instances::sync_all_linked_instances`]
+    /// refuses — every refusal lands verbatim on `status_line`.
+    ///
+    /// Bump decision (T2820 point, decided here): the pure sync
+    /// leaves `revision`/`modified_at` untouched, so the bump
+    /// (`revision + 1`, `modified_at = now_ms()`) happens
+    /// app-side inside [`sync_linked_master_draft`] right after
+    /// the sync's `Ok`, before `mark_dirty()` below (T1248
+    /// order: the autosave snapshot must contain the whole
+    /// write, bump included). On `Ok`: dirty, previews reseeded
+    /// via [`Self::reseed_graphic_instance_previews`], the draft
+    /// refreshed from the new master (new base revision +
+    /// template) so it can be edited/applied again, and status
+    /// reports the synced-instance count at the new revision.
+    ///
+    /// Undo: NO `undo::SnapshotCommand` (the T2767 shapes
+    /// precedent, restated for Expand/Delete/Ungroup/parameter
+    /// edits) — the timeline undo mirror covers neither
+    /// `linked_compositions` nor the instance vec/side arrays
+    /// written here — so the status line says "no undo".
+    /// `sync_active_sequence_to_store` is deliberately NOT
+    /// called, for the same reason as the other Graphics ops.
+    fn apply_linked_master_draft(&mut self) {
+        let Some(draft) = self.linked_master_draft.clone() else {
+            self.status_line = "apply linked master: no master draft open".to_string();
+            return;
+        };
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                self.status_line = format!(
+                    "apply linked master {}: no project loaded",
+                    draft.comp_id
+                );
+                return;
+            };
+            sync_linked_master_draft(&mut f.project, &draft, now_ms())
+        };
+        let synced_ids = match outcome {
+            Ok(ids) => ids,
+            Err(err) => {
+                // Verbatim refusal (web guard strings, named
+                // template reasons, or the sync's own error);
+                // every guard refused before any write, so
+                // nothing mutated and no dirty.
+                self.status_line = err;
+                return;
+            }
+        };
+        // Refresh the draft from the new master (revision was
+        // bumped inside `sync_linked_master_draft` after the
+        // sync's `Ok`); assignment happens after mark_dirty +
+        // reseed below so the write order stays T1248-clean.
+        let refreshed = self
+            .project_file
+            .as_ref()
+            .and_then(|f| f.project.get_linked_composition(&draft.comp_id))
+            .map(|master| LinkedMasterDraft {
+                comp_id: draft.comp_id.clone(),
+                base_revision: master.revision,
+                template: master.template.clone(),
+            });
+        let new_revision = refreshed.as_ref().map(|draft| draft.base_revision);
+        self.mark_dirty();
+        self.reseed_graphic_instance_previews();
+        if let Some(refreshed) = refreshed {
+            self.linked_master_draft = Some(refreshed);
+        }
+        self.status_line = format!(
+            "Synced linked master {}: refreshed {} linked instance(s) at revision {} - \
+             no undo (timeline undo does not cover linked compositions, graphic \
+             instances or text/shape/svg side arrays)",
+            draft.comp_id,
+            synced_ids.len(),
+            new_revision
+                .map(|revision| revision.to_string())
+                .unwrap_or_else(|| "?".to_string())
         );
     }
 
@@ -24042,6 +24652,10 @@ impl NativeEditorApp {
         self.grade_applied_params = None;
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
+        // T2823: a project rebuild drops any linked-master draft
+        // (its comp id / base revision belong to the replaced
+        // project; beside the template-preview close below).
+        self.linked_master_draft = None;
         // T1727: a project rebuild closes any template preview (its
         // edits belong to the pre-rebuild project); the held
         // `template_id` is kept until the next `open_for`.
@@ -43194,6 +43808,602 @@ mod tests {
             });
         });
         assert!(pending.is_none(), "no input must record no edit");
+    }
+
+    /// T2823 fixture: a blank app over a typed project carrying
+    /// one linked instance (`g1` -> master `lcomp-1`, revision
+    /// 2, modifiedAt 100) plus one instance linked to a missing
+    /// master (`g2` -> `lcomp-missing`). The master template is
+    /// a bar shape + a title text layer with `headline` (text)
+    /// and `size` (slider) parameters — inside the expansion
+    /// subset.
+    fn linked_master_fixture_app() -> NativeEditorApp {
+        let template_json = serde_json::json!({
+            "schemaVersion": 1, "id": "tpl-master", "name": "Master title",
+            "category": "title", "description": "", "tags": [],
+            "duration": 4,
+            "layers": [
+                {"id": "bar", "name": "bar", "kind": "shape", "visible": true,
+                 "x": 960, "y": 540, "width": 162, "height": 162,
+                 "rotation": 0, "opacity": 1,
+                 "shape": {"shapeType": "rectangle", "style": {}}},
+                {"id": "title", "name": "title", "kind": "text", "visible": true,
+                 "x": 480, "y": 270, "width": 400, "height": 100,
+                 "rotation": 0, "opacity": 1,
+                 "text": {"text": "Hi", "style": {"fontSize": 48}}}
+            ],
+            "parameters": [
+                {"id": "headline", "label": "Headline", "type": "text",
+                 "defaultValue": "Hi",
+                 "targets": [{"layerId": "title", "property": "text"}]},
+                {"id": "size", "label": "Size", "type": "slider",
+                 "defaultValue": 48, "min": 10, "max": 100,
+                 "targets": [{"layerId": "title", "property": "fontSize"}]}
+            ]
+        });
+        let instance: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g1", "name": "Lower third", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": template_json.clone(),
+            "values": {},
+            "linkedCompositionId": "lcomp-1"
+        }))
+        .expect("linked graphic instance JSON must parse");
+        let ghost: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g2", "name": "Ghost card", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-ghost", "name": "Ghost",
+                "category": "custom", "description": "", "tags": [],
+                "duration": 4, "layers": [], "parameters": []
+            },
+            "values": {},
+            "linkedCompositionId": "lcomp-missing"
+        }))
+        .expect("ghost graphic instance JSON must parse");
+        let master: model::LinkedComposition = serde_json::from_value(serde_json::json!({
+            "id": "lcomp-1", "name": "Master title",
+            "template": template_json,
+            "createdAt": 0, "modifiedAt": 100, "revision": 2
+        }))
+        .expect("linked composition JSON must parse");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        if let Some(f) = &mut app.project_file {
+            f.project.graphic_instances = Some(vec![instance, ghost]);
+            f.project.linked_compositions = Some(vec![master]);
+        }
+        app.dirty = false;
+        app
+    }
+
+    #[test]
+    fn linked_master_open_table_missing_master_and_happy_clone() {
+        // T2823 open table (pure helper + app dispatch): a
+        // linked instance clones the live master template +
+        // revision; a missing master refuses with the exact web
+        // string and opens no draft; unknown/unlinked refuse
+        // by name.
+        let mut app = linked_master_fixture_app();
+        let project = &app.project_file.as_ref().expect("typed project").project;
+        let draft = linked_master_draft_for_instance(project, "g1").expect("g1 opens a draft");
+        assert_eq!(draft.comp_id, "lcomp-1");
+        assert_eq!(draft.base_revision, 2);
+        assert_eq!(draft.template.name, "Master title");
+        assert_eq!(
+            linked_master_draft_for_instance(project, "g2")
+                .expect_err("missing master must refuse"),
+            "That composition no longer exists."
+        );
+        assert!(
+            linked_master_draft_for_instance(project, "ghost")
+                .expect_err("unknown instance must refuse")
+                .contains("no such graphic instance")
+        );
+        // Unlinked instance (mutate a cloned project).
+        let mut unlinked = project.clone();
+        if let Some(instances) = &mut unlinked.graphic_instances {
+            instances[0].linked_composition_id = None;
+        }
+        assert!(
+            linked_master_draft_for_instance(&unlinked, "g1")
+                .expect_err("unlinked instance must refuse")
+                .contains("not linked")
+        );
+
+        // App dispatch happy path: draft stored, status names
+        // the master + revision, nothing marked dirty.
+        app.open_linked_master("g1");
+        let stored = app.linked_master_draft.as_ref().expect("draft opened");
+        assert_eq!(stored.base_revision, 2);
+        assert!(
+            app.status_line
+                .contains("Opened linked master Master title (lcomp-1) at revision 2"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(!app.dirty, "opening a draft edits no project");
+
+        // App dispatch missing master: status is the web string
+        // verbatim and no draft opens.
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g2");
+        assert!(app.linked_master_draft.is_none());
+        assert_eq!(app.status_line, "That composition no longer exists.");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn linked_master_template_unsupported_reasons_names_expansion_refusals() {
+        // T2823 reason list mirrors the expansion refusals:
+        // supported / inert / hidden-svg templates list
+        // nothing; motion, keyframes, textAnimation, runs and
+        // visible svg layers are each named.
+        let app = linked_master_fixture_app();
+        let project = &app.project_file.as_ref().expect("typed project").project;
+        let master = project
+            .get_linked_composition("lcomp-1")
+            .expect("fixture master");
+        assert!(linked_master_template_unsupported_reasons(&master.template).is_empty());
+
+        let mut refused = master.template.clone();
+        refused.layers[0].motion_in = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "fade", "delay": 0, "duration": 1
+            }))
+            .expect("motion JSON must parse"),
+        );
+        refused.layers[0].keyframes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "time": 0, "anchor": "start", "property": "opacity",
+                "value": 0, "easing": "linear"
+            }))
+            .expect("layer keyframe JSON must parse"),
+        ]);
+        refused.layers[0].motion_out = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "fade", "delay": 0, "duration": 1
+            }))
+            .expect("motion JSON must parse"),
+        );
+        if let Some(text) = &mut refused.layers[1].text {
+            text.runs = Some(serde_json::json!([{"text": "x"}]));
+        }
+        refused.layers[1].text_animation = Some(
+            serde_json::from_value(serde_json::json!({
+                "preset": "pop", "inDuration": 0.5, "outDuration": 0.5
+            }))
+            .expect("text animation JSON must parse"),
+        );
+        refused.layers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "logo", "name": "logo", "kind": "svg", "visible": true,
+                "x": 0, "y": 0, "width": 10, "height": 10, "rotation": 0,
+                "opacity": 1, "svg": {}
+            }))
+            .expect("svg layer JSON must parse"),
+        );
+        let joined = linked_master_template_unsupported_reasons(&refused).join("; ");
+        for needle in ["motionIn", "motionOut", "keyframes", "textAnimation", "runs", "svg"] {
+            assert!(joined.contains(needle), "reasons must name {needle}: {joined}");
+        }
+
+        // Inert `"none"` motion and a hidden svg layer do not
+        // refuse (expansion no-ops both).
+        let mut inert = master.template.clone();
+        inert.layers[0].motion_in = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "none", "delay": 0, "duration": 1
+            }))
+            .expect("motion JSON must parse"),
+        );
+        inert.layers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "logo", "name": "logo", "kind": "svg", "visible": false,
+                "x": 0, "y": 0, "width": 10, "height": 10, "rotation": 0,
+                "opacity": 1, "svg": {}
+            }))
+            .expect("svg layer JSON must parse"),
+        );
+        assert!(linked_master_template_unsupported_reasons(&inert).is_empty());
+    }
+
+    #[test]
+    fn apply_linked_master_guards_refuse_without_write() {
+        // T2823 guard table at Apply: revision mismatch and
+        // master-missing refuse with the web strings verbatim,
+        // status-only (no dirty, no undo, no write); an
+        // expansion-refused template refuses by name.
+        // Mismatch (the master moved on after the draft opened).
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g1");
+        if let Some(f) = &mut app.project_file {
+            if let Some(master) = f
+                .project
+                .linked_compositions
+                .as_mut()
+                .and_then(|masters| masters.iter_mut().find(|m| m.id == "lcomp-1"))
+            {
+                master.revision = 7;
+            }
+        }
+        let master_default = |app: &NativeEditorApp| {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .get_linked_composition("lcomp-1")
+                .and_then(|master| {
+                    master
+                        .template
+                        .parameters
+                        .iter()
+                        .find(|parameter| parameter.id == "headline")
+                })
+                .map(|parameter| parameter.default_value.clone())
+        };
+        app.dirty = false;
+        app.apply_linked_master_draft();
+        assert_eq!(
+            app.status_line,
+            "The composition changed in the editor while you were editing it, so your last change was not applied."
+        );
+        assert!(!app.dirty, "revision-mismatch refusal must not mark dirty");
+        assert!(!app.undo_stack.can_undo());
+        assert_eq!(master_default(&app), Some(serde_json::json!("Hi")));
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .get_linked_composition("lcomp-1")
+                .expect("master")
+                .revision,
+            7,
+            "refusal leaves the live revision standing"
+        );
+        assert_eq!(
+            app.linked_master_draft.as_ref().expect("draft").base_revision,
+            2,
+            "refusal leaves the draft standing at its base revision"
+        );
+
+        // Missing master at Apply (deleted after opening).
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g1");
+        if let Some(f) = &mut app.project_file {
+            f.project.linked_compositions = None;
+        }
+        app.dirty = false;
+        app.apply_linked_master_draft();
+        assert_eq!(app.status_line, "That composition no longer exists.");
+        assert!(!app.dirty, "missing-master refusal must not mark dirty");
+        assert!(!app.undo_stack.can_undo());
+
+        // Unsupported template (visible svg layer added to the
+        // draft): named refusal, no write, no bump.
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g1");
+        if let Some(draft) = &mut app.linked_master_draft {
+            draft.template.layers.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "logo", "name": "logo", "kind": "svg", "visible": true,
+                    "x": 0, "y": 0, "width": 10, "height": 10, "rotation": 0,
+                    "opacity": 1, "svg": {}
+                }))
+                .expect("svg layer JSON must parse"),
+            );
+        }
+        app.dirty = false;
+        app.apply_linked_master_draft();
+        assert!(
+            app.status_line.contains("apply linked master lcomp-1:")
+                && app.status_line.contains("svg"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(!app.dirty, "unsupported-template refusal must not mark dirty");
+        assert!(!app.undo_stack.can_undo());
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .get_linked_composition("lcomp-1")
+                .expect("master")
+                .revision,
+            2,
+            "refusal must not bump the revision"
+        );
+    }
+
+    #[test]
+    fn apply_linked_master_syncs_bumps_revision_and_refreshes_members() {
+        // T2823 happy path: draft edits (parameter default,
+        // layer visibility, layer text) touch only the draft;
+        // Apply mirrors via `sync_all_linked_instances`, bumps
+        // the master revision app-side (+ modifiedAt), marks
+        // dirty after the write, reseeds previews, refreshes
+        // the draft, and reports the synced count with the
+        // no-undo label — recording NO undo snapshot.
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g1");
+        {
+            let draft = app.linked_master_draft.as_mut().expect("draft opened");
+            apply_linked_master_draft_edit(
+                draft,
+                &LinkedMasterDraftEdit::ParamDefault {
+                    param_id: "headline".to_string(),
+                    value: serde_json::json!("Master headline"),
+                },
+            );
+            apply_linked_master_draft_edit(
+                draft,
+                &LinkedMasterDraftEdit::LayerVisible {
+                    layer_id: "bar".to_string(),
+                    visible: false,
+                },
+            );
+            apply_linked_master_draft_edit(
+                draft,
+                &LinkedMasterDraftEdit::LayerText {
+                    layer_id: "title".to_string(),
+                    text: "Layer text".to_string(),
+                },
+            );
+            // Unknown ids apply nothing (and must not panic).
+            apply_linked_master_draft_edit(
+                draft,
+                &LinkedMasterDraftEdit::ParamDefault {
+                    param_id: "ghost".to_string(),
+                    value: serde_json::json!("boo"),
+                },
+            );
+        }
+        // Draft isolation: the project still carries the old master.
+        let before = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .get_linked_composition("lcomp-1")
+            .expect("master")
+            .clone();
+        assert_eq!(before.revision, 2);
+        assert_eq!(
+            before
+                .template
+                .parameters
+                .iter()
+                .find(|parameter| parameter.id == "headline")
+                .expect("headline parameter")
+                .default_value,
+            serde_json::json!("Hi"),
+            "draft edits must not touch the project before Apply"
+        );
+
+        app.dirty = false;
+        app.apply_linked_master_draft();
+        assert!(app.dirty, "master apply must mark dirty after the write");
+        assert!(
+            app.status_line
+                .contains("Synced linked master lcomp-1: refreshed 1 linked instance(s)"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("no undo"),
+            "status must label no-undo honestly: {}",
+            app.status_line
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "master apply records no SnapshotCommand (no-undo slice)"
+        );
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let master = file
+            .project
+            .get_linked_composition("lcomp-1")
+            .expect("master");
+        assert_eq!(master.revision, 3, "app-side bump: revision +1 after Ok");
+        assert!(master.modified_at > 100, "app-side bump stamps modifiedAt");
+        assert_eq!(
+            master
+                .template
+                .parameters
+                .iter()
+                .find(|parameter| parameter.id == "headline")
+                .expect("headline parameter")
+                .default_value,
+            serde_json::json!("Master headline")
+        );
+        assert!(
+            !master
+                .template
+                .layers
+                .iter()
+                .find(|layer| layer.id == "bar")
+                .expect("bar layer")
+                .visible,
+            "visibility edit landed in the master template"
+        );
+        // Instance mirrored: template copy updated, uncustomised
+        // `headline` follows the new default (sparse values map
+        // keeps no key), members re-expanded from the new master.
+        let instance = file
+            .project
+            .get_graphic_instance("g1")
+            .expect("linked instance");
+        assert_eq!(
+            instance
+                .template
+                .parameters
+                .iter()
+                .find(|parameter| parameter.id == "headline")
+                .expect("headline parameter")
+                .default_value,
+            serde_json::json!("Master headline")
+        );
+        assert!(
+            instance.values.get("headline").is_none(),
+            "default-follow stores no override key (reads as the new default)"
+        );
+        let title = file
+            .project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == "g1__title")
+            .expect("re-expanded title member");
+        assert_eq!(title.text, "Master headline", "member refreshed from the new default");
+        assert!(
+            !file
+                .project
+                .shape_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|clip| clip.id == "g1__bar"),
+            "hidden bar layer produces no member after the sync"
+        );
+        // Previews reseeded from the model.
+        let preview_text_ids: Vec<&str> = app
+            .text_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_text_ids, ["g1__title"]);
+        assert!(app.shape_overlay_clips.is_empty());
+        // Draft refreshed from the new master.
+        let refreshed = app.linked_master_draft.as_ref().expect("draft refreshed");
+        assert_eq!(refreshed.base_revision, 3);
+        assert_eq!(
+            refreshed
+                .template
+                .parameters
+                .iter()
+                .find(|parameter| parameter.id == "headline")
+                .expect("headline parameter")
+                .default_value,
+            serde_json::json!("Master headline")
+        );
+        assert_eq!(
+            refreshed
+                .template
+                .layers
+                .iter()
+                .find(|layer| layer.id == "title")
+                .expect("title layer")
+                .text
+                .as_ref()
+                .expect("text content")
+                .text,
+            "Layer text",
+            "layer-text edit landed in the (refreshed) master template"
+        );
+    }
+
+    #[test]
+    fn render_linked_master_editor_smoke_present_absent_and_unsupported() {
+        // T2823 headless smoke: the master section draws
+        // (supported and unsupported drafts) recording no edit
+        // and no Apply click without input; through the real
+        // Graphics window it renders only while a draft is open
+        // and still mutates nothing without input.
+        let mut app = linked_master_fixture_app();
+        app.open_linked_master("g1");
+        let draft = app.linked_master_draft.clone().expect("draft opened");
+        let reasons = linked_master_template_unsupported_reasons(&draft.template);
+        assert!(reasons.is_empty(), "fixture template is supported: {reasons:?}");
+        let rows = linked_master_param_rows(&draft.template);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].current_value, serde_json::json!("Hi"));
+
+        let mut unsupported = draft.clone();
+        unsupported.template.layers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "logo", "name": "logo", "kind": "svg", "visible": true,
+                "x": 0, "y": 0, "width": 10, "height": 10, "rotation": 0,
+                "opacity": 1, "svg": {}
+            }))
+            .expect("svg layer JSON must parse"),
+        );
+        let unsupported_reasons =
+            linked_master_template_unsupported_reasons(&unsupported.template);
+        assert!(
+            unsupported_reasons.iter().any(|reason| reason.contains("svg")),
+            "reasons: {unsupported_reasons:?}"
+        );
+
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut pending: Option<LinkedMasterDraftEdit> = None;
+        let mut clicked = false;
+        let _ = ctx.run(make_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_linked_master_editor(
+                    ui,
+                    &draft,
+                    "Master title",
+                    &reasons,
+                    &rows,
+                    &mut pending,
+                    &mut clicked,
+                );
+            });
+        });
+        assert!(pending.is_none(), "no input must record no draft edit");
+        assert!(!clicked, "no input must not click Apply");
+
+        let ctx = egui::Context::default();
+        let mut pending: Option<LinkedMasterDraftEdit> = None;
+        let mut clicked = false;
+        let _ = ctx.run(make_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_linked_master_editor(
+                    ui,
+                    &unsupported,
+                    "Master title",
+                    &unsupported_reasons,
+                    &rows,
+                    &mut pending,
+                    &mut clicked,
+                );
+            });
+        });
+        assert!(pending.is_none(), "disabled Apply must record no edit");
+        assert!(!clicked, "disabled Apply must not click");
+
+        // Window-level present/absent: no draft -> no section
+        // (and no panic); draft open -> section drawn, still
+        // no mutation without input.
+        app.graphic_instances_open = true;
+        app.linked_master_draft = None;
+        app.status_line = "sentinel".to_string();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(make_input(), |ctx| app.graphic_instances_window(ctx));
+        assert!(app.linked_master_draft.is_none());
+        assert_eq!(app.status_line, "sentinel");
+
+        app.linked_master_draft = Some(draft.clone());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(make_input(), |ctx| app.graphic_instances_window(ctx));
+        assert_eq!(
+            app.linked_master_draft.as_ref().expect("draft").base_revision,
+            2,
+            "rendering the section without input mutates no draft"
+        );
+        assert_eq!(app.status_line, "sentinel", "no input applies nothing");
+        assert!(!app.dirty);
     }
 
     #[test]

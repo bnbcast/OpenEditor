@@ -17,10 +17,11 @@
 //! param-keyframe pruning, and every linked instance is
 //! re-expanded in the same all-or-nothing step. The Graphics
 //! window master panel that drives it (draft clone editing +
-//! Apply + base-revision guard) is app wiring, STOP-reported at
-//! T2820 — not here; this pure fn touches neither the master's
-//! `revision` nor `modified_at` (see
-//! [`sync_all_linked_instances`]).
+//! Apply + base-revision guard) is app wiring in `app.rs`
+//! (T2823, STOP-reported at T2820) — not here; this pure fn
+//! touches neither the master's `revision` nor `modified_at`
+//! (see [`sync_all_linked_instances`]), so the app-side Apply
+//! owns the revision bump after a successful sync.
 //!
 //! Scope honesty: the list/render below is read-only apart from
 //! the per-row Expand/Delete/Ungroup buttons (T2767/T2774;
@@ -285,7 +286,7 @@ pub fn graphic_instance_rows(project: &Project) -> Vec<GraphicInstanceRow> {
 /// graphics is not offered here, so no insert affordance is
 /// promised. Pure.
 pub fn empty_graphic_instances_guidance() -> &'static str {
-    "No graphic instances in this project. Graphic instances saved in the project file will appear here (with Expand, Delete and Ungroup buttons per instance)."
+    "No graphic instances in this project. Graphic instances saved in the project file will appear here (with Expand, Delete and Ungroup buttons per instance, plus Open master for linked instances)."
 }
 
 /// Metadata key naming the owning instance on an expanded member
@@ -2071,7 +2072,9 @@ pub fn sync_all_linked_instances(
 /// itself applies nothing — the caller dispatches Expand /
 /// Delete / Ungroup to [`apply_expand_to_project`],
 /// [`apply_delete_to_project`] or [`apply_ungroup_to_project`]
-/// after the frame.
+/// after the frame, and (T2823, audit T2815 slice 1) Open
+/// master to its linked-master draft opener, which resolves
+/// the row instance's `linked_composition_id` to the master.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphicRowAction {
     /// The row's Expand button was clicked.
@@ -2080,23 +2083,37 @@ pub enum GraphicRowAction {
     Delete(String),
     /// The row's Ungroup button was clicked.
     Ungroup(String),
+    /// The row's Open master button was clicked (T2823): the
+    /// payload is the row instance id, like every other
+    /// variant — the button is drawn only on rows whose
+    /// `linked_composition_id` is `Some(..)`, and the caller
+    /// resolves that link to the master composition to open.
+    OpenMaster(String),
 }
 
 impl GraphicRowAction {
-    /// The instance id this action targets. Pure.
+    /// The instance id this action targets. Pure. For
+    /// [`GraphicRowAction::OpenMaster`] this is the row
+    /// instance the button was drawn on (not the master id —
+    /// see the variant docs).
     pub fn instance_id(&self) -> &str {
         match self {
-            Self::Expand(id) | Self::Delete(id) | Self::Ungroup(id) => id.as_str(),
+            Self::Expand(id) | Self::Delete(id) | Self::Ungroup(id) | Self::OpenMaster(id) => {
+                id.as_str()
+            }
         }
     }
 }
 
 /// Render the Graphics list (T2758 slice (a); T2767 Expand,
-/// T2774 Delete/Ungroup): one block per instance — name,
-/// template (with category and parameter count), track,
-/// start/duration, member presence (`n/N layers`), linked
-/// state, and — only when `can_act` — `Expand`, `Delete` and
-/// `Ungroup` buttons side by side — or
+/// T2774 Delete/Ungroup; T2823 Open master): one block per
+/// instance — name, template (with category and parameter
+/// count), track, start/duration, member presence
+/// (`n/N layers`), linked state, and — only when `can_act` —
+/// `Expand`, `Delete` and `Ungroup` buttons side by side, plus
+/// an `Open master` button on rows linked to a composition
+/// (`linked_composition_id.is_some()`, whether or not the
+/// master record resolves in the file) — or
 /// [`empty_graphic_instances_guidance`] when there are none.
 ///
 /// Returns `Some(action)` when a row button was clicked this
@@ -2121,7 +2138,7 @@ pub fn render_graphic_instances(
     }
     if can_act {
         ui.label(
-            "Placed graphic instances. Expand writes ordinary member clips, Delete removes an instance and its members, and Ungroup keeps its clips as plain clips (no undo).",
+            "Placed graphic instances. Expand writes ordinary member clips, Delete removes an instance and its members, Ungroup keeps its clips as plain clips (no undo), and Open master edits a linked instance's master template.",
         );
     } else {
         ui.label("Read-only list of placed graphic instances.");
@@ -2162,6 +2179,15 @@ pub fn render_graphic_instances(
                 }
                 if ui.button("Ungroup").clicked() && clicked.is_none() {
                     clicked = Some(GraphicRowAction::Ungroup(row.id.clone()));
+                }
+                // T2823: only linked rows get Open master; the
+                // payload is the row instance id (the caller
+                // resolves its `linked_composition_id`).
+                if row.linked_composition_id.is_some()
+                    && ui.button("Open master").clicked()
+                    && clicked.is_none()
+                {
+                    clicked = Some(GraphicRowAction::OpenMaster(row.id.clone()));
                 }
             });
         }
@@ -2414,6 +2440,7 @@ mod tests {
         let guidance = empty_graphic_instances_guidance();
         assert!(guidance.contains("No graphic instances"), "{guidance}");
         assert!(guidance.contains("Expand, Delete and Ungroup buttons"), "{guidance}");
+        assert!(guidance.contains("Open master for linked instances"), "{guidance}");
     }
 
     /// Text+shape instance on a 1920x1080 project (identity design
@@ -2937,10 +2964,12 @@ mod tests {
             assert_eq!(project, before, "{label} refusal must not mutate");
         }
 
-        // The row-action enum names its target for every variant.
+        // The row-action enum names its target for every variant
+        // (T2823: OpenMaster carries the row instance id too).
         assert_eq!(GraphicRowAction::Expand("g1".to_string()).instance_id(), "g1");
         assert_eq!(GraphicRowAction::Delete("g1".to_string()).instance_id(), "g1");
         assert_eq!(GraphicRowAction::Ungroup("g1".to_string()).instance_id(), "g1");
+        assert_eq!(GraphicRowAction::OpenMaster("g1".to_string()).instance_id(), "g1");
     }
 
     #[test]
@@ -2948,13 +2977,16 @@ mod tests {
         // No menu/UI harness exists for windows (app.rs T2289 note);
         // this is the headless smoke pattern: run the panel body in
         // a bare egui context for the empty state and for real rows.
-        // T2767/T2774: the Expand, Delete and Ungroup buttons
-        // are drawn per row when `can_act` (project present)
-        // and report a `GraphicRowAction`; with no synthetic
+        // T2767/T2774/T2823: the Expand, Delete and Ungroup
+        // buttons are drawn per row when `can_act` (project
+        // present), plus Open master on linked rows (both
+        // fixture rows link somewhere — `g1` resolves, `g2`'s
+        // master is missing but its id is still `Some`), and
+        // report a `GraphicRowAction`; with no synthetic
         // pointer input nothing is clicked, so every call
-        // returns `None` — the buttons' presence (all three,
-        // drawn side by side) is exercised by drawing them,
-        // the clicks themselves are covered by the
+        // returns `None` — the buttons' presence (all drawn
+        // side by side) is exercised by drawing them, the
+        // clicks themselves are covered by the
         // `apply_*_to_project` tests above.
         let project = two_instances();
         let rows = graphic_instance_rows(&project);
