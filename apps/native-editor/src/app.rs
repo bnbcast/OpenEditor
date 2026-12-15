@@ -7388,7 +7388,7 @@ impl NativeEditorApp {
         let preset = preset.sanitized();
         match presets
             .iter_mut()
-            .find(|existing| existing.clone().sanitized().name == preset.name)
+            .find(|existing| (**existing).clone().sanitized().name == preset.name)
         {
             Some(existing) => *existing = preset,
             None => presets.push(preset),
