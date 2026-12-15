@@ -677,7 +677,7 @@ pub fn dialogue_spans_from_tracks(
             if exclude_clip_id == Some(clip.id.as_str()) {
                 continue;
             }
-            if !(clip.volume > 0.0)
+            if clip.volume.is_nan() || clip.volume <= 0.0
                 || !clip.duration.is_finite()
                 || clip.duration <= 0.0
                 || !clip.start_time.is_finite()
