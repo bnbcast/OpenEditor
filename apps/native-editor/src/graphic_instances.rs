@@ -7,7 +7,20 @@
 //! the pure set-parameter write-back — coerce a new parameter
 //! value (web `coerceParamValue` port), store it in the
 //! instance's `values` map, and atomically re-expand — and the
-//! [`instance_parameters`] listing a future inspector binds to.
+//! [`instance_parameters`] listing a future inspector binds to;
+//! plus (T2820, audit T2815 slice 1 (c), *pure core only*) the
+//! linked-master mirror sync — [`linked_instances_of`],
+//! [`sync_instance`] and [`sync_all_linked_instances`]: an edited
+//! master template replaces each linked instance's embedded copy
+//! (web `syncInstance`, `linked-comps.ts:274-289`) with
+//! default-following values, protected-duration clamping and
+//! param-keyframe pruning, and every linked instance is
+//! re-expanded in the same all-or-nothing step. The Graphics
+//! window master panel that drives it (draft clone editing +
+//! Apply + base-revision guard) is app wiring, STOP-reported at
+//! T2820 — not here; this pure fn touches neither the master's
+//! `revision` nor `modified_at` (see
+//! [`sync_all_linked_instances`]).
 //!
 //! Scope honesty: the list/render below is read-only apart from
 //! the per-row Expand/Delete/Ungroup buttons (T2767/T2774;
@@ -60,8 +73,8 @@
 //! [`member_clip_ids`].)
 
 use crate::model::{
-    GraphicInstance, GraphicLayer, GraphicParameter, Point, Project, ShapeClip, TextClip,
-    TextStyle, Transform,
+    GraphicInstance, GraphicLayer, GraphicParamKeyframe, GraphicParameter, GraphicTemplate,
+    Point, Project, ShapeClip, TextClip, TextStyle, Transform,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1698,6 +1711,359 @@ pub fn set_instance_parameter(
     })
 }
 
+/// Ids of every stored instance mirroring master `master_id`
+/// (`linkedInstancesOf`, `linked-comps.ts:73-75`), in stored
+/// order: `instance.linked_composition_id == Some(master_id)`
+/// exactly (no trimming), so unlinked instances and instances
+/// linked to other masters are excluded, and an unknown master
+/// id simply lists nothing. Pure; the returned ids name the
+/// records [`sync_all_linked_instances`] mirrors.
+pub fn linked_instances_of(project: &Project, master_id: &str) -> Vec<String> {
+    project
+        .list_graphic_instances()
+        .iter()
+        .filter(|instance| instance.linked_composition_id.as_deref() == Some(master_id))
+        .map(|instance| instance.id.clone())
+        .collect()
+}
+
+/// Smallest hold (seconds) between the end of the intro and the
+/// start of the outro (web `GRAPHIC_MIN_HOLD`, `types.ts:276`):
+/// the floor of the protected-duration clamp below.
+pub const GRAPHIC_MIN_HOLD: f64 = 0.1;
+
+/// Web `isKeyframableParameter` (`expand.ts:481-487`, with
+/// `KEYFRAMABLE_PROPERTIES` at `:478`): only `number`/`slider`
+/// parameters whose targets are non-empty and *every* target
+/// property is one of `opacity`/`rotation`/`x`/`y` can carry
+/// parameter keyframes. `text`/`font`/`color`/`checkbox`/
+/// `position` parameters — and number/slider parameters driving
+/// any other property (e.g. `fontSize`, `position`) — cannot.
+/// Pure.
+pub fn is_keyframable_parameter(parameter: &GraphicParameter) -> bool {
+    matches!(parameter.param_type.as_str(), "number" | "slider")
+        && !parameter.targets.is_empty()
+        && parameter
+            .targets
+            .iter()
+            .all(|target| matches!(target.property.as_str(), "opacity" | "rotation" | "x" | "y"))
+}
+
+/// One motion's protected span (web `motionSpan`, `expand.ts:180-181`):
+/// `max(0, delay) + max(0, duration)`, or `0` for a `"none"` motion
+/// (non-finite fields read as `0`, as elsewhere in this module).
+fn motion_span(motion: &crate::model::GraphicMotion) -> f64 {
+    if motion.motion_type == "none" {
+        0.0
+    } else {
+        finite_or(motion.delay, 0.0).max(0.0) + finite_or(motion.duration, 0.0).max(0.0)
+    }
+}
+
+/// Shortest duration that still plays the template's whole intro
+/// and outro with a hold between (web `protectedDurations().minDuration`,
+/// `expand.ts:211-220`, rounded by web's `round`, `:38`): the max of
+/// the author-pinned `introDuration`/`outroDuration`, every layer's
+/// `motionIn`/`motionOut` span, its raw-keyframe anchors (`"start"`
+/// times into the intro, other anchors negated into the outro,
+/// `:187-190`) and its text-animation in/out durations (`:192-195`),
+/// plus [`GRAPHIC_MIN_HOLD`]. Pure.
+fn protected_min_duration(template: &GraphicTemplate) -> f64 {
+    let mut intro = finite_or(template.intro_duration.unwrap_or(0.0), 0.0).max(0.0);
+    let mut outro = finite_or(template.outro_duration.unwrap_or(0.0), 0.0).max(0.0);
+    for layer in &template.layers {
+        if let Some(keys) = &layer.keyframes {
+            for key in keys {
+                if key.anchor == "start" {
+                    intro = intro.max(finite_or(key.time, 0.0));
+                } else {
+                    outro = outro.max(finite_or(-key.time, 0.0));
+                }
+            }
+        }
+        if let Some(animation) = &layer.text_animation {
+            if animation.preset != "none" {
+                intro = intro.max(finite_or(animation.in_duration, 0.0));
+                outro = outro.max(finite_or(animation.out_duration, 0.0));
+            }
+        }
+        if let Some(motion) = &layer.motion_in {
+            intro = intro.max(motion_span(motion));
+        }
+        if let Some(motion) = &layer.motion_out {
+            outro = outro.max(motion_span(motion));
+        }
+    }
+    round6(intro + outro + GRAPHIC_MIN_HOLD)
+}
+
+/// Clamp an instance duration to a template's protected minimum
+/// (web `clampGraphicDuration`, `expand.ts:222-223`):
+/// `max(protected_min_duration(template), finite(duration, template.duration))`.
+/// This is a floor only — a longer instance duration is kept
+/// verbatim (stretching changes only the hold between intro and
+/// outro, never squashing them), and the template's own
+/// `duration` is only the fallback for a non-finite instance
+/// duration. Pure.
+pub fn clamp_graphic_duration(template: &GraphicTemplate, duration: f64) -> f64 {
+    let fallback = finite_or(duration, finite_or(template.duration, 0.0));
+    protected_min_duration(template).max(fallback)
+}
+
+/// Keep only the param keyframes of parameters that still exist
+/// in `template` and can still be keyframed (web
+/// `pruneParamKeyframes`, `linked-comps.ts:253-264`: listed
+/// entries are kept verbatim, empty lists drop, and an empty
+/// result — or absent input — reads back as `None`). Pure.
+fn prune_param_keyframes(
+    template: &GraphicTemplate,
+    keyframes: Option<&BTreeMap<String, Vec<GraphicParamKeyframe>>>,
+) -> Option<BTreeMap<String, Vec<GraphicParamKeyframe>>> {
+    let keyframes = keyframes?;
+    let mut kept: BTreeMap<String, Vec<GraphicParamKeyframe>> = BTreeMap::new();
+    for parameter in &template.parameters {
+        if let Some(list) = keyframes.get(&parameter.id) {
+            if !list.is_empty() && is_keyframable_parameter(parameter) {
+                kept.insert(parameter.id.clone(), list.clone());
+            }
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept)
+    }
+}
+
+/// JSON equality for the default-follow rule (web `sameValue`,
+/// `linked-comps.ts:266`: `JSON.stringify(a) === JSON.stringify(b)`),
+/// with number spellings compared numerically (web has only one
+/// number type, so `1` and `1.0` stringify equal there). Pure.
+fn param_same_value(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Mirror an edited master template onto one instance (web
+/// `syncInstance`, `linked-comps.ts:274-289`; T2820): the synced
+/// instance is a clone of `instance` with `template` replaced by
+/// a clone of `master_template` (default-follow: every other
+/// field — id, name, track, start, link, bake, extras — is
+/// preserved verbatim) and three derived fields recomputed:
+///
+/// - `values` (web: `resolveParamValues(new, carried)`,
+///   `expand.ts:85-96`, after the old-default follow at
+///   `:277-280`): a native stored `values` override survives
+///   only when the parameter still exists in the master, its
+///   carried value differs from the *old* template's default
+///   for that id (a value still equal to the old default
+///   follows the new default — retitling in the master retitles
+///   every uncustomised instance), and the value still coerces
+///   under the new definition via `coerce_param_value`
+///   (`expand.ts:53-82`) — the *coerced*
+///   value is stored, so a shrunk range clamps and a type change
+///   (e.g. `text` → `number`) drops an incompatible custom to
+///   the master default. Native `values` is a sparse override
+///   map (existing precedent: [`instance_parameters`],
+///   [`set_instance_parameter`]), so "follows the new default",
+///   "dropped to the master default" and "new parameter" all
+///   store as an *absent* key — expansion's
+///   `resolved_param_values` fills the new default at read time,
+///   which is the same effective value web's full-map resolve
+///   writes. Removed parameters (and unknown ids) produce no
+///   key at all. A stray carried value for a parameter id the
+///   master newly introduces is treated like any other carried
+///   value (kept when it coerces), exactly as web's carried
+///   spread does.
+/// - `duration`: [`clamp_graphic_duration`] of the instance
+///   duration against the master (protected intro/outro floor;
+///   never clamped *down* to the master's `duration`).
+/// - `param_keyframes`: `prune_param_keyframes` against the
+///   master (removed params and non-keyframable params — see
+///   [`is_keyframable_parameter`] — drop; survivors verbatim).
+///
+/// Pure and total: `instance` is never mutated and no refusal is
+/// possible here. Web only calls this with a validated template
+/// (`editLinkedComposition`, `linked-comps.ts:309-311`); native
+/// has no `validateGraphicTemplate` port, so validation of an
+/// edited template is the expansion subset's job in
+/// [`sync_all_linked_instances`]'s pre-validation — a malformed
+/// master syncs here and refuses there, whole and by name.
+pub fn sync_instance(
+    master_template: &GraphicTemplate,
+    instance: &GraphicInstance,
+) -> GraphicInstance {
+    let previous: HashMap<&str, &Value> = instance
+        .template
+        .parameters
+        .iter()
+        .map(|parameter| (parameter.id.as_str(), &parameter.default_value))
+        .collect();
+    let mut values: BTreeMap<String, Value> = BTreeMap::new();
+    for parameter in &master_template.parameters {
+        let Some(carried) = instance.values.get(&parameter.id) else {
+            continue;
+        };
+        if let Some(old_default) = previous.get(parameter.id.as_str()) {
+            if param_same_value(carried, old_default) {
+                // Default-follow: absent in the sparse native
+                // map reads as the new default (see docs).
+                continue;
+            }
+        }
+        if let Some(coerced) = coerce_param_value(parameter, carried) {
+            values.insert(parameter.id.clone(), coerced);
+        }
+        // Incompatible with the new definition: dropped, i.e.
+        // absent, i.e. the master default at expansion.
+    }
+    let mut synced = instance.clone();
+    synced.template = master_template.clone();
+    synced.values = values;
+    synced.duration = clamp_graphic_duration(master_template, instance.duration);
+    synced.param_keyframes =
+        prune_param_keyframes(master_template, instance.param_keyframes.as_ref());
+    synced
+}
+
+/// Mirror an edited master template onto **every** linked
+/// instance of `master_id` in one all-or-nothing step (T2820;
+/// the commit half of web `editLinkedComposition`,
+/// `linked-comps.ts:295-322`, minus its revision protocol — see
+/// below): `edited_template` replaces the master record's
+/// template in `project.linked_compositions`, each linked
+/// instance ([`linked_instances_of`]) is replaced by its
+/// [`sync_instance`] result, and each instance's members are
+/// re-expanded via [`replace_instance_members`]. Returns the
+/// synced instance ids in stored order (empty when the master
+/// has no linked instances — the master template is still
+/// replaced, as web's loop over zero instances does).
+///
+/// Atomicity (pre-validate, then commit — audit T2815 §3.3.2):
+/// phase 1 runs purely against clones — every linked instance
+/// is synced and expanded with [`expand_instance`] before
+/// anything is written. Any refusal (a visible svg/image layer,
+/// motion/keyframes/runs the rest-state subset cannot honour,
+/// surviving param keyframes, …) aborts the whole sync: the
+/// error names the master and the refusing instance and embeds
+/// the expansion refusal verbatim, and `project` is untouched
+/// (master template, instance records/`values` and member clips
+/// alike — callers may compare the project for equality).
+/// Phase 2 (infallible in-memory writes, as in
+/// [`set_instance_parameter`]) then replaces the master
+/// template, writes each synced record by its stored index,
+/// and replaces each instance's members.
+///
+/// Named refusals: an unknown `master_id` refuses upfront with
+/// web's string (`"That composition no longer exists."`,
+/// `linked-comps.ts:302`), before any planning.
+///
+/// Documented divergences from web:
+///
+/// - **Baked instances refuse the whole sync.** Web syncs a
+///   baked instance's template copy, expands it to nothing
+///   while baked (`expand.ts:560`), and lets the bake go stale
+///   (`isBakeStale`, `linked-comps.ts:88-92`: bake revision ≠
+///   master revision). Native [`expand_instance`] refuses baked
+///   instances outright, so phase 1 refuses here — naming the
+///   baked instance — and nothing is committed. (Audit T2815
+///   §3.3.3 flagged this as a decision point; the T2820 task
+///   decides refuse-whole. [`sync_instance`] alone still mirrors
+///   a baked record purely, web-shaped, for a future
+///   record-only branch.)
+/// - **Surviving param keyframes refuse likewise**: native
+///   rest-state expansion cannot honour any effective
+///   `paramKeyframes` (see [`expand_instance`]), so an instance
+///   whose keyframes survive `prune_param_keyframes` refuses
+///   phase 1 where web would inject them (`expand.ts:495-551`).
+/// - **No revision protocol**: per this slice's signature there
+///   is no `expected_revision` check (web `:304-306`) and the
+///   master's `revision`/`modified_at` are left untouched (web
+///   bumps both, `:312-317`); the master `name` is likewise
+///   untouched (web renames via a separate fn, `:324-330`). The
+///   app panel slice owns the draft's base-revision guard and
+///   must decide where the bump lives (STOP-report, T2820).
+/// - **No template validation** beyond the expansion subset
+///   above (no `validateGraphicTemplate` port; audit §3.3.4).
+///
+/// Dirty/undo/preview/status handling is the caller's, exactly
+/// as for Expand/Delete/Ungroup/`set_instance_parameter`: mark
+/// dirty *after* this write lands (T1248 order), reseed graphic
+/// previews, report the refusal verbatim on `Err`. By the same
+/// parent decision the future app path records NO
+/// `SnapshotCommand` — the timeline undo mirror covers neither
+/// `linked_compositions` nor the instance vec/side arrays
+/// written here — so its status must say "no undo".
+pub fn sync_all_linked_instances(
+    project: &mut Project,
+    master_id: &str,
+    edited_template: &GraphicTemplate,
+) -> Result<Vec<String>, String> {
+    if project.get_linked_composition(master_id).is_none() {
+        return Err(format!(
+            "sync linked composition {master_id}: That composition no longer exists."
+        ));
+    }
+    // Phase 1 (pure): sync + expand every linked instance on
+    // clones, by stored index. Any refusal aborts before a
+    // single write below has run.
+    let stored: Vec<(usize, GraphicInstance)> = project
+        .list_graphic_instances()
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| instance.linked_composition_id.as_deref() == Some(master_id))
+        .map(|(index, instance)| (index, instance.clone()))
+        .collect();
+    let mut planned: Vec<(usize, String, GraphicInstance, Expansion)> = Vec::new();
+    for (index, instance) in &stored {
+        let synced = sync_instance(edited_template, instance);
+        let expansion = expand_instance(project, &synced).map_err(|err| {
+            format!("sync linked composition {master_id}: instance {}: {err}", instance.id)
+        })?;
+        planned.push((*index, instance.id.clone(), synced, expansion));
+    }
+    let synced_ids: Vec<String> = planned
+        .iter()
+        .map(|(_, instance_id, _, _)| instance_id.clone())
+        .collect();
+    // Phase 2 (commit): master template first (its absence was
+    // already refused above, so this lookup cannot fail in
+    // practice — and if it somehow did, nothing else has been
+    // written yet), then each synced record + member replace.
+    {
+        let Some(master) = project
+            .linked_compositions
+            .as_mut()
+            .and_then(|masters| masters.iter_mut().find(|master| master.id == master_id))
+        else {
+            return Err(format!(
+                "sync linked composition {master_id}: That composition no longer exists."
+            ));
+        };
+        master.template = edited_template.clone();
+    }
+    for (index, instance_id, synced, expansion) in planned {
+        if let Some(record) = project
+            .graphic_instances
+            .as_mut()
+            .and_then(|instances| instances.get_mut(index))
+        {
+            *record = synced;
+        }
+        // Unreachable-`None` above (indices came from this same
+        // vec and nothing between removes from it) still
+        // replaces members below — the expansion was validated
+        // against the synced clone for this very id.
+        replace_instance_members(project, &instance_id, expansion);
+    }
+    Ok(synced_ids)
+}
+
 /// One per-row Graphics action reported by
 /// [`render_graphic_instances`] (T2774; replaces the T2767
 /// `Option<String>` Expand-only return): which button was
@@ -2912,5 +3278,476 @@ mod tests {
         let mut bare = expansion_instance();
         bare.template.parameters.clear();
         assert!(instance_parameters(&bare).is_empty());
+    }
+
+    /// `expansion_instance` linked to the fixture master
+    /// `lcomp-1`, with the given id/start (values and template
+    /// stay the expansion fixture's unless a test mutates them).
+    fn linked_sync_instance(id: &str, start: f64) -> ModelGraphicInstance {
+        let mut instance = expansion_instance();
+        instance.id = id.to_string();
+        instance.start_time = start;
+        instance.linked_composition_id = Some("lcomp-1".to_string());
+        instance
+    }
+
+    fn linked_sync_project(instances: Vec<ModelGraphicInstance>) -> Project {
+        let mut project = fixture_project("[]");
+        project.graphic_instances = Some(instances);
+        project
+    }
+
+    /// The edited master for the sync tests: the `headline`
+    /// default and the title layer's text become `"Brand new"`
+    /// and the bar fill becomes green, so default-follow and
+    /// member refresh are both observable.
+    fn linked_sync_edited_template() -> GraphicTemplate {
+        let mut template = expansion_instance().template;
+        template.parameters[0].default_value = json!("Brand new");
+        template.layers[1]
+            .text
+            .as_mut()
+            .expect("title text payload")
+            .text = "Brand new".to_string();
+        template.layers[0]
+            .shape
+            .as_mut()
+            .expect("bar shape payload")
+            .style = Some(json!({"fill": {"color": "#00ff00"}}));
+        template
+    }
+
+    #[test]
+    fn linked_instances_of_lists_only_matching_instances_in_stored_order() {
+        let other = {
+            let mut instance = linked_sync_instance("gx", 6.0);
+            instance.linked_composition_id = Some("lcomp-other".to_string());
+            instance
+        };
+        let unlinked = {
+            let mut instance = linked_sync_instance("g3", 12.0);
+            instance.linked_composition_id = None;
+            instance
+        };
+        let project = linked_sync_project(vec![
+            linked_sync_instance("g1", 2.0),
+            other,
+            linked_sync_instance("g2", 10.0),
+            unlinked,
+        ]);
+        assert_eq!(linked_instances_of(&project, "lcomp-1"), ["g1", "g2"]);
+        assert_eq!(linked_instances_of(&project, "lcomp-other"), ["gx"]);
+        assert!(linked_instances_of(&project, "lcomp-missing").is_empty());
+        assert!(linked_instances_of(&project, "").is_empty());
+    }
+
+    #[test]
+    fn sync_instance_default_follows_and_custom_values_are_kept() {
+        let project = fixture_project("[]");
+        let edited = linked_sync_edited_template();
+
+        // Customised (`"Hello"` != old default `"Hi"`): kept, and
+        // the input instance is untouched (pure).
+        let custom = linked_sync_instance("g1", 2.0);
+        let before = custom.clone();
+        let synced = sync_instance(&edited, &custom);
+        assert_eq!(custom, before, "sync_instance must not mutate its input");
+        assert_eq!(synced.template, edited);
+        assert_eq!(synced.values.get("headline"), Some(&json!("Hello")));
+        assert_eq!(synced.id, "g1");
+        assert_eq!(synced.start_time, 2.0);
+        assert_eq!(synced.linked_composition_id.as_deref(), Some("lcomp-1"));
+        let expansion = expand_instance(&project, &synced).expect("synced custom expands");
+        assert_eq!(expansion.text_clips[0].text, "Hello");
+
+        // Default-follow: a stored value still equal to the old
+        // default, or no stored value at all, reads as the new
+        // master default after sync (sparse map: key absent).
+        for follower_values in [json!({"headline": "Hi"}), json!({})] {
+            let mut follower = linked_sync_instance("g1", 2.0);
+            follower.values = serde_json::from_value(follower_values)
+                .expect("follower values must parse");
+            let synced = sync_instance(&edited, &follower);
+            assert_eq!(
+                synced.values.get("headline"),
+                None,
+                "default-following values store absent (= new default)"
+            );
+            let expansion =
+                expand_instance(&project, &synced).expect("synced follower expands");
+            assert_eq!(expansion.text_clips[0].text, "Brand new");
+        }
+    }
+
+    #[test]
+    fn sync_instance_drops_removed_stale_and_incompatible_values() {
+        // Old template gains `gone` (removed by the edit) and
+        // `size` (slider whose max shrinks 100 -> 50); the edit
+        // also retypes `headline` text -> number, so the custom
+        // string `"Hello"` can no longer coerce.
+        let mut instance = linked_sync_instance("g1", 2.0);
+        for raw in [
+            json!({"id": "gone", "label": "Gone", "type": "number",
+                   "defaultValue": 1,
+                   "targets": [{"layerId": "bar", "property": "opacity"}]}),
+            json!({"id": "size", "label": "Size", "type": "slider",
+                   "defaultValue": 48, "min": 10, "max": 100,
+                   "targets": [{"layerId": "title", "property": "fontSize"}]}),
+        ] {
+            instance
+                .template
+                .parameters
+                .push(serde_json::from_value(raw).expect("parameter JSON must parse"));
+        }
+        instance.values = serde_json::from_value(json!({
+            "headline": "Hello", "gone": 9, "ghost": 3, "size": 80
+        }))
+        .expect("instance values must parse");
+
+        let mut edited = linked_sync_edited_template();
+        edited.parameters[0].param_type = "number".to_string();
+        edited.parameters[0].default_value = json!(7);
+        edited.parameters[0].min = Some(0.0);
+        edited.parameters[0].max = Some(10.0);
+        edited
+            .parameters
+            .push(serde_json::from_value(json!({
+                "id": "size", "label": "Size", "type": "slider",
+                "defaultValue": 48, "min": 10, "max": 50,
+                "targets": [{"layerId": "title", "property": "fontSize"}]
+            }))
+            .expect("parameter JSON must parse"));
+
+        let synced = sync_instance(&edited, &instance);
+        assert_eq!(synced.values.get("gone"), None, "removed parameter drops");
+        assert_eq!(synced.values.get("ghost"), None, "unknown id drops");
+        assert_eq!(
+            synced.values.get("headline"),
+            None,
+            "incompatible custom (string for a number) drops to the master default"
+        );
+        assert_eq!(
+            synced.values.get("size"),
+            Some(&json!(50)),
+            "compatible custom is kept *coerced* (80 clamped into the shrunk range)"
+        );
+        let rows = instance_parameters(&synced);
+        let headline = rows.iter().find(|row| row.id == "headline").expect("headline row");
+        assert_eq!(headline.current_value, json!(7), "dropped -> master default");
+    }
+
+    #[test]
+    fn sync_instance_new_parameter_is_absent_meaning_default() {
+        let mut instance = linked_sync_instance("g1", 2.0);
+        instance.values.clear();
+        let mut edited = linked_sync_edited_template();
+        edited
+            .parameters
+            .push(serde_json::from_value(json!({
+                "id": "fresh", "label": "Fresh", "type": "text",
+                "defaultValue": "Fresh",
+                "targets": [{"layerId": "title", "property": "text"}]
+            }))
+            .expect("parameter JSON must parse"));
+        let synced = sync_instance(&edited, &instance);
+        assert_eq!(synced.values.get("fresh"), None, "new params store absent");
+        let rows = instance_parameters(&synced);
+        let fresh = rows.iter().find(|row| row.id == "fresh").expect("fresh row");
+        assert_eq!(fresh.current_value, json!("Fresh"), "absent reads as the default");
+    }
+
+    #[test]
+    fn sync_instance_duration_clamp_is_the_protected_floor_only() {
+        let edited = linked_sync_edited_template();
+
+        // Author-pinned spans: 0.5 + 0.25 + 0.1 hold = 0.85 floor.
+        let mut pinned = edited.clone();
+        pinned.intro_duration = Some(0.5);
+        pinned.outro_duration = Some(0.25);
+        let mut short = linked_sync_instance("g1", 2.0);
+        short.duration = 0.4;
+        assert!(approx(sync_instance(&pinned, &short).duration, 0.85));
+        // A longer duration is kept verbatim — never clamped down
+        // to the master's own duration (5s here).
+        let mut long = linked_sync_instance("g1", 2.0);
+        long.duration = 4.0;
+        assert_eq!(sync_instance(&pinned, &long).duration, 4.0);
+
+        // Motion spans extend the floor: in 0.2+0.3, out 0.1+0.4.
+        let mut motioned = edited.clone();
+        motioned.layers[0].motion_in = Some(
+            serde_json::from_value(json!({"type": "fade", "delay": 0.2, "duration": 0.3}))
+                .expect("motion JSON must parse"),
+        );
+        motioned.layers[0].motion_out = Some(
+            serde_json::from_value(json!({"type": "slide-left", "delay": 0.1, "duration": 0.4}))
+                .expect("motion JSON must parse"),
+        );
+        let mut short = linked_sync_instance("g1", 2.0);
+        short.duration = 0.5;
+        assert!(approx(sync_instance(&motioned, &short).duration, 1.1));
+
+        // Raw keyframe anchors and text animation extend it too:
+        // intro max(0.3, 0.6), outro max(0.2, 0.1), + 0.1 hold.
+        let mut animated = edited.clone();
+        animated.layers[1].keyframes = Some(
+            serde_json::from_value(json!([
+                {"time": 0.3, "anchor": "start", "property": "opacity",
+                 "value": 1, "easing": "linear"},
+                {"time": -0.2, "anchor": "end", "property": "opacity",
+                 "value": 1, "easing": "linear"}
+            ]))
+            .expect("layer keyframes JSON must parse"),
+        );
+        animated.layers[1].text_animation = Some(
+            serde_json::from_value(json!({
+                "preset": "fade", "inDuration": 0.6, "outDuration": 0.1
+            }))
+            .expect("text animation JSON must parse"),
+        );
+        let mut short = linked_sync_instance("g1", 2.0);
+        short.duration = 0.4;
+        assert!(approx(sync_instance(&animated, &short).duration, 0.9));
+
+        // A non-finite instance duration falls back to the
+        // master's duration (web `finite(duration, template.duration)`).
+        let mut fallback = edited.clone();
+        fallback.duration = 3.0;
+        let mut broken = linked_sync_instance("g1", 2.0);
+        broken.duration = f64::NAN;
+        assert_eq!(sync_instance(&fallback, &broken).duration, 3.0);
+    }
+
+    #[test]
+    fn sync_instance_prunes_param_keyframes_to_keyframable_survivors() {
+        // Web `isKeyframableParameter` (expand.ts:481-487):
+        // number/slider only, non-empty targets, every property
+        // in {opacity, rotation, x, y}.
+        let typed = set_param_instance();
+        let keyframable = |param_id: &str| {
+            let parameter = typed
+                .template
+                .parameters
+                .iter()
+                .find(|parameter| parameter.id == param_id)
+                .expect("parameter exists");
+            is_keyframable_parameter(parameter)
+        };
+        assert!(!keyframable("headline"), "text is not keyframable");
+        assert!(!keyframable("size"), "slider -> fontSize is not keyframable");
+        assert!(!keyframable("flag"), "checkbox is not keyframable");
+        assert!(!keyframable("tint"), "color is not keyframable");
+        assert!(!keyframable("family"), "font is not keyframable");
+        assert!(!keyframable("pos"), "position is not keyframable");
+        assert!(keyframable("count"), "number -> opacity is keyframable");
+
+        let mut instance = linked_sync_instance("g1", 2.0);
+        for raw in [
+            json!({"id": "size", "label": "Size", "type": "slider",
+                   "defaultValue": 48, "min": 10, "max": 100,
+                   "targets": [{"layerId": "title", "property": "fontSize"}]}),
+            json!({"id": "barOpacity", "label": "Bar opacity", "type": "number",
+                   "defaultValue": 1, "min": 0, "max": 1,
+                   "targets": [{"layerId": "bar", "property": "opacity"}]}),
+            json!({"id": "emptyKeys", "label": "Empty", "type": "number",
+                   "defaultValue": 0,
+                   "targets": [{"layerId": "title", "property": "rotation"}]}),
+            json!({"id": "gone", "label": "Gone", "type": "number",
+                   "defaultValue": 0,
+                   "targets": [{"layerId": "bar", "property": "opacity"}]}),
+        ] {
+            instance
+                .template
+                .parameters
+                .push(serde_json::from_value(raw).expect("parameter JSON must parse"));
+        }
+        instance.param_keyframes = Some(
+            serde_json::from_value(json!({
+                "headline": [{"id": "k-head", "time": 0, "value": 1, "easing": "linear"}],
+                "size": [{"id": "k-size", "time": 0, "value": 72, "easing": "linear"}],
+                "barOpacity": [{"id": "k-bar", "time": 1, "value": 0.5, "easing": "linear"}],
+                "emptyKeys": [],
+                "gone": [{"id": "k-gone", "time": 0, "value": 1, "easing": "linear"}]
+            }))
+            .expect("param keyframes JSON must parse"),
+        );
+        // The edit removes `gone`; everything else survives as a definition.
+        let mut edited = instance.template.clone();
+        edited.parameters.retain(|parameter| parameter.id != "gone");
+
+        let synced = sync_instance(&edited, &instance);
+        let kept = synced.param_keyframes.as_ref().expect("one survivor");
+        let kept_ids: Vec<&str> = kept.keys().map(|id| id.as_str()).collect();
+        assert_eq!(
+            kept_ids, ["barOpacity"],
+            "text + fontSize-slider + empty + removed params all prune"
+        );
+        assert_eq!(kept["barOpacity"].len(), 1);
+        assert_eq!(kept["barOpacity"][0].id, "k-bar");
+        assert_eq!(kept["barOpacity"][0].value, 0.5);
+
+        // When nothing survives, the carrier reads back as None
+        // (web returns `undefined`, linked-comps.ts:263).
+        let mut bare = instance.clone();
+        bare.param_keyframes = Some(
+            serde_json::from_value(json!({
+                "headline": [{"id": "k-head", "time": 0, "value": 1, "easing": "linear"}]
+            }))
+            .expect("param keyframes JSON must parse"),
+        );
+        assert_eq!(sync_instance(&edited, &bare).param_keyframes, None);
+    }
+
+    #[test]
+    fn sync_all_replaces_master_and_reexpands_every_linked_instance() {
+        let customised = linked_sync_instance("g1", 2.0); // headline "Hello"
+        let mut follower = linked_sync_instance("g2", 10.0);
+        follower.values.clear();
+        let mut project = linked_sync_project(vec![customised, follower]);
+        let edited = linked_sync_edited_template();
+
+        let synced_ids = sync_all_linked_instances(&mut project, "lcomp-1", &edited)
+            .expect("both instances sync");
+        assert_eq!(synced_ids, ["g1", "g2"]);
+
+        // Master template replaced; name/revision untouched by
+        // this slice (no revision protocol — see fn docs).
+        let master = project
+            .get_linked_composition("lcomp-1")
+            .expect("fixture master");
+        assert_eq!(master.template, edited);
+        assert_eq!(master.name, "Master title");
+        assert_eq!(master.revision, 2, "fixture revision; this fn does not bump");
+
+        // Records synced: custom kept on g1, default-follow on g2.
+        let g1 = project.get_graphic_instance("g1").expect("g1 record");
+        assert_eq!(g1.template, edited);
+        assert_eq!(g1.values.get("headline"), Some(&json!("Hello")));
+        assert_eq!(g1.duration, 4.0);
+        let g2 = project.get_graphic_instance("g2").expect("g2 record");
+        assert_eq!(g2.template, edited);
+        assert_eq!(g2.values.get("headline"), None);
+
+        // Members refreshed in place: stale fixture members
+        // replaced (never duplicated), edited content visible.
+        assert_eq!(member_clip_ids(&project, "g1"), ["g1__title", "g1__bar"]);
+        assert_eq!(member_clip_ids(&project, "g2"), ["g2__title", "g2__bar"]);
+        let text_of = |id: &str| {
+            project
+                .text_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|clip| clip.id == id)
+                .map(|clip| clip.text.clone())
+        };
+        assert_eq!(text_of("g1__title").as_deref(), Some("Hello"));
+        assert_eq!(text_of("g2__title").as_deref(), Some("Brand new"));
+        let bar = project
+            .shape_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == "g1__bar")
+            .expect("re-expanded bar member");
+        assert_eq!(
+            bar.style.get("fill").and_then(|fill| fill.get("color")),
+            Some(&json!("#00ff00"))
+        );
+    }
+
+    #[test]
+    fn sync_all_second_instance_svg_refusal_leaves_first_untouched() {
+        // One template for both instances, so the difference is
+        // per-instance: g1 customises the `showLogo` checkbox to
+        // false (svg layer invisible after parameters -> skipped,
+        // expands fine), g2 rides the default true (visible svg
+        // layer -> whole-sync refusal). g1 is processed first, so
+        // an untouched g1 + master proves the atomicity.
+        let mut template = expansion_instance().template;
+        template.layers[2].id = "logo".to_string();
+        template.layers[2].kind = "svg".to_string();
+        template.layers[2].shape = None;
+        template.layers[2].svg = Some(json!({
+            "svgContent": "<svg/>", "viewBoxWidth": 10, "viewBoxHeight": 10
+        }));
+        template
+            .parameters
+            .push(serde_json::from_value(json!({
+                "id": "showLogo", "label": "Show logo", "type": "checkbox",
+                "defaultValue": true,
+                "targets": [{"layerId": "logo", "property": "visible"}]
+            }))
+            .expect("parameter JSON must parse"));
+
+        let mut first = linked_sync_instance("g1", 2.0);
+        first.template = template.clone();
+        first.values.insert("showLogo".to_string(), json!(false));
+        let mut second = linked_sync_instance("g2", 10.0);
+        second.template = template.clone();
+        second.values.clear();
+
+        let mut project = linked_sync_project(vec![first, second]);
+        let before = project.clone();
+        let err = sync_all_linked_instances(&mut project, "lcomp-1", &template)
+            .expect_err("visible svg layer on the second instance must refuse");
+        assert!(err.contains("g2"), "{err}");
+        assert!(err.contains("visible svg layer logo"), "{err}");
+        assert_eq!(project, before, "atomic refusal must not mutate anything");
+    }
+
+    #[test]
+    fn sync_all_refuses_baked_instance_whole_and_names_it() {
+        // Documented divergence (fn docs): web syncs a baked
+        // instance and lets its bake go stale; native expansion
+        // refuses baked instances, so the whole sync refuses,
+        // naming the baked instance, with zero mutation.
+        let mut baked = linked_sync_instance("g2", 10.0);
+        baked.bake = Some(
+            serde_json::from_value(json!({
+                "mediaId": "m1", "clipId": "c1", "originalTrackId": "trk-gfx",
+                "createdTrack": false, "revision": 1
+            }))
+            .expect("bake JSON must parse"),
+        );
+        let mut project =
+            linked_sync_project(vec![linked_sync_instance("g1", 2.0), baked]);
+        let edited = linked_sync_edited_template();
+        let before = project.clone();
+        let err = sync_all_linked_instances(&mut project, "lcomp-1", &edited)
+            .expect_err("a baked linked instance must refuse the whole sync");
+        assert!(err.contains("g2"), "{err}");
+        assert!(err.contains("baked"), "{err}");
+        assert_eq!(project, before, "baked refusal must not mutate anything");
+    }
+
+    #[test]
+    fn sync_all_unknown_master_and_zero_instances() {
+        let edited = linked_sync_edited_template();
+
+        // Unknown master: web's refusal string, zero mutation.
+        let mut project = linked_sync_project(vec![linked_sync_instance("g1", 2.0)]);
+        let before = project.clone();
+        let err = sync_all_linked_instances(&mut project, "lcomp-nope", &edited)
+            .expect_err("unknown master must refuse");
+        assert!(err.contains("lcomp-nope"), "{err}");
+        assert!(err.contains("That composition no longer exists."), "{err}");
+        assert_eq!(project, before);
+
+        // Master with no linked instances: the template is still
+        // replaced (web's empty loop) and the id list is empty.
+        let mut unlinked = linked_sync_instance("g9", 0.0);
+        unlinked.linked_composition_id = None;
+        let mut project = linked_sync_project(vec![unlinked]);
+        let synced_ids = sync_all_linked_instances(&mut project, "lcomp-1", &edited)
+            .expect("zero linked instances still syncs the master");
+        assert!(synced_ids.is_empty());
+        assert_eq!(
+            project
+                .get_linked_composition("lcomp-1")
+                .expect("fixture master")
+                .template,
+            edited
+        );
     }
 }
