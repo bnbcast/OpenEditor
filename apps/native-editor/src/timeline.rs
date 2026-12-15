@@ -56,6 +56,9 @@
 //! [`intersects_viewport`], [`clip_interaction_needed`],
 //! [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
+//! [`beat_marker_time_sec`]/[`beat_marker_x`]/
+//! [`beat_marker_tick_points`]/[`beat_marker_paint_color`] (T2626
+//! beat-marker ruler ticks),
 //! [`clip_tooltip_text`], [`truncate_clip_label`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
@@ -172,6 +175,58 @@
 //!   each frame (see [`TimelineState::feed_peer_playheads`] /
 //!   [`TimelineState::feed_peer_playhead_snapshot`]); empty (the
 //!   default) paints nothing.
+//! - Beat markers (T2626, MIGRATION 3.4.12 remainder):
+//!   [`crate::markers::BeatMarker`] entries (the persistence carrier
+//!   `model::TimelineBeatMarker`: `time`/`strength`/`index`/
+//!   `is_downbeat`, stored on `Timeline.beat_markers`) in
+//!   [`TimelineState::beat_markers`] paint as small subtle triangles
+//!   on the ruler baseline at their times ([`beat_marker_x`] /
+//!   [`beat_marker_tick_points`]); downbeats paint a larger triangle
+//!   plus a dot at its apex, on the stronger step of the web
+//!   `BeatMarkerOverlay` orange ramp ([`beat_marker_paint_color`]).
+//!   The carrier is typed and populated today — by manual beats (the
+//!   markers panel's beat section, T2100), by loaded projects, and by
+//!   [`crate::markers::beats_from_times`] grids — but there is NO
+//!   native beat-detection engine yet (`Timeline::beat_analysis` is
+//!   still an unported `Option<Value>`; cf. web
+//!   `BeatDetectionEngine`/`beat-sync-bridge`), and the app.rs feed
+//!   of `project.timeline.beat_markers` into this state is NOT wired
+//!   yet (the one-line site is documented on
+//!   [`TimelineState::beat_markers`]). Empty (the default) paints
+//!   nothing. Divergence from web: the web overlay paints full-height
+//!   lines down the timeline; this slice paints ruler ticks only
+//!   (strength/index are carried but not painted — web's overlay
+//!   likewise keys only on time/downbeat).
+//! - Track automation lanes (T2635, MIGRATION 3.4.12 remainder;
+//!   native slice of web `TrackAutomationLanes.tsx`):
+//!   [`TimelineAutomationLane`] entries in
+//!   [`TimelineState::automation_lanes`] for tracks in
+//!   [`TimelineState::automation_expanded`] paint as a lane strip at
+//!   the bottom of their track row — the lane line plus one disc per
+//!   point (see [`automation_lane_line_points`] /
+//!   [`automation_point_pos`]) — for [`AutomationLaneKind::Volume`]
+//!   (model absolute linear gain `0..=4`, rest `1.0`) and
+//!   [`AutomationLaneKind::Pan`] (`-1..=1`, rest `0.0`) alike. Rows
+//!   keep their uniform [`TRACK_HEIGHT`] pitch (the strip overlays
+//!   the row; the web inserts lane rows — a documented divergence,
+//!   and at most one kind per track should be expanded at a time
+//!   since both kinds share the strip). Points drag (time+value,
+//!   clamped — see [`automation_point_at_pointer`]), a click on the
+//!   strip adds a point, and `Alt`-click / right-click on a point
+//!   deletes it, all gated on an unlocked track and reported as
+//!   preview/final intents mirroring the trim pair
+//!   ([`TimelineOutcome::preview_automation_point_changed`] /
+//!   [`TimelineOutcome::automation_point_changed`] /
+//!   [`TimelineOutcome::automation_point_removed`]); this widget
+//!   never writes the points itself. Honest wiring status (T2635):
+//!   the carriers are real today (model `Track.automation`, fed via
+//!   [`TimelineState::feed_automation_lanes_from_model`]; the
+//!   mixer-side dB-offset lanes + list editor exist in
+//!   `crate::mixer`), but app.rs does not feed or apply this field
+//!   yet, and neither export nor the mixdown extractor reads
+//!   automation lanes at all — see the field docs on
+//!   [`TimelineState::automation_lanes`]. Empty/collapsed (the
+//!   default) paints and interacts exactly as before T2635.
 //! - Viewport culling (painting since PERF-AUDIT-T742 §1, clip
 //!   interaction since T1210/INTERACTION-CULL-DESIGN Option A):
 //!   ticks, markers and clips outside the visible time range
@@ -626,6 +681,28 @@ pub struct TimelineClip {
     /// `×2.0`-style badge after the label (see
     /// [`TimelineClip::display_label`]).
     pub speed_rate: f32,
+    /// Fade-in duration in seconds (T2623, MIGRATION 3.4.12 remainder):
+    /// the timeline mirror of the model clip's
+    /// `fade.fadeIn` (`model::ClipFade::fade_in`). `0.0` (the
+    /// [`TimelineClip::new`] default) means no fade-in; set it with
+    /// [`TimelineClip::with_fade_in_sec`] / [`TimelineClip::with_fades`],
+    /// which clamp via [`sanitize_fade_duration_sec`] to the web
+    /// inspector's range (`0.0..=clip.duration / 2`, pair-clamped — see
+    /// that helper). A duration assigned directly to this pub field is
+    /// read back through [`TimelineClip::sanitized_fade_durations_sec`]
+    /// (finite `>= 0.0`, otherwise `0.0`) by the paint/drag helpers, so
+    /// legacy overlapping fades (in + out past the clip duration, which
+    /// the web envelope renders as the minimum of the two ramps) still
+    /// paint faithfully. Serde: `#[serde(default)]` so pre-T2623 JSON
+    /// without the field deserializes as `0.0`.
+    #[serde(default)]
+    pub fade_in_sec: f32,
+    /// Fade-out duration in seconds (T2623): the mirror of
+    /// `fade.fadeOut` (`model::ClipFade::fade_out`); see
+    /// [`TimelineClip::fade_in_sec`] for the full contract. `0.0` (the
+    /// [`TimelineClip::new`] default) means no fade-out.
+    #[serde(default)]
+    pub fade_out_sec: f32,
 }
 
 impl TimelineClip {
@@ -647,6 +724,8 @@ impl TimelineClip {
             keyframe_secs: Vec::new(),
             group_id: None,
             speed_rate: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
         }
     }
 
@@ -723,6 +802,62 @@ impl TimelineClip {
     pub fn with_speed_rate(mut self, speed_rate: f32) -> Self {
         self.speed_rate = sanitize_speed_rate(speed_rate);
         self
+    }
+
+    /// Set the fade-in duration (see the `fade_in_sec` field) and
+    /// return the clip, for chaining off [`Self::new`]:
+    /// `TimelineClip::new(..).with_fade_in_sec(0.5)`. The signature of
+    /// [`Self::new`] is unchanged, so existing callers simply get
+    /// `fade_in_sec: 0.0` (no fade). The value is clamped via
+    /// [`sanitize_fade_duration_sec`] against this clip's duration and
+    /// its current (sanitized) fade-out, so a builder-made clip is
+    /// always inside the web inspector's range.
+    pub fn with_fade_in_sec(mut self, fade_in_sec: f32) -> Self {
+        let other = sanitize_non_negative(self.fade_out_sec);
+        let duration = sanitize_non_negative(self.duration_sec);
+        self.fade_in_sec = sanitize_fade_duration_sec(fade_in_sec, duration, other);
+        self
+    }
+
+    /// Set the fade-out duration (see the `fade_out_sec` field) and
+    /// return the clip, for chaining off [`Self::new`]; the mirror of
+    /// [`Self::with_fade_in_sec`] against the current fade-in.
+    pub fn with_fade_out_sec(mut self, fade_out_sec: f32) -> Self {
+        let other = sanitize_non_negative(self.fade_in_sec);
+        let duration = sanitize_non_negative(self.duration_sec);
+        self.fade_out_sec = sanitize_fade_duration_sec(fade_out_sec, duration, other);
+        self
+    }
+
+    /// Set both fade durations at once (see the `fade_in_sec` /
+    /// `fade_out_sec` fields) and return the clip, for chaining off
+    /// [`Self::new`] — the seeding shape `app.rs` uses when it mirrors
+    /// a model clip's `fade`. Fade-in is clamped first
+    /// ([`sanitize_fade_duration_sec`] against a zero fade-out), then
+    /// fade-out against the clamped fade-in, so the pair always lands
+    /// in range even when both inputs are oversized. Non-finite inputs
+    /// become `0.0`.
+    pub fn with_fades(mut self, fade_in_sec: f32, fade_out_sec: f32) -> Self {
+        let duration = sanitize_non_negative(self.duration_sec);
+        let fade_in = sanitize_fade_duration_sec(fade_in_sec, duration, 0.0);
+        self.fade_in_sec = fade_in;
+        self.fade_out_sec = sanitize_fade_duration_sec(fade_out_sec, duration, fade_in);
+        self
+    }
+
+    /// The clip's fade durations as paint/drag math reads them
+    /// (T2623): `(fade_in_sec, fade_out_sec)` with each sanitized to
+    /// finite `>= 0.0` (non-finite/negative -> `0.0`, via
+    /// [`sanitize_non_negative`]), without mutating the clip. Unlike
+    /// the builders this does *not* clamp to half the duration, so a
+    /// legacy/pasted pair whose ramps overlap still paints exactly as
+    /// the web envelope (`min` of the two ramps) draws it; only the
+    /// drag clamp ([`fade_duration_at_handle`]) enforces half/pair.
+    pub fn sanitized_fade_durations_sec(&self) -> (f32, f32) {
+        (
+            sanitize_non_negative(self.fade_in_sec),
+            sanitize_non_negative(self.fade_out_sec),
+        )
     }
 
     /// End time on the timeline (`start_sec + duration_sec`), ignoring
@@ -1416,6 +1551,91 @@ struct TransitionDrag {
     preview_duration_sec: f32,
 }
 
+/// Which clip corner a fade handle sits on (T2623): the head
+/// (fade-in, [`TimelineClip::fade_in_sec`]) grip at the clip rect's
+/// top-left corner or the tail (fade-out,
+/// [`TimelineClip::fade_out_sec`]) grip at its top-right corner —
+/// see [`fade_handle_rect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FadeHandleEdge {
+    /// Grip at the clip's head (top-left corner): sets the fade-in.
+    Head,
+    /// Grip at the clip's tail (top-right corner): sets the fade-out.
+    Tail,
+}
+
+impl FadeHandleEdge {
+    /// Stable small index for egui widget ids (`Head` 0, `Tail` 1).
+    fn index(self) -> usize {
+        match self {
+            Self::Head => 0,
+            Self::Tail => 1,
+        }
+    }
+}
+
+/// An in-progress drag of one clip fade handle (T2623), anchored at
+/// grab time — the clip's start/duration and both original fade
+/// durations are snapshotted so a caller-side clip refresh mid-drag
+/// cannot feed back into the drag math, exactly as [`ClipDrag`] /
+/// [`TransitionDrag`] anchor theirs. The preview durations are
+/// recomputed per frame from the pointer via
+/// [`fade_duration_at_handle`] (the untouched side keeps its
+/// original), reported live as
+/// [`TimelineOutcome::preview_fade_changed`], and painted in place
+/// of the clip's stored fades while active. Disjoint from
+/// [`ClipDrag`] / [`TransitionDrag`]: at most one drag of any kind
+/// latches (the widget checks each against the others).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FadeDrag {
+    /// Index into the clips slice being fade-dragged.
+    clip_index: usize,
+    /// Track row of the clip at grab time.
+    track: usize,
+    /// Which corner grip started the drag (latched).
+    edge: FadeHandleEdge,
+    /// Clip start (sanitized) at grab time; the head anchor every
+    /// fade-in formula measures from.
+    clip_start_sec: f32,
+    /// Clip duration (sanitized) at grab time; the clamp's input.
+    clip_duration_sec: f32,
+    /// Fade-in duration (sanitized) at grab time.
+    original_fade_in_sec: f32,
+    /// Fade-out duration (sanitized) at grab time.
+    original_fade_out_sec: f32,
+    /// Current clamped fade-in the grip is being dragged to
+    /// (initialised to the clip's fade-in at grab time).
+    preview_fade_in_sec: f32,
+    /// Current clamped fade-out the grip is being dragged to
+    /// (initialised to the clip's fade-out at grab time).
+    preview_fade_out_sec: f32,
+}
+
+/// An in-progress drag of one track-automation point (T2635),
+/// anchored at grab time — the lane identity (`track` + `kind`,
+/// not a vec index, so a caller-side lane refresh mid-drag cannot
+/// feed back into the math), the point's index into the *sanitized*
+/// lane at grab time, and its original point are snapshotted; the
+/// preview point is recomputed per frame from the pointer via
+/// [`automation_point_at_pointer`] and painted in place of the
+/// original (see [`automation_points_with_preview`]). Disjoint
+/// from [`ClipDrag`] / [`TransitionDrag`] (at most one drag of any
+/// kind latches).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AutomationPointDrag {
+    /// Track row of the lane being edited.
+    track: usize,
+    /// Which lane (`Volume`/`Pan`) on that track.
+    kind: AutomationLaneKind,
+    /// Index of the dragged point in the sanitized lane (see
+    /// [`sanitized_timeline_automation_points`]) at grab time.
+    point_index: usize,
+    /// The point as grabbed (the intents' `previous`).
+    original: TimelineAutomationPoint,
+    /// Current clamped point the drag is pointing at.
+    preview: TimelineAutomationPoint,
+}
+
 /// Active timeline tool (MIGRATION 3.4.3 PARTIAL, blade/split):
 /// [`Self::Select`] (the default — click selects, drag moves/trims)
 /// or [`Self::Blade`] (a primary clip click splits the clicked clip
@@ -1550,6 +1770,89 @@ pub struct TimelineState {
     /// of the frozen header gutter or outside the canvas, is
     /// skipped — so no invariant is required of the caller.
     pub peer_playheads: Vec<PeerPlayhead>,
+    /// Beat markers to paint on the ruler (T2626, MIGRATION 3.4.12
+    /// remainder; native slice of web `BeatMarkerOverlay.tsx`): the
+    /// typed persistence carrier [`crate::markers::BeatMarker`]
+    /// (`model::TimelineBeatMarker` — `time`/`strength`/`index`/
+    /// `is_downbeat`, no `id`), i.e. exactly
+    /// `project.timeline.beat_markers`' element type. Each entry
+    /// paints as a small subtle triangle on the ruler baseline at
+    /// its time (see [`beat_marker_x`] / [`beat_marker_tick_points`]),
+    /// downbeats larger with a dot at the apex
+    /// ([`beat_marker_paint_color`]). Empty by default (nothing
+    /// painted); the caller owns the list and replaces it wholesale
+    /// via [`Self::feed_beat_markers`] (or
+    /// [`Self::feed_beat_markers_from_model`] for the model's
+    /// `Option<Vec<..>>` carrier shape). Entries are stored verbatim
+    /// and sanitized when painted: a non-finite/negative time, a
+    /// time past the painted timeline end or outside the visible
+    /// range, or an x left of the frozen header gutter / outside
+    /// the canvas is skipped — so no invariant is required of the
+    /// caller; `strength`/`index` are carried but not painted.
+    ///
+    /// Wiring status (honest, T2626): the carrier is real — manual
+    /// beats from the markers panel (T2100), loaded projects and
+    /// [`crate::markers::beats_from_times`] all land in
+    /// `Timeline.beat_markers` — but there is NO native
+    /// beat-detection engine (no `BeatDetectionEngine` port;
+    /// `Timeline.beat_analysis` remains an unported `Option<Value>`),
+    /// and app.rs does not feed this field yet. The integrator site
+    /// is one line beside its `feed_peer_playheads` call:
+    /// `self.timeline.feed_beat_markers_from_model(
+    /// project.timeline.beat_markers.as_deref())` (empty when there
+    /// is no typed project); detection, if wanted, would run as an
+    /// audio-analysis worker mirroring app.rs's
+    /// `spawn_multicam_audio_analysis` / `spawn_waveform` patterns
+    /// and write results into `Timeline.beat_markers` — all app.rs
+    /// work, deliberately not done in this module.
+    pub beat_markers: Vec<crate::markers::BeatMarker>,
+    /// Track automation lanes to paint/edit (T2635, MIGRATION 3.4.12
+    /// remainder): [`TimelineAutomationLane`] entries (one per
+    /// `(track, kind)` the caller wants on the timeline), values in
+    /// *model* semantics converted to `f32` at this boundary —
+    /// volume is the absolute linear gain nominally `0..=4` (rest
+    /// `1.0`) and pan `-1..=1` (rest `0.0`), i.e. exactly
+    /// `model::Track::automation` (`TrackAutomation {volume, pan}`
+    /// of `model::AutomationPoint {time, value}`) narrowed to
+    /// `f32`. Distinct from the mixer-side lanes in
+    /// `crate::mixer` (`AutomationPoint {time_sec, value_db}` dB
+    /// *offsets* against the fader, per *audio-only mixer row*):
+    /// timeline track indices are model track indices (the same
+    /// numbering as [`TimelineClip::track`]), and a caller bridging
+    /// to the mixer must convert with the row's fader as base (see
+    /// `crate::mixer::model_volume_to_automation_offsets_with_base`)
+    /// and translate through its `TrackMixerBinding`s; pan has no
+    /// mixer lane at all (`Track.automation_mode` likewise paints
+    /// nothing here). A lane only paints/interacts while its track
+    /// is in [`Self::automation_expanded`]; entries are stored
+    /// verbatim and sanitized when painted/hit-tested (see
+    /// [`sanitized_timeline_automation_points`]), so no invariant is
+    /// required of the caller. Empty by default (nothing painted);
+    /// the caller owns the list and replaces it wholesale via
+    /// [`Self::feed_automation_lanes`] (or
+    /// [`Self::feed_automation_lanes_from_model`] for the model
+    /// carrier shape).
+    ///
+    /// Wiring status (honest, T2635): this carrier and the lane
+    /// paint/drag/add/delete intents below are real, but app.rs
+    /// does not feed this field yet and does not apply the outcome
+    /// intents (write them onto `Track.automation` points + refresh
+    /// the mixer lanes + expand/collapse chrome are the app-side
+    /// follow-ups — see the T2635 STOP-report). Until then an
+    /// external caller can still drive the lane headlessly from
+    /// `feed_automation_lanes_from_model` and read the intents.
+    pub automation_lanes: Vec<TimelineAutomationLane>,
+    /// Tracks whose automation lane strip is expanded (T2635):
+    /// only these tracks' lanes paint (and interact) — see
+    /// [`Self::automation_lanes`]. Missing entries read as
+    /// collapsed. The caller sets/replaces it (e.g. from its own
+    /// per-track chrome) or flips it via
+    /// [`Self::toggle_automation_expanded`] /
+    /// [`Self::set_automation_expanded`]; this widget paints no
+    /// expand toggle of its own (the track-header buttons are the
+    /// fixed M/S/Lock/Eye set). Empty by default = every lane
+    /// collapsed = the pre-T2635 timeline exactly.
+    pub automation_expanded: BTreeSet<usize>,
     /// Selected clip as an index into the clips slice, if any.
     /// This remains the primary/anchor selection: the widget's
     /// drags, trims, delete/duplicate/split keys, context menu and
@@ -1650,6 +1953,16 @@ pub struct TimelineState {
     /// grip press starts at most one of the two (the widget checks
     /// each against the other before latching either).
     transition_drag: Option<TransitionDrag>,
+    /// Active automation-point drag (T2635), if the pointer is
+    /// currently dragging a lane point. Disjoint from `drag` /
+    /// `transition_drag` the same way (the widget checks each
+    /// against the others before latching any).
+    automation_drag: Option<AutomationPointDrag>,
+    /// Active clip fade-handle drag (T2623), if the pointer is
+    /// currently dragging a clip corner grip. Disjoint from `drag` /
+    /// `transition_drag` / `automation_drag` (the widget checks each
+    /// against the others before latching any).
+    fade_drag: Option<FadeDrag>,
 }
 
 impl Default for TimelineState {
@@ -1662,6 +1975,9 @@ impl Default for TimelineState {
             markers: Vec::new(),
             transition_spans: Vec::new(),
             peer_playheads: Vec::new(),
+            beat_markers: Vec::new(),
+            automation_lanes: Vec::new(),
+            automation_expanded: BTreeSet::new(),
             selected: None,
             selection_set: SelectionSet::default(),
             tool: TimelineTool::Select,
@@ -1675,6 +1991,8 @@ impl Default for TimelineState {
             pending_scroll_x_px: None,
             drag: None,
             transition_drag: None,
+            fade_drag: None,
+            automation_drag: None,
         }
     }
 }
@@ -1729,6 +2047,97 @@ impl TimelineState {
         );
     }
 
+    /// Feed this frame's beat markers (T2626): replaces
+    /// [`Self::beat_markers`] wholesale, mirroring
+    /// [`Self::feed_peer_playheads`] — a beat absent from `markers`
+    /// (deleted in the markers panel, project switched) stops
+    /// painting immediately, so the caller feeds the full current
+    /// set every frame (app.rs would mirror
+    /// `project.timeline.beat_markers` here before the widget call;
+    /// that wiring is NOT done yet — see the [`Self::beat_markers`]
+    /// field docs). Entries are stored verbatim; painting sanitizes
+    /// (non-finite/negative/off-canvas times skip).
+    pub(crate) fn feed_beat_markers(
+        &mut self,
+        markers: impl IntoIterator<Item = crate::markers::BeatMarker>,
+    ) {
+        self.beat_markers = markers.into_iter().collect();
+    }
+
+    /// Feed beat markers from the persistence carrier shape
+    /// (`Timeline.beat_markers: Option<Vec<BeatMarker>>`, T2626):
+    /// the model bridge for [`Self::feed_beat_markers`] — `Some`
+    /// clones the slice in order, `None` (no typed project / no
+    /// beats stored) clears, exactly like feeding an empty iterator.
+    /// This is the intended app.rs wiring one-liner (see the
+    /// [`Self::beat_markers`] field docs).
+    pub(crate) fn feed_beat_markers_from_model(
+        &mut self,
+        markers: Option<&[crate::markers::BeatMarker]>,
+    ) {
+        self.feed_beat_markers(markers.unwrap_or(&[]).iter().cloned());
+    }
+
+    /// Feed this frame's track automation lanes (T2635): replaces
+    /// [`Self::automation_lanes`] wholesale, mirroring
+    /// [`Self::feed_peer_playheads`] — a lane absent from `lanes`
+    /// stops painting immediately, so the caller feeds the full
+    /// current set every frame. Entries are stored verbatim;
+    /// painting/hit-testing sanitizes (see
+    /// [`sanitized_timeline_automation_points`]). Expanded state
+    /// ([`Self::automation_expanded`]) is NOT touched: a lane only
+    /// paints while its track stays expanded across feeds.
+    pub(crate) fn feed_automation_lanes(
+        &mut self,
+        lanes: impl IntoIterator<Item = TimelineAutomationLane>,
+    ) {
+        self.automation_lanes = lanes.into_iter().collect();
+    }
+
+    /// Feed track automation lanes from the model carrier shape
+    /// (T2635): [`automation_lanes_from_model_tracks`] over
+    /// `tracks` — `track.automation.volume` / `.pan` become
+    /// `Volume` / `Pan` lanes keyed by the track's slice index
+    /// (the timeline track numbering, see
+    /// [`TimelineClip::track`]), `f64` times/values narrowed to
+    /// `f32` verbatim (painting sanitizes). `None` automation (or
+    /// an absent volume/pan lane) produces no lane for that
+    /// kind/track; `automation_mode` is ignored (no read-mode
+    /// gating is modelled timeline-side). This is the intended
+    /// app.rs wiring one-liner (see the [`Self::automation_lanes`]
+    /// field docs; NOT wired there yet).
+    pub(crate) fn feed_automation_lanes_from_model(&mut self, tracks: &[crate::model::Track]) {
+        self.automation_lanes = automation_lanes_from_model_tracks(tracks);
+    }
+
+    /// Whether `track`'s automation lane strip is expanded
+    /// (T2635, see [`Self::automation_expanded`]). Pure: never
+    /// mutates.
+    pub fn automation_expanded_for(&self, track: usize) -> bool {
+        self.automation_expanded.contains(&track)
+    }
+
+    /// Set whether `track`'s automation lane strip is expanded
+    /// (T2635): inserts/removes `track` in
+    /// [`Self::automation_expanded`]. Only that track's flag
+    /// changes.
+    pub fn set_automation_expanded(&mut self, track: usize, expanded: bool) {
+        if expanded {
+            self.automation_expanded.insert(track);
+        } else {
+            self.automation_expanded.remove(&track);
+        }
+    }
+
+    /// Flip `track`'s automation-lane expanded flag (T2635) and
+    /// return the new value — the caller-chrome toggle handler
+    /// (this widget paints no expand toggle of its own).
+    pub fn toggle_automation_expanded(&mut self, track: usize) -> bool {
+        let expanded = !self.automation_expanded_for(track);
+        self.set_automation_expanded(track, expanded);
+        expanded
+    }
+
     /// Request a horizontal scroll to `x` px (T944): records a
     /// pending offset in [`Self::pending_scroll_x_px`], sanitized to
     /// finite `>= 0.0` with the same rules as [`clamp_scroll_x`]'s
@@ -1772,6 +2181,18 @@ impl TimelineState {
     /// progress (T2507).
     pub fn is_dragging_transition_handle(&self) -> bool {
         self.transition_drag.is_some()
+    }
+
+    /// Whether a clip fade-handle drag is currently in progress
+    /// (T2623).
+    pub fn is_dragging_fade_handle(&self) -> bool {
+        self.fade_drag.is_some()
+    }
+
+    /// Whether a track-automation point drag is currently in
+    /// progress (T2635).
+    pub fn is_dragging_automation_point(&self) -> bool {
+        self.automation_drag.is_some()
     }
 
     /// Indices selected together with [`Self::selected`] (T615): when
@@ -2119,6 +2540,107 @@ pub struct TransitionDurationChanged {
     pub new_duration_sec: f32,
 }
 
+/// A clip fade-duration edit reported by the widget (T2623): clip
+/// `clip_index` on track `track` should fade in over
+/// `new_fade_in_sec` seconds and out over `new_fade_out_sec` seconds.
+/// Reported live while a corner grip is dragged as
+/// [`TimelineOutcome::preview_fade_changed`] and once more on release
+/// as [`TimelineOutcome::fade_duration_changed`], mirroring the
+/// `preview_trim`/`trimmed_clip` pair and the transition-grip pair.
+///
+/// Both durations are always carried (the pair is absolute seconds,
+/// not a delta): the side whose grip was grabbed moves, the other
+/// side repeats its grab-time value, so applying a report is an
+/// idempotent field write. Both are already clamped timeline-side
+/// (`0.0..=duration / 2`, pair-clamped — see
+/// [`fade_duration_at_handle`]), in this module's `f32` seconds; a
+/// caller holding the `f64` model (`model::ClipFade`) casts once at
+/// its boundary. [`timeline_ui`] / [`timeline_ui_vec`] apply the
+/// report to the mirror clip's `fade_in_sec` / `fade_out_sec` live
+/// (like a trim); [`timeline_ui_readonly`] only reports it. Writing
+/// either report through to the typed model is the caller's job —
+/// this widget owns no model clips, so no variant does it (see the
+/// module docs for the exact `app.rs` apply snippet).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipFadeDurationChanged {
+    /// Slice index of the faded clip.
+    pub clip_index: usize,
+    /// Track row of the clip at grab time.
+    pub track: usize,
+    /// New fade-in duration in seconds, clamped (see the struct docs).
+    pub new_fade_in_sec: f32,
+    /// New fade-out duration in seconds, clamped (see the struct docs).
+    pub new_fade_out_sec: f32,
+}
+
+/// An automation-point edit reported by the widget (T2635): on
+/// track `track`'s [`AutomationLaneKind`] lane, the point
+/// `previous` (the grabbed point; `None` = a point *added* by a
+/// lane click) should now be `current`. Reported live while a
+/// point is dragged as
+/// [`TimelineOutcome::preview_automation_point_changed`] and once
+/// more on release as
+/// [`TimelineOutcome::automation_point_changed`] (a discrete
+/// lane click reports only the final form, same frame), mirroring
+/// the `preview_trim`/`trimmed_clip` pair. This widget owns no
+/// model points, so no variant applies it to the clips slice: the
+/// caller maps it onto `model::Track::automation` for `track`
+/// (`tracks[track].automation[kind]`, creating the
+/// `TrackAutomation`/lane when absent) — replace the point
+/// nearest `previous.time_sec` (within
+/// [`AUTOMATION_POINT_EPS_SEC`]) with `current`, or insert
+/// `current` keeping the lane sorted when `previous` is `None`
+/// (the `crate::mixer::add_automation_point` /
+/// `remove_automation_point` replace-nearest-by-time protocol,
+/// in model `f64` seconds/values) — and refreshes the mixer-side
+/// dB-offset lane from the converted model lane if it bridges
+/// them (conversion needs the track fader as base; see
+/// `crate::mixer::model_volume_to_automation_offsets_with_base`).
+/// That apply step lives in app.rs and is NOT wired yet.
+///
+/// Times/values are this module's `f32` timeline seconds in
+/// *model* semantics (volume absolute linear `0..=4` rest `1.0`,
+/// pan `-1..=1` rest `0.0` — see [`AutomationLaneKind`]), already
+/// clamped timeline-side to the kind range and to
+/// `[0, duration]` time when a duration is known; callers holding
+/// `f64` model points cast once at that boundary. `previous` is
+/// carried by value (not slice index) because the lane indices
+/// here are sanitized-copy positions, which a caller-side
+/// sort/dedupe may renumber — time-nearest matching is the stable
+/// identity, exactly as the mixer lane edits key on time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutomationPointChanged {
+    /// Track row (model track index) of the lane.
+    pub track: usize,
+    /// Which lane on that track.
+    pub kind: AutomationLaneKind,
+    /// The point as grabbed/added-over; `None` for an added point.
+    pub previous: Option<TimelineAutomationPoint>,
+    /// The point's new (already clamped) time/value.
+    pub current: TimelineAutomationPoint,
+}
+
+/// An automation-point deletion reported by the widget (T2635):
+/// `point` on track `track`'s [`AutomationLaneKind`] lane was
+/// `Alt`-clicked / right-clicked in the expanded lane strip and
+/// should be removed. Reported as
+/// [`TimelineOutcome::automation_point_removed`] on the click
+/// frame (a discrete gesture — no preview/final pair). The caller
+/// removes the point nearest `point.time_sec` (within
+/// [`AUTOMATION_POINT_EPS_SEC`]) from the model's lane and
+/// refreshes the mixer lane — app.rs follow-up, not wired yet
+/// (see [`AutomationPointChanged`] for the apply protocol).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutomationPointRemoved {
+    /// Track row (model track index) of the lane.
+    pub track: usize,
+    /// Which lane on that track.
+    pub kind: AutomationLaneKind,
+    /// The point as painted when deleted (its time is the
+    /// caller's removal key).
+    pub point: TimelineAutomationPoint,
+}
+
 /// A blade-tool click asking for the clicked clip to be split at the
 /// click time (MIGRATION 3.4.3): `clip_index` is the clicked clip and
 /// `at_sec` the split time in seconds (from [`blade_split_time_at`],
@@ -2194,6 +2716,53 @@ pub struct TimelineOutcome {
     /// [`TransitionDurationChanged::track`] /
     /// [`TransitionDurationChanged::cut_index`] (see that struct).
     pub transition_duration_changed: Option<TransitionDurationChanged>,
+    /// Live fade durations while a clip corner grip is being dragged
+    /// (T2623, the trim pair's preview half). With
+    /// [`timeline_ui`]/[`timeline_ui_vec`] the preview is already
+    /// applied to the mirror clip's `fade_in_sec`/`fade_out_sec`;
+    /// [`timeline_ui_readonly`] callers apply it themselves if they
+    /// want a live model preview. Writing the final value to the
+    /// typed model is the caller's job in every variant (apply
+    /// `fade_duration_changed` on release — see
+    /// [`ClipFadeDurationChanged`]).
+    pub preview_fade_changed: Option<ClipFadeDurationChanged>,
+    /// Final fade durations of a corner-grip drag that ended this
+    /// frame (T2623, the trim pair's final half). The caller writes
+    /// `new_fade_in_sec`/`new_fade_out_sec` onto the model clip behind
+    /// `clip_index` (resolved via its index-aligned glue, e.g.
+    /// `app.rs`'s `clip_media[].model_clip_id`) — see
+    /// [`ClipFadeDurationChanged`] and the module-docs apply snippet.
+    pub fade_duration_changed: Option<ClipFadeDurationChanged>,
+    /// Live point while an automation point is being dragged
+    /// (T2635, the trim pair's preview half). Reported only in
+    /// every variant — the widget owns no model points; the caller
+    /// previews from this (or ignores it, like
+    /// `preview_transition_duration`) and applies the final value
+    /// from `automation_point_changed` on release. `previous` is
+    /// the grabbed point; see [`AutomationPointChanged`].
+    pub preview_automation_point_changed: Option<AutomationPointChanged>,
+    /// Final point of an automation-point drag that ended this
+    /// frame (T2635, the trim pair's final half), *or* a point
+    /// added by a discrete click on an expanded lane strip this
+    /// frame (`previous: None` — a click is not a drag, so no
+    /// preview precedes it; it lands in the same field on the
+    /// click frame). The caller applies it to the model's
+    /// `Track.automation` lane for
+    /// [`AutomationPointChanged::track`] /
+    /// [`AutomationPointChanged::kind`] (replace the point nearest
+    /// `previous.time_sec`, or add when `previous` is `None`) and
+    /// refreshes any mixer-side lane from it — that apply step is
+    /// app.rs work, not wired yet (see
+    /// [`TimelineState::automation_lanes`]).
+    pub automation_point_changed: Option<AutomationPointChanged>,
+    /// An automation point deleted this frame by `Alt`-click or
+    /// right-click on the point in an expanded lane strip (T2635).
+    /// The caller removes the point nearest
+    /// [`AutomationPointRemoved::point`]'s time (within
+    /// [`AUTOMATION_POINT_EPS_SEC`], mirroring
+    /// `crate::mixer::remove_automation_point`) from the model's
+    /// lane and refreshes the mixer lane — also app.rs follow-up.
+    pub automation_point_removed: Option<AutomationPointRemoved>,
     /// `Delete` was pressed while the canvas was hovered/focused with a
     /// clip selected. [`timeline_ui_vec`] has already applied it via
     /// [`delete_selected`]; slice/readonly callers apply it themselves.
@@ -6164,6 +6733,120 @@ pub fn marker_hover_text(marker: &crate::markers::MarkerView) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Beat markers on the ruler (T2626, MIGRATION 3.4.12 remainder; pure
+// helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Half-width of the small triangle painted for a regular beat on
+/// the ruler baseline, in points (T2626; see
+/// [`beat_marker_tick_points`]). Narrower than the playhead/marker
+/// triangles so a dense beat grid stays a subtle tick row.
+pub const BEAT_TICK_HALF_WIDTH_PX: f32 = 3.0;
+/// Height of the small triangle painted for a regular beat, in
+/// points (T2626): from the ruler baseline up to its apex.
+pub const BEAT_TICK_HEIGHT_PX: f32 = 6.0;
+/// Half-width of the triangle painted for a downbeat, in points
+/// (T2626): wider than a regular beat tick.
+pub const BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX: f32 = 4.0;
+/// Height of the triangle painted for a downbeat, in points
+/// (T2626): taller than a regular beat tick (and no taller than
+/// the playhead triangle, [`PLAYHEAD_TRIANGLE_HEIGHT_PX`]).
+pub const BEAT_DOWNBEAT_TICK_HEIGHT_PX: f32 = 9.0;
+/// Radius of the dot painted at a downbeat triangle's apex, in
+/// points (T2626; cf. web `BeatMarkerOverlay`'s 8px downbeat dot):
+/// the paint site centres it on the apex point
+/// ([`beat_marker_tick_points`] `[2]`).
+pub const BEAT_DOWNBEAT_DOT_RADIUS_PX: f32 = 2.5;
+/// Paint colour for a beat tick (T2626), mirroring web
+/// `BeatMarkerOverlay`'s orange ramp: a regular beat is orange-400
+/// at 30% alpha (`bg-orange-400/30`, `#fb923c` ≈ alpha 77) and a
+/// downbeat is orange-500 at 60% alpha (`bg-orange-500/60`,
+/// `#f97316` ≈ alpha 153) — stronger, still translucent over the
+/// ruler. A fn rather than consts because
+/// `Color32::from_rgba_unmultiplied` is not `const` in this egui
+/// version (same shape as [`transition_span_fill_color`]). Pure.
+pub fn beat_marker_paint_color(is_downbeat: bool) -> Color32 {
+    if is_downbeat {
+        Color32::from_rgba_unmultiplied(249, 115, 22, 153)
+    } else {
+        Color32::from_rgba_unmultiplied(251, 146, 60, 77)
+    }
+}
+
+/// A beat's time in seconds for timeline culling: its
+/// [`crate::markers::BeatMarker::time`] (`f64`, the model
+/// convention) as `f32`, or `None` when the beat paints nothing —
+/// non-finite or negative times. `-0.0` reads as `0.0`; a huge
+/// finite time saturates at `f32::MAX` (the paint cull then skips
+/// it as past the timeline end, instead of wrapping). Unlike
+/// [`marker_time_sec`] an invalid beat does NOT collapse to `0.0`:
+/// a corrupt beat must not pile onto time zero. Pure.
+pub fn beat_marker_time_sec(beat: &crate::markers::BeatMarker) -> Option<f32> {
+    let time_sec = beat.time;
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        None
+    } else if time_sec == 0.0 {
+        Some(0.0)
+    } else if time_sec >= f32::MAX as f64 {
+        Some(f32::MAX)
+    } else {
+        Some(time_sec as f32)
+    }
+}
+
+/// Screen x at which a beat tick at `beat.time` paints (T2626):
+/// `origin_x + time * px_per_sec`, with exactly
+/// [`peer_playhead_x`]'s guards (the ruler-overlay skip rules are
+/// shared): `None` when the time is non-finite or negative, the
+/// zoom is invalid, any geometry input is non-finite, the
+/// resulting x is non-finite or outside `canvas` horizontally, or
+/// x is left of the frozen header gutter's right edge
+/// `frozen_header_right_x`. A beat exactly at time zero sits on
+/// `origin_x` and still paints at zero scroll (inclusive bound).
+/// Pure.
+pub fn beat_marker_x(
+    beat: &crate::markers::BeatMarker,
+    origin_x: f32,
+    px_per_sec: f32,
+    canvas: Rect,
+    frozen_header_right_x: f32,
+) -> Option<f32> {
+    peer_playhead_x(
+        beat.time,
+        origin_x,
+        px_per_sec,
+        canvas,
+        frozen_header_right_x,
+    )
+}
+
+/// Triangle points (baseline-left, baseline-right, apex) for a beat
+/// tick centred at screen `x` on `ruler_rect` (T2626): the base
+/// sits on the ruler baseline (`ruler_rect.max.y`,
+/// ±[`BEAT_TICK_HALF_WIDTH_PX`]) and the apex rises
+/// [`BEAT_TICK_HEIGHT_PX`] above it; a downbeat uses the larger
+/// [`BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX`] /
+/// [`BEAT_DOWNBEAT_TICK_HEIGHT_PX`]. Ready for
+/// `Shape::convex_polygon`; the downbeat dot centres on `[2]`.
+/// Pure arithmetic (non-finite inputs propagate, like
+/// [`marker_diamond_points`]).
+pub fn beat_marker_tick_points(x: f32, ruler_rect: Rect, is_downbeat: bool) -> [Pos2; 3] {
+    let (half_width_px, height_px) = if is_downbeat {
+        (
+            BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX,
+            BEAT_DOWNBEAT_TICK_HEIGHT_PX,
+        )
+    } else {
+        (BEAT_TICK_HALF_WIDTH_PX, BEAT_TICK_HEIGHT_PX)
+    };
+    [
+        Pos2::new(x - half_width_px, ruler_rect.max.y),
+        Pos2::new(x + half_width_px, ruler_rect.max.y),
+        Pos2::new(x, ruler_rect.max.y - height_px),
+    ]
+}
+
 /// Tooltip text for hovering a clip (T2399): its painted name
 /// ([`TimelineClip::display_label`], so a non-normal speed badge
 /// rides along), its duration via [`format_timecode`] (truncating
@@ -6816,6 +7499,1055 @@ fn transition_duration_changed_from_drag(
 }
 
 // ---------------------------------------------------------------------------
+// Clip fade handles (T2623, MIGRATION 3.4.12 remainder; pure helpers,
+// unit-tested below)
+// ---------------------------------------------------------------------------
+//
+// Audit (T2623): the model carried fades, the timeline did not.
+// - Model (persistence): `model::Clip::fade: Option<model::ClipFade>`
+//   `{fade_in, fade_out}` (`f64` seconds, serde camelCase
+//   `fadeIn`/`fadeOut`) plus an optional `origin` (the pre-split
+//   clip's clock). The web write path (`audio/setFade`,
+//   `packages/core/src/actions/action-executor.ts`) stores the pair
+//   verbatim (validator: finite, `>= 0` only — no upper bound).
+// - Web paint (`AudioClipFade.tsx`): a *pointer-events-none* SVG at
+//   the clip's bottom — NO draggable corner handles exist on web.
+//   Fades are edited there through the inspector sliders
+//   (`PrimaryAudioProperties.tsx`: `min 0`, `max clip.duration / 2`,
+//   `step 0.1`, per side independently), and painted from
+//   `getClipFadeEnvelopePoints` (`clip-fade-envelope.ts`): the
+//   piecewise-linear *minimum* of the fade-in ramp (`0 -> 1` over
+//   `fadeIn`) and the fade-out ramp (`1 -> 0` over the last
+//   `fadeOut`), with ramp-crossing points inserted where the two
+//   ramps intersect, so overlapping fades (in + out past the clip
+//   duration) still render the audible peak. No easing curves:
+//   every ramp is linear (`linearRampToValueAtTime`).
+// - Native mirror (this module, before T2623): [`TimelineClip`] had
+//   NO fade fields and the clip paint drew no fade overlay or gain
+//   line, and `app.rs` seeded no fade into the mirror — so a model
+//   fade was invisible on the native timeline. T2623 adds the mirror
+//   fields (`fade_in_sec`/`fade_out_sec`), the envelope paint, and
+//   draggable top-corner grips (new native affordance, following the
+//   T2507 transition-grip precedent for the drag machinery); the
+//   `app.rs` seed/apply wiring is the STOP-report snippet in the
+//   module docs. The envelope here intentionally ignores
+//   `ClipFade::origin` and transition fades (the mirror carries
+//   neither): a split clip's fade re-anchors to the piece's own
+//   edges, exactly the `origin.fadeIn === false` web reading for a
+//   freshly edited fade.
+
+/// Width of a clip fade-corner grip, in points (T2623): wider than
+/// [`TRIM_EDGE_PX`] (6.0, the full-height edge trim zones) because a
+/// fade grip is only a short top-corner target, so it needs the
+/// extra room to win the pointer over the clip body underneath it
+/// (the same reasoning as [`TRANSITION_HANDLE_W_PX`]). The grip hit
+/// rects are created after the clip widgets, so they win egui
+/// hit-testing inside their corner zones.
+pub const FADE_HANDLE_W_PX: f32 = 10.0;
+/// Height of a clip fade-corner grip, in points (T2623): the top band
+/// of the clip rect. Below this band the full-height trim zones
+/// keep winning, so trimming by grabbing a clip edge mid-height is
+/// unchanged — only the very top corners fade-drag.
+pub const FADE_HANDLE_H_PX: f32 = 10.0;
+/// Vertical travel of the painted fade-envelope line, in points
+/// (T2623): gain `1.0` paints this far above gain `0.0` (clamped to
+/// stay inside short clip rects), mirroring the web overlay's
+/// fixed 12px travel (`26 - value * 12` in its 28px strip).
+pub const FADE_ENVELOPE_TRAVEL_PX: f32 = 12.0;
+/// Inset of the painted envelope's base (gain `0.0`) line above the
+/// clip rect's bottom edge, in points (T2623; the web strip's
+/// `26` in a 28px box).
+pub const FADE_ENVELOPE_BOTTOM_INSET_PX: f32 = 2.0;
+
+/// Grip rect at one top corner of a clip painted at `clip_rect`
+/// (T2623): [`FADE_HANDLE_W_PX`] × [`FADE_HANDLE_H_PX`] inside the
+/// rect at its top-left corner for [`FadeHandleEdge::Head`], its
+/// top-right corner for [`FadeHandleEdge::Tail`]. A clip narrower/
+/// shorter than the grip clamps the grip inside the rect, so the
+/// two grips overlap (the head hit wins — see
+/// [`fade_handle_hit_test`]). Pure geometry; an invalid `clip_rect`
+/// yields a degenerate rect the hit test rejects.
+pub fn fade_handle_rect(clip_rect: Rect, edge: FadeHandleEdge) -> Rect {
+    match edge {
+        FadeHandleEdge::Head => Rect::from_min_max(
+            clip_rect.min,
+            Pos2::new(
+                (clip_rect.min.x + FADE_HANDLE_W_PX).min(clip_rect.max.x),
+                (clip_rect.min.y + FADE_HANDLE_H_PX).min(clip_rect.max.y),
+            ),
+        ),
+        FadeHandleEdge::Tail => Rect::from_min_max(
+            Pos2::new(
+                (clip_rect.max.x - FADE_HANDLE_W_PX).max(clip_rect.min.x),
+                clip_rect.min.y,
+            ),
+            Pos2::new(
+                clip_rect.max.x,
+                (clip_rect.min.y + FADE_HANDLE_H_PX).min(clip_rect.max.y),
+            ),
+        ),
+    }
+}
+
+/// Both grip rects of a clip painted at `clip_rect`, `(head, tail)`
+/// (T2623 — see [`fade_handle_rect`]). Pure.
+pub fn fade_handle_rects(clip_rect: Rect) -> (Rect, Rect) {
+    (
+        fade_handle_rect(clip_rect, FadeHandleEdge::Head),
+        fade_handle_rect(clip_rect, FadeHandleEdge::Tail),
+    )
+}
+
+/// Which fade grip (if any) `pos` hits on a clip painted at
+/// `clip_rect` (T2623): [`FadeHandleEdge::Head`] inside the head
+/// grip rect, `Tail` inside the tail grip rect (both bounds
+/// inclusive, mirroring [`transition_handle_hit_test`]), otherwise
+/// `None`. Head wins on clips narrower than two grip widths,
+/// mirroring [`trim_edge_at_x`]. The top band only: a pointer below
+/// [`FADE_HANDLE_H_PX`] is never a fade grip, so the trim zones
+/// below keep their edge. Non-finite inputs and empty/inverted
+/// rects yield `None`. Pure.
+pub fn fade_handle_hit_test(clip_rect: Rect, pos: Pos2) -> Option<FadeHandleEdge> {
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+    {
+        return None;
+    }
+    let (head_rect, tail_rect) = fade_handle_rects(clip_rect);
+    // Inclusive on both bounds (like `transition_handle_hit_test`),
+    // which `Rect::contains` (min-inclusive/max-exclusive) is not.
+    let contains_inclusive = |rect: Rect| {
+        pos.x >= rect.min.x
+            && pos.x <= rect.max.x
+            && pos.y >= rect.min.y
+            && pos.y <= rect.max.y
+    };
+    if contains_inclusive(head_rect) {
+        Some(FadeHandleEdge::Head)
+    } else if contains_inclusive(tail_rect) {
+        Some(FadeHandleEdge::Tail)
+    } else {
+        None
+    }
+}
+
+/// Corner triangle painted inside grip `edge` of a clip at
+/// `clip_rect` (T2623): the right triangle filling the grip's outer
+/// top corner — `(min.x, min.y)`, `(min.x + w, min.y)`,
+/// `(min.x, min.y + h)` for the head grip (mirrored for the tail),
+/// with `w`/`h` the grip rect's clamped size (see
+/// [`fade_handle_rect`]), ready for `Shape::convex_polygon`. Pure.
+pub fn fade_handle_triangle_points(clip_rect: Rect, edge: FadeHandleEdge) -> [Pos2; 3] {
+    let grip = fade_handle_rect(clip_rect, edge);
+    match edge {
+        FadeHandleEdge::Head => [
+            Pos2::new(grip.min.x, grip.min.y),
+            Pos2::new(grip.max.x, grip.min.y),
+            Pos2::new(grip.min.x, grip.max.y),
+        ],
+        FadeHandleEdge::Tail => [
+            Pos2::new(grip.max.x, grip.min.y),
+            Pos2::new(grip.min.x, grip.min.y),
+            Pos2::new(grip.max.x, grip.max.y),
+        ],
+    }
+}
+
+/// Hover tooltip for a fade grip (T2623): which fade the corner
+/// drags. Pure.
+pub fn fade_handle_tooltip(edge: FadeHandleEdge) -> &'static str {
+    match edge {
+        FadeHandleEdge::Head => "Fade in — drag to resize",
+        FadeHandleEdge::Tail => "Fade out — drag to resize",
+    }
+}
+
+/// Largest fade duration one side of a clip may take, in seconds
+/// (T2623): `min(duration / 2, duration - other)`, with the duration
+/// and the other side's fade sanitized to finite `>= 0.0` and the
+/// other side clamped to the duration first. The `duration / 2` cap
+/// is the web inspector's per-side slider max
+/// (`PrimaryAudioProperties.tsx`: `max: clip.duration / 2` for both
+/// "Fade in" and "Fade out"); the `duration - other` pair room
+/// keeps the two ramps from overlapping during a drag (it only
+/// bites when `other` already exceeds half the clip — a legacy/
+/// restored value the drag then walks back into range). A
+/// non-finite/non-positive duration yields `0.0`. Pure.
+pub fn max_fade_duration_sec(clip_duration_sec: f32, other_fade_sec: f32) -> f32 {
+    let duration = sanitize_non_negative(clip_duration_sec);
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    let other = sanitize_non_negative(other_fade_sec).min(duration);
+    (duration / 2.0).min((duration - other).max(0.0))
+}
+
+/// `candidate` clamped into the legal fade range for one side of a
+/// clip (T2623): `0.0..=`[`max_fade_duration_sec`] of
+/// (`clip_duration_sec`, `other_fade_sec`). A non-finite candidate
+/// yields `0.0` (the [`sanitize_non_negative`] rule the builders
+/// share). Pure.
+pub fn sanitize_fade_duration_sec(
+    candidate: f32,
+    clip_duration_sec: f32,
+    other_fade_sec: f32,
+) -> f32 {
+    let candidate = sanitize_non_negative(candidate);
+    candidate.min(max_fade_duration_sec(clip_duration_sec, other_fade_sec))
+}
+
+/// New fade duration when the grip at `edge` of a clip starting at
+/// `clip_start_sec` with duration `clip_duration_sec` is dragged to
+/// `pointer_sec` (T2623 — the pure drag-state → intent math): the
+/// raw duration is the pointer's distance inside the grabbed edge
+/// (`pointer - start` for the head grip, `end - pointer` for the
+/// tail grip; `pointer_sec` comes from [`sec_at_x`] at the widget's
+/// zoom), then clamped by [`sanitize_fade_duration_sec`] against
+/// the *other* side's duration `other_fade_sec` (the grab-time
+/// value — the untouched side never moves during a drag). No frame
+/// snapping: a [`TimelineClip`] carries no fps, and this module's
+/// other duration edits (`roll_edit`/`slide_clip`/`slip_clip`)
+/// likewise apply raw timeline seconds; `snap_start_sec` targets
+/// clip starts, not durations, so it does not apply here either.
+///
+/// `None` when `clip_start_sec` or `pointer_sec` is non-finite. A
+/// non-finite/non-positive `clip_duration_sec` yields `Some(0.0)`
+/// (nowhere for a fade to live). Pure.
+pub fn fade_duration_at_handle(
+    edge: FadeHandleEdge,
+    clip_start_sec: f32,
+    clip_duration_sec: f32,
+    other_fade_sec: f32,
+    pointer_sec: f32,
+) -> Option<f32> {
+    if !clip_start_sec.is_finite() || !pointer_sec.is_finite() {
+        return None;
+    }
+    let start = sanitize_non_negative(clip_start_sec);
+    let duration = sanitize_non_negative(clip_duration_sec);
+    let raw = match edge {
+        FadeHandleEdge::Head => pointer_sec - start,
+        FadeHandleEdge::Tail => (start + duration) - pointer_sec,
+    };
+    if !raw.is_finite() {
+        return None;
+    }
+    Some(sanitize_fade_duration_sec(raw, duration, other_fade_sec))
+}
+
+/// Fade gain at clip-local time `local_sec` for a clip of
+/// `clip_duration_sec` with fade-in `fade_in_sec` and fade-out
+/// `fade_out_sec` (T2623): the native mirror of the web envelope's
+/// per-ramp value (`getClipFadeEnvelopePoints` in
+/// `clip-fade-envelope.ts`, minus origin/transition ramps the mirror
+/// does not carry) — the *minimum* of the fade-in ramp
+/// (`local / fade_in`, clamped `0..=1`; `1.0` when there is no
+/// fade-in) and the fade-out ramp (`(duration - local) / fade_out`,
+/// clamped; `1.0` when there is no fade-out). Durations are
+/// sanitized to finite `>= 0.0` (non-finite -> no ramp); `local_sec`
+/// is clamped into `0.0..=duration`. A non-finite/non-positive
+/// duration yields `1.0` (no envelope to apply). Pure.
+pub fn fade_gain_at_local_time(
+    local_sec: f32,
+    clip_duration_sec: f32,
+    fade_in_sec: f32,
+    fade_out_sec: f32,
+) -> f32 {
+    let duration = sanitize_non_negative(clip_duration_sec);
+    if duration <= 0.0 || !local_sec.is_finite() {
+        return 1.0;
+    }
+    let local = local_sec.clamp(0.0, duration);
+    let fade_in = sanitize_non_negative(fade_in_sec);
+    let fade_out = sanitize_non_negative(fade_out_sec);
+    let gain_in = if fade_in > 0.0 {
+        (local / fade_in).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let gain_out = if fade_out > 0.0 {
+        ((duration - local) / fade_out).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    gain_in.min(gain_out)
+}
+
+/// Painted fade-envelope polyline points for a clip at `clip_rect`
+/// (T2623): the breakpoints of [`fade_gain_at_local_time`] mapped
+/// across the rect — x scaled by `local / clip_duration_sec` over
+/// the full rect width (the web overlay insets its strip by 4px;
+/// the native grips sit on the rect's own corners, so the envelope
+/// aligns to them instead), y from the rect's bottom inset
+/// ([`FADE_ENVELOPE_BOTTOM_INSET_PX`] above `clip_rect.max.y`,
+/// gain `0.0`) up by gain × [`FADE_ENVELOPE_TRAVEL_PX`] (clamped so
+/// the top stays inside short rects). Between the ramp boundaries
+/// (`0`, `duration`, each ramp's full/zero point clamped into the
+/// clip) every ramp is linear, so the two ramps' crossing point is
+/// inserted where their clamped values change sign — the web
+/// envelope's pairwise-crossing rule, specialized to the in/out
+/// pair — keeping an overlapping pair's peak point exact (e.g.
+/// fade-in = fade-out = duration peaks at the midpoint, gain
+/// `0.5`). Overlapping durations past `duration` sanitize into the
+/// same min-of-ramps reading, never a panic.
+///
+/// Empty when neither fade is positive (the web overlay likewise
+/// paints nothing without fades), when the rect/duration is
+/// degenerate/non-finite, or when the rect width is `<= 8.0`px (the
+/// web `width <= 8` skip). Pure.
+pub fn fade_envelope_points(
+    clip_rect: Rect,
+    clip_duration_sec: f32,
+    fade_in_sec: f32,
+    fade_out_sec: f32,
+) -> Vec<Pos2> {
+    let duration = sanitize_non_negative(clip_duration_sec);
+    let fade_in = sanitize_non_negative(fade_in_sec);
+    let fade_out = sanitize_non_negative(fade_out_sec);
+    if duration <= 0.0
+        || (fade_in <= 0.0 && fade_out <= 0.0)
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 8.0
+        || clip_rect.height() <= 0.0
+    {
+        return Vec::new();
+    }
+    // Ramp boundaries inside the clip, sorted + deduped; the web
+    // envelope keeps boundaries strictly inside `(start, end)` over
+    // its start/end sentinels — here the sentinels are 0/duration.
+    let mut boundaries: Vec<f32> = vec![0.0, duration];
+    if fade_in > 0.0 {
+        boundaries.push(fade_in.min(duration));
+    }
+    if fade_out > 0.0 {
+        boundaries.push((duration - fade_out).clamp(0.0, duration));
+    }
+    boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    boundaries.dedup();
+    // Crossing insertion (web rule): where the clamped in/out ramp
+    // values swap order between consecutive boundaries, both ramps
+    // are linear on that interval, so the root is exact.
+    let ramp_in = |t: f32| {
+        if fade_in > 0.0 {
+            (t / fade_in).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let ramp_out = |t: f32| {
+        if fade_out > 0.0 {
+            (((duration - t) / fade_out).clamp(0.0, 1.0))
+        } else {
+            1.0
+        }
+    };
+    let mut crossings: Vec<f32> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let first = ramp_in(start) - ramp_out(start);
+        let last = ramp_in(end) - ramp_out(end);
+        if (first < 0.0 && last > 0.0) || (first > 0.0 && last < 0.0) {
+            crossings.push(start + (end - start) * (first / (first - last)));
+        }
+    }
+    boundaries.extend(crossings);
+    boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    boundaries.dedup();
+    let bottom_y = clip_rect.max.y - FADE_ENVELOPE_BOTTOM_INSET_PX;
+    let top_y = (bottom_y - FADE_ENVELOPE_TRAVEL_PX).max(clip_rect.min.y + 1.0);
+    boundaries
+        .iter()
+        .map(|&local| {
+            let gain = fade_gain_at_local_time(local, duration, fade_in, fade_out);
+            Pos2::new(
+                clip_rect.min.x + (local / duration) * clip_rect.width(),
+                bottom_y - gain * (bottom_y - top_y),
+            )
+        })
+        .collect()
+}
+
+/// The [`ClipFadeDurationChanged`] intent a fade grip drag currently
+/// points at (T2623): the drag's snapshotted identity plus its
+/// preview durations. Used for both the live preview and the release
+/// report so the two can never disagree about which clip a fade
+/// belongs to.
+fn fade_change_from_drag(drag: &FadeDrag) -> ClipFadeDurationChanged {
+    ClipFadeDurationChanged {
+        clip_index: drag.clip_index,
+        track: drag.track,
+        new_fade_in_sec: drag.preview_fade_in_sec,
+        new_fade_out_sec: drag.preview_fade_out_sec,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track automation lanes (T2635, MIGRATION 3.4.12 remainder; pure
+// helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+//
+// Audit (T2635): the carriers existed, the timeline lane did not.
+// - Model (persistence): `model::Track::automation:
+//   Option<model::TrackAutomation>` `{volume, pan}` lanes of
+//   `model::AutomationPoint {time, value}` (`f64`, timeline
+//   seconds), plus `Track::automation_mode`. Volume values are
+//   absolute *linear* gains nominally `0..=4` (rest `1.0`,
+//   *replacing* the rack fader while playing); pan values are
+//   `-1..=1` (rest `0.0`). Per-clip equivalents
+//   (`model::Clip::automation`) are out of scope here (track
+//   lanes only).
+// - Mixer (`crate::mixer`): its own *distinct* volume-only lane
+//   types (`mixer::AutomationPoint {time_sec, value_db}` dB
+//   *offsets* added to the fader, rest `0` dB;
+//   `mixer::TrackAutomation` per *audio-only mixer row*) with
+//   `sample_automation` / `add_automation_point` /
+//   `remove_automation_point` / `effective_gain_db_at`, conversions
+//   to/from model volume points (T1687), and a working list editor
+//   (`render_automation_lane` behind the mixer panel's per-row
+//   "Automation" toggle). But `mixer_state_*_from_tracks` leaves
+//   those lanes empty and `apply_*` never reads/writes
+//   `Track.automation`: mixer automation is state-only today, and
+//   pan / `automation_mode` are unbridged.
+// - Timeline (this module, before T2635): no lane paint, no
+//   points, no hit/drag — `automation` appeared only in an
+//   unrelated comment and a test fixture.
+// - Export/mixdown: neither applies lanes today (`audio_mixdown`
+//   documents clip/track automation lanes as explicitly not read;
+//   `export` delegates its audio mapping to that extractor and
+//   lists automation among the not-applied deviations).
+//
+// This section is the timeline-local half of 3.4.12's remainder:
+// the expandable lane strip ([`automation_lane_rect`], overlaid at
+// the bottom of the track row so rows keep their uniform
+// [`TRACK_HEIGHT`] pitch — the web inserts lane rows, a documented
+// divergence), volume+pan line/point paint geometry, and
+// drag/add/delete hit+clamp math feeding the outcome intents
+// ([`AutomationPointChanged`] / [`AutomationPointRemoved`]).
+// Values use the *model* semantics above, narrowed to `f32` at
+// this boundary. Writing intents back onto model points and
+// refreshing the mixer lanes is the caller's apply step (app.rs,
+// not wired yet — see [`TimelineState::automation_lanes`]).
+
+/// Height of the automation lane strip inside a track row, in
+/// points (T2635): the strip sits at the row's bottom edge (see
+/// [`automation_lane_rect`]), inside the clip inset, so lanes
+/// overlay clips without changing the uniform [`TRACK_HEIGHT`]
+/// row pitch.
+pub const AUTOMATION_LANE_HEIGHT_PX: f32 = 16.0;
+
+/// Painted radius of one automation point disc, in points (T2635).
+pub const AUTOMATION_POINT_RADIUS_PX: f32 = 4.0;
+
+/// Pointer distance (px) within which a press grabs an automation
+/// point instead of adding/missing (T2635): the hit disc
+/// [`automation_point_hit_test`] accepts, inclusive, a little
+/// larger than the painted disc so points are grabbable without
+/// pixel-hunting.
+pub const AUTOMATION_POINT_HIT_RADIUS_PX: f32 = 7.0;
+
+/// Smallest time gap kept between neighbouring automation points,
+/// in seconds (T2635): sanitizing collapses points this close
+/// together (last one wins), mirroring
+/// `crate::mixer::AUTOMATION_POINT_EPS_SEC` (the web lanes'
+/// `LANE_POINT_GAP`) in this module's `f32` seconds.
+pub const AUTOMATION_POINT_EPS_SEC: f32 = 1e-3;
+
+/// Which lane of a track's [`TimelineAutomationLane`]s (T2635):
+/// the model's `TrackAutomation.volume` / `.pan` lanes in this
+/// module's `f32` timeline terms. Value ranges are the model
+/// semantics: volume is an absolute *linear* gain `0..=4` (rest
+/// `1.0`, unity), pan is `-1..=1` (rest `0.0`, centre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationLaneKind {
+    /// Absolute linear volume lane (model rest `1.0`).
+    Volume,
+    /// Pan lane (model rest `0.0` = centre).
+    Pan,
+}
+
+impl AutomationLaneKind {
+    /// Every lane kind, in painting/interaction order.
+    pub const ALL: [AutomationLaneKind; 2] = [AutomationLaneKind::Volume, AutomationLaneKind::Pan];
+
+    /// Stable small index for egui widget ids (`Volume` 0, `Pan` 1).
+    pub fn index(self) -> usize {
+        match self {
+            Self::Volume => 0,
+            Self::Pan => 1,
+        }
+    }
+
+    /// Short painted label: `"Volume"` / `"Pan"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume",
+            Self::Pan => "Pan",
+        }
+    }
+
+    /// Smallest lane value: `0.0` (silence) for volume, `-1.0`
+    /// (fully left) for pan. Pure.
+    pub fn value_min(self) -> f32 {
+        match self {
+            Self::Volume => 0.0,
+            Self::Pan => -1.0,
+        }
+    }
+
+    /// Largest lane value: `4.0` for volume (the model's
+    /// documented `0..=4` gain range), `1.0` (fully right) for
+    /// pan. Pure.
+    pub fn value_max(self) -> f32 {
+        match self {
+            Self::Volume => 4.0,
+            Self::Pan => 1.0,
+        }
+    }
+
+    /// Rest value an empty/underrun lane reads as: `1.0` (unity)
+    /// for volume, `0.0` (centre) for pan. Pure.
+    pub fn rest_value(self) -> f32 {
+        match self {
+            Self::Volume => 1.0,
+            Self::Pan => 0.0,
+        }
+    }
+
+    /// Clamp `value` into this kind's `[value_min, value_max]`
+    /// (T2635): non-finite input falls back to the rest value and
+    /// `-0.0` is normalised to `0.0`, mirroring
+    /// `crate::mixer::clamp_gain_db` / `clamp_pan`. Pure.
+    pub fn clamp_value(self, value: f32) -> f32 {
+        if value.is_finite() {
+            let clamped = value.clamp(self.value_min(), self.value_max());
+            if clamped == 0.0 {
+                0.0
+            } else {
+                clamped
+            }
+        } else {
+            self.rest_value()
+        }
+    }
+}
+
+/// One point of a timeline automation lane (T2635): at
+/// `time_sec` (timeline seconds) the lane holds `value` in the
+/// lane kind's model semantics (see [`AutomationLaneKind`]).
+/// Well-formed points have a finite `time_sec >= 0.0` and a finite
+/// `value` within the kind range; the paint/hit helpers tolerate
+/// dirty points by sanitizing copies (see
+/// [`sanitized_timeline_automation_points`]), so a struct-literal
+/// point may be stored verbatim, exactly like
+/// [`TimelineClip::keyframe_secs`]. Distinct from
+/// `model::AutomationPoint` (`f64` + `extra`) and from
+/// `crate::mixer::AutomationPoint` (dB offsets): this is the
+/// `f32` timeline-boundary narrowing of the model point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineAutomationPoint {
+    /// Timeline position in seconds (expected finite, `>= 0.0`).
+    pub time_sec: f32,
+    /// Lane value in the kind's semantics (expected finite,
+    /// within the kind range; clamped by the helpers).
+    pub value: f32,
+}
+
+impl TimelineAutomationPoint {
+    /// A sanitized point (T2635): `time_sec` via
+    /// `sanitize_non_negative` (negative/non-finite -> `0.0`),
+    /// `value` via [`AutomationLaneKind::clamp_value`]. For
+    /// chaining off a lane (`lane.points.push(
+    /// TimelineAutomationPoint::new(..))`-style construction);
+    /// points assigned as struct literals are clamped on read
+    /// instead.
+    pub fn new(time_sec: f32, value: f32, kind: AutomationLaneKind) -> Self {
+        Self {
+            time_sec: sanitize_non_negative(time_sec),
+            value: kind.clamp_value(value),
+        }
+    }
+}
+
+/// One track's automation lane as fed to the timeline (T2635):
+/// `points` for `kind` on `track` (a model track index — the
+/// timeline row numbering, see [`TimelineClip::track`]). Points
+/// are stored verbatim (unsorted/dirty tolerated); painting and
+/// hit-testing work on the sanitized copy from
+/// [`sanitized_timeline_automation_points`] (see
+/// [`Self::sanitized_points`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineAutomationLane {
+    /// Track row this lane belongs to (model track index).
+    pub track: usize,
+    /// Which lane (`Volume`/`Pan`) this is.
+    pub kind: AutomationLaneKind,
+    /// Lane points, stored verbatim.
+    pub points: Vec<TimelineAutomationPoint>,
+}
+
+impl TimelineAutomationLane {
+    /// An empty lane (rest line only when painted) for
+    /// `track`/`kind`.
+    pub fn new(track: usize, kind: AutomationLaneKind) -> Self {
+        Self {
+            track,
+            kind,
+            points: Vec::new(),
+        }
+    }
+
+    /// A lane from `points`, stored verbatim (see the type
+    /// docs); use [`Self::sanitized_points`] for the cleaned
+    /// view.
+    pub fn with_points(
+        track: usize,
+        kind: AutomationLaneKind,
+        points: Vec<TimelineAutomationPoint>,
+    ) -> Self {
+        Self {
+            track,
+            kind,
+            points,
+        }
+    }
+
+    /// Sanitized copy of this lane's points (see
+    /// [`sanitized_timeline_automation_points`]).
+    pub fn sanitized_points(&self) -> Vec<TimelineAutomationPoint> {
+        sanitized_timeline_automation_points(self.kind, &self.points)
+    }
+}
+
+/// A sanitized copy of automation `points` for `kind` (T2635):
+/// points with a non-finite or negative `time_sec` or a
+/// non-finite `value` are dropped, `-0.0` times are normalised to
+/// `0.0`, finite values are clamped via
+/// [`AutomationLaneKind::clamp_value`], the rest are sorted
+/// ascending by time, and points within
+/// [`AUTOMATION_POINT_EPS_SEC`] of the previous kept point are
+/// collapsed keeping the *last* (so the result is strictly more
+/// than the epsilon apart) — the timeline-`f32` mirror of the
+/// mixer lanes' sanitize rule. Pure and non-mutating; a
+/// well-formed lane is unchanged (as a fresh vec).
+pub fn sanitized_timeline_automation_points(
+    kind: AutomationLaneKind,
+    points: &[TimelineAutomationPoint],
+) -> Vec<TimelineAutomationPoint> {
+    let mut kept: Vec<TimelineAutomationPoint> = points
+        .iter()
+        .filter(|point| {
+            point.time_sec.is_finite() && point.time_sec >= 0.0 && point.value.is_finite()
+        })
+        .map(|point| TimelineAutomationPoint {
+            time_sec: if point.time_sec == 0.0 {
+                0.0
+            } else {
+                point.time_sec
+            },
+            value: kind.clamp_value(point.value),
+        })
+        .collect();
+    kept.sort_by(|left, right| left.time_sec.total_cmp(&right.time_sec));
+    let mut out: Vec<TimelineAutomationPoint> = Vec::with_capacity(kept.len());
+    for point in kept {
+        match out.last_mut() {
+            Some(last) if point.time_sec - last.time_sec <= AUTOMATION_POINT_EPS_SEC => {
+                *last = point;
+            }
+            _ => out.push(point),
+        }
+    }
+    out
+}
+
+/// The first lane in `lanes` for `(track, kind)` (T2635), or
+/// `None` — mirroring `MixerState::automation_for`'s
+/// first-entry-wins read (hand-built duplicates resolve to the
+/// first). Pure.
+pub fn automation_lane_for<'a>(
+    lanes: &'a [TimelineAutomationLane],
+    track: usize,
+    kind: AutomationLaneKind,
+) -> Option<&'a TimelineAutomationLane> {
+    lanes
+        .iter()
+        .find(|lane| lane.track == track && lane.kind == kind)
+}
+
+/// Convert model tracks to timeline automation lanes (T2635):
+/// for each track (its slice index is the timeline track row,
+/// the numbering [`TimelineClip::track`] uses) with
+/// `track.automation`, a `Some(volume)` lane becomes a
+/// [`AutomationLaneKind::Volume`] lane and a `Some(pan)` lane a
+/// [`AutomationLaneKind::Pan`] lane, points narrowed verbatim
+/// `f64 -> f32` (`time`/`value` fields; point `extra` and
+/// `automation_mode` are not carried — painting sanitizes, see
+/// [`sanitized_timeline_automation_points`]). A `Some(empty)`
+/// model lane yields a point-less timeline lane (paints the rest
+/// line when expanded; a lane click can seed its first point);
+/// an absent `automation`/lane yields nothing. Pure.
+pub fn automation_lanes_from_model_tracks(
+    tracks: &[crate::model::Track],
+) -> Vec<TimelineAutomationLane> {
+    let mut lanes = Vec::new();
+    for (track, model_track) in tracks.iter().enumerate() {
+        let Some(automation) = &model_track.automation else {
+            continue;
+        };
+        if let Some(volume) = &automation.volume {
+            lanes.push(TimelineAutomationLane {
+                track,
+                kind: AutomationLaneKind::Volume,
+                points: volume
+                    .iter()
+                    .map(|point| TimelineAutomationPoint {
+                        time_sec: point.time as f32,
+                        value: point.value as f32,
+                    })
+                    .collect(),
+            });
+        }
+        if let Some(pan) = &automation.pan {
+            lanes.push(TimelineAutomationLane {
+                track,
+                kind: AutomationLaneKind::Pan,
+                points: pan
+                    .iter()
+                    .map(|point| TimelineAutomationPoint {
+                        time_sec: point.time as f32,
+                        value: point.value as f32,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    lanes
+}
+
+/// Whether `rect` is a usable automation-lane paint/hit rect
+/// (T2635): finite corners and positive width/height. Private
+/// shared guard for the geometry helpers below. Pure.
+fn automation_rect_is_valid(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+}
+
+/// Paint rect for `track`'s automation lane strip (T2635): the
+/// bottom [`AUTOMATION_LANE_HEIGHT_PX`] of the track row (2px
+/// above the row bottom, inside the clip inset), from time zero
+/// (`origin_x`) to the canvas right edge, intersected with
+/// `canvas` (the widget canvas rect) — a strip hanging past
+/// either canvas edge is clipped to it. Pure.
+///
+/// `None` — the lane paints/interacts nothing — when any
+/// geometry input is non-finite or the clipped rect has no
+/// positive area. The `track` row itself is not range-checked
+/// here (this helper knows no row count); the widget skips lanes
+/// on tracks at/past the painted rows.
+pub fn automation_lane_rect(
+    track: usize,
+    origin_x: f32,
+    canvas_min_y: f32,
+    canvas: Rect,
+) -> Option<Rect> {
+    if !origin_x.is_finite()
+        || !canvas_min_y.is_finite()
+        || !canvas.min.x.is_finite()
+        || !canvas.min.y.is_finite()
+        || !canvas.max.x.is_finite()
+        || !canvas.max.y.is_finite()
+    {
+        return None;
+    }
+    let row_top = track_row_top_y(canvas_min_y, track);
+    if !row_top.is_finite() {
+        return None;
+    }
+    let bottom = row_top + TRACK_HEIGHT - 2.0;
+    let rect = Rect::from_min_max(
+        Pos2::new(origin_x, bottom - AUTOMATION_LANE_HEIGHT_PX),
+        Pos2::new(canvas.max.x, bottom),
+    );
+    let clipped = rect.intersect(canvas);
+    if !automation_rect_is_valid(clipped) {
+        return None;
+    }
+    Some(clipped)
+}
+
+/// Screen y of `value` inside `lane_rect` for `kind` (T2635):
+/// the kind range maps linearly across the strip height —
+/// `value_max` at the top edge, `value_min` at the bottom — with
+/// `value` clamped via [`AutomationLaneKind::clamp_value`] first
+/// (so an out-of-range or non-finite value paints at the nearer
+/// edge / the rest position instead of overflowing the strip).
+/// An invalid rect (see the private validity guard) reads as the
+/// rect's centre y. Pure; exact inverse of
+/// [`automation_value_at_y`] on valid inputs.
+pub fn automation_y_at_value(value: f32, lane_rect: Rect, kind: AutomationLaneKind) -> f32 {
+    if !automation_rect_is_valid(lane_rect) {
+        return lane_rect.center().y;
+    }
+    let clamped = kind.clamp_value(value);
+    let range = kind.value_max() - kind.value_min();
+    if !(range > 0.0) {
+        return lane_rect.center().y;
+    }
+    let progress = (clamped - kind.value_min()) / range;
+    lane_rect.max.y - progress * lane_rect.height()
+}
+
+/// Lane value at screen y `y` inside `lane_rect` for `kind`
+/// (T2635): the inverse of [`automation_y_at_value`] — the y is
+/// clamped into the strip (above the top reads `value_max`,
+/// below the bottom `value_min`), and a non-finite `y` or an
+/// invalid rect reads as the kind's rest value. Pure.
+pub fn automation_value_at_y(y: f32, lane_rect: Rect, kind: AutomationLaneKind) -> f32 {
+    if !y.is_finite() || !automation_rect_is_valid(lane_rect) {
+        return kind.rest_value();
+    }
+    let range = kind.value_max() - kind.value_min();
+    if !(range > 0.0) {
+        return kind.rest_value();
+    }
+    let progress = ((lane_rect.max.y - y) / lane_rect.height()).clamp(0.0, 1.0);
+    kind.clamp_value(kind.value_min() + progress * range)
+}
+
+/// Screen position of one automation `point` (T2635): x via
+/// [`x_at_sec`] at `origin_x`/`px_per_sec`, y via
+/// [`automation_y_at_value`] (so a finite out-of-range value
+/// clamps into the strip). `None` — the point paints/hits
+/// nothing — for a non-finite/negative point time, a non-finite
+/// value, an invalid zoom or origin, or an invalid lane rect.
+/// Pure.
+pub fn automation_point_pos(
+    point: TimelineAutomationPoint,
+    lane_rect: Rect,
+    origin_x: f32,
+    px_per_sec: f32,
+    kind: AutomationLaneKind,
+) -> Option<Pos2> {
+    if !px_per_sec_is_valid(px_per_sec)
+        || !origin_x.is_finite()
+        || !point.time_sec.is_finite()
+        || point.time_sec < 0.0
+        || !point.value.is_finite()
+        || !automation_rect_is_valid(lane_rect)
+    {
+        return None;
+    }
+    Some(Pos2::new(
+        x_at_sec(point.time_sec, origin_x, px_per_sec),
+        automation_y_at_value(point.value, lane_rect, kind),
+    ))
+}
+
+/// Polyline points painting `points`' lane line inside
+/// `lane_rect` (T2635): the sanitized points (see
+/// [`sanitized_timeline_automation_points`]) in time order, with
+/// the first/last values *held* to the strip's left/right edges
+/// (the ends-held sampling rule of
+/// `crate::mixer::sample_automation`: before the first point the
+/// lane reads its value, likewise after the last). An empty
+/// (sanitized) lane paints the rest line across the strip at
+/// [`AutomationLaneKind::rest_value`]. An invalid zoom, origin,
+/// or rect yields an empty vec (nothing paints). Pure.
+pub fn automation_lane_line_points(
+    points: &[TimelineAutomationPoint],
+    lane_rect: Rect,
+    origin_x: f32,
+    px_per_sec: f32,
+    kind: AutomationLaneKind,
+) -> Vec<Pos2> {
+    if !px_per_sec_is_valid(px_per_sec)
+        || !origin_x.is_finite()
+        || !automation_rect_is_valid(lane_rect)
+    {
+        return Vec::new();
+    }
+    let sanitized = sanitized_timeline_automation_points(kind, points);
+    if sanitized.is_empty() {
+        let rest_y = automation_y_at_value(kind.rest_value(), lane_rect, kind);
+        return vec![
+            Pos2::new(lane_rect.min.x, rest_y),
+            Pos2::new(lane_rect.max.x, rest_y),
+        ];
+    }
+    let mut line = Vec::with_capacity(sanitized.len() + 2);
+    line.push(Pos2::new(
+        lane_rect.min.x,
+        automation_y_at_value(sanitized[0].value, lane_rect, kind),
+    ));
+    for point in &sanitized {
+        line.push(Pos2::new(
+            x_at_sec(point.time_sec, origin_x, px_per_sec),
+            automation_y_at_value(point.value, lane_rect, kind),
+        ));
+    }
+    let last = sanitized[sanitized.len() - 1];
+    line.push(Pos2::new(
+        lane_rect.max.x,
+        automation_y_at_value(last.value, lane_rect, kind),
+    ));
+    line
+}
+
+/// Index of the automation point under pointer `pos` (T2635):
+/// the nearest sanitized point (see
+/// [`sanitized_timeline_automation_points`] — the returned index
+/// is into that sanitized order, which is also the order drags
+/// snapshot, see [`AutomationPointDrag`]) whose centre is within
+/// [`AUTOMATION_POINT_HIT_RADIUS_PX`] of `pos` (Euclidean,
+/// inclusive; ties resolve to the later point, mirroring
+/// `crate::mixer::remove_automation_point`). `None` when no
+/// point is within the radius or any geometry input
+/// (pointer/origin/zoom/rect) is invalid. Pure.
+pub fn automation_point_hit_test(
+    points: &[TimelineAutomationPoint],
+    lane_rect: Rect,
+    origin_x: f32,
+    px_per_sec: f32,
+    kind: AutomationLaneKind,
+    pos: Pos2,
+) -> Option<usize> {
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !px_per_sec_is_valid(px_per_sec)
+        || !origin_x.is_finite()
+        || !automation_rect_is_valid(lane_rect)
+    {
+        return None;
+    }
+    let sanitized = sanitized_timeline_automation_points(kind, points);
+    let radius_sq = AUTOMATION_POINT_HIT_RADIUS_PX * AUTOMATION_POINT_HIT_RADIUS_PX;
+    let mut best: Option<(usize, f32)> = None;
+    for (index, point) in sanitized.iter().enumerate() {
+        let Some(center) = automation_point_pos(*point, lane_rect, origin_x, px_per_sec, kind)
+        else {
+            continue;
+        };
+        let dx = pos.x - center.x;
+        let dy = pos.y - center.y;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq <= radius_sq && best.is_none_or(|(_, best_sq)| dist_sq <= best_sq) {
+            best = Some((index, dist_sq));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Sanitized `points` with the point at sanitized-index
+/// `point_index` replaced by `preview` (T2635) — the paint-time
+/// lane while that point is being dragged (its line/points then
+/// follow the drag without mutating the caller's lane). The
+/// replacement is re-sanitized (clamped/sorted/collapsed), so a
+/// preview dragged onto a neighbour collapses onto it exactly as
+/// a stored lane would; an out-of-range `point_index` returns the
+/// sanitized lane unchanged. Pure.
+pub fn automation_points_with_preview(
+    points: &[TimelineAutomationPoint],
+    kind: AutomationLaneKind,
+    point_index: usize,
+    preview: TimelineAutomationPoint,
+) -> Vec<TimelineAutomationPoint> {
+    let mut sanitized = sanitized_timeline_automation_points(kind, points);
+    if let Some(slot) = sanitized.get_mut(point_index) {
+        *slot = preview;
+    }
+    sanitized_timeline_automation_points(kind, &sanitized)
+}
+
+/// The automation point a pointer at `pos` would create/drag to
+/// (T2635 — the pure drag-state → intent math): time via
+/// [`seek_from_x`] at `origin_x`/`px_per_sec` (clamped to
+/// `duration_sec` when finite/positive, unbounded when `0.0`),
+/// value via [`automation_value_at_y`] (clamped into the strip
+/// and the kind range). The pointer need not be inside
+/// `lane_rect`: a drag that leaves the strip clamps to its
+/// edges rather than freezing, and a time left of the origin
+/// clamps to `0.0`. `None` only for non-finite
+/// pointer/origin/rect inputs or an invalid zoom. Pure.
+pub fn automation_point_at_pointer(
+    pos: Pos2,
+    lane_rect: Rect,
+    origin_x: f32,
+    px_per_sec: f32,
+    kind: AutomationLaneKind,
+    duration_sec: f32,
+) -> Option<TimelineAutomationPoint> {
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !origin_x.is_finite()
+        || !px_per_sec_is_valid(px_per_sec)
+        || !automation_rect_is_valid(lane_rect)
+    {
+        return None;
+    }
+    Some(TimelineAutomationPoint {
+        time_sec: seek_from_x(pos.x, origin_x, px_per_sec, duration_sec),
+        value: automation_value_at_y(pos.y, lane_rect, kind),
+    })
+}
+
+/// Whether a lane-point click deletes the point (T2635): an
+/// `Alt`-click (`alt_clicked` — Alt held on a *click*, so an
+/// Alt-press that merely starts can still be released into the
+/// delete) or a right-click (`secondary_clicked`) on the point.
+/// Pure decision point for the widget's delete gestures; the
+/// caller (widget) still gates on the hit test and track lock.
+pub fn automation_delete_gesture(alt_clicked: bool, secondary_clicked: bool) -> bool {
+    alt_clicked || secondary_clicked
+}
+
+/// Line colour of a painted automation lane (T2635): amber for
+/// volume (the transition-span amber family, [`transition_span_edge_color`]),
+/// sky for pan (the peer-playhead palette's first hue) — distinct
+/// from each other and from the playhead red. Pure.
+pub fn automation_lane_line_color(kind: AutomationLaneKind) -> Color32 {
+    match kind {
+        AutomationLaneKind::Volume => Color32::from_rgb(245, 197, 66),
+        AutomationLaneKind::Pan => Color32::from_rgb(80, 180, 255),
+    }
+}
+
+/// Fill colour of a painted automation lane strip (T2635):
+/// translucent black over the clips/row so the lane line and
+/// points read on any clip colour. Pure.
+pub fn automation_lane_fill_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(0, 0, 0, 80)
+}
+
+/// The [`AutomationPointChanged`] intent a point drag currently
+/// points at (T2635): the drag's snapshotted identity plus its
+/// preview point (`previous` = the grabbed point). Used for both
+/// the live preview and the release report so the two can never
+/// disagree about which point an edit belongs to.
+fn automation_point_changed_from_drag(
+    drag: &AutomationPointDrag,
+) -> AutomationPointChanged {
+    AutomationPointChanged {
+        track: drag.track,
+        kind: drag.kind,
+        previous: Some(drag.original),
+        current: drag.preview,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Peer playheads on the timeline (T2383; struct/flag form T2581; pure
 // helpers, unit-tested below)
 // ---------------------------------------------------------------------------
@@ -7341,6 +9073,23 @@ fn apply_move_and_trim(clips: &mut [TimelineClip], outcome: &TimelineOutcome) {
             clip.duration_sec = trim.duration_sec;
         }
     }
+    // Fade grips (T2623): the pair is absolute mirror durations, so
+    // live preview and final writes are the same idempotent assign
+    // as a trim's. The typed-model write-back is the caller's job
+    // (see `ClipFadeDurationChanged`); this only keeps the mirror —
+    // what this widget paints next frame — in step.
+    if let Some(fade) = outcome.preview_fade_changed {
+        if let Some(clip) = clips.get_mut(fade.clip_index) {
+            clip.fade_in_sec = fade.new_fade_in_sec;
+            clip.fade_out_sec = fade.new_fade_out_sec;
+        }
+    }
+    if let Some(fade) = outcome.fade_duration_changed {
+        if let Some(clip) = clips.get_mut(fade.clip_index) {
+            clip.fade_in_sec = fade.new_fade_in_sec;
+            clip.fade_out_sec = fade.new_fade_out_sec;
+        }
+    }
 }
 
 /// Show the timeline, mutating `clips` in place: ruler seeks update
@@ -7513,6 +9262,25 @@ pub fn timeline_ui_readonly(
         .is_some_and(|drag| drag.span_index >= state.transition_spans.len())
     {
         state.transition_drag = None;
+    }
+    // T2635: the same prune for an automation-point drag whose
+    // lane the caller replaced away since the last frame (lane
+    // identity is track+kind, not a vec index).
+    if state.automation_drag.is_some_and(|drag| {
+        !state
+            .automation_lanes
+            .iter()
+            .any(|lane| lane.track == drag.track && lane.kind == drag.kind)
+    }) {
+        state.automation_drag = None;
+    }
+    // T2623: the same shrink prune for a fade-grip drag whose clip a
+    // caller-side slice replacement removed since the last frame.
+    if state
+        .fade_drag
+        .is_some_and(|drag| drag.clip_index >= clips.len())
+    {
+        state.fade_drag = None;
     }
     // T2047: the same shrink prune for the multi-selection — a
     // caller-side slice replacement via `timeline_ui` /
@@ -7913,11 +9681,15 @@ pub fn timeline_ui_readonly(
             // edge (the mode is chosen from `hovered_edge` inside) —
             // so no preview/final move or trim is ever reported.
             // T2507: a transition-grip drag in progress wins the
-            // pointer — never latch a clip drag over it.
+            // pointer — never latch a clip drag over it. T2623: the
+            // same for a fade-grip drag (its corner widgets are
+            // created after this loop, so they win the press frame
+            // itself; this stops a mid-drag reclip).
             if response.drag_started()
                 && !blade_mode
                 && clip_editable
                 && state.transition_drag.is_none()
+                && state.fade_drag.is_none()
             {
                 state.select_clip(clips, index);
                 if state.drag.is_none() {
@@ -8280,6 +10052,220 @@ pub fn timeline_ui_readonly(
                                 transition_duration_changed_from_drag(&finished)
                             });
                         outcome.transition_duration_changed = Some(intent);
+                    }
+                }
+            }
+        }
+
+        // ---- interaction: track automation lanes (T2635) ----
+        // Created after the clip loop and the transition handles so
+        // (per the T2246 rationale at the track-header pass below)
+        // these later-created widgets win egui hit-testing over
+        // the clip rects underneath the lane strip — only on
+        // *expanded* tracks (see `TimelineState::automation_expanded`),
+        // only outside blade mode (a blade click on a clip under
+        // the strip still splits, exactly as the transition grips
+        // yield to blade mode above), and only on unlocked tracks
+        // may a point move / be added / be deleted (the
+        // `can_edit_track` gate clip drags use; a locked track's
+        // lane strip still paints but its clicks do nothing here).
+        // One strip widget per lane carries all three gestures,
+        // distinguished by the pure hit test: press-drag on a point
+        // moves it (`AutomationPointDrag` snapshot, preview via
+        // `automation_point_at_pointer`, reported like the trim
+        // pair), a plain click off-point adds a point at the
+        // pointer, and Alt-click / right-click on a point deletes
+        // it (`automation_delete_gesture`). At most one drag of any
+        // kind latches: every arm checks `state.drag` /
+        // `state.transition_drag` / `state.automation_drag`. The
+        // strip rect is gutter-clipped exactly like the clip hit
+        // rects (the active drag keeps its full rect); both kinds
+        // of one track share the strip rect, so expanding both at
+        // once lets the later lane win interaction (documented on
+        // `TimelineState::automation_lanes`).
+        let automation_lane_count = state.automation_lanes.len();
+        for lane_index in 0..automation_lane_count {
+            let (lane_track, lane_kind) = {
+                let lane = &state.automation_lanes[lane_index];
+                (lane.track, lane.kind)
+            };
+            if lane_track >= rows
+                || !state.automation_expanded_for(lane_track)
+                || state.tool.is_blade()
+            {
+                continue;
+            }
+            let Some(lane_rect) =
+                automation_lane_rect(lane_track, origin_x, canvas.min.y, canvas)
+            else {
+                continue;
+            };
+            let lane_drag = state
+                .automation_drag
+                .filter(|drag| drag.track == lane_track && drag.kind == lane_kind);
+            let effective_points = match lane_drag {
+                Some(drag) => automation_points_with_preview(
+                    &state.automation_lanes[lane_index].points,
+                    lane_kind,
+                    drag.point_index,
+                    drag.preview,
+                ),
+                None => sanitized_timeline_automation_points(
+                    lane_kind,
+                    &state.automation_lanes[lane_index].points,
+                ),
+            };
+            let lane_editable = can_edit_track(state, lane_track);
+            let interact_rect = if lane_drag.is_some() {
+                lane_rect
+            } else {
+                lane_rect.intersect(timeline_area_rect)
+            };
+            if interact_rect.width() <= 0.0 || interact_rect.height() <= 0.0 {
+                continue;
+            }
+            let response = ui.interact(
+                interact_rect,
+                Id::new(("timeline.automation_lane", lane_index)),
+                Sense::click_and_drag(),
+            );
+            if response.has_focus() {
+                any_timeline_widget_focused = true;
+            }
+            let alt_held = ui.input(|input| input.modifiers.alt);
+            let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+            let hit_index = pointer_pos.and_then(|pos| {
+                automation_point_hit_test(
+                    &effective_points,
+                    lane_rect,
+                    origin_x,
+                    px_per_sec,
+                    lane_kind,
+                    pos,
+                )
+            });
+            // Delete (Alt-click / right-click on the point): a
+            // discrete gesture, reported once on its click frame.
+            // Alt is read on the released click, so an Alt-press
+            // that starts a would-be drag below is already gated
+            // off by `!alt_held` there.
+            let alt_clicked = alt_held && response.clicked();
+            if lane_editable
+                && automation_delete_gesture(alt_clicked, response.secondary_clicked())
+                && state.drag.is_none()
+                && state.transition_drag.is_none()
+                && state.automation_drag.is_none()
+            {
+                if let Some(point) = hit_index.and_then(|index| {
+                    // The effective points are the sanitized lane
+                    // (preview-substituted while dragging, but no
+                    // drag is latched in this arm), so the hit
+                    // index addresses them directly.
+                    effective_points.get(index).copied()
+                }) {
+                    outcome.automation_point_removed = Some(AutomationPointRemoved {
+                        track: lane_track,
+                        kind: lane_kind,
+                        point,
+                    });
+                }
+            }
+            // Point drag start: latched once, snapshotting the
+            // grabbed point (see `AutomationPointDrag`).
+            if response.drag_started()
+                && lane_editable
+                && !alt_held
+                && state.drag.is_none()
+                && state.transition_drag.is_none()
+                && state.automation_drag.is_none()
+            {
+                if let Some(point_index) = hit_index {
+                    if let Some(original) = effective_points.get(point_index).copied() {
+                        state.automation_drag = Some(AutomationPointDrag {
+                            track: lane_track,
+                            kind: lane_kind,
+                            point_index,
+                            original,
+                            preview: original,
+                        });
+                    }
+                }
+            }
+            if response.dragged() {
+                if let Some(drag) = state.automation_drag.filter(|drag| {
+                    drag.track == lane_track && drag.kind == lane_kind
+                }) {
+                    if let Some(pos) = pointer_pos {
+                        if let Some(point) = automation_point_at_pointer(
+                            pos,
+                            lane_rect,
+                            origin_x,
+                            px_per_sec,
+                            lane_kind,
+                            declared_duration,
+                        ) {
+                            if let Some(active) = state.automation_drag.as_mut() {
+                                active.preview = point;
+                            }
+                            outcome.preview_automation_point_changed =
+                                Some(AutomationPointChanged {
+                                    track: lane_track,
+                                    kind: lane_kind,
+                                    previous: Some(drag.original),
+                                    current: point,
+                                });
+                        }
+                    }
+                }
+            }
+            if response.drag_stopped()
+                && state
+                    .automation_drag
+                    .is_some_and(|drag| drag.track == lane_track && drag.kind == lane_kind)
+            {
+                // Graceful take (see the clip trim arm): if the
+                // drag vanished between the guard and here there
+                // is simply nothing to report this frame.
+                if let Some(finished) = state.automation_drag.take() {
+                    let intent = outcome
+                        .preview_automation_point_changed
+                        .filter(|intent| {
+                            intent.track == finished.track
+                                && intent.kind == finished.kind
+                                && intent.previous == Some(finished.original)
+                        })
+                        .unwrap_or_else(|| automation_point_changed_from_drag(&finished));
+                    outcome.automation_point_changed = Some(intent);
+                }
+            }
+            // Add point: a plain click on the strip away from any
+            // existing point (a press+drag never adds — egui
+            // reports it as a drag, not a click — and an Alt-click
+            // is the delete gesture above, never an add).
+            if response.clicked()
+                && !alt_held
+                && lane_editable
+                && hit_index.is_none()
+                && state.drag.is_none()
+                && state.transition_drag.is_none()
+                && state.automation_drag.is_none()
+            {
+                if let Some(pos) = pointer_pos {
+                    if let Some(point) = automation_point_at_pointer(
+                        pos,
+                        lane_rect,
+                        origin_x,
+                        px_per_sec,
+                        lane_kind,
+                        declared_duration,
+                    ) {
+                        outcome.automation_point_changed =
+                            Some(AutomationPointChanged {
+                                track: lane_track,
+                                kind: lane_kind,
+                                previous: None,
+                                current: point,
+                            });
                     }
                 }
             }
@@ -8875,6 +10861,61 @@ pub fn timeline_ui_readonly(
                 }
             }
 
+            // Beat markers (T2626, MIGRATION 3.4.12 remainder; native
+            // slice of web `BeatMarkerOverlay`): a small subtle
+            // triangle on the ruler baseline per `state.beat_markers`
+            // entry in the visible range, in the web overlay's orange
+            // ramp ([`beat_marker_paint_color`]); downbeats paint the
+            // larger triangle plus a dot at its apex. Painted here —
+            // after the ruler ticks/labels and markers above, before
+            // the clips — so ticks stay readable under the triangles
+            // and no beat paint enters the track rows (web paints
+            // full-height lines; this slice is ruler-only). Culling
+            // mirrors the marker loop: invalid times are skipped by
+            // [`beat_marker_time_sec`] (never collapsed to zero),
+            // times past the painted timeline end or outside the
+            // visible range skip, and [`beat_marker_x`] applies the
+            // frozen-gutter/canvas rules. An empty `beat_markers`
+            // (the default — app.rs does not feed this field yet, see
+            // [`TimelineState::beat_markers`]) iterates zero times and
+            // paints exactly as before.
+            for beat in &state.beat_markers {
+                let Some(beat_sec) = beat_marker_time_sec(beat) else {
+                    continue;
+                };
+                if beat_sec > content_duration
+                    || beat_sec < view_start_sec
+                    || beat_sec > view_end_sec
+                {
+                    continue;
+                }
+                let Some(x) = beat_marker_x(
+                    beat,
+                    origin_x,
+                    px_per_sec,
+                    canvas,
+                    frozen_header_right_x,
+                ) else {
+                    continue;
+                };
+                if x < ruler_rect.min.x || x > ruler_rect.max.x {
+                    continue;
+                }
+                let points = beat_marker_tick_points(x, ruler_rect, beat.is_downbeat);
+                painter.add(Shape::convex_polygon(
+                    points.to_vec(),
+                    beat_marker_paint_color(beat.is_downbeat),
+                    Stroke::NONE,
+                ));
+                if beat.is_downbeat {
+                    painter.circle_filled(
+                        points[2],
+                        BEAT_DOWNBEAT_DOT_RADIUS_PX,
+                        beat_marker_paint_color(true),
+                    );
+                }
+            }
+
             // Empty timeline (T2222): with no clips to paint, centre a
             // muted hint in the track-row area (right of the header
             // gutter, below the ruler) instead of leaving a blank void
@@ -9229,6 +11270,87 @@ pub fn timeline_ui_readonly(
                             );
                         }
                     }
+                }
+            }
+
+            // Track automation lanes (T2635): per expanded track, a
+            // translucent strip at the row bottom with the lane's
+            // ends-held line (see `automation_lane_line_points`)
+            // and one disc per sanitized point, over the clips and
+            // transition spans above and under the peer playheads /
+            // overview / headers / playhead below. The point being
+            // dragged paints at its preview (`AutomationPointDrag`
+            // snapshot). Lanes on tracks at/past the painted rows
+            // or collapsed (`automation_expanded`) paint nothing;
+            // points outside the visible time range are culled
+            // (inclusive, like the clips). An empty
+            // `automation_lanes` (the default) iterates zero times
+            // and paints exactly as before T2635.
+            for lane in &state.automation_lanes {
+                if lane.track >= rows || !state.automation_expanded_for(lane.track) {
+                    continue;
+                }
+                let Some(lane_rect) =
+                    automation_lane_rect(lane.track, origin_x, canvas.min.y, canvas)
+                else {
+                    continue;
+                };
+                let lane_drag = state
+                    .automation_drag
+                    .filter(|drag| drag.track == lane.track && drag.kind == lane.kind);
+                let effective_points = match lane_drag {
+                    Some(drag) => automation_points_with_preview(
+                        &lane.points,
+                        lane.kind,
+                        drag.point_index,
+                        drag.preview,
+                    ),
+                    None => lane.sanitized_points(),
+                };
+                painter.rect_filled(
+                    lane_rect,
+                    Rounding::same(3.0),
+                    automation_lane_fill_color(),
+                );
+                let line_color = automation_lane_line_color(lane.kind);
+                let line_points = automation_lane_line_points(
+                    &effective_points,
+                    lane_rect,
+                    origin_x,
+                    px_per_sec,
+                    lane.kind,
+                );
+                for segment in line_points.windows(2) {
+                    painter.line_segment(
+                        [segment[0], segment[1]],
+                        Stroke::new(1.5_f32, line_color),
+                    );
+                }
+                for point in &effective_points {
+                    if !intersects_viewport(point.time_sec, point.time_sec, view_time_range) {
+                        continue;
+                    }
+                    if let Some(center) = automation_point_pos(
+                        *point,
+                        lane_rect,
+                        origin_x,
+                        px_per_sec,
+                        lane.kind,
+                    ) {
+                        painter.circle_filled(center, AUTOMATION_POINT_RADIUS_PX, line_color);
+                    }
+                }
+                // Kind label at the strip's left edge (time zero),
+                // skipped once scrolled under the frozen gutter
+                // (the headers paint over that area below anyway).
+                if lane_rect.min.x >= frozen_header_right_x {
+                    painter.text(
+                        Pos2::new(lane_rect.min.x + 4.0, lane_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        lane.kind.label(),
+                        FontId::proportional(9.0),
+                        palette.hint_text,
+                    );
                 }
             }
 
@@ -11245,6 +13367,193 @@ mod tests {
         state.feed_peer_playheads([PeerPlayhead::new(0.5, "Ada Lovelace")]);
         state.feed_peer_playheads([]);
         assert!(state.peer_playheads.is_empty());
+    }
+
+    #[test]
+    fn beat_marker_x_and_time_skip_out_of_range_times() {
+        // T2626: baseline geometry origin_x=100 (the frozen gutter
+        // edge at zero scroll), 10px/s, canvas 500x200 — the same
+        // shape as `peer_playhead_x_skips_out_of_range_seconds`,
+        // since `beat_marker_x` shares its guards.
+        let beat = |time: f64, is_downbeat: bool| crate::markers::BeatMarker {
+            time,
+            strength: 1.0,
+            index: 0,
+            is_downbeat,
+            extra: std::collections::BTreeMap::new(),
+        };
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 200.0));
+        assert_eq!(
+            beat_marker_x(&beat(0.0, true), 100.0, 10.0, canvas, 100.0),
+            Some(100.0)
+        );
+        assert_eq!(
+            beat_marker_x(&beat(1.5, false), 100.0, 10.0, canvas, 100.0),
+            Some(115.0)
+        );
+        assert_eq!(
+            beat_marker_x(&beat(40.0, false), 100.0, 10.0, canvas, 100.0),
+            Some(500.0)
+        );
+        // Past the canvas right edge paints nothing.
+        assert_eq!(
+            beat_marker_x(&beat(41.0, false), 100.0, 10.0, canvas, 100.0),
+            None
+        );
+        assert_eq!(
+            beat_marker_x(&beat(9_999.0, false), 100.0, 10.0, canvas, 100.0),
+            None
+        );
+        // Negative and non-finite times paint nothing — and, unlike
+        // markers, never collapse onto time zero.
+        for bad_sec in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                beat_marker_x(&beat(bad_sec, false), 100.0, 10.0, canvas, 100.0),
+                None,
+                "sec {bad_sec}"
+            );
+            assert_eq!(beat_marker_time_sec(&beat(bad_sec, false)), None);
+        }
+        // Left of the frozen header gutter (T2246 rule) paints nothing.
+        assert_eq!(
+            beat_marker_x(&beat(1.5, false), 100.0, 10.0, canvas, 150.0),
+            None
+        );
+        // Invalid zoom and non-finite geometry paint nothing.
+        for bad_zoom in [0.0, -10.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                beat_marker_x(&beat(1.5, false), 100.0, bad_zoom, canvas, 100.0),
+                None,
+                "bad zoom {bad_zoom}"
+            );
+        }
+        assert_eq!(
+            beat_marker_x(&beat(1.5, false), f32::NAN, 10.0, canvas, 100.0),
+            None
+        );
+        assert_eq!(
+            beat_marker_x(&beat(1.5, false), 100.0, 10.0, canvas, f32::NAN),
+            None
+        );
+        // Time sanitization: valid times convert, `-0.0` reads as
+        // `0.0`, huge finite times saturate instead of wrapping.
+        assert_eq!(beat_marker_time_sec(&beat(1.5, false)), Some(1.5));
+        assert_eq!(beat_marker_time_sec(&beat(-0.0, false)), Some(0.0));
+        assert_eq!(beat_marker_time_sec(&beat(1.0e300, false)), Some(f32::MAX));
+    }
+
+    #[test]
+    fn beat_marker_tick_points_and_paint_color_by_downbeat() {
+        // T2626: ruler 500x28, tick centred at x=100 on the baseline
+        // (y=28). Regular: half-width 3, height 6 (apex y=22).
+        // Downbeat: half-width 4, height 9 (apex y=19), dot on apex.
+        let ruler_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 28.0));
+        let regular = beat_marker_tick_points(100.0, ruler_rect, false);
+        approx(regular[0].x, 100.0 - BEAT_TICK_HALF_WIDTH_PX);
+        approx(regular[0].y, 28.0);
+        approx(regular[1].x, 100.0 + BEAT_TICK_HALF_WIDTH_PX);
+        approx(regular[1].y, 28.0);
+        approx(regular[2].x, 100.0);
+        approx(regular[2].y, 28.0 - BEAT_TICK_HEIGHT_PX);
+        let downbeat = beat_marker_tick_points(100.0, ruler_rect, true);
+        approx(downbeat[0].x, 100.0 - BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX);
+        approx(downbeat[1].x, 100.0 + BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX);
+        approx(downbeat[2].y, 28.0 - BEAT_DOWNBEAT_TICK_HEIGHT_PX);
+        assert!(BEAT_DOWNBEAT_TICK_HEIGHT_PX > BEAT_TICK_HEIGHT_PX);
+        assert!(BEAT_DOWNBEAT_TICK_HALF_WIDTH_PX > BEAT_TICK_HALF_WIDTH_PX);
+        assert!(BEAT_DOWNBEAT_DOT_RADIUS_PX > 0.0);
+        // Colours mirror the web overlay ramp: orange-400/30 regular,
+        // orange-500/60 downbeat — the downbeat stays the stronger.
+        assert_eq!(
+            beat_marker_paint_color(false),
+            Color32::from_rgba_unmultiplied(251, 146, 60, 77)
+        );
+        assert_eq!(
+            beat_marker_paint_color(true),
+            Color32::from_rgba_unmultiplied(249, 115, 22, 153)
+        );
+        assert!(beat_marker_paint_color(true).a() > beat_marker_paint_color(false).a());
+    }
+
+    #[test]
+    fn feed_beat_markers_replaces_wholesale_and_from_model_clears_on_none() {
+        // T2626: mirroring `feed_peer_playheads` — each feed replaces,
+        // never appends, so a removed beat prunes instead of painting
+        // forever; the model bridge maps the carrier's `Option`.
+        let beat = |time: f64, index: i64, is_downbeat: bool| crate::markers::BeatMarker {
+            time,
+            strength: 0.8,
+            index,
+            is_downbeat,
+            extra: std::collections::BTreeMap::new(),
+        };
+        let mut state = TimelineState::default();
+        assert!(state.beat_markers.is_empty());
+        state.feed_beat_markers([beat(0.5, 0, true), beat(1.0, 1, false)]);
+        assert_eq!(
+            state.beat_markers,
+            vec![beat(0.5, 0, true), beat(1.0, 1, false)]
+        );
+        state.feed_beat_markers([beat(2.0, 2, false)]);
+        assert_eq!(
+            state.beat_markers,
+            vec![beat(2.0, 2, false)],
+            "second feed prunes the stale beats"
+        );
+        let model_beats = vec![beat(3.0, 3, true), beat(3.5, 4, false)];
+        state.feed_beat_markers_from_model(Some(&model_beats));
+        assert_eq!(state.beat_markers, model_beats);
+        state.feed_beat_markers_from_model(None);
+        assert!(state.beat_markers.is_empty());
+        state.feed_beat_markers([beat(0.25, 5, false)]);
+        state.feed_beat_markers([]);
+        assert!(state.beat_markers.is_empty());
+    }
+
+    #[test]
+    fn timeline_widget_paints_beat_markers_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // Two adjacent clips plus beat entries covering an in-range
+        // downbeat, an in-range regular beat, a beat past the
+        // timeline end, a NaN-time beat and a negative-time beat —
+        // the out-of-range entries must be skipped, not panic, and
+        // the caller's list must be left untouched.
+        let beat = |time: f64, index: i64, is_downbeat: bool| crate::markers::BeatMarker {
+            time,
+            strength: 1.0,
+            index,
+            is_downbeat,
+            extra: std::collections::BTreeMap::new(),
+        };
+        let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.beat_markers = vec![
+            beat(1.0, 0, true),
+            beat(2.0, 1, false),
+            beat(9_999.0, 2, false),
+            beat(f64::NAN, 3, false),
+            beat(-3.0, 4, true),
+        ];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert_eq!(state.track_mixer.len(), 1);
+        assert_eq!(state.beat_markers.len(), 5);
+        assert_eq!(state.beat_markers[0], beat(1.0, 0, true));
+        assert!(state.beat_markers[0].is_downbeat);
     }
 
     #[test]
@@ -16829,5 +19138,517 @@ mod tests {
         assert!(contrast_ratio(light.hint_text, light.canvas_bg) >= 3.5);
         assert!(contrast_ratio(light.minor_tick, light.ruler_bg) > 1.0);
         assert!(contrast_ratio(light.major_tick, light.ruler_bg) > 1.0);
+    }
+
+    // -- track automation lanes (T2635) ------------------------------------
+
+    fn auto_pt(time_sec: f32, value: f32) -> TimelineAutomationPoint {
+        TimelineAutomationPoint { time_sec, value }
+    }
+
+    fn auto_lane_rect() -> Rect {
+        // Canvas origin y=0: row 0 top = 28+28+4 = 60, strip = bottom
+        // 16px inside the row => y 78..94; origin_x = 100.
+        let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 200.0));
+        automation_lane_rect(0, 100.0, 0.0, canvas).expect("test lane rect")
+    }
+
+    #[test]
+    fn automation_kind_ranges_rest_and_clamp_table() {
+        use AutomationLaneKind::{Pan, Volume};
+        assert_eq!(Volume.value_min(), 0.0);
+        assert_eq!(Volume.value_max(), 4.0);
+        assert_eq!(Volume.rest_value(), 1.0);
+        assert_eq!(Volume.label(), "Volume");
+        assert_eq!(Pan.value_min(), -1.0);
+        assert_eq!(Pan.value_max(), 1.0);
+        assert_eq!(Pan.rest_value(), 0.0);
+        assert_eq!(Pan.label(), "Pan");
+        assert_eq!(AutomationLaneKind::ALL, [Volume, Pan]);
+        assert_eq!(Volume.index(), 0);
+        assert_eq!(Pan.index(), 1);
+
+        // Finite values saturate at the nearer bound.
+        assert_eq!(Volume.clamp_value(99.0), 4.0);
+        assert_eq!(Volume.clamp_value(-3.0), 0.0);
+        assert_eq!(Volume.clamp_value(2.5), 2.5);
+        assert_eq!(Pan.clamp_value(2.0), 1.0);
+        assert_eq!(Pan.clamp_value(-2.0), -1.0);
+        assert_eq!(Pan.clamp_value(-0.25), -0.25);
+        // Non-finite falls back to the rest value.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(Volume.clamp_value(bad), 1.0, "volume {bad}");
+            assert_eq!(Pan.clamp_value(bad), 0.0, "pan {bad}");
+        }
+        // -0.0 normalises to (positive) 0.0.
+        assert_eq!(Pan.clamp_value(-0.0), 0.0);
+        assert!(Pan.clamp_value(-0.0).is_sign_positive());
+
+        // Paint colours: distinct per kind, fill translucent black.
+        assert_eq!(automation_lane_line_color(Volume), Color32::from_rgb(245, 197, 66));
+        assert_eq!(automation_lane_line_color(Pan), Color32::from_rgb(80, 180, 255));
+        assert_ne!(automation_lane_line_color(Volume), automation_lane_line_color(Pan));
+        assert_eq!(automation_lane_fill_color(), Color32::from_rgba_unmultiplied(0, 0, 0, 80));
+
+        // Constants mirroring the mixer lane gap.
+        assert_eq!(
+            AUTOMATION_POINT_EPS_SEC,
+            crate::mixer::AUTOMATION_POINT_EPS_SEC as f32
+        );
+        assert!(AUTOMATION_LANE_HEIGHT_PX > 0.0);
+        assert!(AUTOMATION_POINT_RADIUS_PX > 0.0);
+        assert!(AUTOMATION_POINT_HIT_RADIUS_PX > AUTOMATION_POINT_RADIUS_PX);
+    }
+
+    #[test]
+    fn automation_point_new_sanitizes_time_and_value() {
+        use AutomationLaneKind::{Pan, Volume};
+        assert_eq!(
+            TimelineAutomationPoint::new(-2.0, 99.0, Volume),
+            auto_pt(0.0, 4.0)
+        );
+        assert_eq!(
+            TimelineAutomationPoint::new(f32::NAN, f32::NAN, Pan),
+            auto_pt(0.0, 0.0)
+        );
+        assert_eq!(
+            TimelineAutomationPoint::new(1.5, -0.0, Pan),
+            auto_pt(1.5, 0.0)
+        );
+        assert!(TimelineAutomationPoint::new(1.5, -0.0, Pan).value.is_sign_positive());
+        assert_eq!(
+            TimelineAutomationPoint::new(2.0, 0.5, Volume),
+            auto_pt(2.0, 0.5)
+        );
+    }
+
+    #[test]
+    fn sanitized_timeline_automation_points_drops_sorts_clamps_collapses() {
+        use AutomationLaneKind::Volume;
+        let dirty = vec![
+            auto_pt(2.0, 2.0),
+            auto_pt(1.0, 99.0),     // clamps to 4.0, then collapsed below
+            auto_pt(-1.0, 1.0),     // negative time: dropped
+            auto_pt(3.0, f32::NAN), // non-finite value: dropped
+            auto_pt(f32::NAN, 1.0), // non-finite time: dropped
+            auto_pt(1.0005, 0.5),   // within eps of 1.0: last wins
+            auto_pt(-0.0, 0.25),    // -0.0 time normalises to 0.0
+        ];
+        let cleaned = sanitized_timeline_automation_points(Volume, &dirty);
+        assert_eq!(
+            cleaned,
+            vec![auto_pt(0.0, 0.25), auto_pt(1.0005, 0.5), auto_pt(2.0, 2.0)]
+        );
+        assert!(cleaned[0].time_sec.is_sign_positive());
+        // Pure: the input slice is untouched.
+        assert_eq!(dirty.len(), 7);
+        assert_eq!(dirty[1], auto_pt(1.0, 99.0));
+
+        // A well-formed lane is unchanged (as a fresh vec).
+        let well_formed = vec![auto_pt(0.0, 1.0), auto_pt(1.5, 0.0), auto_pt(4.0, 4.0)];
+        assert_eq!(sanitized_timeline_automation_points(Volume, &well_formed), well_formed);
+        // Empty in, empty out.
+        assert!(sanitized_timeline_automation_points(Volume, &[]).is_empty());
+
+        // Pan clamps to -1..=1 (not the volume range).
+        let panned = sanitized_timeline_automation_points(
+            AutomationLaneKind::Pan,
+            &[auto_pt(1.0, 4.0), auto_pt(2.0, -4.0)],
+        );
+        assert_eq!(panned, vec![auto_pt(1.0, 1.0), auto_pt(2.0, -1.0)]);
+    }
+
+    #[test]
+    fn automation_lane_rect_is_row_bottom_strip_clipped_to_canvas() {
+        let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 200.0));
+        let rect = automation_lane_rect(0, 100.0, 0.0, canvas).expect("lane rect");
+        approx(rect.min.x, 100.0);
+        approx(rect.min.y, 78.0); // row top 60 + 36 - 2 - 16
+        approx(rect.max.x, 600.0);
+        approx(rect.max.y, 94.0); // row top 60 + 36 - 2
+        approx(rect.height(), AUTOMATION_LANE_HEIGHT_PX);
+
+        // Track 1 pitches down by TRACK_HEIGHT + TRACK_GAP.
+        let rect1 = automation_lane_rect(1, 100.0, 0.0, canvas).expect("lane rect 1");
+        approx(rect1.min.y, 78.0 + TRACK_HEIGHT + TRACK_GAP);
+        approx(rect1.max.y, 94.0 + TRACK_HEIGHT + TRACK_GAP);
+
+        // A canvas ending inside the strip clips it.
+        let short = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 86.0));
+        let clipped = automation_lane_rect(0, 100.0, 0.0, short).expect("clipped lane rect");
+        approx(clipped.max.y, 86.0);
+        approx(clipped.min.y, 78.0);
+
+        // Invalid geometry paints nothing.
+        assert_eq!(automation_lane_rect(0, f32::NAN, 0.0, canvas), None);
+        assert_eq!(automation_lane_rect(0, 100.0, f32::INFINITY, canvas), None);
+        let zero_width = Rect::from_min_max(Pos2::new(100.0, 0.0), Pos2::new(100.0, 200.0));
+        assert_eq!(automation_lane_rect(0, 100.0, 0.0, zero_width), None);
+    }
+
+    #[test]
+    fn automation_y_and_value_are_clamped_inverses() {
+        use AutomationLaneKind::{Pan, Volume};
+        let rect = auto_lane_rect(); // y 78..94 (top..bottom)
+        // Volume: 4 at the top, 0 at the bottom, rest 1.0 a quarter up.
+        approx(automation_y_at_value(4.0, rect, Volume), 78.0);
+        approx(automation_y_at_value(0.0, rect, Volume), 94.0);
+        approx(automation_y_at_value(1.0, rect, Volume), 90.0);
+        approx(automation_y_at_value(99.0, rect, Volume), 78.0); // clamped
+        approx(automation_y_at_value(f32::NAN, rect, Volume), 90.0); // rest
+        approx(automation_value_at_y(78.0, rect, Volume), 4.0);
+        approx(automation_value_at_y(94.0, rect, Volume), 0.0);
+        approx(automation_value_at_y(90.0, rect, Volume), 1.0);
+        approx(automation_value_at_y(0.0, rect, Volume), 4.0); // above strip
+        approx(automation_value_at_y(500.0, rect, Volume), 0.0); // below strip
+        approx(automation_value_at_y(f32::NAN, rect, Volume), 1.0); // rest
+        for value in [0.0, 0.5, 1.0, 2.5, 4.0] {
+            approx(automation_value_at_y(automation_y_at_value(value, rect, Volume), rect, Volume), value);
+        }
+        // Pan: rest 0.0 at the centre.
+        approx(automation_y_at_value(0.0, rect, Pan), 86.0);
+        approx(automation_y_at_value(1.0, rect, Pan), 78.0);
+        approx(automation_y_at_value(-1.0, rect, Pan), 94.0);
+        approx(automation_value_at_y(86.0, rect, Pan), 0.0);
+        for value in [-1.0, -0.5, 0.0, 0.25, 1.0] {
+            approx(automation_value_at_y(automation_y_at_value(value, rect, Pan), rect, Pan), value);
+        }
+    }
+
+    #[test]
+    fn automation_point_pos_maps_time_and_clamped_value() {
+        use AutomationLaneKind::Volume;
+        let rect = auto_lane_rect();
+        let pos = automation_point_pos(auto_pt(2.5, 1.0), rect, 100.0, 80.0, Volume)
+            .expect("point pos");
+        approx(pos.x, 300.0); // 100 + 2.5*80
+        approx(pos.y, 90.0); // volume rest height
+        // Out-of-range finite values clamp into the strip.
+        let hot = automation_point_pos(auto_pt(0.0, 99.0), rect, 100.0, 80.0, Volume)
+            .expect("hot point");
+        approx(hot.y, 78.0);
+        // Invalid inputs paint/hit nothing.
+        assert_eq!(automation_point_pos(auto_pt(-1.0, 1.0), rect, 100.0, 80.0, Volume), None);
+        assert_eq!(automation_point_pos(auto_pt(1.0, f32::NAN), rect, 100.0, 80.0, Volume), None);
+        assert_eq!(automation_point_pos(auto_pt(1.0, 1.0), rect, 100.0, 0.0, Volume), None);
+        assert_eq!(automation_point_pos(auto_pt(1.0, 1.0), rect, f32::NAN, 80.0, Volume), None);
+    }
+
+    #[test]
+    fn automation_lane_line_points_hold_ends_and_paint_rest_when_empty() {
+        use AutomationLaneKind::{Pan, Volume};
+        let rect = auto_lane_rect();
+        let points = [auto_pt(1.0, 0.0), auto_pt(2.0, 4.0)];
+        let line = automation_lane_line_points(&points, rect, 100.0, 80.0, Volume);
+        assert_eq!(line.len(), 4);
+        // Held first value from the strip's left edge.
+        approx(line[0].x, 100.0);
+        approx(line[0].y, 94.0);
+        approx(line[1].x, 180.0);
+        approx(line[1].y, 94.0);
+        approx(line[2].x, 260.0);
+        approx(line[2].y, 78.0);
+        // Held last value to the strip's right edge.
+        approx(line[3].x, 600.0);
+        approx(line[3].y, 78.0);
+        // Unsorted input sanitizes to the same line.
+        assert_eq!(
+            automation_lane_line_points(
+                &[auto_pt(2.0, 4.0), auto_pt(1.0, 0.0)],
+                rect,
+                100.0,
+                80.0,
+                Volume
+            ),
+            line
+        );
+        // Empty lanes paint the rest line across the strip.
+        let rest = automation_lane_line_points(&[], rect, 100.0, 80.0, Pan);
+        assert_eq!(rest.len(), 2);
+        approx(rest[0].x, 100.0);
+        approx(rest[0].y, 86.0);
+        approx(rest[1].x, 600.0);
+        approx(rest[1].y, 86.0);
+        let rest_vol = automation_lane_line_points(&[], rect, 100.0, 80.0, Volume);
+        approx(rest_vol[0].y, 90.0);
+        // Invalid zoom/geometry paints nothing.
+        assert!(automation_lane_line_points(&points, rect, 100.0, 0.0, Volume).is_empty());
+        let bad_rect = Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+        assert!(automation_lane_line_points(&points, bad_rect, 100.0, 80.0, Volume).is_empty());
+    }
+
+    #[test]
+    fn automation_point_hit_test_nearest_within_radius_inclusive() {
+        use AutomationLaneKind::Volume;
+        let rect = auto_lane_rect();
+        // Centres: (1s,0) -> (180,94); (2s,4) -> (260,78).
+        let points = [auto_pt(1.0, 0.0), auto_pt(2.0, 4.0)];
+        let hit = |pos: Pos2| automation_point_hit_test(&points, rect, 100.0, 80.0, Volume, pos);
+        assert_eq!(hit(Pos2::new(180.0, 94.0)), Some(0));
+        assert_eq!(hit(Pos2::new(182.0, 93.0)), Some(0));
+        // Exactly at the hit radius is inclusive; just past it misses.
+        assert_eq!(hit(Pos2::new(180.0 + AUTOMATION_POINT_HIT_RADIUS_PX, 94.0)), Some(0));
+        assert_eq!(hit(Pos2::new(187.5, 94.0)), None);
+        assert_eq!(hit(Pos2::new(260.0, 80.0)), Some(1));
+        assert_eq!(hit(Pos2::new(300.0, 86.0)), None);
+        // Index is into the *sanitized* order: unsorted input still
+        // reports the by-time index of the grabbed point.
+        let unsorted = [auto_pt(2.0, 4.0), auto_pt(1.0, 0.0)];
+        assert_eq!(
+            automation_point_hit_test(&unsorted, rect, 100.0, 80.0, Volume, Pos2::new(180.0, 94.0)),
+            Some(0)
+        );
+        assert_eq!(
+            automation_point_hit_test(&unsorted, rect, 100.0, 80.0, Volume, Pos2::new(260.0, 78.0)),
+            Some(1)
+        );
+        // Equidistant tie resolves to the later point: centres
+        // (180,90) for (1s,1.0) and (190,89.5) for (1.125s,1.125);
+        // the midpoint (185,89.75) is the same distance from both.
+        let tied = [auto_pt(1.0, 1.0), auto_pt(1.125, 1.125)];
+        assert_eq!(
+            automation_point_hit_test(&tied, rect, 100.0, 80.0, Volume, Pos2::new(185.0, 89.75)),
+            Some(1)
+        );
+        // Invalid inputs hit nothing.
+        assert_eq!(hit(Pos2::new(f32::NAN, 94.0)), None);
+        assert_eq!(
+            automation_point_hit_test(&points, rect, 100.0, 0.0, Volume, Pos2::new(180.0, 94.0)),
+            None
+        );
+        assert_eq!(
+            automation_point_hit_test(&[], rect, 100.0, 80.0, Volume, Pos2::new(180.0, 94.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn automation_point_at_pointer_clamps_time_and_value() {
+        use AutomationLaneKind::{Pan, Volume};
+        let rect = auto_lane_rect();
+        let at = |pos: Pos2, kind: AutomationLaneKind, duration: f32| {
+            automation_point_at_pointer(pos, rect, 100.0, 80.0, kind, duration)
+        };
+        assert_eq!(at(Pos2::new(300.0, 90.0), Volume, 10.0), Some(auto_pt(2.5, 1.0)));
+        // Outside the strip vertically clamps to the nearer edge
+        // (a drag leaving the strip does not freeze).
+        assert_eq!(at(Pos2::new(300.0, 0.0), Volume, 10.0), Some(auto_pt(2.5, 4.0)));
+        assert_eq!(at(Pos2::new(300.0, 500.0), Volume, 10.0), Some(auto_pt(2.5, 0.0)));
+        // Left of the origin clamps to time zero.
+        assert_eq!(at(Pos2::new(50.0, 90.0), Volume, 10.0), Some(auto_pt(0.0, 1.0)));
+        // Known duration clamps the time; 0.0 leaves it unbounded.
+        assert_eq!(at(Pos2::new(10_000.0, 90.0), Volume, 10.0).map(|p| p.time_sec), Some(10.0));
+        assert_eq!(at(Pos2::new(900.0, 90.0), Volume, 0.0).map(|p| p.time_sec), Some(10.0));
+        // Pan centre.
+        assert_eq!(at(Pos2::new(180.0, 86.0), Pan, 10.0), Some(auto_pt(1.0, 0.0)));
+        // Invalid inputs create nothing.
+        assert_eq!(at(Pos2::new(f32::NAN, 90.0), Volume, 10.0), None);
+        assert_eq!(
+            automation_point_at_pointer(Pos2::new(300.0, 90.0), rect, 100.0, 0.0, Volume, 10.0),
+            None
+        );
+        let bad_rect = Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+        assert_eq!(
+            automation_point_at_pointer(Pos2::new(300.0, 90.0), bad_rect, 100.0, 80.0, Volume, 10.0),
+            None
+        );
+    }
+
+    #[test]
+    fn automation_points_with_preview_replaces_resorts_and_clamps() {
+        use AutomationLaneKind::Volume;
+        let points = [auto_pt(1.0, 0.0), auto_pt(2.0, 1.0)];
+        // Dragging the first point past the second re-sorts; the
+        // out-of-range preview value clamps on re-sanitize.
+        assert_eq!(
+            automation_points_with_preview(&points, Volume, 0, auto_pt(3.0, 99.0)),
+            vec![auto_pt(2.0, 1.0), auto_pt(3.0, 4.0)]
+        );
+        // In-place preview.
+        assert_eq!(
+            automation_points_with_preview(&points, Volume, 1, auto_pt(2.0, 3.0)),
+            vec![auto_pt(1.0, 0.0), auto_pt(2.0, 3.0)]
+        );
+        // Out-of-range index: the sanitized lane unchanged.
+        assert_eq!(
+            automation_points_with_preview(&points, Volume, 9, auto_pt(5.0, 1.0)),
+            vec![auto_pt(1.0, 0.0), auto_pt(2.0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn automation_delete_gesture_table() {
+        assert!(!automation_delete_gesture(false, false));
+        assert!(automation_delete_gesture(true, false)); // Alt-click
+        assert!(automation_delete_gesture(false, true)); // right-click
+        assert!(automation_delete_gesture(true, true));
+    }
+
+    #[test]
+    fn automation_lane_for_first_entry_wins() {
+        use AutomationLaneKind::{Pan, Volume};
+        let lanes = vec![
+            TimelineAutomationLane::with_points(0, Volume, vec![auto_pt(1.0, 1.0)]),
+            TimelineAutomationLane::with_points(0, Volume, vec![auto_pt(2.0, 2.0)]),
+            TimelineAutomationLane::with_points(0, Pan, vec![auto_pt(3.0, 0.5)]),
+        ];
+        assert_eq!(
+            automation_lane_for(&lanes, 0, Volume).map(|lane| lane.points.clone()),
+            Some(vec![auto_pt(1.0, 1.0)])
+        );
+        assert_eq!(
+            automation_lane_for(&lanes, 0, Pan).map(|lane| lane.points.clone()),
+            Some(vec![auto_pt(3.0, 0.5)])
+        );
+        assert_eq!(automation_lane_for(&lanes, 1, Volume), None);
+        assert_eq!(automation_lane_for(&[], 0, Volume), None);
+    }
+
+    fn model_track_with_automation(
+        id: &str,
+        automation: Option<crate::model::TrackAutomation>,
+    ) -> crate::model::Track {
+        use std::collections::BTreeMap;
+        crate::model::Track {
+            id: id.to_owned(),
+            track_type: crate::model::TrackType::Audio,
+            mode: None,
+            role: None,
+            name: "A".to_owned(),
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack: None,
+            plugin_rack: None,
+            output: None,
+            automation,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn model_auto_point(time: f64, value: f64) -> crate::model::AutomationPoint {
+        crate::model::AutomationPoint {
+            time,
+            value,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn automation_lanes_from_model_tracks_maps_both_kinds_by_index() {
+        use AutomationLaneKind::{Pan, Volume};
+        let tracks = vec![
+            model_track_with_automation(
+                "t0",
+                Some(crate::model::TrackAutomation {
+                    volume: Some(vec![model_auto_point(1.0, 2.0), model_auto_point(2.5, 0.5)]),
+                    pan: Some(vec![model_auto_point(0.5, -0.5)]),
+                    extra: std::collections::BTreeMap::new(),
+                }),
+            ),
+            model_track_with_automation("t1", None),
+            model_track_with_automation(
+                "t2",
+                Some(crate::model::TrackAutomation {
+                    volume: None,
+                    pan: Some(vec![]),
+                    extra: std::collections::BTreeMap::new(),
+                }),
+            ),
+        ];
+        let lanes = automation_lanes_from_model_tracks(&tracks);
+        assert_eq!(lanes.len(), 3);
+        assert_eq!(lanes[0].track, 0);
+        assert_eq!(lanes[0].kind, Volume);
+        assert_eq!(lanes[0].points, vec![auto_pt(1.0, 2.0), auto_pt(2.5, 0.5)]);
+        assert_eq!(lanes[1].track, 0);
+        assert_eq!(lanes[1].kind, Pan);
+        assert_eq!(lanes[1].points, vec![auto_pt(0.5, -0.5)]);
+        // Track 1 has no automation: no lanes. Track 2's empty pan
+        // lane still materialises (paints the rest line expanded).
+        assert_eq!(lanes[2].track, 2);
+        assert_eq!(lanes[2].kind, Pan);
+        assert!(lanes[2].points.is_empty());
+        assert_eq!(automation_lanes_from_model_tracks(&[]), Vec::new());
+
+        // The state feed stores the same conversion wholesale.
+        let mut state = TimelineState::default();
+        state.feed_automation_lanes_from_model(&tracks);
+        assert_eq!(state.automation_lanes, lanes);
+    }
+
+    #[test]
+    fn automation_expanded_defaults_collapsed_and_feed_preserves_it() {
+        use AutomationLaneKind::Volume;
+        let mut state = TimelineState::default();
+        assert!(state.automation_lanes.is_empty());
+        assert!(!state.automation_expanded_for(0));
+        assert!(!state.is_dragging_automation_point());
+
+        assert!(state.toggle_automation_expanded(0));
+        assert!(state.automation_expanded_for(0));
+        assert!(!state.automation_expanded_for(1));
+        assert!(!state.toggle_automation_expanded(0));
+        assert!(!state.automation_expanded_for(0));
+        state.set_automation_expanded(2, true);
+        assert!(state.automation_expanded_for(2));
+        state.set_automation_expanded(2, false);
+        assert!(!state.automation_expanded_for(2));
+
+        // Feeding lanes replaces them wholesale but leaves the
+        // expanded flags alone.
+        state.set_automation_expanded(0, true);
+        state.feed_automation_lanes([TimelineAutomationLane::with_points(
+            0,
+            Volume,
+            vec![auto_pt(1.0, 1.0)],
+        )]);
+        assert_eq!(state.automation_lanes.len(), 1);
+        assert!(state.automation_expanded_for(0));
+        state.feed_automation_lanes(std::iter::empty());
+        assert!(state.automation_lanes.is_empty());
+        assert!(state.automation_expanded_for(0));
+    }
+
+    #[test]
+    fn automation_intent_structs_carry_identity_and_preview_from_drag() {
+        use AutomationLaneKind::Pan;
+        let drag = AutomationPointDrag {
+            track: 3,
+            kind: Pan,
+            point_index: 1,
+            original: auto_pt(1.0, 0.25),
+            preview: auto_pt(2.0, -0.5),
+        };
+        assert_eq!(
+            automation_point_changed_from_drag(&drag),
+            AutomationPointChanged {
+                track: 3,
+                kind: Pan,
+                previous: Some(auto_pt(1.0, 0.25)),
+                current: auto_pt(2.0, -0.5),
+            }
+        );
+        // Outcome defaults: no automation intent pending.
+        let outcome = TimelineOutcome::default();
+        assert_eq!(outcome.preview_automation_point_changed, None);
+        assert_eq!(outcome.automation_point_changed, None);
+        assert_eq!(outcome.automation_point_removed, None);
+        // Removed intent carries the deleted point verbatim.
+        let removed = AutomationPointRemoved {
+            track: 3,
+            kind: Pan,
+            point: auto_pt(1.0, 0.25),
+        };
+        assert_eq!(removed.point, auto_pt(1.0, 0.25));
     }
 }

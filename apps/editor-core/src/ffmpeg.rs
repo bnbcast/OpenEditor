@@ -33,7 +33,10 @@
 //! filter-availability checks (caption burn-in T1110, stabilization
 //! T1266). [`probe_filter_names`] (T1334) is the spawn runner over
 //! them: it runs `ffmpeg -hide_banner -filters` and feeds stdout to
-//! [`parse_filter_names`].
+//! [`parse_filter_names`]. [`is_filter_available`]
+//! / [`lut3d_available`] / [`subtitles_filter_available`] (T2633)
+//! are the bool-collapsing conveniences over [`filter_available`]
+//! for gates that read any probe failure as "unavailable".
 //!
 //! [`run_command_timed`] / [`probe_filter_names_with_timeout`] (T1621,
 //! `RUNNER-TIMEOUT-POLICY` T1612 §4/§8) are the shared timed-spawn
@@ -604,6 +607,39 @@ pub fn probe_filter_names(ffmpeg: &Path) -> Result<Vec<String>, String> {
 /// as in [`has_filter`].
 pub fn filter_available(ffmpeg: &Path, name: &str) -> Result<bool, String> {
     Ok(has_filter(&probe_filter_names(ffmpeg)?, name))
+}
+
+/// Whether `name` is listed by the ffmpeg at `ffmpeg` (T2633): the
+/// bool-collapsing convenience over [`filter_available`] for gates
+/// that treat any probe failure exactly like a missing filter --
+/// a missing or unspawnable program, or a nonzero `-filters`
+/// exit, all read as `false`. This is the shape the native
+/// burn-in/LUT gates previously spelled out as
+/// `probe_filter_names(...).is_ok_and(|names| has_filter(...))`.
+/// Callers that need the failure diagnostic use
+/// [`filter_available`] (or [`filter_available_with_timeout`])
+/// instead. The check is exact and case-sensitive, as in
+/// [`has_filter`].
+pub fn is_filter_available(ffmpeg: &Path, name: &str) -> bool {
+    filter_available(ffmpeg, name).unwrap_or(false)
+}
+
+/// Whether the ffmpeg at `ffmpeg` lists the `lut3d` filter
+/// (T2633): [`is_filter_available`] pinned to `"lut3d"`, for the
+/// LUT export gate. Any probe failure reads as `false`, exactly
+/// as at the native gate this replaces; callers needing the
+/// diagnostic use [`filter_available`] with `"lut3d"`.
+pub fn lut3d_available(ffmpeg: &Path) -> bool {
+    is_filter_available(ffmpeg, "lut3d")
+}
+
+/// Whether the ffmpeg at `ffmpeg` lists the `subtitles` filter
+/// (T2633): [`is_filter_available`] pinned to `"subtitles"`, for
+/// the caption burn-in gate. Any probe failure reads as `false`,
+/// exactly as at the native gate this replaces; callers needing
+/// the diagnostic use [`filter_available`] with `"subtitles"`.
+pub fn subtitles_filter_available(ffmpeg: &Path) -> bool {
+    is_filter_available(ffmpeg, "subtitles")
 }
 
 // --- Shared timed-spawn helper (RUNNER-TIMEOUT-POLICY T1612 §4) ----------
@@ -1940,6 +1976,59 @@ mod tests {
     }
 
     #[test]
+    fn parse_filter_names_recognizes_lut3d_colorkey_subtitles_lines() {
+        // T2633: the export/LUT and chroma-key gates need `lut3d`
+        // and `colorkey`, alongside burn-in's `subtitles`; pin
+        // their real listing shapes (letter flags and the T1343
+        // all-dot variant) so a parser narrowing cannot silently
+        // drop one of them. Order and duplicates are preserved.
+        let output = "Filters:\n\
+                       TS. colorkey      V->V       Turn a color into transparency.\n\
+                       TS. lut3d         V->V       Interpolate a 3D LUT.\n\
+                       TSC subtitles     V->V       Burn subtitles into the video.\n\
+                        ... lut3d        V->V       Interpolate a 3D LUT.\n\
+                        ... colorkey     V->V       Turn a color into transparency.\n";
+        let names = parse_filter_names(output);
+        assert_eq!(
+            names,
+            vec![
+                "colorkey".to_string(),
+                "lut3d".to_string(),
+                "subtitles".to_string(),
+                "lut3d".to_string(),
+                "colorkey".to_string()
+            ]
+        );
+        assert!(has_filter(&names, "lut3d"));
+        assert!(has_filter(&names, "colorkey"));
+        assert!(has_filter(&names, "subtitles"));
+        // Exact names only: no prefixes, case folding, or padding.
+        assert!(!has_filter(&names, "lut"));
+        assert!(!has_filter(&names, "lut3d "));
+        assert!(!has_filter(&names, "LUT3D"));
+        assert!(!has_filter(&names, "color_key"));
+        assert!(!has_filter(&names, "chromakey"));
+        assert!(!has_filter(&names, "subtitle"));
+        assert!(!has_filter(&names, ""));
+
+        // A description merely mentioning the gated names does not
+        // list them: only the name field of a flags-token line
+        // counts.
+        let trap =
+            parse_filter_names(" TSC chromakey V->V mentions lut3d subtitles colorkey in prose");
+        assert_eq!(trap, vec!["chromakey".to_string()]);
+        assert!(!has_filter(&trap, "lut3d"));
+        assert!(!has_filter(&trap, "subtitles"));
+        assert!(!has_filter(&trap, "colorkey"));
+
+        // CRLF line endings and tab separators parse the same.
+        assert_eq!(
+            parse_filter_names(" TS. lut3d V->V x\r\nTS.\tcolorkey\tV->V\tx\r\n"),
+            vec!["lut3d".to_string(), "colorkey".to_string()]
+        );
+    }
+
+    #[test]
     fn probe_filter_names_missing_ffmpeg_is_not_found_error() {
         // Deterministic: the `exists()` pre-check fires before any
         // spawn, so the error shape does not depend on the host.
@@ -1964,6 +2053,25 @@ mod tests {
         let err = filter_available(not_a_binary, "scale")
             .expect_err("directory ffmpeg must fail to spawn");
         assert!(err.contains("failed to run ffmpeg"), "error was: {err}");
+    }
+
+    #[test]
+    fn is_filter_available_and_named_wrappers_collapse_probe_errors_to_false() {
+        // T2633: the bool wrappers read any probe failure as
+        // unavailable, matching the native gates'
+        // `is_ok_and(has_filter(...))` shape. Deterministic
+        // offline paths only, as in the tests above: a missing
+        // program fails the `exists()` pre-check, and "." (which
+        // exists) fails to spawn -- both must collapse to `false`,
+        // never panic.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t2633");
+        assert!(!is_filter_available(missing, "lut3d"));
+        assert!(!lut3d_available(missing));
+        assert!(!subtitles_filter_available(missing));
+        let not_a_binary = std::path::Path::new(".");
+        assert!(!is_filter_available(not_a_binary, "subtitles"));
+        assert!(!lut3d_available(not_a_binary));
+        assert!(!subtitles_filter_available(not_a_binary));
     }
 
     // --- Timed helper / policy helpers (RUNNER-TIMEOUT-POLICY T1612

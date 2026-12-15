@@ -308,6 +308,64 @@
 //! currently rejects a non-identity transform at its extract
 //! stage, so no duplicate preset panel is added here.
 //!
+//! Blending + anchor section (T2624, migration 3.5.3 remainder):
+//! [`render_blending_section`] mounts in [`render_inspector`] after
+//! Green Screen for visual kinds whenever the view carries a
+//! [`ClipPropsView::blend`] snapshot, mirroring the web inspector's
+//! "Blending" section (`BlendingSection.tsx`: a blend-mode select
+//! over the 28 `BLEND_MODES` of `packages/core/src/video/types.ts`,
+//! plus a Blend Opacity `0..=100` slider shown only while the mode
+//! is not `"normal"`). Read-first verdict (T2624): the model
+//! carries the fields clip-locally — `model::Clip::blend_mode:
+//! Option<String>` (web `blendMode`; absent == `"normal"`) and
+//! `blend_opacity: Option<f64>` (web `blendOpacity`, `0..100`
+//! scale, absent == `100`) — so `from_model_clip*` seeds the
+//! snapshot *resolved* via [`blend_props_from_model_clip`]
+//! (unknown stored spellings read as Normal, the web
+//! `isBlendMode`/`resolveLayerBlendMode` fallback);
+//! [`ClipPropsView::new`] has no clip and stays `None`. The
+//! section is editable view state (mode combo box + blend-opacity
+//! slider) but neither preview nor export composites a blend
+//! natively: `preview.rs` grabs single-clip stills through
+//! crop/chroma/scale/effects only (no backdrop composite, no
+//! `blend_mode` read at all), and `export.rs` rejects any
+//! non-`"normal"` `blend_mode` by name at its extract stage
+//! (`stage 'extract': clip {id}: blend_mode {mode} is not
+//! supported yet`) while its overlay fold
+//! (`build_overlay_concat_export_args`) composites with a plain
+//! `overlay=eof_action=pass` and the export spec carries no
+//! blend fields. So [`ClipPropsView::apply_to_model_clip`] never
+//! writes the snapshot back and neither `changed_fields` list
+//! reports it; the app host (STOP-reported hunk — see
+//! [`ClipPropsView::blend`]) diffs with
+//! [`blend_props_differ_from_model`] and writes
+//! [`BlendProps::to_model_blend_mode_option`] /
+//! [`BlendProps::to_model_blend_opacity_option`] into
+//! `clip.blend_mode` / `clip.blend_opacity` plus `mark_dirty`
+//! (after `apply_to_model_clip` — see the sequencing warning on
+//! the field), which export will still reject by name until its
+//! `blend` filter builder lands (STOP-reported preview/export
+//! hunks, exact sites on the field docs).
+//! Anchor point (same slice): the Transform section gains
+//! Anchor X/Y percent rows over [`ClipPropsView::anchor`],
+//! mirroring web `TransformTab.tsx`'s "Anchor Point" fields
+//! (model `transform.anchor` fractions; the web engines draw at
+//! `position - anchor * size`, so the anchor is the clip-local
+//! fraction the position/scale/rotation pivot around — see
+//! [`AnchorProps`]). Seeded resolved from
+//! `clip.transform.anchor` by `from_model_clip*` via
+//! [`anchor_props_from_model_clip`]; the same app-boundary seam
+//! as blend ([`anchor_props_differ_from_model`], never written by
+//! `apply_to_model_clip`, never in either `changed_fields`
+//! list). Honest render scope: preview ignores the anchor (it
+//! paints the grabbed frame centred, no transform placement),
+//! and export's identity gate
+//! (`extractor_transform_is_identity`) accepts only a centre
+//! (`0.0`/`0.5`) anchor — any other anchor is a non-identity
+//! transform and rejects at extract until the overlay placement
+//! math lands (STOP-reported hunk — see [`ClipPropsView::anchor`]
+//! and [`ANCHOR_APPLY_NOTE`]).
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -674,6 +732,45 @@ pub const DEFAULT_GREENSCREEN_SPILL_SUPPRESSION: f32 = 0.0;
 /// (`keyColor || { r: 0, g: 1, b: 0 }`), also the per-channel
 /// non-finite / missing sanitize fallbacks.
 pub const DEFAULT_GREENSCREEN_KEY_COLOR: [f32; 3] = [0.0, 1.0, 0.0];
+/// Minimum blend opacity, in percent (web `BlendingSection.tsx`
+/// Blend Opacity slider `min=0`; stored on the model as
+/// `blendOpacity` on the `0..100` scale).
+pub const MIN_BLEND_OPACITY_PERCENT: f32 = 0.0;
+/// Maximum blend opacity, in percent (web slider `max=100`).
+pub const MAX_BLEND_OPACITY_PERCENT: f32 = 100.0;
+/// Default blend opacity, in percent: an absent model
+/// `blend_opacity` reads as `100` (web `clip?.blendOpacity ?? 100`;
+/// the native `blend_opacity_factor` absent case likewise), also
+/// the non-finite sanitize fallback.
+pub const DEFAULT_BLEND_OPACITY_PERCENT: f32 = 100.0;
+/// Honest scope note shown in the Blending section (T2624):
+/// neither preview nor export composites a blend natively —
+/// preview grabs single-clip stills (no backdrop), and the
+/// export extract stage rejects a non-normal `blend_mode` by
+/// name (its overlay fold is a plain `overlay=`) — so the
+/// section's edits save nowhere until the app host applies them
+/// (and export still rejects them by name — see
+/// [`ClipPropsView::blend`]).
+pub const BLEND_APPLY_NOTE: &str =
+    "Blend modes are view-only — preview doesn't composite blends and export doesn't render them yet (a non-normal blend mode is rejected at export), so edits save nowhere until the app applies them";
+/// Minimum anchor-point fraction: the web "Anchor Point" fields
+/// are percents of the clip's own placed size (`0%` = its
+/// leading edge); the stored fraction runs `0..=1`.
+pub const MIN_ANCHOR_FRACTION: f32 = 0.0;
+/// Maximum anchor-point fraction (see [`MIN_ANCHOR_FRACTION`]).
+pub const MAX_ANCHOR_FRACTION: f32 = 1.0;
+/// Default anchor-point fraction: the centred pivot every model
+/// default transform carries (`anchor: {x: 0.5, y: 0.5}`), also
+/// the non-finite sanitize fallback.
+pub const DEFAULT_ANCHOR_FRACTION: f32 = 0.5;
+/// Honest scope note shown under the Transform section's anchor
+/// rows (T2624): the anchor is stored on this clip
+/// (`model::Transform::anchor`), but preview paints frames
+/// centred (no anchor placement) and export's identity gate
+/// accepts only a centre anchor, so edits save nowhere until
+/// the app host applies them (see [`ClipPropsView::anchor`]).
+pub const ANCHOR_APPLY_NOTE: &str =
+    "Anchor lives on this clip's transform — preview paints centred (no anchor placement) and export accepts only a centre anchor, so edits save nowhere until the app applies them";
 
 /// One loudness target preset of the Loudness section's target
 /// combo box (T2582): the web clip inspector's three presets
@@ -2174,6 +2271,113 @@ pub struct ClipPropsView {
     /// [`sanitize_greenscreen_props`] (all unit fields `0..=1`,
     /// non-finite -> per-field web defaults).
     pub greenscreen: Option<GreenScreenProps>,
+    /// Blending snapshot for the Blending section (T2624,
+    /// migration 3.5.3 remainder): this clip's blend mode (one of
+    /// the 28 web `BLEND_MODES`) and blend opacity (`0..100`,
+    /// model `blendOpacity`); `None` only on unseeded views
+    /// ([`ClipPropsView::new`] — no clip to read). Only shown for
+    /// visual kinds when `Some` (see [`render_inspector`], after
+    /// Green Screen), mirroring the web inspector's "Blending"
+    /// section (`BlendingSection.tsx`).
+    ///
+    /// Seeding verdict (read-first, T2624): the model carries
+    /// both fields clip-locally — `clip.blend_mode:
+    /// Option<String>` (web `blendMode`, `video/types.ts` /
+    /// `core` `Clip.blendMode`; absent == `"normal"`) and
+    /// `clip.blend_opacity: Option<f64>` (web `blendOpacity` on
+    /// the `0..100` scale; absent == `100`) — so
+    /// `from_model_clip*` seeds it *resolved* via
+    /// [`blend_props_from_model_clip`]: an absent/unknown mode
+    /// reads as [`BlendModeKind::Normal`] (the web
+    /// `isBlendMode`/`resolveLayerBlendMode` fallback) and an
+    /// absent/non-finite opacity as `100`. The data is
+    /// clip-local, so no app-host resolution is needed (the crop
+    /// identity-seed pattern, T2549).
+    ///
+    /// App-boundary seam (like [`crop`](Self::crop)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere —
+    /// `clip.blend_mode` and `clip.blend_opacity` are preserved
+    /// untouched — and neither `changed_fields` list reports it,
+    /// so edits never dirty the view; `refreshed_from_model`
+    /// likewise preserves it untouched. Persistence is the app
+    /// host's job at apply time (STOP-reported hunk): in
+    /// `apply_inspector_to_model_clip` (`app.rs`, beside the
+    /// crop/greenscreen apply blocks), when
+    /// [`blend_props_differ_from_model`] reports a diff, write
+    /// [`BlendProps::to_model_blend_mode_option`] /
+    /// [`BlendProps::to_model_blend_opacity_option`] into
+    /// `clip.blend_mode` / `clip.blend_opacity` plus
+    /// `mark_dirty`. Sequencing warning for that hunk: write the
+    /// blend fields *after* `apply_to_model_clip`, never before
+    /// — the adapter back-solves `transform.opacity` from the
+    /// view's effective opacity divided by the *stored*
+    /// `blend_opacity` factor, so writing a new blend opacity
+    /// first would silently re-derive `transform.opacity`
+    /// against it (web keeps `transform.opacity` and
+    /// `blendOpacity` as independent fields; writing after
+    /// keeps the Transform opacity slider's stored value and
+    /// lets the blend slider change only the blend strength).
+    /// That write is honest but not yet renderable: neither
+    /// `preview.rs` (single-clip crop/chroma/scale/effects grab
+    /// in `build_frame_args_with_crop_chroma_effects_os` — no
+    /// backdrop composite exists to blend onto) nor `export.rs`
+    /// (the extract stage rejects any non-normal `blend_mode`
+    /// by name; `build_overlay_concat_export_args` folds with a
+    /// plain `overlay=eof_action=pass` and `ExportClipSpec`
+    /// carries no blend fields) composites a blend, so an
+    /// applied non-normal mode still fails export by name until
+    /// those builders land (STOP-reported preview/export hunks —
+    /// see [`BLEND_APPLY_NOTE`]). Sanitized by
+    /// [`sanitize`](Self::sanitize) via
+    /// [`sanitize_blend_props`] (opacity `0..=100`, non-finite ->
+    /// [`DEFAULT_BLEND_OPACITY_PERCENT`]).
+    pub blend: Option<BlendProps>,
+    /// Anchor-point snapshot for the Transform section's Anchor
+    /// rows (T2624, migration 3.5.3 remainder): the clip-local
+    /// pivot fractions (`transform.anchor`, web
+    /// `TransformTab.tsx` "Anchor Point" percent fields);
+    /// `None` only on unseeded views ([`ClipPropsView::new`] —
+    /// no clip to read). Only shown for visual kinds when `Some`
+    /// (see [`render_inspector`], inside Transform).
+    ///
+    /// Semantics (web read-only audit, T2624): `anchor` is a
+    /// fraction of the clip's own placed size — the web engines
+    /// draw at `position - anchor * size`
+    /// (`video-engine.ts` / `canvas2d-fallback-renderer.ts`), so
+    /// `(0.5, 0.5)` (the model default) pivots scale/rotation
+    /// about the centre and `(0, 0)` about the top-left.
+    /// Unlike [`blend`](Self::blend) the anchor persists
+    /// nothing new — it is already written by every web/native
+    /// transform writer — but natively nothing reads it back:
+    /// `preview.rs` has no `transform.anchor` read (its grab is
+    /// crop/chroma/scale/effects onto a centred paint), and
+    /// `export.rs`'s `extractor_transform_is_identity` accepts
+    /// only a centre (`0.0`/`0.5`) anchor, rejecting any other
+    /// as a non-identity transform at extract.
+    ///
+    /// Seeding: clip-local, so `from_model_clip*` seeds it
+    /// *resolved* via [`anchor_props_from_model_clip`] from
+    /// `clip.transform.anchor` (clamped to the fraction range,
+    /// non-finite -> [`DEFAULT_ANCHOR_FRACTION`]).
+    ///
+    /// App-boundary seam (like [`blend`](Self::blend)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot — every
+    /// `clip.transform.anchor` component (and its unknown
+    /// `Point::extra` keys) is preserved untouched — and neither
+    /// `changed_fields` list reports it, so edits never dirty
+    /// the view; `refreshed_from_model` likewise preserves it
+    /// untouched. Persistence is the app host's job at apply
+    /// time (STOP-reported hunk, same site as blend): when
+    /// [`anchor_props_differ_from_model`] reports a diff, assign
+    /// the components only,
+    /// `clip.transform.anchor.x/y = props.to_model_anchor_pair()`
+    /// (never replacing the `Point`, so `extra` survives), plus
+    /// `mark_dirty`. Sanitized by [`sanitize`](Self::sanitize)
+    /// via [`sanitize_anchor_props`] (fractions `0..=1`,
+    /// non-finite -> `0.5`).
+    pub anchor: Option<AnchorProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -2327,6 +2531,8 @@ impl ClipPropsView {
             loudness: None,
             masks: None,
             greenscreen: None,
+            blend: None,
+            anchor: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -2413,6 +2619,20 @@ impl ClipPropsView {
         // like the crop identity).
         if let Some(greenscreen) = self.greenscreen.as_mut() {
             sanitize_greenscreen_props(greenscreen);
+        }
+        // Blending snapshot (T2624): blend opacity clamped to
+        // `0..=100` via `sanitize_blend_props` (the mode is an
+        // enum, so it needs no repair). `Some` stays `Some`
+        // (Normal/100 is a meaningful resolved state, like the
+        // crop identity).
+        if let Some(blend) = self.blend.as_mut() {
+            sanitize_blend_props(blend);
+        }
+        // Anchor snapshot (T2624): fractions clamped to `0..=1`
+        // via `sanitize_anchor_props`. `Some` stays `Some` (the
+        // centred default is a meaningful resolved state).
+        if let Some(anchor) = self.anchor.as_mut() {
+            sanitize_anchor_props(anchor);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -2796,6 +3016,16 @@ impl ClipPropsView {
             // the disabled defaults — clip-local data, so no
             // app-host resolution is needed (see `greenscreen`).
             greenscreen: greenscreen_props_from_model_clip(clip),
+            // Blending snapshot (T2624): seeded *resolved* from
+            // the clip's own `blend_mode` / `blend_opacity`
+            // (absent/unknown mode -> Normal, absent opacity ->
+            // 100) — clip-local data, so no app-host resolution
+            // is needed (see `blend`).
+            blend: blend_props_from_model_clip(clip),
+            // Anchor snapshot (T2624): seeded *resolved* from
+            // the clip's own `transform.anchor` (clamped
+            // fractions, non-finite -> 0.5 — see `anchor`).
+            anchor: anchor_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2969,8 +3199,22 @@ impl ClipPropsView {
     /// `clip.effects` entry are preserved untouched; the app host
     /// diffs with [`greenscreen_props_differ_from_model`] and
     /// writes [`GreenScreenProps::to_model_chroma_key_option`] at
-    /// its boundary (see that field). All other
-    /// model fields (identity, in/out points, anchor, other
+    /// its boundary (see that field). [`blend`](Self::blend) is
+    /// likewise not written (T2624 seam, crop-shaped):
+    /// `clip.blend_mode` / `clip.blend_opacity` are preserved
+    /// untouched; the app host diffs with
+    /// [`blend_props_differ_from_model`] and writes
+    /// [`BlendProps::to_model_blend_mode_option`] /
+    /// [`BlendProps::to_model_blend_opacity_option`] *after*
+    /// this adapter at its boundary (see that field for the
+    /// sequencing warning). [`anchor`](Self::anchor) is likewise
+    /// not written (T2624 seam): every
+    /// `clip.transform.anchor` component and its unknown
+    /// `Point::extra` keys are preserved untouched; the app host
+    /// diffs with [`anchor_props_differ_from_model`] and assigns
+    /// [`AnchorProps::to_model_anchor_pair`] components at its
+    /// boundary (see that field). All other
+    /// model fields (identity, in/out points, other
     /// effects, ...) are left untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
@@ -3057,6 +3301,18 @@ impl ClipPropsView {
         // seam, see the doc comment): it is read-only project-level
         // state with no `model::Clip` storage; the clip — opaque
         // `object_removal` included — is preserved untouched.
+        // `blend` is likewise deliberately not written (T2624
+        // seam, see the doc comment): `clip.blend_mode` /
+        // `clip.blend_opacity` are preserved untouched — the app
+        // host writes them *after* this adapter on a
+        // `blend_props_differ_from_model` diff (writing first
+        // would re-derive `transform.opacity` above against the
+        // new blend factor).
+        // `anchor` is likewise deliberately not written (T2624
+        // seam, see the doc comment): `clip.transform.anchor`
+        // (components and `Point::extra` alike) is preserved
+        // untouched — the app host assigns the snapshot's pair
+        // on an `anchor_props_differ_from_model` diff.
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -3150,7 +3406,17 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// live on the clip at `chroma_key` / in a `"chromaKey"` effect,
 /// the app-boundary seam keeps it out of this list exactly like
 /// `crop`, and the host diffs it against the clip via
-/// [`greenscreen_props_differ_from_model`]), and
+/// [`greenscreen_props_differ_from_model`]),
+/// `blend` (the Blending section's snapshot, T2624 — also
+/// not written back by [`ClipPropsView::apply_to_model_clip`];
+/// although the mode/opacity live on the clip at
+/// `blend_mode` / `blend_opacity`, the app-boundary seam keeps
+/// it out of this list exactly like `crop`, and the host diffs
+/// it against the clip via [`blend_props_differ_from_model`]),
+/// `anchor` (the Transform section's anchor snapshot, T2624 —
+/// likewise not written back here although it lives at
+/// `transform.anchor`; the host diffs it via
+/// [`anchor_props_differ_from_model`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -3317,7 +3583,11 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// [`ClipPropsView::loudness`]). The `greenscreen` snapshot
 /// (T2615) is likewise never reported here — it is diffed against
 /// the model clip by the app host via
-/// [`greenscreen_props_differ_from_model`], not view-vs-view.
+/// [`greenscreen_props_differ_from_model`], not view-vs-view. The
+/// `blend` (T2624) and `anchor` (T2624) snapshots are likewise
+/// never reported here — they are diffed against the model clip
+/// by the app host via [`blend_props_differ_from_model`] /
+/// [`anchor_props_differ_from_model`], not view-vs-view.
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -3437,7 +3707,8 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// the caller, beyond this helper. Context and view-only
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
 /// `preserve_end`, `muted`, text fields, the transition snapshot,
-/// the greenscreen snapshot)
+/// the greenscreen snapshot, the blend snapshot, the anchor
+/// snapshot)
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), and the base speed rate
@@ -6065,6 +6336,659 @@ fn show_greenscreen_controls(ui: &mut egui::Ui, props: &mut GreenScreenProps) {
     ui.label(egui::RichText::new(GREENSCREEN_APPLY_NOTE).small().weak());
 }
 
+/// Clip blend mode (T2624): the web `BlendMode` union
+/// (`packages/core/src/video/types.ts` `BLEND_MODES` — every mode
+/// the Blending section's select offers; storage spelling is the
+/// model `blendMode` string). The list order here is the
+/// `BLEND_MODES` declaration order; web displays them grouped
+/// (Premiere groups in `blend-reference.ts` `BLEND_MODE_GROUPS`),
+/// which the flat egui combo box does not reproduce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendModeKind {
+    /// `"normal"`: ordinary source-over compositing (the absent
+    /// model spelling).
+    Normal,
+    /// `"multiply"`.
+    Multiply,
+    /// `"screen"`.
+    Screen,
+    /// `"overlay"`.
+    Overlay,
+    /// `"darken"`.
+    Darken,
+    /// `"lighten"`.
+    Lighten,
+    /// `"color-dodge"`.
+    ColorDodge,
+    /// `"color-burn"`.
+    ColorBurn,
+    /// `"hard-light"`.
+    HardLight,
+    /// `"soft-light"`.
+    SoftLight,
+    /// `"difference"`.
+    Difference,
+    /// `"exclusion"`.
+    Exclusion,
+    /// `"hue"`.
+    Hue,
+    /// `"saturation"`.
+    Saturation,
+    /// `"color"`.
+    Color,
+    /// `"luminosity"`.
+    Luminosity,
+    /// `"add"`.
+    Add,
+    /// `"linear-dodge"`.
+    LinearDodge,
+    /// `"linear-burn"`.
+    LinearBurn,
+    /// `"darker-color"`.
+    DarkerColor,
+    /// `"lighter-color"`.
+    LighterColor,
+    /// `"linear-light"`.
+    LinearLight,
+    /// `"vivid-light"`.
+    VividLight,
+    /// `"pin-light"`.
+    PinLight,
+    /// `"hard-mix"`.
+    HardMix,
+    /// `"subtract"`.
+    Subtract,
+    /// `"divide"`.
+    Divide,
+    /// `"dissolve"`.
+    Dissolve,
+}
+
+impl BlendModeKind {
+    /// Every mode, in web `BLEND_MODES` declaration order
+    /// (`types.ts`).
+    pub const ALL: &'static [BlendModeKind; 28] = &[
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Darken,
+        Self::Lighten,
+        Self::ColorDodge,
+        Self::ColorBurn,
+        Self::HardLight,
+        Self::SoftLight,
+        Self::Difference,
+        Self::Exclusion,
+        Self::Hue,
+        Self::Saturation,
+        Self::Color,
+        Self::Luminosity,
+        Self::Add,
+        Self::LinearDodge,
+        Self::LinearBurn,
+        Self::DarkerColor,
+        Self::LighterColor,
+        Self::LinearLight,
+        Self::VividLight,
+        Self::PinLight,
+        Self::HardMix,
+        Self::Subtract,
+        Self::Divide,
+        Self::Dissolve,
+    ];
+
+    /// The stored web/model spelling (model `blendMode`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+            Self::Overlay => "overlay",
+            Self::Darken => "darken",
+            Self::Lighten => "lighten",
+            Self::ColorDodge => "color-dodge",
+            Self::ColorBurn => "color-burn",
+            Self::HardLight => "hard-light",
+            Self::SoftLight => "soft-light",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Hue => "hue",
+            Self::Saturation => "saturation",
+            Self::Color => "color",
+            Self::Luminosity => "luminosity",
+            Self::Add => "add",
+            Self::LinearDodge => "linear-dodge",
+            Self::LinearBurn => "linear-burn",
+            Self::DarkerColor => "darker-color",
+            Self::LighterColor => "lighter-color",
+            Self::LinearLight => "linear-light",
+            Self::VividLight => "vivid-light",
+            Self::PinLight => "pin-light",
+            Self::HardMix => "hard-mix",
+            Self::Subtract => "subtract",
+            Self::Divide => "divide",
+            Self::Dissolve => "dissolve",
+        }
+    }
+
+    /// Parse the stored web spelling; anything else is `None`
+    /// (callers fall back to Normal — see
+    /// [`blend_mode_kind_from_model_str`]).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|mode| mode.web_str() == value)
+    }
+
+    /// Display label (web `getBlendModeName`,
+    /// `composite-engine.ts`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Darken => "Darken",
+            Self::Lighten => "Lighten",
+            Self::ColorDodge => "Color Dodge",
+            Self::ColorBurn => "Color Burn",
+            Self::HardLight => "Hard Light",
+            Self::SoftLight => "Soft Light",
+            Self::Difference => "Difference",
+            Self::Exclusion => "Exclusion",
+            Self::Hue => "Hue",
+            Self::Saturation => "Saturation",
+            Self::Color => "Color",
+            Self::Luminosity => "Luminosity",
+            Self::Add => "Add",
+            Self::LinearDodge => "Linear Dodge",
+            Self::LinearBurn => "Linear Burn",
+            Self::DarkerColor => "Darker Color",
+            Self::LighterColor => "Lighter Color",
+            Self::LinearLight => "Linear Light",
+            Self::VividLight => "Vivid Light",
+            Self::PinLight => "Pin Light",
+            Self::HardMix => "Hard Mix",
+            Self::Subtract => "Subtract",
+            Self::Divide => "Divide",
+            Self::Dissolve => "Dissolve",
+        }
+    }
+
+    /// Whether this is ordinary compositing (`"normal"` — the
+    /// web Blending section hides the blend-opacity slider and
+    /// the export extract stage accepts only this mode).
+    pub fn is_normal(self) -> bool {
+        self == Self::Normal
+    }
+}
+
+/// Blending snapshot for the Blending section (T2624): the
+/// clip's blend mode plus its blend opacity, as an editable
+/// view clone. Stored on [`ClipPropsView::blend`]; see that
+/// field for the seeding verdict and the app-boundary apply
+/// seam — this struct writes nothing to the model itself.
+///
+/// Web mapping (`BlendingSection.tsx`): `mode` is the select
+/// value (`clip.blendMode || "normal"`), `blend_opacity_percent`
+/// is the Blend Opacity slider (`clip.blendOpacity ?? 100`, the
+/// `0..100` model scale — distinct from the Transform section's
+/// effective opacity, which this file derives as
+/// `transform.opacity * blend_opacity / 100`; see
+/// [`blend_opacity_factor`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendProps {
+    /// Blend mode (model `blendMode`).
+    pub mode: BlendModeKind,
+    /// Blend opacity in percent, `0..=100` (model
+    /// `blendOpacity`); shown by the section only while the mode
+    /// is not Normal (web parity), but carried/sanitized
+    /// regardless so a stored value survives a round-trip
+    /// through Normal.
+    pub blend_opacity_percent: f32,
+    /// Whether the snapshot was seeded from the clip's stored
+    /// blend data (`true` — `from_model_clip*` always seeds
+    /// `true`, see [`blend_props_from_model_clip`]) or is an
+    /// unseeded placeholder (`false`, the [`Default`]). The
+    /// section shows an honest unavailable note and no editors
+    /// while `false`, and [`blend_props_differ_from_model`]
+    /// never reports a diff for one (the crop unresolved rule,
+    /// T2549). Unlike multicam/masking there is no second data
+    /// level to resolve from.
+    pub resolved: bool,
+}
+
+impl Default for BlendProps {
+    /// The unresolved placeholder: Normal mode at full blend
+    /// opacity, not seeded.
+    fn default() -> Self {
+        Self {
+            mode: BlendModeKind::Normal,
+            blend_opacity_percent: DEFAULT_BLEND_OPACITY_PERCENT,
+            resolved: false,
+        }
+    }
+}
+
+impl BlendProps {
+    /// Sanitize in place (see [`sanitize_blend_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_blend_props(self);
+    }
+
+    /// The model spelling of the mode: `Some(web_str)` for a
+    /// non-normal mode, or `None` for Normal — so callers can
+    /// store an absent `Clip::blend_mode` instead of `"normal"`
+    /// (the two spellings read identically everywhere: seeding,
+    /// the web `resolveBlendMode`, and the export extract gate
+    /// all treat absent as normal). Pure conversion (reads the
+    /// sanitized copy only); callers must gate the write on
+    /// [`blend_props_differ_from_model`] so an unresolved
+    /// placeholder never lands and a stored `"normal"` is not
+    /// churned to `None` by an unrelated apply.
+    pub fn to_model_blend_mode_option(&self) -> Option<String> {
+        let mut clean = self.clone();
+        clean.sanitize();
+        if clean.mode.is_normal() {
+            None
+        } else {
+            Some(clean.mode.web_str().to_string())
+        }
+    }
+
+    /// The model spelling of the blend opacity:
+    /// `Some(percent)` on the `0..100` scale, or `None` at
+    /// [`DEFAULT_BLEND_OPACITY_PERCENT`] — so callers can store
+    /// an absent `Clip::blend_opacity` instead of a redundant
+    /// `100` (absent reads back as `100` on every consumer).
+    /// Pure conversion (reads the sanitized copy only); same
+    /// differ-gating rule as
+    /// [`to_model_blend_mode_option`](Self::to_model_blend_mode_option).
+    pub fn to_model_blend_opacity_option(&self) -> Option<f64> {
+        let mut clean = self.clone();
+        clean.sanitize();
+        if clean.blend_opacity_percent == DEFAULT_BLEND_OPACITY_PERCENT {
+            None
+        } else {
+            Some(f64::from(clean.blend_opacity_percent))
+        }
+    }
+}
+
+/// Clamp a blend opacity percent into `0..=100` (T2624; the web
+/// slider range): finite input saturates at the bounds (`-0.0`
+/// normalises to `0.0`); non-finite input falls back to
+/// [`DEFAULT_BLEND_OPACITY_PERCENT`] (`100`).
+pub fn clamp_blend_opacity_percent(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_BLEND_OPACITY_PERCENT, MAX_BLEND_OPACITY_PERCENT);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        DEFAULT_BLEND_OPACITY_PERCENT
+    }
+}
+
+/// Sanitize a [`BlendProps`] snapshot in place (T2624): the
+/// blend opacity goes through [`clamp_blend_opacity_percent`];
+/// the mode is an enum (always valid) and
+/// [`resolved`](BlendProps::resolved) is left untouched.
+pub fn sanitize_blend_props(props: &mut BlendProps) {
+    props.blend_opacity_percent = clamp_blend_opacity_percent(props.blend_opacity_percent);
+}
+
+/// Read a clip's blend mode from its stored model spelling
+/// (T2624): a recognised web spelling maps to its
+/// [`BlendModeKind`]; `None`, an empty string, or any unknown
+/// spelling reads as Normal — the web fallback
+/// (`blend-reference.ts` `isBlendMode` guard +
+/// `resolveLayerBlendMode`'s `?? "normal"`). Pure.
+pub fn blend_mode_kind_from_model_str(value: Option<&str>) -> BlendModeKind {
+    value
+        .and_then(BlendModeKind::from_web_str)
+        .unwrap_or(BlendModeKind::Normal)
+}
+
+/// Read a clip's blend opacity percent from its stored model
+/// value (T2624): a finite `0..100` value clamps in `f64` first
+/// (so a huge stored value saturates instead of overflowing the
+/// `f32` cast), then casts; `None`/non-finite reads as
+/// [`DEFAULT_BLEND_OPACITY_PERCENT`] (web `?? 100` /
+/// `blend_opacity_factor` absent case). `-0.0` normalises to
+/// `0.0`. Pure helper for the seeding read below.
+fn blend_opacity_percent_from_model(value: Option<f64>) -> f32 {
+    match value {
+        Some(v) if v.is_finite() => {
+            let clamped = v.clamp(
+                f64::from(MIN_BLEND_OPACITY_PERCENT),
+                f64::from(MAX_BLEND_OPACITY_PERCENT),
+            );
+            let percent = clamped as f32;
+            if percent == 0.0 {
+                0.0
+            } else {
+                percent
+            }
+        }
+        _ => DEFAULT_BLEND_OPACITY_PERCENT,
+    }
+}
+
+/// Resolved blending snapshot from a model clip (T2624) — the
+/// seeding entry point for `from_model_clip*` (and the app
+/// host's optional idempotent re-seed): always `Some`,
+/// [`resolved`](BlendProps::resolved) `true`, because the blend
+/// data is clip-local (`clip.blend_mode` / `clip.blend_opacity`)
+/// and fully readable here. An absent/unknown mode seeds
+/// Normal and an absent/non-finite opacity seeds `100`, so an
+/// untouched snapshot converts back to the absent spellings
+/// ([`BlendProps::to_model_blend_mode_option`] /
+/// [`to_model_blend_opacity_option`](BlendProps::to_model_blend_opacity_option))
+/// and [`blend_props_differ_from_model`] reports no diff
+/// against an absent blend. Pure: reads `clip` only.
+pub fn blend_props_from_model_clip(clip: &model::Clip) -> Option<BlendProps> {
+    let mut props = BlendProps {
+        mode: blend_mode_kind_from_model_str(clip.blend_mode.as_deref()),
+        blend_opacity_percent: blend_opacity_percent_from_model(clip.blend_opacity),
+        resolved: true,
+    };
+    props.sanitize();
+    Some(props)
+}
+
+/// Whether a blending snapshot's canonical model spelling
+/// differs from the model clip's (T2624) — the app host's
+/// apply-time diff (the crop snapshot's
+/// [`crop_props_differ_from_model`] precedent; here the
+/// comparison target is the clip itself, since the blend is
+/// clip-local): both sides canonicalize through
+/// [`BlendProps::to_model_blend_mode_option`] /
+/// [`BlendProps::to_model_blend_opacity_option`] — the
+/// snapshot's own, and the seeded snapshot's (so representation-
+/// only differences never materialize a write: a stored
+/// `"normal"` vs an absent mode, a stored `100.0` opacity vs an
+/// absent one, an unknown stored mode spelling that seeded as
+/// Normal, and a stored `f64` opacity that sanitizes to the
+/// seeded `f32` all compare equal). Always `false` for
+/// unresolved snapshots: there is no seeded model data to
+/// persist, so an unseeded placeholder never writes (the crop
+/// unresolved rule). Exact `==` on the converted pair, matching
+/// the file's no-epsilon convention. Pure: reads both inputs
+/// only.
+pub fn blend_props_differ_from_model(props: &BlendProps, clip: &model::Clip) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let seeded = blend_props_from_model_clip(clip).expect("blend seed is always Some");
+    (
+        props.to_model_blend_mode_option(),
+        props.to_model_blend_opacity_option(),
+    ) != (
+        seeded.to_model_blend_mode_option(),
+        seeded.to_model_blend_opacity_option(),
+    )
+}
+
+/// Render the Blending section (T2624, migration 3.5.3
+/// remainder): a "Blending" collapsing section over a
+/// [`BlendProps`] snapshot, sanitized first. A blend-mode combo
+/// box over every [`BlendModeKind::ALL`] entry (labelled like
+/// web's `getBlendModeName`) and — only while the mode is not
+/// Normal, web parity — a Blend opacity percent slider
+/// (`0..=100`), sanitized after each editor. Closes with
+/// [`BLEND_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — neither
+/// preview nor export composites a blend natively (see the
+/// module docs), and persistence is the app host's apply (see
+/// [`ClipPropsView::blend`]). An unresolved snapshot
+/// (placeholder — only manually built views; `from_model_clip*`
+/// always seeds resolved) shows an unavailable note with no
+/// editors. [`render_inspector`] calls this for visual kinds
+/// carrying a snapshot, after Green Screen; also callable
+/// standalone.
+pub fn render_blending_section(ui: &mut egui::Ui, props: &mut BlendProps) {
+    sanitize_blend_props(props);
+    let _ = egui::CollapsingHeader::new("Blending")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_blending_controls(ui, props);
+        });
+}
+
+/// Blending controls without the section heading (factored out
+/// of [`render_blending_section`] like the crop/greenscreen
+/// controls): the mode combo box, the (non-normal only) blend
+/// -opacity slider, and the apply note. Sanitizes first
+/// (idempotent) and after each editor row.
+fn show_blending_controls(ui: &mut egui::Ui, props: &mut BlendProps) {
+    sanitize_blend_props(props);
+    if !props.resolved {
+        ui.label(
+            egui::RichText::new(
+                "Blending unavailable — no blend settings were seeded for this clip",
+            )
+            .small()
+            .weak(),
+        );
+        ui.label(egui::RichText::new(BLEND_APPLY_NOTE).small().weak());
+        return;
+    }
+    // Mode combo box (web `Select` shape): every web mode by its
+    // `getBlendModeName` label; selection assigns the enum
+    // directly (invalid states are unrepresentable).
+    egui::ComboBox::from_label("Blend mode")
+        .selected_text(props.mode.label())
+        .show_ui(ui, |ui| {
+            for mode in BlendModeKind::ALL {
+                ui.selectable_value(&mut props.mode, *mode, mode.label());
+            }
+        });
+    sanitize_blend_props(props);
+    // Blend opacity (web parity): the model `blendOpacity`
+    // `0..100` slider is offered only for a non-normal mode.
+    if !props.mode.is_normal() {
+        ui.add(
+            Slider::new(
+                &mut props.blend_opacity_percent,
+                MIN_BLEND_OPACITY_PERCENT..=MAX_BLEND_OPACITY_PERCENT,
+            )
+            .text("Blend opacity")
+            .clamping(egui::SliderClamping::Always)
+            .custom_formatter(|v, _| format!("{v:.0}%")),
+        );
+        sanitize_blend_props(props);
+    }
+    ui.label(egui::RichText::new(BLEND_APPLY_NOTE).small().weak());
+}
+
+/// Anchor-point snapshot for the Transform section's Anchor rows
+/// (T2624): the clip-local pivot fractions, as an editable view
+/// clone. Stored on [`ClipPropsView::anchor`]; see that field
+/// for the semantics, the seeding verdict and the app-boundary
+/// apply seam — this struct writes nothing to the model itself.
+///
+/// Web mapping (`TransformTab.tsx` "Anchor Point" fields): the
+/// fields edit percents (`anchor.x * 100`), so the snapshot
+/// stores the `0..=1` fractions directly and the rows format
+/// them as `%`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorProps {
+    /// Horizontal anchor fraction, `0..=1` (model
+    /// `transform.anchor.x`): `0` pivots on the clip's left
+    /// edge, `0.5` (the default) on its centre.
+    pub x: f32,
+    /// Vertical anchor fraction, `0..=1` (model
+    /// `transform.anchor.y`): `0` pivots on the clip's top edge,
+    /// `0.5` (the default) on its centre.
+    pub y: f32,
+    /// Whether the snapshot was seeded from the clip's stored
+    /// anchor (`true` — `from_model_clip*` always seeds `true`,
+    /// see [`anchor_props_from_model_clip`]) or is an unseeded
+    /// placeholder (`false`, the [`Default`]). The rows show an
+    /// honest unavailable note and no editors while `false`,
+    /// and [`anchor_props_differ_from_model`] never reports a
+    /// diff for one (the crop unresolved rule, T2549).
+    pub resolved: bool,
+}
+
+impl Default for AnchorProps {
+    /// The unresolved placeholder: the centred model default
+    /// (`0.5, 0.5`), not seeded.
+    fn default() -> Self {
+        Self {
+            x: DEFAULT_ANCHOR_FRACTION,
+            y: DEFAULT_ANCHOR_FRACTION,
+            resolved: false,
+        }
+    }
+}
+
+impl AnchorProps {
+    /// Sanitize in place (see [`sanitize_anchor_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_anchor_props(self);
+    }
+
+    /// The model spelling of this snapshot: the sanitized
+    /// `(x, y)` fractions as `f64`, for component-wise assignment
+    /// into `clip.transform.anchor.x/y` at the app boundary
+    /// (assigning components — never replacing the `Point` —
+    /// preserves its unknown `extra` keys). Pure conversion
+    /// (reads the sanitized copy only); callers must gate the
+    /// write on [`anchor_props_differ_from_model`] so an
+    /// unresolved placeholder never lands.
+    pub fn to_model_anchor_pair(&self) -> (f64, f64) {
+        let mut clean = self.clone();
+        clean.sanitize();
+        (f64::from(clean.x), f64::from(clean.y))
+    }
+}
+
+/// Clamp an anchor-point fraction into `0..=1` (T2624): finite
+/// input saturates at the bounds (`-0.0` normalises to `0.0`);
+/// non-finite input falls back to
+/// [`DEFAULT_ANCHOR_FRACTION`] (`0.5`, the centred pivot).
+pub fn clamp_anchor_fraction(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_ANCHOR_FRACTION, MAX_ANCHOR_FRACTION);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        DEFAULT_ANCHOR_FRACTION
+    }
+}
+
+/// Sanitize an [`AnchorProps`] snapshot in place (T2624): both
+/// fractions go through [`clamp_anchor_fraction`];
+/// [`resolved`](AnchorProps::resolved) is left untouched.
+pub fn sanitize_anchor_props(props: &mut AnchorProps) {
+    props.x = clamp_anchor_fraction(props.x);
+    props.y = clamp_anchor_fraction(props.y);
+}
+
+/// Read one anchor fraction from its stored model value
+/// (T2624): finite input clamps into `0..=1` in `f64` first (so
+/// a huge stored value saturates instead of overflowing the
+/// `f32` cast), then casts; non-finite input falls back to
+/// [`DEFAULT_ANCHOR_FRACTION`]. `-0.0` normalises to `0.0`.
+/// Pure helper for the seeding read below.
+fn anchor_fraction_from_model_f64(value: f64) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(
+            f64::from(MIN_ANCHOR_FRACTION),
+            f64::from(MAX_ANCHOR_FRACTION),
+        );
+        let fraction = clamped as f32;
+        if fraction == 0.0 {
+            0.0
+        } else {
+            fraction
+        }
+    } else {
+        DEFAULT_ANCHOR_FRACTION
+    }
+}
+
+/// Resolved anchor snapshot from a model clip (T2624) — the
+/// seeding entry point for `from_model_clip*`: always `Some`,
+/// [`resolved`](AnchorProps::resolved) `true`, because the
+/// anchor is clip-local (`clip.transform.anchor`) and fully
+/// readable here, clamped to the fraction range (non-finite
+/// stored components seed as the centred `0.5`). Pure: reads
+/// `clip` only.
+pub fn anchor_props_from_model_clip(clip: &model::Clip) -> Option<AnchorProps> {
+    let mut props = AnchorProps {
+        x: anchor_fraction_from_model_f64(clip.transform.anchor.x),
+        y: anchor_fraction_from_model_f64(clip.transform.anchor.y),
+        resolved: true,
+    };
+    props.sanitize();
+    Some(props)
+}
+
+/// Whether an anchor snapshot's sanitized fractions differ from
+/// the model clip's (T2624) — the app host's apply-time diff
+/// (the crop snapshot's [`crop_props_differ_from_model`]
+/// precedent; here the comparison target is the clip itself,
+/// since the anchor is clip-local): both sides compare after
+/// sanitizing (the seeded side through
+/// [`anchor_props_from_model_clip`]), so an untouched snapshot
+/// never differs and a stored component that sanitizes to the
+/// seeded fraction never materializes a write. Always `false`
+/// for unresolved snapshots (the crop unresolved rule). Exact
+/// `==` on the sanitized pair, matching the file's no-epsilon
+/// convention. Pure: reads both inputs only.
+pub fn anchor_props_differ_from_model(props: &AnchorProps, clip: &model::Clip) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let seeded = anchor_props_from_model_clip(clip).expect("anchor seed is always Some");
+    props.to_model_anchor_pair() != seeded.to_model_anchor_pair()
+}
+
+/// Anchor rows without a section heading (T2624): Anchor X/Y
+/// percent sliders over an [`AnchorProps`] snapshot (web
+/// `TransformTab.tsx` "Anchor Point" shape), sanitized after
+/// each row, then [`ANCHOR_APPLY_NOTE`]. [`render_inspector`]
+/// shows these inside its Transform section for visual kinds
+/// carrying a snapshot; also callable standalone. An
+/// unresolved snapshot (placeholder — only manually built
+/// views; `from_model_clip*` always seeds resolved) shows an
+/// unavailable note with no editors.
+fn show_anchor_controls(ui: &mut egui::Ui, props: &mut AnchorProps) {
+    sanitize_anchor_props(props);
+    if !props.resolved {
+        ui.label(
+            egui::RichText::new(
+                "Anchor unavailable — no anchor point was seeded for this clip",
+            )
+            .small()
+            .weak(),
+        );
+        ui.label(egui::RichText::new(ANCHOR_APPLY_NOTE).small().weak());
+        return;
+    }
+    let anchor_row = |ui: &mut egui::Ui, value: &mut f32, text: &str| {
+        ui.add(
+            Slider::new(value, MIN_ANCHOR_FRACTION..=MAX_ANCHOR_FRACTION)
+                .text(text)
+                .clamping(egui::SliderClamping::Always)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+        );
+    };
+    anchor_row(ui, &mut props.x, "Anchor X");
+    sanitize_anchor_props(props);
+    anchor_row(ui, &mut props.y, "Anchor Y");
+    sanitize_anchor_props(props);
+    ui.label(egui::RichText::new(ANCHOR_APPLY_NOTE).small().weak());
+}
+
 /// Clamp a loudness target into `-40..=-5` LUFS (T2582): finite input
 /// saturates at the web custom-target bounds
 /// (`MIN_LOUDNESS_TARGET_LUFS` / `MAX_LOUDNESS_TARGET_LUFS` in
@@ -6687,25 +7611,29 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 8. `"Green Screen"` — visual kinds carrying a green-screen
 ///    snapshot, via [`render_greenscreen_section`] (mounted
 ///    T2615; see [`ClipPropsView::greenscreen`]).
-/// 9. `"Linked"` — only when the view carries a linked-group
+/// 9. `"Blending"` — visual kinds carrying a blending snapshot,
+///    via [`render_blending_section`] (mounted T2624; see
+///    [`ClipPropsView::blend`]). The anchor rows ride inside
+///    Transform (item 5), not a section of their own.
+/// 10. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 10. `"Nested sequence"` — only when the view carries a nested-
+/// 11. `"Nested sequence"` — only when the view carries a nested-
 ///     sequence snapshot (via `show_nested_sequence`).
-/// 11. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 12. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///     via [`render_inspector_section_isolated`]; the standalone
 ///     [`render_stabilization_section`] uses the same title.
-/// 12. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 13. `"Loudness"` — audio-carrying kinds carrying a loudness
+/// 13. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 14. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
 ///     see [`ClipPropsView::loudness`]).
-/// 14. `"Audio effects"` — audio-carrying kinds, via
+/// 15. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 15. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 16. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–14 that its kind/snapshots
+/// clip renders only the subset in rows 1–16 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -6721,6 +7649,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Crop",
     "Masking",
     "Green Screen",
+    "Blending",
     "Linked",
     "Nested sequence",
     "Stabilization",
@@ -6824,7 +7753,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `14`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `15`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -7304,13 +8233,14 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 5 => clip.kind.is_visual() && clip.crop.is_some(),
                 6 => clip.kind.is_visual() && clip.masks.is_some(),
                 7 => clip.kind.is_visual() && clip.greenscreen.is_some(),
-                8 => clip.group_id.is_some(),
-                9 => clip.nested_sequence_id.is_some(),
-                10 => clip.kind.is_video(),
-                11 => clip.kind.has_audio(),
-                12 => clip.kind.has_audio() && clip.loudness.is_some(),
-                13 => clip.kind.has_audio(),
-                14 => clip.kind.is_text(),
+                8 => clip.kind.is_visual() && clip.blend.is_some(),
+                9 => clip.group_id.is_some(),
+                10 => clip.nested_sequence_id.is_some(),
+                11 => clip.kind.is_video(),
+                12 => clip.kind.has_audio(),
+                13 => clip.kind.has_audio() && clip.loudness.is_some(),
+                14 => clip.kind.has_audio(),
+                15 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -7591,6 +8521,13 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         // Canvas alignment snaps (T1665): L/C/R/T/M/B set
                         // one position axis to 0.0 / 0.5 / 1.0.
                         render_alignment_row(ui, clip);
+                        // Anchor point (T2624): percent rows over the
+                        // anchor snapshot (web `TransformTab.tsx`
+                        // parity) — view state only until the app
+                        // host applies it (see `anchor`).
+                        if let Some(anchor) = clip.anchor.as_mut() {
+                            show_anchor_controls(ui, anchor);
+                        }
                         if clip.lock_aspect {
                             ui.label(LOCK_ASPECT_VIEW_ONLY_NOTE);
                         }
@@ -7660,6 +8597,29 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     }
                     if let Some(greenscreen) = clip.greenscreen.as_mut() {
                         render_greenscreen_section(ui, greenscreen);
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Blending (T2624, migration 3.5.3 remainder): placed
+            // after Green Screen (its visual-effect neighbour),
+            // before Linked, and shown for visual kinds when the
+            // view carries a blending snapshot (seeded resolved
+            // by `from_model_clip*` from `blend_mode` /
+            // `blend_opacity` — absent mode reads Normal, absent
+            // opacity reads 100; see `ClipPropsView::blend`). The
+            // section edits the snapshot only; neither preview
+            // nor export composites a blend yet, and its own
+            // `BLEND_APPLY_NOTE` says as much in-panel.
+            if clip.kind.is_visual() {
+                let blend_is_some = clip.blend.is_some();
+                if blend_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Blending") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(blend) = clip.blend.as_mut() {
+                        render_blending_section(ui, blend);
                     }
                     ui.add_space(8.0);
                 }
@@ -12033,8 +12993,9 @@ mod tests {
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
-        // Crop / Masking / Green Screen / Linked / Nested sequence /
-        // Stabilization / Audio / Loudness / Audio effects / Text).
+        // Crop / Masking / Green Screen / Blending / Linked /
+        // Nested sequence / Stabilization / Audio / Loudness /
+        // Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -12046,6 +13007,7 @@ mod tests {
                 "Crop",
                 "Masking",
                 "Green Screen",
+                "Blending",
                 "Linked",
                 "Nested sequence",
                 "Stabilization",
@@ -12056,7 +13018,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 15);
+        assert_eq!(inspector_section_count(), 16);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -12073,13 +13035,14 @@ mod tests {
         assert_eq!(inspector_section_tab("Crop"), 5);
         assert_eq!(inspector_section_tab("Masking"), 6);
         assert_eq!(inspector_section_tab("Green Screen"), 7);
-        assert_eq!(inspector_section_tab("Linked"), 8);
-        assert_eq!(inspector_section_tab("Nested sequence"), 9);
-        assert_eq!(inspector_section_tab("Stabilization"), 10);
-        assert_eq!(inspector_section_tab("Audio"), 11);
-        assert_eq!(inspector_section_tab("Loudness"), 12);
-        assert_eq!(inspector_section_tab("Audio effects"), 13);
-        assert_eq!(inspector_section_tab("Text"), 14);
+        assert_eq!(inspector_section_tab("Blending"), 8);
+        assert_eq!(inspector_section_tab("Linked"), 9);
+        assert_eq!(inspector_section_tab("Nested sequence"), 10);
+        assert_eq!(inspector_section_tab("Stabilization"), 11);
+        assert_eq!(inspector_section_tab("Audio"), 12);
+        assert_eq!(inspector_section_tab("Loudness"), 13);
+        assert_eq!(inspector_section_tab("Audio effects"), 14);
+        assert_eq!(inspector_section_tab("Text"), 15);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -12092,7 +13055,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 15);
+        assert_eq!(inspector_tab_count(), 16);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -12108,6 +13071,7 @@ mod tests {
             "Crop",
             "Masking",
             "Green Screen",
+            "Blending",
             "Linked",
             "Nested sequence",
             "Stabilization",
@@ -12138,7 +13102,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [15, 16, 100, usize::MAX] {
+        for tab in [16, 17, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -12148,18 +13112,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (14, "Text").
-        assert_eq!(inspector_tab_count(), 15);
+        // out-of-bounds clamps to the last tab (15, "Text").
+        assert_eq!(inspector_tab_count(), 16);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [15, 16, 100, usize::MAX] {
+        for tab in [16, 17, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 14, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 15, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -12179,10 +13143,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [15, usize::MAX] {
+        for forged in [16, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 14, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 15, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -12203,11 +13167,12 @@ mod tests {
         assert!(pending_inspector_tab_scroll(Some(5), "Crop"));
         assert!(pending_inspector_tab_scroll(Some(6), "Masking"));
         assert!(pending_inspector_tab_scroll(Some(7), "Green Screen"));
-        assert!(pending_inspector_tab_scroll(Some(12), "Loudness"));
-        assert!(pending_inspector_tab_scroll(Some(14), "Text"));
-        assert!(!pending_inspector_tab_scroll(Some(13), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(8), "Blending"));
+        assert!(pending_inspector_tab_scroll(Some(13), "Loudness"));
+        assert!(pending_inspector_tab_scroll(Some(15), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(14), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(15), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(16), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -12242,6 +13207,7 @@ mod tests {
             "render_crop_section(ui, crop)",
             "render_mask_section(ui, masks)",
             "render_greenscreen_section(ui, greenscreen)",
+            "render_blending_section(ui, blend)",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
@@ -12272,6 +13238,7 @@ mod tests {
             "CollapsingHeader::new(\"Crop\")",
             "CollapsingHeader::new(\"Masking\")",
             "CollapsingHeader::new(\"Green Screen\")",
+            "CollapsingHeader::new(\"Blending\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Loudness\")",
@@ -13656,6 +14623,457 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.greenscreen, None);
+    }
+
+    // --- blending + anchor snapshots (T2624, migration 3.5.3 remainder) ---
+
+    #[test]
+    fn blend_mode_kind_web_spellings_labels_and_order() {
+        // The 28 web `BLEND_MODES` (types.ts) in declaration
+        // order, with their stored spellings round-tripping.
+        let expected = [
+            "normal",
+            "multiply",
+            "screen",
+            "overlay",
+            "darken",
+            "lighten",
+            "color-dodge",
+            "color-burn",
+            "hard-light",
+            "soft-light",
+            "difference",
+            "exclusion",
+            "hue",
+            "saturation",
+            "color",
+            "luminosity",
+            "add",
+            "linear-dodge",
+            "linear-burn",
+            "darker-color",
+            "lighter-color",
+            "linear-light",
+            "vivid-light",
+            "pin-light",
+            "hard-mix",
+            "subtract",
+            "divide",
+            "dissolve",
+        ];
+        assert_eq!(BlendModeKind::ALL.len(), 28);
+        assert_eq!(expected.len(), BlendModeKind::ALL.len());
+        for (mode, spelling) in BlendModeKind::ALL.iter().zip(expected.iter()) {
+            assert_eq!(mode.web_str(), *spelling, "mode = {mode:?}");
+            assert_eq!(BlendModeKind::from_web_str(spelling), Some(*mode));
+            assert!(mode.is_normal() == (*mode == BlendModeKind::Normal));
+            assert!(!mode.label().is_empty(), "mode = {mode:?}");
+        }
+        // `getBlendModeName` spot checks (composite-engine.ts).
+        assert_eq!(BlendModeKind::Normal.label(), "Normal");
+        assert_eq!(BlendModeKind::VividLight.label(), "Vivid Light");
+        assert_eq!(BlendModeKind::ColorDodge.label(), "Color Dodge");
+        assert_eq!(BlendModeKind::LinearBurn.label(), "Linear Burn");
+        assert_eq!(BlendModeKind::HardMix.label(), "Hard Mix");
+        // Unknown spellings parse to `None` and read as Normal
+        // on the model-clamp path (web `isBlendMode` fallback).
+        for unknown in ["", "nonsense", "Normal", "NORMAL", "source-over"] {
+            assert_eq!(BlendModeKind::from_web_str(unknown), None, "{unknown:?}");
+            assert_eq!(
+                blend_mode_kind_from_model_str(Some(unknown)),
+                BlendModeKind::Normal
+            );
+        }
+        assert_eq!(
+            blend_mode_kind_from_model_str(None),
+            BlendModeKind::Normal
+        );
+        assert_eq!(
+            blend_mode_kind_from_model_str(Some("multiply")),
+            BlendModeKind::Multiply
+        );
+    }
+
+    #[test]
+    fn blend_props_seeding_sanitize_and_differ() {
+        // Absent mode + stored opacity 50 (the sample clip)
+        // seeds resolved Normal/50 through both entry points.
+        let plain = sample_model_clip();
+        let seeded = blend_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(
+            seeded,
+            BlendProps {
+                mode: BlendModeKind::Normal,
+                blend_opacity_percent: 50.0,
+                resolved: true,
+            }
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).blend,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").blend, None);
+        assert_eq!(ClipPropsView::default().blend, None);
+
+        // Stored non-normal mode + opacity; absent opacity -> 100.
+        let mut blended = sample_model_clip();
+        blended.blend_mode = Some("screen".to_string());
+        blended.blend_opacity = Some(40.0);
+        let seeded_blended =
+            blend_props_from_model_clip(&blended).expect("always seeds Some");
+        assert_eq!(seeded_blended.mode, BlendModeKind::Screen);
+        assert_eq!(seeded_blended.blend_opacity_percent, 40.0);
+        assert_eq!(
+            seeded_blended.to_model_blend_mode_option(),
+            Some("screen".to_string())
+        );
+        assert_eq!(seeded_blended.to_model_blend_opacity_option(), Some(40.0));
+
+        let mut absent_opacity = sample_model_clip();
+        absent_opacity.blend_mode = Some("multiply".to_string());
+        absent_opacity.blend_opacity = None;
+        let seeded_absent =
+            blend_props_from_model_clip(&absent_opacity).expect("always seeds Some");
+        assert_eq!(seeded_absent.blend_opacity_percent, 100.0);
+        assert_eq!(seeded_absent.to_model_blend_opacity_option(), None);
+
+        // Unknown stored mode seeds Normal; stored "normal"
+        // canonicalizes to `None` on write-back.
+        let mut unknown = sample_model_clip();
+        unknown.blend_mode = Some("nonsense".to_string());
+        let seeded_unknown =
+            blend_props_from_model_clip(&unknown).expect("always seeds Some");
+        assert_eq!(seeded_unknown.mode, BlendModeKind::Normal);
+        assert_eq!(seeded_unknown.to_model_blend_mode_option(), None);
+
+        let mut explicit_normal = sample_model_clip();
+        explicit_normal.blend_mode = Some("normal".to_string());
+        explicit_normal.blend_opacity = Some(100.0);
+        let seeded_normal =
+            blend_props_from_model_clip(&explicit_normal).expect("always seeds Some");
+        assert_eq!(seeded_normal.to_model_blend_mode_option(), None);
+        assert_eq!(seeded_normal.to_model_blend_opacity_option(), None);
+        // Representation-only differences never differ.
+        assert!(!blend_props_differ_from_model(&seeded_normal, &explicit_normal));
+        assert!(!blend_props_differ_from_model(&seeded, &plain));
+        let mut stored_hundred = sample_model_clip();
+        stored_hundred.blend_opacity = Some(100.0);
+        let seeded_hundred =
+            blend_props_from_model_clip(&stored_hundred).expect("always seeds Some");
+        assert!(!blend_props_differ_from_model(
+            &seeded_hundred,
+            &stored_hundred
+        ));
+
+        // Differ: mode change, opacity change, and a blend-mode
+        // edit made while staying Normal (opacity) all differ;
+        // unresolved never differs.
+        let mut mode_edit = seeded.clone();
+        mode_edit.mode = BlendModeKind::Overlay;
+        assert!(blend_props_differ_from_model(&mode_edit, &plain));
+        let mut opacity_edit = seeded.clone();
+        opacity_edit.blend_opacity_percent = 75.0;
+        assert!(blend_props_differ_from_model(&opacity_edit, &plain));
+        let mut unresolved = BlendProps::default();
+        unresolved.mode = BlendModeKind::Multiply;
+        assert!(!blend_props_differ_from_model(&unresolved, &plain));
+
+        // Sanitize: opacity clamps `0..=100`, non-finite ->
+        // default 100, -0.0 normalises; in-range is idempotent
+        // through both the free fn and the view.
+        assert_eq!(clamp_blend_opacity_percent(-5.0), 0.0);
+        assert_eq!(clamp_blend_opacity_percent(250.0), 100.0);
+        assert_eq!(clamp_blend_opacity_percent(f64::NAN as f32), 100.0);
+        assert_eq!(clamp_blend_opacity_percent(f32::INFINITY), 100.0);
+        assert_eq!(clamp_blend_opacity_percent(40.0), 40.0);
+        let neg_zero = clamp_blend_opacity_percent(-0.0);
+        assert_eq!(neg_zero, 0.0);
+        assert!(neg_zero.is_sign_positive());
+
+        let mut dirty = BlendProps {
+            mode: BlendModeKind::Screen,
+            blend_opacity_percent: 250.0,
+            resolved: true,
+        };
+        sanitize_blend_props(&mut dirty);
+        assert_eq!(dirty.blend_opacity_percent, 100.0);
+        assert_eq!(dirty.to_model_blend_opacity_option(), None);
+
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.blend = Some(BlendProps {
+            mode: BlendModeKind::Divide,
+            blend_opacity_percent: f32::NAN,
+            resolved: true,
+        });
+        view.sanitize();
+        let props = view.blend.expect("snapshot stays Some");
+        assert_eq!(props.blend_opacity_percent, DEFAULT_BLEND_OPACITY_PERCENT);
+        assert_eq!(props.mode, BlendModeKind::Divide);
+
+        let mut clean = seeded_blended.clone();
+        sanitize_blend_props(&mut clean);
+        assert_eq!(clean, seeded_blended);
+    }
+
+    #[test]
+    fn blend_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2624): `apply_to_model_clip` leaves
+        // `blend_mode`/`blend_opacity` untouched (the app host
+        // writes them after the adapter — STOP-reported hunk)
+        // and neither changed-fields list reports the snapshot.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.blend = Some(BlendProps {
+            mode: BlendModeKind::Multiply,
+            blend_opacity_percent: 25.0,
+            resolved: true,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+        // The differ does see the edit (that is the app seam).
+        let props = view.blend.clone().expect("snapshot present");
+        assert!(blend_props_differ_from_model(&props, &clip));
+
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.blend_mode, None);
+        assert_eq!(clip.blend_opacity, Some(50.0));
+
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn anchor_props_seeding_sanitize_and_differ() {
+        // The sample clip's centred anchor seeds resolved
+        // (0.5, 0.5) through both entry points; `new()` stays
+        // `None`.
+        let plain = sample_model_clip();
+        let seeded = anchor_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(
+            seeded,
+            AnchorProps {
+                x: 0.5,
+                y: 0.5,
+                resolved: true,
+            }
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).anchor,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").anchor, None);
+        assert_eq!(ClipPropsView::default().anchor, None);
+        assert_eq!(seeded.to_model_anchor_pair(), (0.5, 0.5));
+        assert!(!anchor_props_differ_from_model(&seeded, &plain));
+
+        // Off-centre stored anchor seeds verbatim (fractions).
+        let mut off_centre = sample_model_clip();
+        off_centre.transform.anchor.x = 0.25;
+        off_centre.transform.anchor.y = 0.75;
+        let seeded_off =
+            anchor_props_from_model_clip(&off_centre).expect("always seeds Some");
+        assert_eq!(seeded_off.x, 0.25);
+        assert_eq!(seeded_off.y, 0.75);
+        assert!(!anchor_props_differ_from_model(&seeded_off, &off_centre));
+
+        // Differ: a moved anchor differs, per axis; unresolved
+        // never differs.
+        let mut moved = seeded.clone();
+        moved.x = 0.0;
+        assert!(anchor_props_differ_from_model(&moved, &plain));
+        let mut moved_y = seeded.clone();
+        moved_y.y = 1.0;
+        assert!(anchor_props_differ_from_model(&moved_y, &plain));
+        let mut unresolved = AnchorProps::default();
+        unresolved.x = 0.0;
+        assert!(!anchor_props_differ_from_model(&unresolved, &plain));
+
+        // Sanitize: fractions clamp `0..=1`, non-finite ->
+        // centred 0.5, -0.0 normalises; out-of-range *stored*
+        // components seed clamped the same way.
+        assert_eq!(clamp_anchor_fraction(-0.25), 0.0);
+        assert_eq!(clamp_anchor_fraction(2.0), 1.0);
+        assert_eq!(clamp_anchor_fraction(f32::NAN), 0.5);
+        assert_eq!(clamp_anchor_fraction(f32::INFINITY), 0.5);
+        assert_eq!(clamp_anchor_fraction(0.25), 0.25);
+        let neg_zero = clamp_anchor_fraction(-0.0);
+        assert_eq!(neg_zero, 0.0);
+        assert!(neg_zero.is_sign_positive());
+
+        let mut wild = sample_model_clip();
+        wild.transform.anchor.x = 2.0;
+        wild.transform.anchor.y = f64::NAN;
+        let seeded_wild =
+            anchor_props_from_model_clip(&wild).expect("always seeds Some");
+        assert_eq!(seeded_wild.x, 1.0);
+        assert_eq!(seeded_wild.y, 0.5);
+        // A stored value that sanitizes to the seeded fraction
+        // does not differ (no churn write).
+        assert!(!anchor_props_differ_from_model(&seeded_wild, &wild));
+
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.anchor = Some(AnchorProps {
+            x: f32::INFINITY,
+            y: -3.0,
+            resolved: true,
+        });
+        view.sanitize();
+        let props = view.anchor.expect("snapshot stays Some");
+        assert_eq!(props.x, 0.5);
+        assert_eq!(props.y, 0.0);
+
+        let mut clean = seeded_off.clone();
+        sanitize_anchor_props(&mut clean);
+        assert_eq!(clean, seeded_off);
+    }
+
+    #[test]
+    fn anchor_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2624): `apply_to_model_clip` leaves
+        // `transform.anchor` (components and `extra` alike)
+        // untouched (the app host assigns components after the
+        // adapter — STOP-reported hunk) and neither
+        // changed-fields list reports the snapshot.
+        let mut clip = sample_model_clip();
+        clip.transform.anchor.extra.insert(
+            "futureAnchorField".to_string(),
+            serde_json::json!(true),
+        );
+        let anchor_before = clip.transform.anchor.clone();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.anchor = Some(AnchorProps {
+            x: 0.0,
+            y: 1.0,
+            resolved: true,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+        let props = view.anchor.clone().expect("snapshot present");
+        assert!(anchor_props_differ_from_model(&props, &clip));
+
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.transform.anchor, anchor_before);
+    }
+
+    #[test]
+    fn blending_section_and_inspector_render_headless() {
+        // Standalone section over a resolved, in-range snapshot:
+        // rendering alone mutates nothing (no click is simulated,
+        // so the combo box selection stands).
+        let expected = BlendProps {
+            mode: BlendModeKind::Screen,
+            blend_opacity_percent: 40.0,
+            resolved: true,
+        };
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_blending_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Normal mode (opacity slider hidden) renders clean.
+        let mut normal = BlendProps {
+            mode: BlendModeKind::Normal,
+            blend_opacity_percent: 100.0,
+            resolved: true,
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_blending_section(ui, &mut normal);
+            });
+        });
+        assert_eq!(normal.mode, BlendModeKind::Normal);
+        assert_eq!(normal.blend_opacity_percent, 100.0);
+
+        // Unresolved placeholder also renders headlessly (the
+        // honest unavailable section) and stays unresolved.
+        let mut props = BlendProps::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_blending_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props, BlendProps::default());
+
+        // Full inspector, resolved snapshot seeded by hand on a
+        // `new` view: selection + snapshots (blend and the
+        // Transform-section anchor rows) survive the render.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.blend = Some(expected.clone());
+        view.anchor = Some(AnchorProps {
+            x: 0.25,
+            y: 0.75,
+            resolved: true,
+        });
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.blend, Some(expected));
+        assert_eq!(
+            view.anchor,
+            Some(AnchorProps {
+                x: 0.25,
+                y: 0.75,
+                resolved: true,
+            })
+        );
+
+        // Full inspector from_model_clip* (resolved seeds
+        // incl. the stored blend/anchor): survives render
+        // untouched.
+        let mut clip = sample_model_clip();
+        clip.blend_mode = Some("multiply".to_string());
+        clip.blend_opacity = Some(60.0);
+        clip.transform.anchor.x = 0.0;
+        clip.transform.anchor.y = 1.0;
+        let seeded_blend = blend_props_from_model_clip(&clip);
+        let seeded_anchor = anchor_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.blend, seeded_blend);
+        assert_eq!(view.anchor, seeded_anchor);
+
+        // None case: an unseeded `new` view renders the
+        // inspector without a Blending section / anchor rows
+        // and keeps both fields `None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.blend, None);
+        assert_eq!(view.anchor, None);
     }
 
     // --- loudness snapshot (T2582, migration 3.5.11) ---

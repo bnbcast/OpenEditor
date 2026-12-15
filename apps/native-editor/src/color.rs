@@ -270,6 +270,17 @@
 //! stage). App-side preview wiring (clone retained frame, apply
 //! after the WB block and before the LUT block, fingerprint-triple
 //! guard) is the integrator's follow-up — see the function docs.
+//!
+//! Curves point editor (T2622): [`render_curves_editor`] edits a
+//! curves point list in place (drag points, click empty canvas to
+//! add, right-click / Alt-click a point to delete), with the pure
+//! helpers [`curves_editor_normalize_points`],
+//! [`curves_editor_hit_test`], [`curves_editor_drag_clamp`],
+//! [`curves_editor_move_point`], [`curves_editor_add_point`] and
+//! [`curves_editor_delete_point`] behind it. It is not yet hosted
+//! in [`render_color_grade_section`] (still summary + reset) — see
+//! [`render_curves_editor`] for the hosting note and for its
+//! endpoint-y divergence from [`sanitize_curve_points`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -3892,6 +3903,53 @@ fn color_grade_to_byte(value: f32) -> u8 {
     (color_grade_clamp01(value) * 255.0).round() as u8
 }
 
+/// Sample a curves point list at `x` by piecewise-linear
+/// interpolation between successive control points — the exact
+/// interpolation [`build_color_grade_curve_lut`] bakes into its
+/// 256-entry LUT (extracted verbatim from that builder, T2622, so
+/// the curves editor's polyline and the preview LUT are one graph:
+/// the editor paints straight segments through the control points,
+/// which is this function's graph between knots).
+///
+/// `points` is assumed already sanitized/normalized (finite,
+/// clamped, sorted by increasing `x`); callers sanitize first
+/// ([`sanitize_curve_points`] in the LUT builder,
+/// [`curves_editor_normalize_points`] in the editor). For lists of
+/// at least two points the value at or below the first `x` is the
+/// first point's `y`, at or above the last `x` the last point's
+/// `y`, and between knots it is the linear segment value (a
+/// zero-width segment yields its right `y`, as before). An empty
+/// list yields the sanitized `x` itself (the identity diagonal,
+/// clamped) and a single point its `y` everywhere.
+fn sample_curve_points(points: &[(f64, f64)], x: f64) -> f64 {
+    if points.is_empty() {
+        return sanitize_curve_coordinate(x);
+    }
+    if points.len() == 1 {
+        return points[0].1;
+    }
+    if x <= points[0].0 {
+        points[0].1
+    } else if x >= points[points.len() - 1].0 {
+        points[points.len() - 1].1
+    } else {
+        let mut interpolated = points[points.len() - 1].1;
+        for pair in points.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            if x >= x0 && x <= x1 {
+                interpolated = if x1 > x0 {
+                    y0 + (x - x0) / (x1 - x0) * (y1 - y0)
+                } else {
+                    y1
+                };
+                break;
+            }
+        }
+        interpolated
+    }
+}
+
 /// Build the 256-entry curve LUT for [`apply_color_grade_rgba`] from
 /// `points`: the list is sanitized first ([`sanitize_curve_points`]
 /// — coordinates clamped, sorted by `x`, duplicate `x` dropped,
@@ -3920,26 +3978,7 @@ fn build_color_grade_curve_lut(points: &[(f64, f64)]) -> [u8; 256] {
     }
     for (index, entry) in lut.iter_mut().enumerate() {
         let x = index as f64 / 255.0;
-        let y = if x <= cleaned[0].0 {
-            cleaned[0].1
-        } else if x >= cleaned[cleaned.len() - 1].0 {
-            cleaned[cleaned.len() - 1].1
-        } else {
-            let mut interpolated = cleaned[cleaned.len() - 1].1;
-            for pair in cleaned.windows(2) {
-                let (x0, y0) = pair[0];
-                let (x1, y1) = pair[1];
-                if x >= x0 && x <= x1 {
-                    interpolated = if x1 > x0 {
-                        y0 + (x - x0) / (x1 - x0) * (y1 - y0)
-                    } else {
-                        y1
-                    };
-                    break;
-                }
-            }
-            interpolated
-        };
+        let y = sample_curve_points(&cleaned, x);
         *entry = (y.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     lut
@@ -4729,6 +4768,477 @@ pub fn lut_export_filter_chain_for_path(
     lut3d_filter_chain(&path_str, intensity)
 }
 
+// --- curves point editor (T2622) -----------------------------------------
+
+/// Height (points) allocated by [`render_curves_editor`] (the web
+/// `CurvesEditor.tsx` canvas is 200x200; the native panel takes the
+/// available width at this fixed height, cf. [`VECTORSCOPE_HEIGHT`]).
+pub const CURVES_EDITOR_HEIGHT: f32 = 160.0;
+/// Inset (points) between the allocated canvas rect and the plot
+/// rect in [`render_curves_editor`], mirroring the web editors'
+/// `padding = 8` (`CurvesEditor.tsx`, `HueCurvesEditor.tsx`): the
+/// endpoint centres sit this far inside the canvas so their
+/// painted/hit circles are not clipped at the canvas edge.
+pub const CURVES_EDITOR_PADDING: f32 = 8.0;
+/// Minimum horizontal gap (data units) kept between neighbouring
+/// curve points: interior drags clamp to `prev_x + GAP..=next_x -
+/// GAP` (with `GAP` this constant, see [`curves_editor_drag_clamp`])
+/// and click-to-add rejects a candidate this close to any existing
+/// point. Mirrors the web `0.01` used by both `CurvesEditor.tsx`
+/// (interior drag constraint) and `HueCurvesEditor.tsx`
+/// (`MIN_POINT_GAP`), so `x` stays strictly increasing.
+pub const CURVES_EDITOR_MIN_POINT_GAP: f64 = 0.01;
+/// Screen-space hit radius (points) around a painted curve point
+/// in [`render_curves_editor`], mirroring the web editors' larger
+/// invisible hit circle (`r = 12` in `CurvesEditor.tsx`).
+pub const CURVES_EDITOR_HIT_RADIUS: f32 = 12.0;
+/// Painted radius (points) of an interior curve point in
+/// [`render_curves_editor`] (active/hovered points paint 2 points
+/// larger; web visible points are `r = 4`, selected `r = 6`).
+pub const CURVES_EDITOR_POINT_RADIUS: f32 = 4.0;
+/// Stroke/fill colour of the curve and its interior points in
+/// [`render_curves_editor`]: the timeline-clip blue
+/// (`80, 140, 220`) the easing-curve painter uses
+/// (`keyframes::EASING_CURVE_COLOR`), a semantic data colour kept
+/// in both themes.
+pub const CURVES_EDITOR_LINE_COLOR: Color32 = Color32::from_rgb(80, 140, 220);
+/// Fill colour of the two endpoint points in
+/// [`render_curves_editor`]: the web editors' endpoint grey
+/// (`#666` in `CurvesEditor.tsx`).
+pub const CURVES_EDITOR_ENDPOINT_COLOR: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
+/// Help line under the [`render_curves_editor`] canvas (web:
+/// "Click to add point • Double-click to remove" — the native
+/// delete gesture is right-click / Alt-click, see that function).
+pub const CURVES_EDITOR_HELP_LABEL: &str =
+    "Click to add point · Drag points · Right-click or Alt-click a point to delete";
+/// egui temp-data id holding the curves editor's in-progress drag
+/// index (`Option<usize>`), written back every frame it is handled
+/// (the `speed.rs` new-key draft pattern) so a drag keeps its
+/// latched point even when the pointer is clamped away from it.
+const CURVES_EDITOR_DRAG_TEMP_ID: &str = "openeditor.color.curves_editor.drag";
+
+/// Canonicalize a curves point list for [`render_curves_editor`]:
+/// coordinates sanitize like [`sanitize_curve_points`] (finite
+/// clamped to `0.0..=1.0`, non-finite to `0.0`), points sort by `x`
+/// then `y`, duplicate `x` values keep only the lowest `y`, and
+/// the result always has endpoints at `x = 0` / `x = 1` (missing
+/// endpoints inserted at the identity `y` values `0` / `1`, so an
+/// empty list becomes [`CURVE_IDENTITY_POINTS`]).
+///
+/// Deliberate divergence from [`sanitize_curve_points`]: a
+/// supplied endpoint's `y` is *preserved* here (the web
+/// `CurvesEditor.tsx` endpoints move vertically), whereas
+/// `sanitize_curve_points` forces endpoint `y` values to `0` / `1`
+/// for lists of at least two points. Callers that sanitize after
+/// editing (e.g. [`ColorGradeState::sanitize`]) therefore discard
+/// endpoint-`y` edits — see [`render_curves_editor`]. Pure.
+pub fn curves_editor_normalize_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cleaned: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(x, y)| (sanitize_curve_coordinate(x), sanitize_curve_coordinate(y)))
+        .collect();
+    cleaned.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                left.1
+                    .partial_cmp(&right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let mut start_y = 0.0;
+    let mut end_y = 1.0;
+    let mut interior: Vec<(f64, f64)> = Vec::new();
+    let mut last_x: Option<f64> = None;
+    for &(x, y) in &cleaned {
+        if last_x == Some(x) {
+            continue;
+        }
+        last_x = Some(x);
+        if x == 0.0 {
+            start_y = y;
+        } else if x == 1.0 {
+            end_y = y;
+        } else {
+            interior.push((x, y));
+        }
+    }
+    let mut normalized = Vec::with_capacity(interior.len() + 2);
+    normalized.push((0.0, start_y));
+    normalized.extend(interior);
+    normalized.push((1.0, end_y));
+    normalized
+}
+
+/// Map a data point `(x, y)` in the unit square to screen points
+/// in `rect` (`x` left-to-right, `y` flipped so data `y = 0` is
+/// the rect's bottom). Coordinates sanitize first (see
+/// [`curves_editor_normalize_points`]). Assumes a valid rect
+/// (positive size), as [`render_curves_editor`] guards. Pure.
+pub fn curves_editor_data_to_screen(rect: Rect, point: (f64, f64)) -> Pos2 {
+    let x = sanitize_curve_coordinate(point.0) as f32;
+    let y = sanitize_curve_coordinate(point.1) as f32;
+    Pos2::new(rect.left() + x * rect.width(), rect.bottom() - y * rect.height())
+}
+
+/// Map screen `pos` back to data coordinates in `rect` (the
+/// inverse of [`curves_editor_data_to_screen`], clamped to
+/// `0.0..=1.0` on both axes so a pointer dragged outside the plot
+/// pins to its edge — the web editors' `clamp01` pointer mapping).
+/// A non-positive or non-finite rect dimension yields `0.0` on
+/// that axis; a non-finite quotient sanitizes to `0.0`. Pure.
+pub fn curves_editor_screen_to_data(rect: Rect, pos: Pos2) -> (f64, f64) {
+    let x = if rect.width() > 0.0 && rect.width().is_finite() {
+        sanitize_curve_coordinate(f64::from((pos.x - rect.left()) / rect.width()))
+    } else {
+        0.0
+    };
+    let y = if rect.height() > 0.0 && rect.height().is_finite() {
+        sanitize_curve_coordinate(f64::from((rect.bottom() - pos.y) / rect.height()))
+    } else {
+        0.0
+    };
+    (x, y)
+}
+
+/// Index of the screen point nearest `pos` within `radius`
+/// (points), ties keeping the lowest index; `None` when no point
+/// is within `radius`, the list is empty, or `radius` is negative
+/// or non-finite. This is the editor's point hit test (the web
+/// `r = 12` hit circles, reduced to nearest-within-radius over
+/// the painted centres). Pure.
+pub fn curves_editor_hit_test(screen_points: &[Pos2], pos: Pos2, radius: f32) -> Option<usize> {
+    if !radius.is_finite() || radius < 0.0 {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    let mut best_distance = radius;
+    for (index, point) in screen_points.iter().enumerate() {
+        let dx = point.x - pos.x;
+        let dy = point.y - pos.y;
+        let distance = (dx * dx + dy * dy).sqrt();
+        if distance <= radius && (best.is_none() || distance < best_distance) {
+            best = Some(index);
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Clamp a drag of point `index` toward `target` (data
+/// coordinates): `y` sanitizes/clamps to `0.0..=1.0`; the first
+/// point keeps `x = 0` and the last keeps `x = 1` (only `y` moves,
+/// as in `CurvesEditor.tsx`); an interior point's `x` clamps to
+/// `prev_x + CURVES_EDITOR_MIN_POINT_GAP ..= next_x -
+/// CURVES_EDITOR_MIN_POINT_GAP` so the list stays strictly
+/// increasing. Returns `None` for an out-of-range `index` or a
+/// list of fewer than two points (the editor normalizes first).
+/// When the neighbour gap is too tight for the clamp range (or
+/// the neighbour coordinates are non-finite), the point keeps its
+/// current sanitized `x`. Assumes `points` is normalized/sorted
+/// (see [`curves_editor_normalize_points`]). Pure.
+pub fn curves_editor_drag_clamp(
+    points: &[(f64, f64)],
+    index: usize,
+    target: (f64, f64),
+) -> Option<(f64, f64)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let current = *points.get(index)?;
+    let y = sanitize_curve_coordinate(target.1);
+    if index == 0 {
+        return Some((0.0, y));
+    }
+    if index == points.len() - 1 {
+        return Some((1.0, y));
+    }
+    let x = sanitize_curve_coordinate(target.0);
+    let lower = points[index - 1].0 + CURVES_EDITOR_MIN_POINT_GAP;
+    let upper = points[index + 1].0 - CURVES_EDITOR_MIN_POINT_GAP;
+    let clamped_x = if lower.is_finite() && upper.is_finite() && lower <= upper {
+        x.clamp(lower, upper)
+    } else {
+        sanitize_curve_coordinate(current.0)
+    };
+    Some((clamped_x, y))
+}
+
+/// Move point `index` toward `target` via
+/// [`curves_editor_drag_clamp`]; returns `false` (leaving
+/// `points` untouched) when there is no clamped position. Pure
+/// state edit: no rendering. Assumes `points` is normalized.
+pub fn curves_editor_move_point(
+    points: &mut Vec<(f64, f64)>,
+    index: usize,
+    target: (f64, f64),
+) -> bool {
+    match curves_editor_drag_clamp(points, index, target) {
+        Some(point) => {
+            points[index] = point;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Insert `target` (data coordinates, sanitized/clamped) into a
+/// normalized/sorted point list at its sorted position and return
+/// its index — the editor's click-to-add. Returns `None` (leaving
+/// `points` untouched) when the candidate `x` is within
+/// [`CURVES_EDITOR_MIN_POINT_GAP`] of any existing point's `x`
+/// (this also rejects the endpoints themselves and the web
+/// click-exclusion zones next to them). Pure state edit.
+pub fn curves_editor_add_point(
+    points: &mut Vec<(f64, f64)>,
+    target: (f64, f64),
+) -> Option<usize> {
+    let candidate = (
+        sanitize_curve_coordinate(target.0),
+        sanitize_curve_coordinate(target.1),
+    );
+    if points
+        .iter()
+        .any(|point| (point.0 - candidate.0).abs() < CURVES_EDITOR_MIN_POINT_GAP)
+    {
+        return None;
+    }
+    let index = points.partition_point(|point| point.0 < candidate.0);
+    points.insert(index, candidate);
+    Some(index)
+}
+
+/// Remove interior point `index`; returns `false` (leaving
+/// `points` untouched) for the endpoints (first/last), an
+/// out-of-range index, or a list of fewer than three points. Pure
+/// state edit.
+pub fn curves_editor_delete_point(points: &mut Vec<(f64, f64)>, index: usize) -> bool {
+    if points.get(index).is_none() || index == 0 || index == points.len() - 1 {
+        return false;
+    }
+    points.remove(index);
+    true
+}
+
+/// The curves point editor (T2622): a canvas plotting `points`
+/// (canonicalized in place by [`curves_editor_normalize_points`]
+/// on entry) over the available width at [`CURVES_EDITOR_HEIGHT`],
+/// with [`CURVES_EDITOR_PADDING`] inset to the plot rect: slab
+/// background and quarter grid (the themed [`scope_slab_colors`]),
+/// the diagonal reference, straight polyline segments through the
+/// control points, and filled point circles (grey endpoints,
+/// accented interior points, larger when hovered/dragged),
+/// followed by the help line and the point count.
+///
+/// The polyline is deliberately the graph of
+/// `sample_curve_points` — piecewise-linear between knots, exactly
+/// what [`build_color_grade_curve_lut`] / `apply_color_grade_rgba`
+/// apply — *not* the web editors' Catmull-Rom spline display
+/// (`CurvesEditor.tsx`) or hermite display
+/// (`HueCurvesEditor.tsx`), and not ffmpeg `curves`' natural cubic
+/// spline on export (see [`build_color_grade_curve_lut`]).
+///
+/// Interactions (single `click_and_drag` canvas, pointer position
+/// mapped through [`curves_editor_screen_to_data`]):
+///
+/// - drag a point (hit within [`CURVES_EDITOR_HIT_RADIUS`],
+///   latched in egui temp data for the drag's duration): `y`
+///   follows everywhere, `x` follows for interior points, both
+///   clamped by [`curves_editor_drag_clamp`]; endpoints keep
+///   `x = 0` / `1`;
+/// - click empty canvas: [`curves_editor_add_point`] (sorted
+///   insert, too-close candidates rejected);
+/// - right-click or Alt-click a point:
+///   [`curves_editor_delete_point`] (endpoints refuse).
+///
+/// Endpoint-`y` divergence (hosting caveat): this editor
+/// preserves endpoint `y` ([`curves_editor_normalize_points`]),
+/// but [`sanitize_curve_points`] — run by
+/// [`ColorGradeState::sanitize`], [`curves_filter_chain`] and the
+/// preview LUT builder — forces endpoints to `(0, 0)` / `(1, 1)`.
+/// Interior edits survive that sanitize; endpoint-`y` edits do
+/// not until the sanitize contract changes. Do not sanitize the
+/// list immediately after this editor if endpoint `y` must stick.
+///
+/// Not yet hosted: [`render_color_grade_section`] still renders
+/// the summary + reset (its `CURVE_POINT_EDITING_LABEL`); hosting
+/// is the integrator's follow-up — replace those summary labels
+/// there with:
+///
+/// ```ignore
+/// render_curves_editor(ui, &mut grade.curves_points);
+/// ```
+pub fn render_curves_editor(ui: &mut Ui, points: &mut Vec<(f64, f64)>) {
+    *points = curves_editor_normalize_points(points);
+
+    let drag_id = egui::Id::new(CURVES_EDITOR_DRAG_TEMP_ID);
+    let mut dragged: Option<usize> = ui
+        .ctx()
+        .data(|data| data.get_temp::<Option<usize>>(drag_id))
+        .flatten();
+    if dragged.map_or(false, |index| index >= points.len()) {
+        dragged = None;
+    }
+
+    let available_width = ui.available_width();
+    let width = if available_width.is_finite() && available_width > 0.0 {
+        available_width
+    } else {
+        0.0
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, CURVES_EDITOR_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let pad = CURVES_EDITOR_PADDING;
+    let plot_left = rect.left() + pad;
+    let plot_top = rect.top() + pad;
+    let plot = Rect::from_min_max(
+        Pos2::new(plot_left, plot_top),
+        Pos2::new(
+            (rect.right() - pad).max(plot_left),
+            (rect.bottom() - pad).max(plot_top),
+        ),
+    );
+    if rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || plot.width() <= 0.0
+        || plot.height() <= 0.0
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(drag_id, None::<usize>);
+        });
+        ui.label(CURVES_EDITOR_HELP_LABEL);
+        ui.label(format!("Curves: {} points", points.len()));
+        return;
+    }
+
+    let mut screen_points: Vec<Pos2> = points
+        .iter()
+        .map(|&point| curves_editor_data_to_screen(plot, point))
+        .collect();
+    let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+    let alt_down = ui.input(|input| input.modifiers.alt);
+    let hovered_point = pointer_pos
+        .and_then(|pos| curves_editor_hit_test(&screen_points, pos, CURVES_EDITOR_HIT_RADIUS));
+
+    // Delete first: a right-click (or Alt+primary click) on a
+    // point removes it (interior only, via the pure helper); the
+    // click-to-add below then cannot also fire on that click.
+    let mut deleted_index: Option<usize> = None;
+    if response.secondary_clicked() || (alt_down && response.clicked()) {
+        if let Some(index) = hovered_point {
+            deleted_index = Some(index);
+        }
+    }
+    if let Some(index) = deleted_index {
+        if curves_editor_delete_point(points, index) {
+            match dragged {
+                Some(dragged_index) if dragged_index == index => dragged = None,
+                Some(dragged_index) if dragged_index > index => {
+                    dragged = Some(dragged_index - 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Drag: latch the hit point on drag start, then move it with
+    // the pointer (clamped by the pure helper) until drag stop.
+    if response.drag_started() {
+        dragged = hovered_point;
+    }
+    if response.dragged() {
+        if let Some(index) = dragged {
+            if let Some(pos) = pointer_pos {
+                let target = curves_editor_screen_to_data(plot, pos);
+                curves_editor_move_point(points, index, target);
+            }
+        }
+    }
+    if response.drag_stopped() {
+        dragged = None;
+    }
+
+    // A plain click that hit no point adds one there; a click on a
+    // point (or a click consumed by the delete above) adds none.
+    if response.clicked() && deleted_index.is_none() && hovered_point.is_none() {
+        if let Some(pos) = pointer_pos {
+            let target = curves_editor_screen_to_data(plot, pos);
+            curves_editor_add_point(points, target);
+        }
+    }
+
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(drag_id, dragged);
+    });
+
+    // Recompute the painted centres after any edit this frame so
+    // the canvas reflects the new state immediately.
+    screen_points = points
+        .iter()
+        .map(|&point| curves_editor_data_to_screen(plot, point))
+        .collect();
+    let hovered_point = pointer_pos
+        .and_then(|pos| curves_editor_hit_test(&screen_points, pos, CURVES_EDITOR_HIT_RADIUS));
+    let response = response.on_hover_text(CURVES_EDITOR_HELP_LABEL);
+    let _response = if hovered_point.is_some() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::Crosshair)
+    };
+
+    let painter = ui.painter();
+    let (slab_bg, slab_grid) = scope_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, Rounding::ZERO, slab_bg);
+    for fraction in [0.25_f32, 0.5, 0.75] {
+        let x = plot.left() + fraction * plot.width();
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0_f32, slab_grid),
+        );
+        let y = plot.bottom() - fraction * plot.height();
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0_f32, slab_grid),
+        );
+    }
+    painter.line_segment(
+        [
+            curves_editor_data_to_screen(plot, (0.0, 0.0)),
+            curves_editor_data_to_screen(plot, (1.0, 1.0)),
+        ],
+        Stroke::new(1.0_f32, slab_grid),
+    );
+    painter.rect_stroke(plot, Rounding::ZERO, Stroke::new(1.0_f32, slab_grid));
+    if screen_points.len() >= 2 {
+        painter.add(Shape::Path(PathShape::line(
+            screen_points.clone(),
+            Stroke::new(2.0_f32, CURVES_EDITOR_LINE_COLOR),
+        )));
+    }
+    for (index, &pos) in screen_points.iter().enumerate() {
+        let is_endpoint = index == 0 || index + 1 == screen_points.len();
+        let is_active = dragged == Some(index) || hovered_point == Some(index);
+        let radius = if is_active {
+            CURVES_EDITOR_POINT_RADIUS + 2.0
+        } else {
+            CURVES_EDITOR_POINT_RADIUS
+        };
+        painter.circle_filled(pos, radius + 1.5, Color32::WHITE);
+        let fill = if is_endpoint {
+            CURVES_EDITOR_ENDPOINT_COLOR
+        } else {
+            CURVES_EDITOR_LINE_COLOR
+        };
+        painter.circle_filled(pos, radius, fill);
+    }
+
+    ui.label(CURVES_EDITOR_HELP_LABEL);
+    ui.label(format!("Curves: {} points", points.len()));
+}
+
 /// One wheels row in [`render_color_grade_section`]: the row label
 /// plus one `DragValue` per channel (`R`, `G`, `B`) over `range`.
 fn render_color_wheel_row(
@@ -4805,8 +5315,7 @@ pub fn render_color_grade_section(ui: &mut Ui, grade: &mut ColorGradeState) {
             .clamping(egui::SliderClamping::Always),
     );
     ui.label("Curves");
-    ui.label(format!("Curves: {} points", grade.curves_points.len()));
-    ui.label(CURVE_POINT_EDITING_LABEL);
+    render_curves_editor(ui, &mut grade.curves_points);
     if ui.button("Reset curves").clicked() {
         grade.curves_points = CURVE_IDENTITY_POINTS.to_vec();
     }
@@ -8244,6 +8753,271 @@ LUT_3D_SIZE 2
         assert_eq!(custom.hsl.hue_shift_deg, 10.0);
         assert_eq!(custom.curves_points, vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]);
         assert_eq!(CURVE_POINT_EDITING_LABEL, "Curve point editing coming soon");
+    }
+
+    // --- curves point editor (T2622) -------------------------------------
+
+    #[test]
+    fn curves_editor_normalize_points_table() {
+        let cases: Vec<(Vec<(f64, f64)>, Vec<(f64, f64)>)> = vec![
+            (vec![], vec![(0.0, 0.0), (1.0, 1.0)]),
+            (vec![(0.5, 0.25)], vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]),
+            (vec![(0.0, 0.3)], vec![(0.0, 0.3), (1.0, 1.0)]),
+            (vec![(1.0, 0.7)], vec![(0.0, 0.0), (1.0, 0.7)]),
+            (
+                vec![(1.0, 0.8), (0.5, 0.25), (0.0, 0.2)],
+                vec![(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)],
+            ),
+            (
+                vec![(0.5, 0.75), (0.5, 0.25)],
+                vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],
+            ),
+            (
+                vec![(0.8, 0.8), (0.2, 0.2)],
+                vec![(0.0, 0.0), (0.2, 0.2), (0.8, 0.8), (1.0, 1.0)],
+            ),
+            (
+                vec![(2.0, -1.0), (f64::NAN, f64::INFINITY), (0.5, 0.5)],
+                vec![(0.0, 0.0), (0.5, 0.5), (1.0, 0.0)],
+            ),
+            (vec![(0.0, 0.0), (1.0, 1.0)], vec![(0.0, 0.0), (1.0, 1.0)]),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                curves_editor_normalize_points(&input),
+                expected,
+                "input: {input:?}"
+            );
+        }
+        assert_eq!(CURVES_EDITOR_MIN_POINT_GAP, 0.01);
+        assert_eq!(CURVES_EDITOR_HIT_RADIUS, 12.0);
+    }
+
+    #[test]
+    fn curves_editor_hit_test_table() {
+        let points = [Pos2::new(10.0, 10.0), Pos2::new(50.0, 50.0), Pos2::new(90.0, 10.0)];
+        let cases: Vec<(Pos2, f32, Option<usize>)> = vec![
+            (Pos2::new(50.0, 55.0), 12.0, Some(1)),
+            (Pos2::new(12.0, 10.0), 12.0, Some(0)),
+            (Pos2::new(22.0, 10.0), 12.0, Some(0)),
+            (Pos2::new(30.0, 30.0), 12.0, None),
+            (Pos2::new(50.0, 50.0), 0.0, Some(1)),
+            (Pos2::new(50.0, 51.0), 0.0, None),
+            (Pos2::new(50.0, 50.0), -1.0, None),
+            (Pos2::new(50.0, 50.0), f32::NAN, None),
+            (Pos2::new(f32::NAN, 50.0), 12.0, None),
+        ];
+        for (pos, radius, expected) in cases {
+            assert_eq!(
+                curves_editor_hit_test(&points, pos, radius),
+                expected,
+                "pos: {pos:?} radius: {radius}"
+            );
+        }
+        // Equidistant points keep the lowest index.
+        let pair = [Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0)];
+        assert_eq!(
+            curves_editor_hit_test(&pair, Pos2::new(5.0, 0.0), 6.0),
+            Some(0)
+        );
+        assert_eq!(
+            curves_editor_hit_test(&[], Pos2::new(0.0, 0.0), 12.0),
+            None
+        );
+    }
+
+    #[test]
+    fn curves_editor_coordinate_mapping_table() {
+        let rect = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(210.0, 220.0));
+        assert_eq!(
+            curves_editor_data_to_screen(rect, (0.0, 0.0)),
+            Pos2::new(10.0, 220.0)
+        );
+        assert_eq!(
+            curves_editor_data_to_screen(rect, (1.0, 1.0)),
+            Pos2::new(210.0, 20.0)
+        );
+        assert_eq!(
+            curves_editor_data_to_screen(rect, (0.5, 0.25)),
+            Pos2::new(110.0, 170.0)
+        );
+        assert_eq!(
+            curves_editor_screen_to_data(rect, Pos2::new(10.0, 220.0)),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            curves_editor_screen_to_data(rect, Pos2::new(210.0, 20.0)),
+            (1.0, 1.0)
+        );
+        assert_eq!(
+            curves_editor_screen_to_data(rect, Pos2::new(110.0, 120.0)),
+            (0.5, 0.5)
+        );
+        // Outside the plot pins to the edges on both axes.
+        assert_eq!(
+            curves_editor_screen_to_data(rect, Pos2::new(-100.0, 999.0)),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            curves_editor_screen_to_data(rect, Pos2::new(999.0, -100.0)),
+            (1.0, 1.0)
+        );
+        // A zero-width rect yields x = 0 while y still maps.
+        let flat = Rect::from_min_max(Pos2::new(5.0, 5.0), Pos2::new(5.0, 105.0));
+        assert_eq!(
+            curves_editor_screen_to_data(flat, Pos2::new(5.0, 55.0)),
+            (0.0, 0.5)
+        );
+    }
+
+    #[test]
+    fn curves_editor_drag_clamp_table() {
+        let base = vec![(0.0, 0.0), (0.25, 0.5), (0.75, 0.5), (1.0, 1.0)];
+        let cases: Vec<(Vec<(f64, f64)>, usize, (f64, f64), Option<(f64, f64)>)> = vec![
+            (base.clone(), 1, (0.4, 0.4), Some((0.4, 0.4))),
+            (base.clone(), 1, (0.9, 2.0), Some((0.74, 1.0))),
+            (base.clone(), 1, (-1.0, -0.5), Some((0.01, 0.0))),
+            (base.clone(), 0, (0.8, 0.3), Some((0.0, 0.3))),
+            (base.clone(), 3, (0.1, 0.6), Some((1.0, 0.6))),
+            (base.clone(), 1, (f64::INFINITY, f64::NAN), Some((0.74, 0.0))),
+            (base.clone(), 99, (0.5, 0.5), None),
+            (vec![(0.5, 0.5)], 0, (0.9, 0.9), None),
+            (
+                vec![(0.0, 0.0), (0.5, 0.0), (0.502, 0.5), (0.505, 1.0), (1.0, 1.0)],
+                2,
+                (0.9, 0.9),
+                Some((0.502, 0.9)),
+            ),
+        ];
+        for (points, index, target, expected) in cases {
+            let got = curves_editor_drag_clamp(&points, index, target);
+            match expected {
+                Some((expected_x, expected_y)) => {
+                    let (got_x, got_y) = got.expect("clamped point");
+                    assert!(
+                        (got_x - expected_x).abs() < 1e-9 && (got_y - expected_y).abs() < 1e-9,
+                        "index {index} target {target:?}: got ({got_x}, {got_y}), \
+                         expected ({expected_x}, {expected_y})"
+                    );
+                }
+                None => assert_eq!(got, None, "index {index} target {target:?}"),
+            }
+        }
+
+        let mut moved = base.clone();
+        assert!(curves_editor_move_point(&mut moved, 1, (0.9, 0.25)));
+        assert!((moved[1].0 - 0.74).abs() < 1e-9);
+        assert_eq!(moved[1].1, 0.25);
+        let before = moved.clone();
+        assert!(!curves_editor_move_point(&mut moved, 99, (0.5, 0.5)));
+        assert_eq!(moved, before);
+    }
+
+    #[test]
+    fn curves_editor_add_point_table() {
+        let base = vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)];
+        let cases: Vec<((f64, f64), Option<usize>, Vec<(f64, f64)>)> = vec![
+            (
+                (0.25, 0.5),
+                Some(1),
+                vec![(0.0, 0.0), (0.25, 0.5), (0.5, 0.25), (1.0, 1.0)],
+            ),
+            (
+                (0.75, 0.75),
+                Some(3),
+                vec![(0.0, 0.0), (0.5, 0.25), (0.75, 0.75), (1.0, 1.0)],
+            ),
+            ((0.505, 0.9), None, base.clone()),
+            ((0.005, 0.5), None, base.clone()),
+            ((0.0, 0.5), None, base.clone()),
+            ((1.0, 0.5), None, base.clone()),
+            (
+                (0.25, 2.0),
+                Some(1),
+                vec![(0.0, 0.0), (0.25, 1.0), (0.5, 0.25), (1.0, 1.0)],
+            ),
+            ((f64::NAN, 0.5), None, base.clone()),
+        ];
+        for (target, expected_index, expected_points) in cases {
+            let mut points = base.clone();
+            assert_eq!(
+                curves_editor_add_point(&mut points, target),
+                expected_index,
+                "target: {target:?}"
+            );
+            assert_eq!(points, expected_points, "target: {target:?}");
+        }
+    }
+
+    #[test]
+    fn curves_editor_delete_point_table() {
+        let base = vec![(0.0, 0.0), (0.25, 0.5), (0.75, 0.5), (1.0, 1.0)];
+
+        let mut points = base.clone();
+        assert!(curves_editor_delete_point(&mut points, 1));
+        assert_eq!(points, vec![(0.0, 0.0), (0.75, 0.5), (1.0, 1.0)]);
+
+        for index in [0_usize, 3, 99] {
+            let mut points = base.clone();
+            assert!(!curves_editor_delete_point(&mut points, index), "index {index}");
+            assert_eq!(points, base, "index {index}");
+        }
+
+        let identity = vec![(0.0, 0.0), (1.0, 1.0)];
+        for index in [0_usize, 1] {
+            let mut points = identity.clone();
+            assert!(!curves_editor_delete_point(&mut points, index), "index {index}");
+            assert_eq!(points, identity, "index {index}");
+        }
+    }
+
+    #[test]
+    fn sample_curve_points_piecewise_linear_table() {
+        let points = [(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)];
+        assert_eq!(sample_curve_points(&points, 0.0), 0.0);
+        assert_eq!(sample_curve_points(&points, 0.25), 0.125);
+        assert_eq!(sample_curve_points(&points, 0.5), 0.25);
+        assert_eq!(sample_curve_points(&points, 0.75), 0.625);
+        assert_eq!(sample_curve_points(&points, 1.0), 1.0);
+        assert_eq!(sample_curve_points(&points, -1.0), 0.0);
+        assert_eq!(sample_curve_points(&points, 2.0), 1.0);
+        assert_eq!(sample_curve_points(&[], 0.5), 0.5);
+        assert_eq!(sample_curve_points(&[], 2.0), 1.0);
+        assert_eq!(sample_curve_points(&[(0.3, 0.7)], 0.9), 0.7);
+    }
+
+    #[test]
+    fn curves_editor_render_smoke_leaves_canonical_points_unchanged() {
+        let ctx = egui::Context::default();
+        // No input events: rendering alone leaves every canonical
+        // (already normalized) list unchanged, endpoints included
+        // (the editor preserves endpoint y; sanitize would not).
+        for canonical in [
+            vec![(0.0, 0.0), (1.0, 1.0)],
+            vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],
+            vec![(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)],
+        ] {
+            let mut points = canonical.clone();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_curves_editor(ui, &mut points);
+                });
+            });
+            assert_eq!(points, canonical);
+        }
+
+        // An empty list canonicalizes to the identity diagonal.
+        let mut empty: Vec<(f64, f64)> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_curves_editor(ui, &mut empty);
+            });
+        });
+        assert_eq!(empty, vec![(0.0, 0.0), (1.0, 1.0)]);
+        assert_eq!(
+            CURVES_EDITOR_HELP_LABEL,
+            "Click to add point · Drag points · Right-click or Alt-click a point to delete"
+        );
     }
 
     // --- named colour-grade presets (T1782) ------------------------------

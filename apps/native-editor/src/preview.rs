@@ -46,7 +46,20 @@
 //! T2617): grab and pump splice [`chroma_filter_segment`] after the
 //! crop and before the `scale=...` (export order
 //! crop→chroma→scale), with disabled/malformed settings leaving the
-//! byte-identical baseline argv. [`crop_uv_rect`] remains
+//! byte-identical baseline argv. The pane likewise consumes
+//! visibility masks ([`PreviewPane::masks`] /
+//! [`PreviewPane::set_masks`], T2621) — but matte is CPU work, not
+//! an ffmpeg filter: there is no second input to `alphamerge` here,
+//! so the grabbed RGBA is matted on the grab worker thread after
+//! the grab and before conversion (see [`rasterize_mask_alpha`] /
+//! [`apply_masks_to_rgba`]), and pumped frames are matted in
+//! `poll_pump` from their CPU `rgba` buffer (the pump decodes to
+//! CPU bytes, so live playback CAN be matted — at a per-applied-
+//! frame rasterize cost, no cache in v1). Only
+//! `appliesTo=visibility` masks cut the picture in preview v1;
+//! `appliesTo=effects` masks and track-matte masks (whose source
+//! clip pixels the single-clip pane does not have) are skipped by
+//! the rasterizer. [`crop_uv_rect`] remains
 //! the pure UV mapping for uncropped full-frame textures (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Paused/still
@@ -185,6 +198,22 @@
 //! dropdown is a follow-up feeding
 //! [`PreviewPane::set_zoom_percent`].
 //!
+//! Preview guide overlays (T2634): [`PreviewPane::guides`] (a
+//! [`GuidesState`], all-off by default — see its docs for the audit)
+//! is painted by [`PreviewPane::ui`] over the fitted program rect,
+//! after the frame image and before the transport bar, via the pure
+//! [`guide_line_segments`] geometry and [`paint_guides`]: the centre
+//! cross, the rule-of-thirds grid, and the title-safe
+//! ([`GUIDE_TITLE_SAFE_INSET_FRACTION`]) / action-safe
+//! ([`GUIDE_ACTION_SAFE_INSET_FRACTION`]) inset rects. Paint-only and
+//! decorative (no allocation, no click sense), and cropping is
+//! already in the fitted rect's aspect because the grab/pump crop
+//! (T2564) — so guides always sit inside the painted picture. The
+//! app header's single `Guides` checkbox still paints thirds+centre
+//! app-side (T2291); rewiring it to feed [`PreviewPane::set_guides`]
+//! (and dropping that app-side paint so the two do not double up) is
+//! the documented `app.rs` follow-up.
+//!
 //! Pane loop range (T2441): [`TransportState`] carries `loop_enabled` /
 //! `loop_in_sec` / `loop_out_sec` (defaults off/unset, cleared on
 //! source load/clear), mirroring canonical `transport::TransportState`
@@ -199,8 +228,8 @@
 //! search, else bare `"ffmpeg"` (see [`ffmpeg_path`]).
 
 use egui::{
-    Align2, Button, Color32, ColorImage, Context, FontId, Label, Pos2, Rect, Sense, Shape, Slider,
-    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Button, Color32, ColorImage, Context, FontId, Label, Painter, Pos2, Rect, Sense, Shape,
+    Slider, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::ffi::OsString;
 use std::io::Read;
@@ -944,6 +973,732 @@ pub(crate) fn effective_chroma_key(
     clean.edge_softness = clamp_chroma_unit(clean.edge_softness)?;
     clean.spill_suppression = clamp_chroma_unit(clean.spill_suppression)?;
     Some(clean)
+}
+
+// ---------------------------------------------------------------------------
+// Visibility-mask matte rasterizer (T2621)
+//
+// CPU alpha plane for the pane's visibility masks, mirroring the web
+// engine (`packages/core/src/video/mask-engine.ts`): `renderMatte`
+// (650-670) sequential combines — first mask `source-over` ignoring
+// its mode, then per-mask `maskCombineCompositeOp` (67-81): add =
+// source-over, subtract = destination-out, intersect (the missing/
+// unknown-mode default, 57-64) = destination-in, difference = xor —
+// with `globalAlpha = mask.opacity` scaling each source. Per mask
+// the web order is generate (760-778: white fill, inverted =
+// destination-out path) -> feather `blur(Npx)` canvas filter
+// (948-957) -> expansion (959-1005: disc radius |expansion|, neighbours
+// past alpha 128 force 255/0). Keyframe paths come from
+// `maskPathAtTime` (299-322): held before first/after last, eased
+// interpolation (`applyEasing` 276-292 — prev keyframe's easing:
+// linear t / ease-in t*t / ease-out 1-(1-t)^2 / ease-in-out piecewise)
+// between the surrounding keyframes, `interpolatePaths` (232-274)
+// wrapping points modulo the shorter path and falling back to a
+// point itself for a missing handle. Documented v1 divergences:
+// even-odd scanline fill at pixel centres (no canvas antialiasing,
+// canvas uses nonzero winding), separable Gaussian for canvas
+// blur (sigma = feather/2, radius capped — see
+// [`blur_mask_plane`]), and square-window expansion via summed-area
+// tables (web uses a disc — see [`apply_expansion_plane`]).
+// `appliesTo=effects` masks are skipped (they scope effects, web
+// `composeEffectMasks` 698-719 — preview v1 cuts visibility only);
+// track-matte masks are skipped (their source-clip alpha/luminance/
+// bounds pixels, `Mask.sourceClipId`/`matteSource` 93-109, are
+// resolved by the web renderer at composite time — the single-clip
+// pane has no source frame); unknown `type` spellings are skipped
+// (the inspector drops them too, `mask_entry_from_typed`).
+// ---------------------------------------------------------------------------
+
+/// Sanitise one mask path coordinate (T2621): finite values pass
+/// verbatim — including out-of-frame fractions, which web draws
+/// unclamped into canvas coordinates (mask-engine.ts:787-811) — and
+/// non-finite values collapse to `0.0` (the inspector's
+/// `clamp_mask_fraction` direction). `-0.0` normalises to `0.0`. Pure.
+fn mask_coord(value: f64) -> f64 {
+    if value.is_finite() && value != 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Sanitise a mask feather width (T2621): finite values clamp to the
+/// web slider range `0..=100` px (mask-engine.ts:501-509, inspector
+/// `clamp_feathering_px`); non-finite falls back to `0`. Pure.
+fn mask_feather_px(value: f64) -> f64 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 100.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+/// Sanitise a mask expansion (T2621): finite values clamp to
+/// `-100..=100` px (mask-engine.ts:518-526, inspector
+/// `clamp_expansion_px`); non-finite falls back to `0`. Pure.
+fn mask_expansion_px(value: f64) -> f64 {
+    if value.is_finite() {
+        let clamped = value.clamp(-100.0, 100.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+/// Sanitise a mask opacity (T2621): finite values clamp to `0..=1`
+/// (mask-engine.ts:528-536, inspector `clamp_mask_opacity`);
+/// non-finite falls back to `1` (fully opaque, the fresh-mask
+/// default). Pure.
+fn mask_opacity_unit(value: f64) -> f64 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        1.0
+    }
+}
+
+/// Sanitised keyframe time (T2621): [`sanitize_sec`] (negative/
+/// non-finite -> `0.0`). The inspector drops such times from its
+/// snapshot; the rasterizer keeps the keyframe at `0.0` instead of
+/// dropping path data the model carried. Pure.
+fn mask_keyframe_time(keyframe: &crate::model::MaskKeyframe) -> f64 {
+    sanitize_sec(keyframe.time)
+}
+
+/// Whether `mask` controls clip visibility (T2621): everything but
+/// an exact `appliesTo == "effects"` (web `isEffectMask`,
+/// mask-engine.ts:129). Absent/unknown spellings read as visibility
+/// (the inspector's `MaskTarget::from_web_str` fallback). Pure.
+fn mask_controls_visibility(mask: &crate::model::ProjectMask) -> bool {
+    mask.applies_to.as_deref() != Some("effects")
+}
+
+/// Whether the v1 rasterizer mats `mask` at all (T2621): a
+/// visibility `shape`/`drawn` mask. Track-matte masks are skipped
+/// (no source-clip pixels in the pane — see the section docs) and
+/// unknown `type` spellings are skipped (the inspector drops them).
+/// Pure.
+fn mask_rasterizable(mask: &crate::model::ProjectMask) -> bool {
+    mask_controls_visibility(mask)
+        && matches!(mask.mask_type.as_str(), "shape" | "drawn")
+}
+
+/// Resolved combine mode (T2621): web `MaskCombineMode`
+/// (mask-engine.ts:57-64); absent/unknown reads as `Intersect` (the
+/// web missing-mode default). Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskCombine {
+    Add,
+    Subtract,
+    Intersect,
+    Difference,
+}
+
+impl MaskCombine {
+    fn web_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Subtract => "subtract",
+            Self::Intersect => "intersect",
+            Self::Difference => "difference",
+        }
+    }
+}
+
+fn resolve_mask_combine(mask: &crate::model::ProjectMask) -> MaskCombine {
+    match mask.combine.as_deref() {
+        Some("add") => MaskCombine::Add,
+        Some("subtract") => MaskCombine::Subtract,
+        Some("difference") => MaskCombine::Difference,
+        _ => MaskCombine::Intersect,
+    }
+}
+
+/// Web keyframe easing (`applyEasing`, mask-engine.ts:276-292) at
+/// raw `t` (clamped to `0..=1`; non-finite -> `0`): linear `t`,
+/// ease-in `t*t`, ease-out `1-(1-t)^2`, ease-in-out piecewise
+/// quadratic; unknown spellings are linear (the web default). Pure.
+fn mask_ease(t: f64, easing: &str) -> f64 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    match easing {
+        "ease-in" => t * t,
+        "ease-out" => 1.0 - (1.0 - t) * (1.0 - t),
+        "ease-in-out" => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            }
+        }
+        _ => t,
+    }
+}
+
+fn lerp_mask_coord(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Lerp two paths point-by-point (T2621), mirroring web
+/// `interpolatePaths` (mask-engine.ts:232-274): `t` clamps to
+/// `0..=1`, point `i` wraps modulo each path's length, a handle
+/// present on only one side lerps from that side's point itself,
+/// and `closed` is `a.closed || b.closed`. Guard divergence: web
+/// would index modulo zero on an empty side; here an empty side
+/// yields the other path verbatim. Pure.
+pub(crate) fn interpolate_mask_paths(
+    a: &crate::model::BezierPath,
+    b: &crate::model::BezierPath,
+    t: f64,
+) -> crate::model::BezierPath {
+    if a.points.is_empty() {
+        return b.clone();
+    }
+    if b.points.is_empty() {
+        return a.clone();
+    }
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let max_points = a.points.len().max(b.points.len());
+    let mut points = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let pa = &a.points[i % a.points.len()];
+        let pb = &b.points[i % b.points.len()];
+        let lerp_handle = |ha: Option<&crate::model::Point>,
+                           hb: Option<&crate::model::Point>,
+                           own_a: &crate::model::BezierPoint,
+                           own_b: &crate::model::BezierPoint|
+         -> Option<crate::model::Point> {
+            if ha.is_none() && hb.is_none() {
+                return None;
+            }
+            Some(crate::model::Point {
+                x: lerp_mask_coord(ha.map_or(own_a.x, |p| p.x), hb.map_or(own_b.x, |p| p.x), t),
+                y: lerp_mask_coord(ha.map_or(own_a.y, |p| p.y), hb.map_or(own_b.y, |p| p.y), t),
+                extra: Default::default(),
+            })
+        };
+        points.push(crate::model::BezierPoint {
+            x: lerp_mask_coord(pa.x, pb.x, t),
+            y: lerp_mask_coord(pa.y, pb.y, t),
+            handle_in: lerp_handle(pa.handle_in.as_ref(), pb.handle_in.as_ref(), pa, pb),
+            handle_out: lerp_handle(pa.handle_out.as_ref(), pb.handle_out.as_ref(), pa, pb),
+            extra: Default::default(),
+        });
+    }
+    crate::model::BezierPath {
+        points,
+        closed: a.closed || b.closed,
+        extra: Default::default(),
+    }
+}
+
+/// The path `mask` shows at `time_sec` (T2621), mirroring web
+/// `maskPathAtTime` (mask-engine.ts:299-322): the static path with
+/// no keyframes, the sole keyframe's path with one, otherwise the
+/// eased ([`mask_ease`] with the *previous* keyframe's easing)
+/// interpolation between the surrounding keyframes, held before
+/// the first and after the last. `time_sec` and keyframe times are
+/// sanitised via [`sanitize_sec`]; keyframes are taken in ascending
+/// sanitised-time order (web iterates stored order, which its
+/// writers keep sorted — sorting is this rasterizer's guard for
+/// hand-edited files). Pure.
+pub fn mask_path_at_time(
+    mask: &crate::model::ProjectMask,
+    time_sec: f64,
+) -> crate::model::BezierPath {
+    let mut keyframes: Vec<&crate::model::MaskKeyframe> = mask.keyframes.iter().collect();
+    keyframes.sort_by(|a, b| {
+        mask_keyframe_time(a)
+            .partial_cmp(&mask_keyframe_time(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if keyframes.is_empty() {
+        return mask.path.clone();
+    }
+    if keyframes.len() == 1 {
+        return keyframes[0].path.clone();
+    }
+    let time = sanitize_sec(time_sec);
+    let mut prev: Option<&crate::model::MaskKeyframe> = None;
+    let mut next: Option<&crate::model::MaskKeyframe> = None;
+    for keyframe in &keyframes {
+        if mask_keyframe_time(keyframe) <= time {
+            prev = Some(keyframe);
+        } else {
+            next = Some(keyframe);
+            break;
+        }
+    }
+    match (prev, next) {
+        (None, _) => keyframes[0].path.clone(),
+        (Some(prev), None) => prev.path.clone(),
+        (Some(prev), Some(next)) => {
+            let duration = mask_keyframe_time(next) - mask_keyframe_time(prev);
+            let elapsed = time - mask_keyframe_time(prev);
+            let raw = if duration > 0.0 { elapsed / duration } else { 0.0 };
+            interpolate_mask_paths(&prev.path, &next.path, mask_ease(raw, &prev.easing))
+        }
+    }
+}
+
+/// Flatten a bezier path to a pixel-space polygon (T2621),
+/// mirroring web `drawBezierPath` (mask-engine.ts:780-813): fewer
+/// than 2 points draws nothing; each segment is the cubic from the
+/// current point to the next (wrapping), with `handleOut` /
+/// `handleIn` control points or the web `0.3` straight-line
+/// fallback when a handle is absent; an open path skips its last
+/// segment (the caller-facing fill still closes last->first,
+/// mirroring web's unconditional `closePath()` before `fill()`).
+/// Flattening samples each cubic at a fixed per-segment step count
+/// derived from its control-polygon length (4..=64 samples,
+/// deterministic). Coordinates are sanitised via [`mask_coord`]
+/// and scaled by `width`/`height`. Pure.
+fn flatten_mask_path(
+    path: &crate::model::BezierPath,
+    width: f64,
+    height: f64,
+) -> Vec<(f64, f64)> {
+    use crate::model::{BezierPoint, Point};
+    if path.points.len() < 2 {
+        return Vec::new();
+    }
+    let point_px = |p: &BezierPoint| (mask_coord(p.x) * width, mask_coord(p.y) * height);
+    let handle_px = |p: &Point| (mask_coord(p.x) * width, mask_coord(p.y) * height);
+    let mut out = vec![point_px(&path.points[0])];
+    let n = path.points.len();
+    let segments = if path.closed { n } else { n - 1 };
+    for i in 0..segments {
+        let cur = &path.points[i];
+        let nxt = &path.points[(i + 1) % n];
+        let c = point_px(cur);
+        let e = point_px(nxt);
+        let cp1 = cur
+            .handle_out
+            .as_ref()
+            .map(handle_px)
+            .unwrap_or((c.0 + (e.0 - c.0) * 0.3, c.1 + (e.1 - c.1) * 0.3));
+        let cp2 = nxt
+            .handle_in
+            .as_ref()
+            .map(handle_px)
+            .unwrap_or((e.0 - (e.0 - c.0) * 0.3, e.1 - (e.1 - c.1) * 0.3));
+        let dist = |a: (f64, f64), b: (f64, f64)| {
+            ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
+        };
+        let est = dist(c, cp1) + dist(cp1, cp2) + dist(cp2, e);
+        let steps = ((est / 2.0).ceil() as i64).clamp(4, 64) as usize;
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            let mt = 1.0 - t;
+            out.push((
+                mt.powi(3) * c.0 + 3.0 * mt.powi(2) * t * cp1.0 + 3.0 * mt * t.powi(2) * cp2.0
+                    + t.powi(3) * e.0,
+                mt.powi(3) * c.1 + 3.0 * mt.powi(2) * t * cp1.1 + 3.0 * mt * t.powi(2) * cp2.1
+                    + t.powi(3) * e.1,
+            ));
+        }
+    }
+    out
+}
+
+/// Even-odd scanline fill of `polygon` into an alpha plane (T2621):
+/// per row, intersect the pixel-centre scanline with every edge
+/// (the closing last->first edge included, mirroring web's
+/// `closePath()`), sort crossings, and fill pixel centres in
+/// `[crossing[2i], crossing[2i+1])` spans (left-inclusive). A
+/// polygon with fewer than 3 points fills nothing. Pure.
+fn fill_polygon_plane(polygon: &[(f64, f64)], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let mut plane = vec![0u8; w * height as usize];
+    if polygon.len() < 3 || width == 0 || height == 0 {
+        return plane;
+    }
+    for y in 0..height {
+        let yc = y as f64 + 0.5;
+        let mut xs: Vec<f64> = Vec::new();
+        for i in 0..polygon.len() {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % polygon.len()];
+            if (a.1 > yc) != (b.1 > yc) {
+                xs.push(a.0 + (yc - a.1) * (b.0 - a.0) / (b.1 - a.1));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut i = 0;
+        while i + 1 < xs.len() {
+            let start = ((xs[i] - 0.5).ceil() as i64).clamp(0, width as i64);
+            let stop = ((xs[i + 1] - 0.5).ceil() as i64).clamp(0, width as i64);
+            for x in start..stop {
+                plane[y as usize * w + x as usize] = 255;
+            }
+            i += 2;
+        }
+    }
+    plane
+}
+
+/// Separable Gaussian blur of an alpha plane (T2621) approximating
+/// web's canvas `blur(feathering px)` filter (mask-engine.ts:
+/// 948-957): sigma is `feather_px / 2` (the usual radius-to-sigma
+/// halving; canvas implementations differ in the exact constant,
+/// so this is a documented approximation, monotone at any feather),
+/// kernel radius `ceil(2*sigma)` capped at 64 taps each way, edges
+/// replicated. `feather_px` is the already-sanitised
+/// [`mask_feather_px`] value's half — callers pass the sanitised
+/// feather and this fn derives sigma. Pure.
+fn blur_mask_plane(plane: &[u8], width: u32, height: u32, feather_px: f64) -> Vec<u8> {
+    if width == 0 || height == 0 || plane.len() != width as usize * height as usize {
+        return plane.to_vec();
+    }
+    let sigma = feather_px * 0.5;
+    if !(sigma > 0.0) {
+        return plane.to_vec();
+    }
+    let radius = ((sigma * 2.0).ceil() as i64).clamp(1, 64) as i32;
+    let mut weights: Vec<f32> = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0f32;
+    for d in -radius..=radius {
+        let wgt = (-(d as f32 * d as f32) / (2.0 * sigma as f32 * sigma as f32)).exp();
+        weights.push(wgt);
+        sum += wgt;
+    }
+    for wgt in &mut weights {
+        *wgt /= sum;
+    }
+    let (w, h) = (width as i32, height as i32);
+    let mut tmp = vec![0.0f32; plane.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (i, &wgt) in weights.iter().enumerate() {
+                let sx = (x + i as i32 - radius).clamp(0, w - 1) as usize;
+                acc += wgt * plane[y as usize * width as usize + sx] as f32;
+            }
+            tmp[y as usize * width as usize + x as usize] = acc;
+        }
+    }
+    let mut out = vec![0u8; plane.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (i, &wgt) in weights.iter().enumerate() {
+                let sy = (y + i as i32 - radius).clamp(0, h - 1) as usize;
+                acc += wgt * tmp[sy * width as usize + x as usize];
+            }
+            out[y as usize * width as usize + x as usize] =
+                acc.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Summed-area table of a per-pixel predicate over `plane` (T2621),
+/// `(width+1) x (height+1)` `i32` counts for O(1) clipped-window
+/// queries in [`apply_expansion_plane`]. Pure.
+fn alpha_plane_sat(plane: &[u8], width: u32, height: u32, pred: fn(u8) -> bool) -> Vec<i32> {
+    let sw = width as usize + 1;
+    let mut sat = vec![0i32; sw * (height as usize + 1)];
+    for y in 0..height as usize {
+        let mut row_sum = 0i32;
+        for x in 0..width as usize {
+            if pred(plane[y * width as usize + x]) {
+                row_sum += 1;
+            }
+            sat[(y + 1) * sw + (x + 1)] = sat[y * sw + (x + 1)] + row_sum;
+        }
+    }
+    sat
+}
+
+/// Expansion applied to an alpha plane (T2621), approximating web
+/// `applyExpansion` (mask-engine.ts:959-1005): radius is
+/// `round(|expansion|)`, positive expands (any neighbour past alpha
+/// 128 within the window forces 255), negative contracts (any
+/// neighbour below 128 forces 0); untouched pixels keep their
+/// alpha, and out-of-frame neighbours are ignored (web's bounds
+/// check) — here the window is clipped to the plane. Documented
+/// approximation: the structuring element is the square window
+/// (summed-area dilation/erosion) where web uses a disc, so corners
+/// expand up to ~41% further diagonally at large radii. Pure.
+fn apply_expansion_plane(plane: &[u8], width: u32, height: u32, expansion_px: f64) -> Vec<u8> {
+    let radius = expansion_px.abs().round() as i64;
+    if radius == 0 || width == 0 || height == 0 || plane.len() != width as usize * height as usize
+    {
+        return plane.to_vec();
+    }
+    let expand = expansion_px > 0.0;
+    let sat = if expand {
+        alpha_plane_sat(plane, width, height, |a| a > 128)
+    } else {
+        alpha_plane_sat(plane, width, height, |a| a < 128)
+    };
+    let sw = width as usize + 1;
+    let query = |x0: usize, y0: usize, x1: usize, y1: usize| -> i32 {
+        sat[y1 * sw + x1] - sat[y0 * sw + x1] - sat[y1 * sw + x0] + sat[y0 * sw + x0]
+    };
+    let mut out = plane.to_vec();
+    for y in 0..height as i64 {
+        let y0 = (y - radius).max(0) as usize;
+        let y1 = (y + radius + 1).min(height as i64) as usize;
+        for x in 0..width as i64 {
+            let x0 = (x - radius).max(0) as usize;
+            let x1 = (x + radius + 1).min(width as i64) as usize;
+            if query(x0, y0, x1, y1) > 0 {
+                let idx = y as usize * width as usize + x as usize;
+                out[idx] = if expand { 255 } else { 0 };
+            }
+        }
+    }
+    out
+}
+
+/// One mask's own alpha plane (T2621), in web's per-mask order
+/// (mask-engine.ts:658-661): fill the path at `time_sec`
+/// ([`mask_path_at_time`] + [`flatten_mask_path`] +
+/// [`fill_polygon_plane`]), invert (`255 - fill`, web's
+/// fill-white-then-destination-out), feather blur, expansion.
+/// Feather/expansion/opacity ranges are sanitised here (opacity is
+/// applied by the combiner, not here). Pure.
+fn rasterize_single_mask_plane(
+    mask: &crate::model::ProjectMask,
+    width: u32,
+    height: u32,
+    time_sec: f64,
+) -> Vec<u8> {
+    let path = mask_path_at_time(mask, time_sec);
+    let polygon = flatten_mask_path(&path, width as f64, height as f64);
+    let mut plane = fill_polygon_plane(&polygon, width, height);
+    if mask.inverted {
+        for value in &mut plane {
+            *value = 255 - *value;
+        }
+    }
+    let feather = mask_feather_px(mask.feathering);
+    if feather > 0.0 {
+        plane = blur_mask_plane(&plane, width, height, feather);
+    }
+    let expansion = mask_expansion_px(mask.expansion);
+    if expansion != 0.0 {
+        plane = apply_expansion_plane(&plane, width, height, expansion);
+    }
+    plane
+}
+
+/// Rasterise the combined visibility matte for `masks` at
+/// `time_sec` into a `width * height` alpha plane (T2621), or
+/// `None` when there is nothing to matte — zero dimensions, or no
+/// rasterizable mask (empty input, only `appliesTo=effects` masks,
+/// only track-matte masks, or only unknown-`type` masks; see
+/// [`mask_rasterizable`]). Callers treat `None` as "leave the frame
+/// untouched" (identity). Combine semantics mirror web
+/// `renderMatte` (mask-engine.ts:650-670) in `0..=1` alpha with the
+/// per-mask opacity (`globalAlpha`) scaling the source first:
+/// first effective mask `source-over` ignoring its mode, then
+/// add `s + d*(1-s)`, subtract `d*(1-s)`, intersect `d*s`,
+/// difference `s*(1-d) + d*(1-s)`; the accumulator rounds to `u8`
+/// after each mask (web's matte canvas is 8-bit). Path fractions
+/// map onto the supplied plane — under a pane crop the caller
+/// remaps first (see [`remap_masks_for_crop`]). Pure.
+pub fn rasterize_mask_alpha(
+    masks: &[crate::model::ProjectMask],
+    width: u32,
+    height: u32,
+    time_sec: f64,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let effective: Vec<&crate::model::ProjectMask> =
+        masks.iter().filter(|mask| mask_rasterizable(mask)).collect();
+    if effective.is_empty() {
+        return None;
+    }
+    let mut acc = vec![0u8; width as usize * height as usize];
+    for (index, mask) in effective.iter().enumerate() {
+        let plane = rasterize_single_mask_plane(mask, width, height, time_sec);
+        let opacity = mask_opacity_unit(mask.opacity);
+        let combine = resolve_mask_combine(mask);
+        for (dst, &src_byte) in acc.iter_mut().zip(plane.iter()) {
+            let s = src_byte as f64 / 255.0 * opacity;
+            let d = *dst as f64 / 255.0;
+            let a = if index == 0 {
+                s
+            } else {
+                match combine {
+                    MaskCombine::Add => s + d * (1.0 - s),
+                    MaskCombine::Subtract => d * (1.0 - s),
+                    MaskCombine::Intersect => d * s,
+                    MaskCombine::Difference => s * (1.0 - d) + d * (1.0 - s),
+                }
+            };
+            *dst = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(acc)
+}
+
+/// Multiply `rgba`'s alpha channel by the matte `alpha` (T2621;
+/// web `destination-in` of the matte over the picture,
+/// mask-engine.ts:682-683): colour channels are untouched, each
+/// alpha byte becomes `round(a * matte / 255)`. Returns `false`
+/// (leaving `rgba` untouched) when the dims are zero/overflowing,
+/// `alpha` is not exactly `width * height`, or `rgba` is shorter
+/// than `width * height * 4`. An all-255 `alpha` is the exact
+/// identity. Pure.
+pub fn apply_masks_to_rgba(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    alpha: &[u8],
+) -> bool {
+    let Some(expected) = expected_rgba_bytes(width, height) else {
+        return false;
+    };
+    let pixels = (width as usize).checked_mul(height as usize);
+    if pixels != Some(alpha.len()) || rgba.len() < expected {
+        return false;
+    }
+    for (pixel, &matte) in rgba[..expected].chunks_exact(4).zip(alpha.iter()) {
+        let a = pixel[3] as u32;
+        pixel[3] = ((a * matte as u32 + 127) / 255) as u8;
+    }
+    true
+}
+
+fn mask_path_fingerprint_text(path: &crate::model::BezierPath, out: &mut String) {
+    out.push_str(if path.closed { "closed;" } else { "open;" });
+    for point in &path.points {
+        out.push_str(&format!(
+            "{:.17e},{:.17e}",
+            mask_coord(point.x),
+            mask_coord(point.y)
+        ));
+        for handle in [&point.handle_in, &point.handle_out] {
+            match handle {
+                Some(handle) => out.push_str(&format!(
+                    ";{:.17e},{:.17e}",
+                    mask_coord(handle.x),
+                    mask_coord(handle.y)
+                )),
+                None => out.push_str(";-"),
+            }
+        }
+        out.push(';');
+    }
+}
+
+/// Local fingerprint of the effective visibility masks (T2621):
+/// FNV-1a over a canonical rendering of every rasterizable mask's
+/// pixel-relevant fields (sanitised feather/expansion/opacity like
+/// [`rasterize_mask_alpha`] reads them, resolved combine mode,
+/// inverted, static path and sanitised-time-sorted keyframe paths
+/// with easing spellings), or `0` when no mask rasterizes (empty,
+/// effects-only, track-matte-only) — exactly the cases that leave
+/// the frame untouched. Deliberately local like
+/// [`crop_fingerprint_local`]: two spellings that rasterize
+/// identically (clamped ranges, non-finite -> fallback) share a
+/// fingerprint. Pure.
+pub(crate) fn masks_fingerprint_local(masks: &[crate::model::ProjectMask]) -> u64 {
+    let mut sorted: Vec<&crate::model::MaskKeyframe> = Vec::new();
+    let mut text = String::new();
+    for mask in masks.iter().filter(|mask| mask_rasterizable(mask)) {
+        text.push_str(&format!(
+            "{};{:.17e};{};{:.17e};{:.17e};",
+            resolve_mask_combine(mask).web_str(),
+            mask_feather_px(mask.feathering),
+            if mask.inverted { 1 } else { 0 },
+            mask_expansion_px(mask.expansion),
+            mask_opacity_unit(mask.opacity),
+        ));
+        mask_path_fingerprint_text(&mask.path, &mut text);
+        sorted.clear();
+        sorted.extend(mask.keyframes.iter());
+        sorted.sort_by(|a, b| {
+            mask_keyframe_time(a)
+                .partial_cmp(&mask_keyframe_time(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for keyframe in &sorted {
+            text.push_str(&format!(
+                "kf{:.17e};{};",
+                mask_keyframe_time(keyframe),
+                keyframe.easing
+            ));
+            mask_path_fingerprint_text(&keyframe.path, &mut text);
+        }
+    }
+    if text.is_empty() {
+        0
+    } else {
+        fingerprint_filter_chain(&text)
+    }
+}
+
+fn remap_mask_point_for_crop(
+    point: &mut crate::model::Point,
+    crop: (u32, u32, u32, u32),
+    src_w: u32,
+    src_h: u32,
+) {
+    let (x, y, cw, ch) = crop;
+    point.x = (mask_coord(point.x) * src_w as f64 - x as f64) / cw as f64;
+    point.y = (mask_coord(point.y) * src_h as f64 - y as f64) / ch as f64;
+}
+
+fn remap_mask_path_for_crop(
+    path: &mut crate::model::BezierPath,
+    crop: (u32, u32, u32, u32),
+    src_w: u32,
+    src_h: u32,
+) {
+    let (x, y, cw, ch) = crop;
+    for point in &mut path.points {
+        point.x = (mask_coord(point.x) * src_w as f64 - x as f64) / cw as f64;
+        point.y = (mask_coord(point.y) * src_h as f64 - y as f64) / ch as f64;
+        if let Some(handle) = point.handle_in.as_mut() {
+            remap_mask_point_for_crop(handle, crop, src_w, src_h);
+        }
+        if let Some(handle) = point.handle_out.as_mut() {
+            remap_mask_point_for_crop(handle, crop, src_w, src_h);
+        }
+    }
+}
+
+/// Clone `masks` with every path point remapped from full-frame
+/// composition fractions into the fractions of the cropped region
+/// (T2621): grabbed/pumped pixels under a pane crop (T2564) are the
+/// cropped region at cropped dims, while mask paths live on the
+/// full frame, so rasterising the raw fractions onto the cropped
+/// plane would misplace the matte. The crop rect is the effective
+/// one ([`effective_crop`]); its source-pixel rect comes from
+/// [`CropRect::apply_to_source_px`] — the same mapping
+/// [`cropped_grab_dims`] sizes the grab from, so dims and remap
+/// agree. No effective crop (or a crop collapsing on the source)
+/// returns the masks unremapped. Pure.
+pub(crate) fn remap_masks_for_crop(
+    masks: &[crate::model::ProjectMask],
+    crop: Option<&CropRect>,
+    src_w: u32,
+    src_h: u32,
+) -> Vec<crate::model::ProjectMask> {
+    let mut out = masks.to_vec();
+    let Some(crop) = crop.and_then(|c| effective_crop(Some(*c))) else {
+        return out;
+    };
+    let Some(rect) = crop.apply_to_source_px(src_w, src_h) else {
+        return out;
+    };
+    if rect.2 == 0 || rect.3 == 0 {
+        return out;
+    }
+    for mask in &mut out {
+        remap_mask_path_for_crop(&mut mask.path, rect, src_w, src_h);
+        for keyframe in &mut mask.keyframes {
+            remap_mask_path_for_crop(&mut keyframe.path, rect, src_w, src_h);
+        }
+    }
+    out
 }
 
 /// Grab/pump geometry for `crop` on a `src_w`x`src_h` source (T2564):
@@ -2468,7 +3223,8 @@ struct FrameMessage {
 
 /// Dedupe key for "the frame at the current playhead was already
 /// requested": `(path, frame_index, width, height,
-/// effects_fingerprint, crop_fingerprint, chroma_fingerprint)`.
+/// effects_fingerprint, crop_fingerprint, chroma_fingerprint,
+/// masks_fingerprint)`.
 /// Keying on the frame index (not rounded
 /// milliseconds) keeps dedupe correct above 1000 fps, where two
 /// distinct frames can share a millisecond; the effects fingerprint
@@ -2478,8 +3234,12 @@ struct FrameMessage {
 /// the same across crops — a crop change re-grabs the cropped pixels
 /// instead of deduping against the uncropped still. The chroma
 /// fingerprint (see [`chroma_fingerprint_local`], T2617) does the
-/// same across chroma keys.
-type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64);
+/// same across chroma keys, and the masks fingerprint (see
+/// [`masks_fingerprint_local`], T2621) does the same across
+/// visibility mattes — the matte is applied post-grab on CPU, so a
+/// mask change must re-grab (paused) rather than dedupe against the
+/// unmatted still.
+type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64, u64);
 
 /// Local fingerprint of the visible effects chain for `effects`
 /// (T1223): FNV-1a (64-bit) over the bytes of
@@ -2575,6 +3335,7 @@ fn request_key(
     effects_fingerprint: u64,
     crop_fingerprint: u64,
     chroma_fingerprint: u64,
+    masks_fingerprint: u64,
 ) -> RequestKey {
     (
         source.path.clone(),
@@ -2584,6 +3345,7 @@ fn request_key(
         effects_fingerprint,
         crop_fingerprint,
         chroma_fingerprint,
+        masks_fingerprint,
     )
 }
 
@@ -2658,6 +3420,31 @@ pub struct PreviewPane {
     /// [`Self::set_chroma_key`]). Caller-owned like `crop`:
     /// `load_source`/`clear_source` do not reset it.
     pub chroma_key: Option<crate::model::ChromaKeySettings>,
+    /// Visibility masks consumed by the preview matte (T2621): the
+    /// selected clip's [`crate::model::ProjectMask`]s (app-fed from
+    /// `Project::masks_for_clip` — that wiring is a follow-up in
+    /// `app.rs`, not done here). Unlike crop/chroma the matte is not
+    /// an ffmpeg filter: grabbed stills are matted with
+    /// [`rasterize_mask_alpha`] + [`apply_masks_to_rgba`] on the grab
+    /// worker thread (spawn-time snapshot, at the grabbed time),
+    /// and pumped frames are matted in `poll_pump` from their CPU
+    /// `rgba` at each frame's timeline pts — the pump decodes to
+    /// CPU bytes (`PumpedFrame::rgba`), so live playback is matted
+    /// too, at a per-applied-frame rasterize cost (no cache in v1).
+    /// Only `appliesTo=visibility` `shape`/`drawn` masks cut the
+    /// picture; `appliesTo=effects` masks and track-matte masks are
+    /// skipped by the rasterizer (see [`mask_rasterizable`]). Empty
+    /// (the default) is the unmatted baseline. Set it via
+    /// [`Self::set_masks`] (a direct write bypasses invalidation,
+    /// but every consumer re-sanitises on read). Changing the
+    /// effective masks forces a re-grab (see [`Self::set_masks`]);
+    /// no pump restart is needed — masks are not in the pump's vf
+    /// chain, and the next pumped frame is matted under the new
+    /// masks. Caller-owned like `crop`: `load_source`/`clear_source`
+    /// do not reset it. Caller-supplied frames
+    /// ([`Self::set_program_frame_rgba`]) are NOT matted — the matte
+    /// applies to the grab/pump decode paths only.
+    pub masks: Vec<crate::model::ProjectMask>,
     /// Display zoom percent for the painted program texture (T2301):
     /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
     /// frame to the picture area exactly as before zoom existed;
@@ -2671,6 +3458,22 @@ pub struct PreviewPane {
     /// `ui` and [`Self::zoom_percent`] sanitise on read. Caller-owned
     /// like `crop`: `load_source`/`clear_source` do not reset it.
     pub zoom_percent: f32,
+    /// Guide overlays painted over the program frame in [`Self::ui`]
+    /// (T2634; see [`GuidesState`]): which of the centre cross,
+    /// rule-of-thirds grid, and title-safe / action-safe inset rects
+    /// [`paint_guides`] draws over the fitted picture rect, after the
+    /// frame image and before the transport bar. Paint-only and
+    /// decorative: changing it never re-grabs a frame or restarts the
+    /// pump, and the guides take no clicks (the picture allocation
+    /// above them is `Sense::hover` and stays so). Defaults to
+    /// all-off ([`GuidesState::default`], mirroring
+    /// [`ScopesPanelState`]) so constructing a pane changes no
+    /// layout or paint until an embedder opts in — in particular the
+    /// app header's T2291 thirds+centre paint is not doubled.
+    /// Caller-owned like `crop`/`zoom_percent`: `load_source` /
+    /// `clear_source` do not reset it. Set it via
+    /// [`Self::set_guides`].
+    pub guides: GuidesState,
     /// Effects applied to grabbed preview stills and pumped frames
     /// (T1223; pump threading T1301): when
     /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
@@ -2738,6 +3541,14 @@ pub struct PreviewPane {
     /// stream retains immediately. Grab-path retains do not touch
     /// it (the paths are mutually exclusive per frame anyway).
     last_pump_retain: Option<Instant>,
+    /// Masks fingerprint the last delivered pumped frame was matted
+    /// with (T2621): recorded by `poll_pump` on every applied frame
+    /// so the pause-branch tracker alignment can stamp the
+    /// *delivered* fingerprint, not the current masks (see
+    /// [`Self::align_grab_trackers_to_current`]). `None` until a
+    /// pumped frame is delivered; cleared with the pacing state on
+    /// every pump stop/restart (see `clear_pump_pacing_state`).
+    last_pumped_masks_fingerprint: Option<u64>,
     rx: Option<Receiver<FrameMessage>>,
     in_flight: bool,
     pending_seq: Option<u64>,
@@ -2805,10 +3616,15 @@ impl Default for PreviewPane {
             transport: TransportState::default(),
             crop: None,
             chroma_key: None,
+            masks: Vec::new(),
             // Manual (not derived) so the zoom default is fit (100.0),
             // not f32's 0.0 (T2301); every other field takes its
             // derived-default value.
             zoom_percent: PREVIEW_ZOOM_DEFAULT_PERCENT,
+            // All-off by default (T2634), like `ScopesPanelState`:
+            // opting in is the embedder's explicit act, so default
+            // panes paint byte-identically to the pre-guides path.
+            guides: GuidesState::default(),
             effects: Vec::new(),
             external_playing: false,
             grab_cancel: None,
@@ -2818,6 +3634,7 @@ impl Default for PreviewPane {
             thumb_texture: None,
             last_frame_rgba: None,
             last_pump_retain: None,
+            last_pumped_masks_fingerprint: None,
             rx: None,
             in_flight: false,
             pending_seq: None,
@@ -3191,6 +4008,73 @@ impl PreviewPane {
         effective_chroma_key(self.chroma_key.clone())
     }
 
+    /// Set the visibility masks consumed by the preview matte
+    /// (T2621; see the [`masks`](PreviewPane::masks) field). Stores
+    /// the slice verbatim (the rasterizer sanitises on read, like
+    /// [`Self::set_effects`] stores raw states) and — when the
+    /// effective matte changes ([`masks_fingerprint_local`] differs)
+    /// — invalidates the current grab (clears `last_attempted_key` /
+    /// `last_grabbed_frame`, the same mechanism [`Self::set_crop`]
+    /// and [`Self::set_chroma_key`] use) so the next
+    /// [`Self::request_frame_if_needed`] re-grabs even at the same
+    /// paused frame index, now matted; re-setting equivalently
+    /// rasterizing masks (e.g. an embedder mirroring the selected
+    /// clip's masks every frame) invalidates nothing. The masks
+    /// fingerprint is also folded into every [`RequestKey`], so a
+    /// stale key can never dedupe a grab for the new matte. No pump
+    /// restart is needed or done: masks are CPU post-processing in
+    /// `poll_pump`, not part of the pump's vf chain, so a running
+    /// pump keeps decoding and its next applied frame is matted
+    /// under the new masks (the on-screen texture keeps the old
+    /// matte until then; tracker alignment stamps the *delivered*
+    /// fingerprint — see [`Self::align_grab_trackers_to_current`]).
+    /// An in-flight grab is not cancelled: it may land one
+    /// stale-matte frame, which the cleared trackers then supersede
+    /// with a fresh grab (the [`Self::set_effects`] caveat).
+    ///
+    /// App feeding is a follow-up in `app.rs` (not done here): mirror
+    /// the selected clip's masks beside `set_crop`/`set_chroma_key`,
+    /// e.g. `pane.set_masks(project.masks_for_clip(clip_id).into_iter().cloned().collect())`.
+    /// Note the rasterizer evaluates keyframes at the supplied time
+    /// (grab time / pumped frame pts, in the pane playhead's media
+    /// clock): mapping timeline keyframe times into that clock when
+    /// the clip is offset on the timeline is the app feeder's job.
+    pub fn set_masks(&mut self, masks: Vec<crate::model::ProjectMask>) {
+        let changed = masks_fingerprint_local(&masks) != masks_fingerprint_local(&self.masks);
+        self.masks = masks;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
+    }
+
+    /// Matting for one pumped frame (T2621): rasterise the pane's
+    /// visibility masks (remapped for the pane crop — see
+    /// [`remap_masks_for_crop`]) onto `width`x`height` at
+    /// `time_sec` and multiply them into `rgba` via
+    /// [`apply_masks_to_rgba`], returning the masks fingerprint the
+    /// frame was matted with (`0` when no mask rasterizes and the
+    /// frame is left untouched). Source dims for the crop remap
+    /// come from the loaded source (falling back to the frame dims
+    /// when no source is loaded). Per-applied-frame CPU cost, no
+    /// caching in v1.
+    fn apply_pane_masks_at(&self, rgba: &mut [u8], width: u32, height: u32, time_sec: f64) -> u64 {
+        let fingerprint = masks_fingerprint_local(&self.masks);
+        if fingerprint == 0 {
+            return 0;
+        }
+        let (src_w, src_h) = self
+            .source
+            .as_ref()
+            .map(|source| (source.width, source.height))
+            .unwrap_or((width, height));
+        let remapped = remap_masks_for_crop(&self.masks, self.grab_crop().as_ref(), src_w, src_h);
+        if let Some(alpha) = rasterize_mask_alpha(&remapped, width, height, time_sec) {
+            apply_masks_to_rgba(rgba, width, height, &alpha);
+        }
+        fingerprint
+    }
+
     /// UV rect the program texture is painted through in [`Self::ui`]
     /// (T2564): always the full `0..=1` rect, because the grab/pump
     /// already cropped the texture's pixels to the cropped dims —
@@ -3225,6 +4109,27 @@ impl PreviewPane {
     /// value `ui` will actually paint with. Default 100.0 (fit).
     pub fn zoom_percent(&self) -> f32 {
         sanitize_zoom_percent(self.zoom_percent)
+    }
+
+    /// Set the guide overlays painted over the program frame in
+    /// [`Self::ui`] (T2634; see the [`guides`](PreviewPane::guides)
+    /// field): stored verbatim (the flags are plain bools, so there
+    /// is nothing to sanitise). Paint-only: no re-grab, no pump
+    /// restart, and `load_source`/`clear_source` preserve the value
+    /// (caller-owned, like [`crop`](PreviewPane::crop)). This setter
+    /// is the seam the app header follow-up feeds: call e.g.
+    /// `pane.set_guides(GuidesState { show_thirds_grid: true,
+    /// ..Default::default() })` from its per-guide checkboxes and
+    /// read back with [`Self::guides_state`].
+    pub fn set_guides(&mut self, guides: GuidesState) {
+        self.guides = guides;
+    }
+
+    /// The guide overlays stored in
+    /// [`guides`](PreviewPane::guides) (T2634): exactly what
+    /// [`Self::ui`] will paint over the next program frame.
+    pub fn guides_state(&self) -> &GuidesState {
+        &self.guides
     }
 
     /// Set the effects applied to grabbed preview stills (T1223; see
@@ -3358,6 +4263,10 @@ impl PreviewPane {
         // pumped frame retains immediately instead of waiting out the
         // previous stream's interval).
         self.last_pump_retain = None;
+        // Likewise the T2621 delivered-matte fingerprint (a fresh
+        // stream has delivered nothing yet; the pause branch captures
+        // it *before* `stop_pump` reaches here).
+        self.last_pumped_masks_fingerprint = None;
     }
 
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
@@ -3409,7 +4318,25 @@ impl PreviewPane {
     /// stamped the current effects fingerprint unconditionally, which
     /// claimed uneffected/old-chain pumped frames were current —
     /// the T1223 dishonesty bug T1301 fixes.)
-    fn align_grab_trackers_to_current(&mut self, pumped_vf_fingerprint: u64) {
+    ///
+    /// Masks honesty (T2621): the stamp's masks fingerprint is
+    /// `delivered_masks_fingerprint` — the fingerprint of the masks
+    /// the delivered pumped frame was actually matted with (captured
+    /// by `poll_pump` at delivery, or recorded in
+    /// [`Self::last_pumped_masks_fingerprint`] for the pause branch,
+    /// captured before `stop_pump` clears it) — falling back to the
+    /// current masks only when no delivery was recorded (`None`).
+    /// If masks changed after that delivery, the stamped key differs
+    /// from the wanted key, so the next grab re-grabs matted under
+    /// the new masks instead of deduping against the stale-matted
+    /// texture. (The matte is CPU work in `poll_pump`, not part of
+    /// the pump's vf chain, so the T1301 fingerprint check above
+    /// cannot see it — hence the separate delivered fingerprint.)
+    fn align_grab_trackers_to_current(
+        &mut self,
+        pumped_vf_fingerprint: u64,
+        delivered_masks_fingerprint: Option<u64>,
+    ) {
         let grab_crop = self.grab_crop();
         let grab_chroma = self.grab_chroma_key();
         let expected_vf_fingerprint = self.source.as_ref().map(|source| {
@@ -3440,6 +4367,8 @@ impl PreviewPane {
                         effects_fingerprint,
                         crop_fingerprint_local(grab_crop.as_ref()),
                         chroma_fingerprint_local(grab_chroma.as_ref()),
+                        delivered_masks_fingerprint
+                            .unwrap_or_else(|| masks_fingerprint_local(&self.masks)),
                     ));
                 }
             }
@@ -4056,6 +4985,9 @@ impl PreviewPane {
                 // Fresh stream, fresh retain throttle (T1653): the
                 // first pumped frame retains immediately.
                 self.last_pump_retain = None;
+                // Fresh stream, fresh delivered-matte fingerprint
+                // (T2621).
+                self.last_pumped_masks_fingerprint = None;
                 self.pump_suppress_until_sec = None;
                 true
             }
@@ -4192,7 +5124,17 @@ impl PreviewPane {
 
         let mut delivered = false;
         let mut upload_failed = false;
-        if let Some(frame) = candidate {
+        if let Some(mut frame) = candidate {
+            // Visibility matte (T2621): pumped frames carry their
+            // CPU `rgba` (`PumpedFrame::rgba`), so live playback is
+            // matted here — rasterised at this frame's timeline pts
+            // (pump origin + `pts_sec`, the same clock as pacing)
+            // and multiplied in before conversion, retain, and
+            // upload alike, exactly as grabbed stills are matted on
+            // the grab worker. No masks -> fingerprint 0, untouched.
+            let frame_time_sec = timeline_pts(&frame);
+            let masks_fingerprint_used =
+                self.apply_pane_masks_at(&mut frame.rgba, width, height, frame_time_sec);
             match rgba_to_color_image(&frame.rgba, width, height) {
                 Ok(image) => {
                     delivered = self.upload_color_image(ctx, image);
@@ -4217,7 +5159,14 @@ impl PreviewPane {
                 // most every `FRAME_RGBA_PUMP_RETAIN_INTERVAL`
                 // (the grab path retains the exact paused still).
                 self.retain_pumped_frame_rgba_at(&frame.rgba, width, height, now);
-                self.align_grab_trackers_to_current(pump_vf_fingerprint);
+                // Record the matte this frame was delivered with
+                // (T2621) before aligning, so a later pause-branch
+                // alignment stamps the delivered fingerprint.
+                self.last_pumped_masks_fingerprint = Some(masks_fingerprint_used);
+                self.align_grab_trackers_to_current(
+                    pump_vf_fingerprint,
+                    Some(masks_fingerprint_used),
+                );
             }
         }
         if !alive {
@@ -4311,9 +5260,17 @@ impl PreviewPane {
                 .as_ref()
                 .map(|pump| pump.config().vf_chain_fingerprint());
             if let Some(pumped_vf_fingerprint) = pumped_vf_fingerprint {
+                // Capture the delivered matte fingerprint *before*
+                // `stop_pump` clears it with the pacing state (T2621):
+                // the kept texture was matted under those masks, not
+                // necessarily the current ones.
+                let delivered_masks_fingerprint = self.last_pumped_masks_fingerprint;
                 self.stop_pump();
                 if !seek_detected {
-                    self.align_grab_trackers_to_current(pumped_vf_fingerprint);
+                    self.align_grab_trackers_to_current(
+                        pumped_vf_fingerprint,
+                        delivered_masks_fingerprint,
+                    );
                 }
             }
             // Pause (or losing the source) drops any pacing-held frame.
@@ -4543,6 +5500,7 @@ impl PreviewPane {
             effects_fingerprint_local(&self.effects),
             crop_fingerprint_local(self.grab_crop().as_ref()),
             chroma_fingerprint_local(self.grab_chroma_key().as_ref()),
+            masks_fingerprint_local(&self.masks),
         );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -4630,6 +5588,24 @@ impl PreviewPane {
         // `build_frame_args_with_crop_chroma_effects_os`); no
         // key/disabled/malformed yields the baseline argv.
         let grab_chroma = self.grab_chroma_key();
+        // T2621: the pane visibility masks are consumed here too —
+        // not as an ffmpeg filter (the matte is CPU alpha work with
+        // no second input to merge) but post-grab on the worker
+        // thread, mirroring the effects/chroma spawn-time snapshots
+        // above: clone the masks (remapped from full-frame fractions
+        // onto the grabbed/crop plane, see `remap_masks_for_crop`)
+        // for the worker, which rasterises them at `time_sec` and
+        // multiplies the matte into the grabbed RGBA before
+        // conversion — so the texture `poll` uploads and the RGBA it
+        // retains are matted identically, at the grabbed frame's
+        // time even if the playhead moves while the grab is in
+        // flight. No rasterizable masks (fingerprint 0) clone
+        // nothing and the worker takes the exact baseline path.
+        let grab_masks = if masks_fingerprint_local(&self.masks) == 0 {
+            Vec::new()
+        } else {
+            remap_masks_for_crop(&self.masks, grab_crop.as_ref(), width, height)
+        };
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
@@ -4670,7 +5646,23 @@ impl PreviewPane {
                 // The buffer is *moved* through the channel (no extra
                 // copy on this thread); `poll`'s retain clones it
                 // once, one-off per grab.
-                .map(|rgba| (rgba_to_color_image(&rgba, grab_width, grab_height), Some(rgba)));
+                .map(|mut rgba| {
+                    // Visibility matte (T2621): multiply the
+                    // rasterised masks (at this grab's `time_sec`)
+                    // into the raw RGBA before conversion, so the
+                    // `ColorImage` and the retained buffer `poll`
+                    // keeps are the same matted pixels. Empty
+                    // `grab_masks` (no rasterizable masks) skips this
+                    // entirely — byte-identical baseline.
+                    if !grab_masks.is_empty() {
+                        if let Some(alpha) =
+                            rasterize_mask_alpha(&grab_masks, grab_width, grab_height, time_sec)
+                        {
+                            apply_masks_to_rgba(&mut rgba, grab_width, grab_height, &alpha);
+                        }
+                    }
+                    (rgba_to_color_image(&rgba, grab_width, grab_height), Some(rgba))
+                });
                 let (result, rgba) = match grabbed {
                     Ok((Ok(image), rgba)) => (Ok(image), rgba),
                     Ok((Err(e), _)) => (Err(e), None),
@@ -4787,14 +5779,24 @@ impl PreviewPane {
                 if target.x > 0.0 && target.y > 0.0 {
                     let paint_rect = Rect::from_center_size(rect.center(), target);
                     if zoom_pct > PREVIEW_ZOOM_DEFAULT_PERCENT {
-                        painter.with_clip_rect(rect).image(
-                            texture.id(),
-                            paint_rect,
-                            uv,
-                            Color32::WHITE,
-                        );
+                        let clipped = painter.with_clip_rect(rect);
+                        clipped.image(texture.id(), paint_rect, uv, Color32::WHITE);
+                        // Guide overlays (T2634) over the *painted*
+                        // (zoomed) frame rect, after the image and
+                        // before the transport bar below; clipped to
+                        // the picture rect exactly like the magnified
+                        // image above it, so an over-100% guide never
+                        // paints outside the visible picture.
+                        // Decorative only: `paint_guides` allocates
+                        // nothing and takes no sense, so it cannot
+                        // capture clicks from the picture allocation.
+                        paint_guides(&clipped, paint_rect, &self.guides);
                     } else {
                         painter.image(texture.id(), paint_rect, uv, Color32::WHITE);
+                        // T2634 guides, unclipped path: at/below fit
+                        // the painted rect already lies inside the
+                        // picture rect.
+                        paint_guides(painter, paint_rect, &self.guides);
                     }
                     drew_texture = true;
                 }
@@ -5034,6 +6036,341 @@ impl PreviewPane {
         } else {
             self.request_frame_if_needed(ui.ctx());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview guide overlays (T2634)
+//
+// Audit (what painted before this section):
+// - This module painted no guides at all: grepping `guide` here found
+//   no paint path, state, or geometry — the pane drew the frame and
+//   the transport bar only.
+// - `app.rs` painted the only native guides (T2291): a single
+//   `preview_guides: bool` checkbox in the preview header, and when on,
+//   rule-of-thirds lines plus a centre cross in 1pt gray-170 over a
+//   fitted rect the app reconstructed app-side from the pane rect,
+//   `texture()`/`texture_size()` and [`fit_size`] (no safe-area rects,
+//   and that reconstruction ignores T2301 zoom).
+// - Web (`apps/web/src/components/editor/Preview.tsx`, read-only
+//   evidence): the "Preview options" dropdown carries two guide
+//   checkboxes — `showSafeMargins` ("Title and action safe margins",
+//   one combined toggle) and `showCompositionGrid` ("Composition
+//   grid"). The composition grid is thirds lines only (at 1/3 and 2/3
+//   of each axis, white/45 with a dark shadow, `pointer-events-none`,
+//   suppressed in crop mode). The safe margins are two inset rects
+//   over the canvas: 5% inset dashed (action safe) and 10% inset solid
+//   (title safe), plus a small "Title safe" label at the 10% corner.
+//   Web has no centre cross; that one native line-set (T2291) is kept
+//   here as its own flag rather than dropped.
+//
+// Ownership: mirroring [`ScopesPanelState`] (a plain flags struct in
+// this module whose `toggle_*` methods are the pure flips, with an
+// all-off `Default`), but stored as a caller-owned
+// [`PreviewPane::guides`] field like `crop`/`zoom_percent` — because
+// the paint site is inside [`PreviewPane::ui`] (after the frame
+// image, before the transport bar), the pane itself must own the
+// flags the way it owns the zoom percent it paints with. The
+// app-owned alternative remains available through [`paint_guides`] /
+// [`guide_line_segments`], which take any `&GuidesState` and a fitted
+// rect (the `crop_uv_rect` precedent: pure geometry over a rect the
+// caller supplies). Default is all-off so a default pane is
+// byte-identical to the pre-T2634 paint and the app's T2291 paint is
+// not doubled; the `app.rs` wiring follow-up (header dropdown →
+// per-guide checkboxes feeding [`PreviewPane::set_guides`], replacing
+// its inline thirds+centre paint) is noted on [`PreviewPane::guides`].
+// ---------------------------------------------------------------------------
+
+/// Inset (fraction of the frame width/height, per axis) of the
+/// title-safe rect (T2634): web's solid 10% safe-margin rect
+/// (`Preview.tsx` `inset-[10%]`).
+pub const GUIDE_TITLE_SAFE_INSET_FRACTION: f32 = 0.10;
+
+/// Inset (fraction of the frame width/height, per axis) of the
+/// action-safe rect (T2634): web's dashed 5% safe-margin rect
+/// (`Preview.tsx` `inset-[5%]`).
+pub const GUIDE_ACTION_SAFE_INSET_FRACTION: f32 = 0.05;
+
+/// Which guide overlays [`paint_guides`] paints, as plain opt-in
+/// flags (checkboxes bind the fields directly; the `toggle_*`
+/// methods are the pure, [`Ui`]-free flips for menus/keyboard/app
+/// logic), mirroring [`ScopesPanelState`].
+///
+/// [`Default`] is all-`false` — deliberately *not* the T2291
+/// thirds+centre set the app header paints today: the pane must
+/// paint nothing extra for existing hosts until the app follow-up
+/// feeds [`PreviewPane::set_guides`], and doubling the app-side
+/// paint would be a visible regression. An embedder that wants the
+/// current native set on open presets it explicitly, e.g.
+/// `GuidesState::thirds_and_center()`; the web combined safe-margins
+/// checkbox maps to [`set_safe_margins`](Self::set_safe_margins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuidesState {
+    /// Paint the centre cross: one vertical and one horizontal line
+    /// through the frame centre (the T2291 native line; web paints
+    /// no centre cross).
+    pub show_center_lines: bool,
+    /// Paint the rule-of-thirds grid: lines at 1/3 and 2/3 of each
+    /// axis (web's "Composition grid", `showCompositionGrid`).
+    pub show_thirds_grid: bool,
+    /// Paint the title-safe rect: the frame inset by
+    /// [`GUIDE_TITLE_SAFE_INSET_FRACTION`] on every side.
+    pub show_title_safe: bool,
+    /// Paint the action-safe rect: the frame inset by
+    /// [`GUIDE_ACTION_SAFE_INSET_FRACTION`] on every side.
+    pub show_action_safe: bool,
+}
+
+impl GuidesState {
+    /// All guides off (see the struct docs for why this is the
+    /// default).
+    pub fn new() -> Self {
+        Self {
+            show_center_lines: false,
+            show_thirds_grid: false,
+            show_title_safe: false,
+            show_action_safe: false,
+        }
+    }
+
+    /// The exact set the app header's single T2291 `Guides` checkbox
+    /// paints today (thirds + centre cross, no safe rects): the
+    /// preset an embedder migrating that checkbox to the pane field
+    /// reaches for, so the migrated paint is identical.
+    pub fn thirds_and_center() -> Self {
+        Self {
+            show_center_lines: true,
+            show_thirds_grid: true,
+            show_title_safe: false,
+            show_action_safe: false,
+        }
+    }
+
+    /// Flip [`show_center_lines`](Self::show_center_lines) only.
+    /// Pure.
+    pub fn toggle_center_lines(&mut self) {
+        self.show_center_lines = !self.show_center_lines;
+    }
+
+    /// Flip [`show_thirds_grid`](Self::show_thirds_grid) only. Pure.
+    pub fn toggle_thirds_grid(&mut self) {
+        self.show_thirds_grid = !self.show_thirds_grid;
+    }
+
+    /// Flip [`show_title_safe`](Self::show_title_safe) only. Pure.
+    pub fn toggle_title_safe(&mut self) {
+        self.show_title_safe = !self.show_title_safe;
+    }
+
+    /// Flip [`show_action_safe`](Self::show_action_safe) only. Pure.
+    pub fn toggle_action_safe(&mut self) {
+        self.show_action_safe = !self.show_action_safe;
+    }
+
+    /// Whether either safe rect is on
+    /// ([`show_title_safe`](Self::show_title_safe) or
+    /// [`show_action_safe`](Self::show_action_safe)): the state of
+    /// web's single combined "Title and action safe margins"
+    /// checkbox ([`Self::set_safe_margins`] is its setter, so that
+    /// checkbox round-trips through one flag pair).
+    pub fn safe_margins_enabled(&self) -> bool {
+        self.show_title_safe || self.show_action_safe
+    }
+
+    /// Set both safe rects together (web's combined "Title and
+    /// action safe margins" checkbox, T2634): `true` enables
+    /// [`show_title_safe`](Self::show_title_safe) and
+    /// [`show_action_safe`](Self::show_action_safe), `false`
+    /// disables both. The centre/thirds flags are untouched. Pure.
+    pub fn set_safe_margins(&mut self, enabled: bool) {
+        self.show_title_safe = enabled;
+        self.show_action_safe = enabled;
+    }
+
+    /// Whether any guide is enabled: the single gate
+    /// [`PreviewPane::ui`] / [`paint_guides`] check before doing any
+    /// geometry or paint work.
+    pub fn any_enabled(&self) -> bool {
+        self.show_center_lines
+            || self.show_thirds_grid
+            || self.show_title_safe
+            || self.show_action_safe
+    }
+}
+
+impl Default for GuidesState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `frame_rect` inset by `inset_fraction` of its own width/height on
+/// every side (T2634): the pure geometry behind both safe rects —
+/// `left + w*f` .. `right - w*f` by `top + h*f` .. `bottom - h*f`.
+/// Returns `None` for an invalid frame rect (zero/inverted/
+/// non-finite, see `fit_box_is_valid`) or an inset that is
+/// non-finite, negative, or `>= 0.5` (which would leave a
+/// zero/negative-size rect); inset `0.0` yields the frame rect
+/// itself. Pure.
+pub fn guide_inset_rect(frame_rect: Rect, inset_fraction: f32) -> Option<Rect> {
+    if !fit_box_is_valid(frame_rect) {
+        return None;
+    }
+    if !inset_fraction.is_finite() || inset_fraction < 0.0 || inset_fraction >= 0.5 {
+        return None;
+    }
+    let inset_x = frame_rect.width() * inset_fraction;
+    let inset_y = frame_rect.height() * inset_fraction;
+    let rect = Rect::from_min_max(
+        Pos2::new(frame_rect.left() + inset_x, frame_rect.top() + inset_y),
+        Pos2::new(frame_rect.right() - inset_x, frame_rect.bottom() - inset_y),
+    );
+    // `inset < 0.5` on a valid rect already guarantees a positive
+    // size; the re-check keeps f32 rounding on extreme-but-finite
+    // rects from ever yielding an inverted/degenerate guide.
+    if rect.width() > 0.0 && rect.height() > 0.0 && fit_box_is_valid(rect) {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+/// The title-safe rect inside `frame_rect` (T2634): [`guide_inset_rect`]
+/// at [`GUIDE_TITLE_SAFE_INSET_FRACTION`] (web's solid 10% margin).
+/// `None` exactly when [`guide_inset_rect`] rejects the frame. Pure.
+pub fn title_safe_rect(frame_rect: Rect) -> Option<Rect> {
+    guide_inset_rect(frame_rect, GUIDE_TITLE_SAFE_INSET_FRACTION)
+}
+
+/// The action-safe rect inside `frame_rect` (T2634):
+/// [`guide_inset_rect`] at [`GUIDE_ACTION_SAFE_INSET_FRACTION`]
+/// (web's dashed 5% margin). `None` exactly when
+/// [`guide_inset_rect`] rejects the frame. Pure.
+pub fn action_safe_rect(frame_rect: Rect) -> Option<Rect> {
+    guide_inset_rect(frame_rect, GUIDE_ACTION_SAFE_INSET_FRACTION)
+}
+
+/// The enabled safe rects inside `frame_rect`, in paint order
+/// (title-safe then action-safe) (T2634): empty when neither safe
+/// flag is on or the frame rect is invalid (see
+/// [`guide_inset_rect`]). Pure.
+pub fn guide_safe_rects(frame_rect: Rect, state: &GuidesState) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    if state.show_title_safe {
+        if let Some(rect) = title_safe_rect(frame_rect) {
+            rects.push(rect);
+        }
+    }
+    if state.show_action_safe {
+        if let Some(rect) = action_safe_rect(frame_rect) {
+            rects.push(rect);
+        }
+    }
+    rects
+}
+
+/// The four perimeter segments of `rect` (top, right, bottom, left),
+/// the stroke form a safe rect is painted in. Pure helper for
+/// [`guide_line_segments`].
+fn rect_perimeter_segments(rect: Rect) -> [(Pos2, Pos2); 4] {
+    let (left, right, top, bottom) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+    [
+        (Pos2::new(left, top), Pos2::new(right, top)),
+        (Pos2::new(right, top), Pos2::new(right, bottom)),
+        (Pos2::new(right, bottom), Pos2::new(left, bottom)),
+        (Pos2::new(left, bottom), Pos2::new(left, top)),
+    ]
+}
+
+/// Every guide line segment for `state` inside `frame_rect`, in
+/// paint order (T2634): centre cross (vertical, horizontal), thirds
+/// grid (per fraction 1/3 then 2/3: vertical, horizontal), then the
+/// title-safe and action-safe rect perimeters (see
+/// [`rect_perimeter_segments`]). At most 14 segments (2 + 4 + 4 + 4).
+///
+/// `frame_rect` is the fitted program rect — the same rect
+/// [`PreviewPane::ui`] paints the frame image into (the zoomed
+/// target when zoomed), *not* the source aspect or the whole
+/// picture area — so with a crop applied (T2564: the texture is
+/// already cropped pixels at cropped dims) the guides follow the
+/// cropped aspect and always lie within the painted picture. Every
+/// endpoint lies inside `frame_rect` (edges inclusive).
+///
+/// Empty when no flag is enabled or the frame rect is invalid
+/// (zero/inverted/non-finite, see `fit_box_is_valid`). Pure: this is
+/// the geometry [`paint_guides`] draws and the tables the unit tests
+/// pin.
+pub fn guide_line_segments(frame_rect: Rect, state: &GuidesState) -> Vec<(Pos2, Pos2)> {
+    if !state.any_enabled() || !fit_box_is_valid(frame_rect) {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    if state.show_center_lines {
+        let center = frame_rect.center();
+        segments.push((
+            Pos2::new(center.x, frame_rect.top()),
+            Pos2::new(center.x, frame_rect.bottom()),
+        ));
+        segments.push((
+            Pos2::new(frame_rect.left(), center.y),
+            Pos2::new(frame_rect.right(), center.y),
+        ));
+    }
+    if state.show_thirds_grid {
+        for fraction in [1.0f32 / 3.0, 2.0 / 3.0] {
+            segments.push((
+                Pos2::new(
+                    frame_rect.left() + frame_rect.width() * fraction,
+                    frame_rect.top(),
+                ),
+                Pos2::new(
+                    frame_rect.left() + frame_rect.width() * fraction,
+                    frame_rect.bottom(),
+                ),
+            ));
+            segments.push((
+                Pos2::new(
+                    frame_rect.left(),
+                    frame_rect.top() + frame_rect.height() * fraction,
+                ),
+                Pos2::new(
+                    frame_rect.right(),
+                    frame_rect.top() + frame_rect.height() * fraction,
+                ),
+            ));
+        }
+    }
+    for rect in guide_safe_rects(frame_rect, state) {
+        segments.extend(rect_perimeter_segments(rect));
+    }
+    segments
+}
+
+/// Paints [`state`]'s guide overlays over `frame_rect` with
+/// `painter` (T2634): the segments from [`guide_line_segments`] in
+/// 1pt gray-170 — the same stroke the app's T2291 thirds+centre paint
+/// uses, kept so migrating that paint into the pane changes no
+/// pixels for those two sets. (Deliberate divergences from web's
+/// rendering: the action-safe rect is solid here rather than dashed,
+/// there is no "Title safe" text label, and no colour shadows the
+/// lines — egui segments carry none of that, and the native
+/// precedent is plain lines.)
+///
+/// Paint-only and decorative: allocates no [`Ui`] space and takes
+/// no sense, so guides can never capture a click; the caller owns
+/// clipping ([`PreviewPane::ui`] clips to the picture rect when
+/// zoomed past 100, exactly like the frame image). An all-off state
+/// or an invalid `frame_rect` paints nothing. The
+/// [`PreviewPane::ui`] call site paints after the frame image and
+/// before the transport bar; an embedder painting the pane texture
+/// manually may call this with the rect it painted into.
+pub fn paint_guides(painter: &Painter, frame_rect: Rect, state: &GuidesState) {
+    if !state.any_enabled() {
+        return;
+    }
+    let stroke = Stroke::new(1.0_f32, Color32::from_gray(170));
+    for (from, to) in guide_line_segments(frame_rect, state) {
+        painter.line_segment([from, to], stroke);
     }
 }
 
@@ -6243,7 +7580,7 @@ mod tests {
         let ctx = Context::default();
         let mut pane = PreviewPane {
             last_grabbed_frame: Some(7),
-            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0)),
+            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0)),
             ..Default::default()
         };
         pane.request_frame_now(&ctx);
@@ -6314,7 +7651,7 @@ mod tests {
         // Same tracker setup as
         // `request_frame_now_clears_frame_tracker_so_retry_can_refire`.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0));
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0));
         pane.set_effects(visible.clone());
         assert_eq!(pane.effects, visible, "effects are stored");
         assert_eq!(
@@ -6337,6 +7674,8 @@ mod tests {
             4,
             effects_fingerprint_local(&visible),
             crop_fingerprint_local(None),
+            0,
+            0,
         ));
         pane.set_effects(visible.clone());
         assert_eq!(
@@ -6368,8 +7707,8 @@ mod tests {
             enabled: true,
         }];
         let fp = effects_fingerprint_local(&visible);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
-        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0, 0);
         assert_ne!(plain, effected, "same frame, different chain: different key");
         assert_eq!(plain.4, 0);
         assert_eq!(effected.4, fp);
@@ -7030,6 +8369,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_crop(Some(crop));
         assert_eq!(pane.crop, Some(crop.sanitized()));
@@ -7045,6 +8385,7 @@ mod tests {
             30.0,
             0,
             crop_fingerprint_local(Some(&crop)),
+            0,
             0,
         ));
         pane.set_crop(Some(crop));
@@ -7103,8 +8444,8 @@ mod tests {
         };
         assert_eq!(crop_fingerprint_local(Some(&raw)), crop_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
-        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
+        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0, 0);
         assert_ne!(plain, cropped, "same frame, different crop: different key");
         assert_eq!(plain.5, 0);
         assert_eq!(cropped.5, crop_fp);
@@ -7261,6 +8602,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_chroma_key(Some(green.clone()));
         assert_eq!(pane.chroma_key, Some(green.clone()));
@@ -7277,6 +8619,7 @@ mod tests {
             0,
             0,
             green_fp,
+            0,
         ));
         pane.set_chroma_key(Some(green.clone()));
         assert_eq!(pane.last_grabbed_frame(), Some(7), "same key keeps trackers");
@@ -7322,11 +8665,366 @@ mod tests {
         let clamped = test_chroma(true, -1.0, 2.0, 0.0, 0.3, 0.1, 0.0);
         assert_eq!(chroma_fingerprint_local(Some(&clamped)), chroma_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
-        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
+        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp, 0);
         assert_ne!(plain, keyed, "same frame, different chroma: different key");
         assert_eq!(plain.6, 0);
         assert_eq!(keyed.6, chroma_fp);
+    }
+
+    // --- visibility-mask matte rasterizer (T2621) --------------------------
+
+    fn test_mask_point(x: f64, y: f64) -> crate::model::BezierPoint {
+        crate::model::BezierPoint {
+            x,
+            y,
+            handle_in: None,
+            handle_out: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn test_mask_path(points: &[(f64, f64)], closed: bool) -> crate::model::BezierPath {
+        crate::model::BezierPath {
+            points: points.iter().map(|&(x, y)| test_mask_point(x, y)).collect(),
+            closed,
+            extra: Default::default(),
+        }
+    }
+
+    fn test_mask(points: &[(f64, f64)]) -> crate::model::ProjectMask {
+        crate::model::ProjectMask {
+            id: "mask-1".to_string(),
+            clip_id: "clip-1".to_string(),
+            mask_type: "drawn".to_string(),
+            path: test_mask_path(points, true),
+            feathering: 0.0,
+            inverted: false,
+            expansion: 0.0,
+            opacity: 1.0,
+            keyframes: Vec::new(),
+            source_clip_id: None,
+            matte_source: None,
+            combine: None,
+            applies_to: None,
+            space: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn test_mask_keyframe(
+        time: f64,
+        points: &[(f64, f64)],
+        easing: &str,
+    ) -> crate::model::MaskKeyframe {
+        crate::model::MaskKeyframe {
+            id: format!("kf-{time}"),
+            time,
+            path: test_mask_path(points, true),
+            easing: easing.to_string(),
+            extra: Default::default(),
+        }
+    }
+
+    fn test_alpha_at(plane: &[u8], width: u32, x: u32, y: u32) -> u8 {
+        plane[y as usize * width as usize + x as usize]
+    }
+
+    /// Left half of the frame (cols 0..2 on a 4-wide plane).
+    const LEFT_HALF: &[(f64, f64)] = &[(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)];
+    /// Right half of the frame (cols 2..4 on a 4-wide plane).
+    const RIGHT_HALF: &[(f64, f64)] = &[(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)];
+
+    #[test]
+    fn rasterize_triangle_mask_fills_expected_rows() {
+        // Handle-less points take web's 0.3 fallback controls, which
+        // are collinear here, so the curves are the straight edges.
+        let mask = test_mask(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
+        let plane = rasterize_mask_alpha(&[mask], 4, 4, 0.0).expect("triangle matte");
+        assert_eq!(plane.len(), 16);
+        let row_counts: Vec<usize> = (0..4)
+            .map(|y| (0..4).filter(|&x| test_alpha_at(&plane, 4, x, y) == 255).count())
+            .collect();
+        assert_eq!(row_counts, vec![3, 2, 1, 0], "rows shrink to the hypotenuse");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 0), 255);
+        assert_eq!(test_alpha_at(&plane, 4, 3, 0), 0, "on/beyond the hypotenuse");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 3), 0);
+    }
+
+    #[test]
+    fn rasterize_inverted_triangle_is_the_complement() {
+        let mut mask = test_mask(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
+        let plain = rasterize_mask_alpha(std::slice::from_ref(&mask), 4, 4, 0.0).unwrap();
+        mask.inverted = true;
+        let inverted = rasterize_mask_alpha(&[mask], 4, 4, 0.0).expect("inverted matte");
+        for (inv, base) in inverted.iter().zip(plain.iter()) {
+            assert_eq!(*inv, 255 - *base);
+        }
+        assert_eq!(test_alpha_at(&inverted, 4, 0, 0), 0);
+        assert_eq!(test_alpha_at(&inverted, 4, 3, 3), 255);
+    }
+
+    #[test]
+    fn rasterize_none_for_empty_effects_trackmatte_and_unknown_masks() {
+        assert_eq!(rasterize_mask_alpha(&[], 4, 4, 0.0), None);
+        let mut effects_only = test_mask(LEFT_HALF);
+        effects_only.applies_to = Some("effects".to_string());
+        assert_eq!(
+            rasterize_mask_alpha(&[effects_only], 4, 4, 0.0),
+            None,
+            "appliesTo=effects is skipped in preview v1 (identity)"
+        );
+        let mut track_matte = test_mask(LEFT_HALF);
+        track_matte.mask_type = "track-matte".to_string();
+        track_matte.source_clip_id = Some("other-clip".to_string());
+        assert_eq!(
+            rasterize_mask_alpha(&[track_matte], 4, 4, 0.0),
+            None,
+            "track-matte source pixels are not available in the pane"
+        );
+        let mut unknown = test_mask(LEFT_HALF);
+        unknown.mask_type = "future-type".to_string();
+        assert_eq!(rasterize_mask_alpha(&[unknown], 4, 4, 0.0), None);
+        assert_eq!(
+            rasterize_mask_alpha(&[test_mask(LEFT_HALF)], 0, 4, 0.0),
+            None,
+            "zero width rasterizes nothing"
+        );
+    }
+
+    #[test]
+    fn rasterize_combine_ops_first_mask_ignores_mode() {
+        // Intersect (the default): left half x top half = top-left quadrant.
+        let top_half: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.0, 0.5)];
+        let plane = rasterize_mask_alpha(
+            &[test_mask(LEFT_HALF), test_mask(top_half)],
+            4,
+            4,
+            0.0,
+        )
+        .expect("intersect matte");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 0), 255);
+        assert_eq!(test_alpha_at(&plane, 4, 1, 1), 255);
+        assert_eq!(test_alpha_at(&plane, 4, 2, 0), 0, "outside the left half");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 2), 0, "outside the top half");
+
+        // First mask ignores its mode: a lone 'subtract' still sources over.
+        let mut lone = test_mask(LEFT_HALF);
+        lone.combine = Some("subtract".to_string());
+        let plane = rasterize_mask_alpha(&[lone], 4, 4, 0.0).expect("lone matte");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 0), 255);
+        assert_eq!(test_alpha_at(&plane, 4, 3, 0), 0);
+
+        // Add = union; subtract cuts; difference = symmetric difference.
+        let mut add = test_mask(RIGHT_HALF);
+        add.combine = Some("add".to_string());
+        let plane = rasterize_mask_alpha(&[test_mask(LEFT_HALF), add], 4, 4, 0.0).unwrap();
+        assert!(plane.iter().all(|&a| a == 255), "add of the two halves covers all");
+
+        let mut sub = test_mask(RIGHT_HALF);
+        sub.combine = Some("subtract".to_string());
+        let plane = rasterize_mask_alpha(&[test_mask(LEFT_HALF), sub], 4, 4, 0.0).unwrap();
+        assert_eq!(test_alpha_at(&plane, 4, 0, 0), 255);
+        assert_eq!(test_alpha_at(&plane, 4, 3, 0), 0);
+
+        let mut diff = test_mask(RIGHT_HALF);
+        diff.combine = Some("difference".to_string());
+        let plane = rasterize_mask_alpha(&[test_mask(LEFT_HALF), diff], 4, 4, 0.0).unwrap();
+        assert!(plane.iter().all(|&a| a == 255), "xor of disjoint halves covers all");
+    }
+
+    #[test]
+    fn rasterize_opacity_scales_inside_alpha() {
+        let mut mask = test_mask(LEFT_HALF);
+        mask.opacity = 0.5;
+        let plane = rasterize_mask_alpha(&[mask], 4, 4, 0.0).expect("half-opacity matte");
+        assert_eq!(test_alpha_at(&plane, 4, 0, 0), 128, "round(0.5 * 255)");
+        assert_eq!(test_alpha_at(&plane, 4, 3, 0), 0);
+    }
+
+    #[test]
+    fn rasterize_feather_is_a_monotone_ramp_across_the_edge() {
+        let mut mask = test_mask(LEFT_HALF);
+        mask.feathering = 4.0;
+        let plane = rasterize_mask_alpha(&[mask], 8, 4, 0.0).expect("feathered matte");
+        let row: Vec<u8> = (0..8).map(|x| test_alpha_at(&plane, 8, x, 1)).collect();
+        for pair in row.windows(2) {
+            assert!(pair[0] >= pair[1], "non-increasing across the edge: {row:?}");
+        }
+        assert!(row[0] > 240, "deep inside stays near-opaque (only the edge tap is lost): {row:?}");
+        assert!(row[3] > row[4], "inside edge pixel beats outside: {row:?}");
+        assert!(row[4] > 0, "blur bleeds past the geometric edge: {row:?}");
+        assert!(row[7] < row[4], "far outside decays toward clear: {row:?}");
+    }
+
+    #[test]
+    fn rasterize_expansion_dilates_and_erodes_by_a_square_window() {
+        let center: &[(f64, f64)] = &[
+            (0.375, 0.375),
+            (0.625, 0.375),
+            (0.625, 0.625),
+            (0.375, 0.625),
+        ];
+        let base = rasterize_mask_alpha(&[test_mask(center)], 8, 8, 0.0).unwrap();
+        assert_eq!(test_alpha_at(&base, 8, 3, 3), 255);
+        assert_eq!(test_alpha_at(&base, 8, 2, 2), 0);
+
+        let mut dilated_mask = test_mask(center);
+        dilated_mask.expansion = 1.0;
+        let dilated = rasterize_mask_alpha(&[dilated_mask], 8, 8, 0.0).unwrap();
+        assert_eq!(test_alpha_at(&dilated, 8, 2, 2), 255, "square dilation corner");
+        assert_eq!(test_alpha_at(&dilated, 8, 5, 5), 255);
+        assert_eq!(test_alpha_at(&dilated, 8, 1, 3), 0, "beyond radius 1");
+        assert_eq!(test_alpha_at(&dilated, 8, 6, 3), 0);
+
+        let mut eroded_mask = test_mask(center);
+        eroded_mask.expansion = -1.0;
+        let eroded = rasterize_mask_alpha(&[eroded_mask], 8, 8, 0.0).unwrap();
+        assert!(
+            eroded.iter().all(|&a| a == 0),
+            "a 2x2 rect eroded by radius 1 (square window) vanishes"
+        );
+    }
+
+    #[test]
+    fn rasterize_keyframe_paths_interpolate_and_hold() {
+        let mut mask = test_mask(LEFT_HALF);
+        mask.keyframes = vec![
+            test_mask_keyframe(2.0, LEFT_HALF, "linear"),
+            test_mask_keyframe(12.0, RIGHT_HALF, "linear"),
+        ];
+        let row_at = |time: f64| -> Vec<u8> {
+            let plane = rasterize_mask_alpha(&[mask.clone()], 4, 4, time).unwrap();
+            (0..4).map(|x| test_alpha_at(&plane, 4, x, 0)).collect()
+        };
+        assert_eq!(row_at(0.0), vec![255, 255, 0, 0], "held before the first keyframe");
+        assert_eq!(row_at(7.0), vec![0, 255, 255, 0], "linear midpoint at t=7");
+        assert_eq!(row_at(20.0), vec![0, 0, 255, 255], "held after the last keyframe");
+
+        // Web easing is honoured: ease-in at raw t=0.5 eases to 0.25,
+        // keeping the span over the left two columns.
+        mask.keyframes[0].easing = "ease-in".to_string();
+        let plane = rasterize_mask_alpha(&[mask], 4, 4, 7.0).unwrap();
+        let row: Vec<u8> = (0..4).map(|x| test_alpha_at(&plane, 4, x, 0)).collect();
+        assert_eq!(row, vec![255, 255, 0, 0], "ease-in midpoint differs from linear");
+    }
+
+    #[test]
+    fn apply_masks_to_rgba_scales_alpha_only_and_validates() {
+        let mut rgba = vec![10, 20, 30, 200, 40, 50, 60, 255];
+        assert!(apply_masks_to_rgba(&mut rgba, 2, 1, &[128, 255]));
+        assert_eq!(rgba, vec![10, 20, 30, 100, 40, 50, 60, 255]);
+
+        let mut short = vec![10, 20, 30, 200, 40, 50, 60, 255];
+        assert!(!apply_masks_to_rgba(&mut short, 2, 1, &[128]), "short alpha rejected");
+        assert_eq!(short, vec![10, 20, 30, 200, 40, 50, 60, 255], "untouched on rejection");
+        assert!(!apply_masks_to_rgba(&mut short, 0, 1, &[]), "zero dims rejected");
+    }
+
+    #[test]
+    fn masks_fingerprint_zero_for_untouched_and_sanitised_equivalences() {
+        assert_eq!(masks_fingerprint_local(&[]), 0);
+        let mut effects_only = test_mask(LEFT_HALF);
+        effects_only.applies_to = Some("effects".to_string());
+        assert_eq!(masks_fingerprint_local(&[effects_only]), 0);
+
+        let base = test_mask(LEFT_HALF);
+        let fp = masks_fingerprint_local(&[base.clone()]);
+        assert_ne!(fp, 0);
+        assert_eq!(masks_fingerprint_local(&[base.clone()]), fp);
+
+        // Clamped spellings that rasterize identically share it.
+        let mut feather_over = test_mask(LEFT_HALF);
+        feather_over.feathering = 150.0;
+        let mut feather_cap = test_mask(LEFT_HALF);
+        feather_cap.feathering = 100.0;
+        assert_eq!(
+            masks_fingerprint_local(&[feather_over]),
+            masks_fingerprint_local(&[feather_cap])
+        );
+        let mut opacity_nan = test_mask(LEFT_HALF);
+        opacity_nan.opacity = f64::NAN;
+        assert_eq!(masks_fingerprint_local(&[opacity_nan]), fp, "NaN opacity reads as 1");
+
+        // A moved point changes the fingerprint.
+        let mut moved = base;
+        moved.path.points[1].x = 0.25;
+        assert_ne!(masks_fingerprint_local(&[moved]), fp);
+    }
+
+    #[test]
+    fn pane_set_masks_invalidates_on_effective_change_and_fingerprints_key() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert!(pane.masks.is_empty(), "masks default to empty");
+        let rect = test_mask(LEFT_HALF);
+        let masks_fp = masks_fingerprint_local(&[rect.clone()]);
+        assert_ne!(masks_fp, 0);
+
+        pane.last_grabbed_frame = Some(7);
+        pane.set_masks(vec![rect.clone()]);
+        assert_eq!(pane.masks.len(), 1, "masks are stored verbatim");
+        assert_eq!(pane.last_grabbed_frame(), None, "mask change invalidates");
+        assert!(pane.last_attempted_key.is_none());
+
+        // Re-mirroring the same masks every frame invalidates nothing.
+        pane.last_grabbed_frame = Some(7);
+        pane.set_masks(vec![rect.clone()]);
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "same masks keep trackers");
+        assert!(pane.last_attempted_key.is_none(), "same masks keep the attempted key too");
+
+        // Clearing to no masks is a change; empty -> empty is not.
+        pane.set_masks(Vec::new());
+        assert_eq!(pane.last_grabbed_frame(), None, "masks -> empty invalidates");
+        pane.last_grabbed_frame = Some(7);
+        pane.set_masks(Vec::new());
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "empty -> empty keeps");
+
+        // An effects-only mask rasterizes nothing: no invalidation from empty.
+        let mut effects_only = test_mask(LEFT_HALF);
+        effects_only.applies_to = Some("effects".to_string());
+        pane.set_masks(vec![effects_only]);
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "effects-only keeps (fp 0)");
+
+        // RequestKey carries the masks fingerprint in slot 7.
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
+        let matted = request_key(&source, 0.0, 30.0, 0, 0, 0, masks_fp);
+        assert_ne!(plain, matted, "same frame, different matte: different key");
+        assert_eq!(plain.7, 0);
+        assert_eq!(matted.7, masks_fp);
+    }
+
+    #[test]
+    fn remap_masks_for_crop_shifts_fractions_onto_the_cropped_plane() {
+        let crop = CropRect::new(0.5, 0.0, 0.0, 0.0); // visible right half of an 8x8 source
+        let remapped = remap_masks_for_crop(&[test_mask(LEFT_HALF)], Some(&crop), 8, 8);
+        assert_eq!(remapped.len(), 1);
+        let xs: Vec<f64> = remapped[0].path.points.iter().map(|p| p.x).collect();
+        assert_eq!(xs, vec![-1.0, 0.0, 0.0, -1.0], "source-left-half maps off-plane left");
+        let plane = rasterize_mask_alpha(&remapped, 4, 8, 0.0).expect("remapped matte");
+        assert!(plane.iter().all(|&a| a == 0), "nothing of the left half is in the right crop");
+
+        // No crop: fractions pass through unchanged.
+        let plain = remap_masks_for_crop(&[test_mask(LEFT_HALF)], None, 8, 8);
+        let plain_xs: Vec<f64> = plain[0].path.points.iter().map(|p| p.x).collect();
+        assert_eq!(plain_xs, vec![0.0, 0.5, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn pane_apply_pane_masks_at_mattes_and_reports_fingerprint() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 4, 4));
+        let mut rgba = vec![200u8, 100, 50, 255].repeat(16);
+        assert_eq!(pane.apply_pane_masks_at(&mut rgba, 4, 4, 0.0), 0, "no masks: untouched");
+        assert!(rgba.iter().step_by(4).all(|&r| r == 200));
+
+        pane.set_masks(vec![test_mask(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])]);
+        let fp = pane.apply_pane_masks_at(&mut rgba, 4, 4, 0.0);
+        assert_ne!(fp, 0);
+        assert_eq!(rgba[3], 255, "inside the triangle the alpha survives");
+        assert_eq!(rgba[(0 * 4 + 3) * 4 + 3], 0, "outside the triangle it is cut");
+        assert_eq!(rgba[0], 200, "colour channels untouched");
     }
 
     #[test]
@@ -7670,8 +9368,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0);
-        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);
@@ -9331,8 +11029,8 @@ mod tests {
         // Pump ran under the current effects: stamped, so the grab
         // dedupe does not immediately re-grab this frame.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99));
-        pane.align_grab_trackers_to_current(fp);
+        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99, 99, 99));
+        pane.align_grab_trackers_to_current(fp, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.0, PathBuf::from("clip.mov"));
@@ -9344,13 +11042,13 @@ mod tests {
         // the effected still grab can still fire at this frame.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key.clone());
-        pane.align_grab_trackers_to_current(0);
+        pane.align_grab_trackers_to_current(0, None);
         assert_eq!(pane.last_grabbed_frame(), None, "mismatch clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "mismatch clears attempted key");
 
         // No effects anywhere: baseline stamp with fingerprint 0.
         pane.set_effects(Vec::new());
-        pane.align_grab_trackers_to_current(0);
+        pane.align_grab_trackers_to_current(0, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         assert_eq!(pane.last_attempted_key.as_ref().map(|k| k.4), Some(0));
     }
@@ -9377,7 +11075,7 @@ mod tests {
         // fingerprints, so the grab dedupe does not re-grab (the
         // cropped texture is already the frame at this playhead).
         pane.last_grabbed_frame = Some(7);
-        pane.align_grab_trackers_to_current(wanted_fp);
+        pane.align_grab_trackers_to_current(wanted_fp, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.4, 0, "no effects chain");
@@ -9387,7 +11085,7 @@ mod tests {
         // cropped pane: cleared, so the cropped still grab fires.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key);
-        pane.align_grab_trackers_to_current(0);
+        pane.align_grab_trackers_to_current(0, None);
         assert_eq!(pane.last_grabbed_frame(), None, "uncropped pump clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "uncropped pump clears attempted key");
     }
@@ -10251,6 +11949,411 @@ mod tests {
                     paint_scopes(ui, &rgba, u32::MAX, u32::MAX, state);
                     render_scopes_panel(ui, &[], 0, 0, state);
                 }
+            });
+        });
+    }
+
+    // --- preview guide overlays (T2634) ------------------------------------
+
+    #[test]
+    fn guides_state_defaults_toggles_presets_and_pane_ownership() {
+        // All-off default, mirroring `ScopesPanelState` (see the
+        // struct docs): a default pane/guide state paints nothing.
+        let default = GuidesState::default();
+        assert_eq!(default, GuidesState::new());
+        assert_eq!(
+            default,
+            GuidesState {
+                show_center_lines: false,
+                show_thirds_grid: false,
+                show_title_safe: false,
+                show_action_safe: false,
+            }
+        );
+        assert!(!default.any_enabled());
+        assert!(!default.safe_margins_enabled());
+
+        // The T2291 preset is exactly thirds + centre, no safe rects.
+        assert_eq!(
+            GuidesState::thirds_and_center(),
+            GuidesState {
+                show_center_lines: true,
+                show_thirds_grid: true,
+                show_title_safe: false,
+                show_action_safe: false,
+            }
+        );
+
+        // Each toggle flips only its own flag.
+        let mut only_center = GuidesState::default();
+        only_center.toggle_center_lines();
+        assert_eq!(
+            only_center,
+            GuidesState {
+                show_center_lines: true,
+                ..Default::default()
+            }
+        );
+        only_center.toggle_center_lines();
+        assert_eq!(only_center, GuidesState::default(), "toggle is its own inverse");
+
+        let mut state = GuidesState::default();
+        state.toggle_thirds_grid();
+        assert!(state.show_thirds_grid && !state.show_center_lines && state.any_enabled());
+        state.toggle_title_safe();
+        assert!(state.show_title_safe && !state.show_action_safe);
+        state.toggle_action_safe();
+        assert!(state.show_action_safe);
+        assert!(state.any_enabled());
+        assert!(state.safe_margins_enabled());
+
+        // Web's combined safe-margins checkbox: both rects together,
+        // centre/thirds untouched.
+        let mut margins = GuidesState::thirds_and_center();
+        margins.set_safe_margins(true);
+        assert_eq!(
+            margins,
+            GuidesState {
+                show_center_lines: true,
+                show_thirds_grid: true,
+                show_title_safe: true,
+                show_action_safe: true,
+            }
+        );
+        margins.set_safe_margins(false);
+        assert_eq!(margins, GuidesState::thirds_and_center());
+        assert!(!margins.safe_margins_enabled());
+
+        // Pane ownership (caller-owned like `crop`/`zoom_percent`):
+        // default pane is all-off, the setter stores verbatim, and
+        // source load/clear preserve the value.
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.guides, GuidesState::default());
+        assert_eq!(pane.guides_state(), &GuidesState::default());
+        let wanted = GuidesState {
+            show_title_safe: true,
+            ..GuidesState::thirds_and_center()
+        };
+        pane.set_guides(wanted);
+        assert_eq!(pane.guides, wanted);
+        assert_eq!(pane.guides_state(), &wanted);
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.guides_state(), &wanted, "load_source preserves guides");
+        pane.clear_source();
+        assert_eq!(pane.guides_state(), &wanted, "clear_source preserves guides");
+    }
+
+    #[test]
+    fn guide_inset_rect_table_odd_sizes_and_degenerates() {
+        assert_eq!(GUIDE_TITLE_SAFE_INSET_FRACTION, 0.10);
+        assert_eq!(GUIDE_ACTION_SAFE_INSET_FRACTION, 0.05);
+
+        let assert_rect = |actual: Rect, min: Pos2, max: Pos2| {
+            let eps = 1e-3;
+            assert!((actual.min.x - min.x).abs() < eps, "{actual:?} min != {min:?}");
+            assert!((actual.min.y - min.y).abs() < eps, "{actual:?} min != {min:?}");
+            assert!((actual.max.x - max.x).abs() < eps, "{actual:?} max != {max:?}");
+            assert!((actual.max.y - max.y).abs() < eps, "{actual:?} max != {max:?}");
+        };
+
+        // Clean frame: (10,20)..(110,70), 100x50.
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        assert_eq!(guide_inset_rect(frame, 0.0), Some(frame), "zero inset is identity");
+        assert_rect(
+            title_safe_rect(frame).expect("title-safe rect"),
+            Pos2::new(20.0, 25.0),
+            Pos2::new(100.0, 65.0),
+        );
+        assert_rect(
+            action_safe_rect(frame).expect("action-safe rect"),
+            Pos2::new(15.0, 22.5),
+            Pos2::new(105.0, 67.5),
+        );
+        // The wrappers are exactly the generic inset at the constants.
+        assert_eq!(
+            title_safe_rect(frame),
+            guide_inset_rect(frame, GUIDE_TITLE_SAFE_INSET_FRACTION)
+        );
+        assert_eq!(
+            action_safe_rect(frame),
+            guide_inset_rect(frame, GUIDE_ACTION_SAFE_INSET_FRACTION)
+        );
+
+        // Odd offset/size: (3,5)..(102,54), 99x49 — insets are
+        // fractions of each axis, so x and y insets differ.
+        let odd = Rect::from_min_size(Pos2::new(3.0, 5.0), Vec2::new(99.0, 49.0));
+        assert_rect(
+            title_safe_rect(odd).expect("title-safe rect"),
+            Pos2::new(12.9, 9.9),
+            Pos2::new(92.1, 49.1),
+        );
+        assert_rect(
+            action_safe_rect(odd).expect("action-safe rect"),
+            Pos2::new(7.95, 7.45),
+            Pos2::new(97.05, 51.55),
+        );
+
+        // Safe-rect selection + order (title then action).
+        let all_safe = GuidesState {
+            show_title_safe: true,
+            show_action_safe: true,
+            ..Default::default()
+        };
+        let rects = guide_safe_rects(frame, &all_safe);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0], title_safe_rect(frame).expect("title-safe"));
+        assert_eq!(rects[1], action_safe_rect(frame).expect("action-safe"));
+        assert_eq!(
+            guide_safe_rects(
+                frame,
+                &GuidesState {
+                    show_action_safe: true,
+                    ..Default::default()
+                },
+            ),
+            vec![action_safe_rect(frame).expect("action-safe")]
+        );
+        assert!(guide_safe_rects(frame, &GuidesState::default()).is_empty());
+
+        // Degenerate frames: no rect, whatever the inset/flags.
+        let bad_frames = [
+            Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(0.0, 10.0)),
+            Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+            Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(10.0, 10.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::INFINITY, 10.0)),
+        ];
+        for bad in bad_frames {
+            assert_eq!(guide_inset_rect(bad, 0.1), None, "{bad:?}");
+            assert_eq!(title_safe_rect(bad), None, "{bad:?}");
+            assert_eq!(action_safe_rect(bad), None, "{bad:?}");
+            assert!(guide_safe_rects(bad, &all_safe).is_empty(), "{bad:?}");
+        }
+
+        // Degenerate insets on a valid frame.
+        for bad_inset in [-0.1f32, 0.5, 0.75, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(guide_inset_rect(frame, bad_inset), None, "inset={bad_inset}");
+        }
+    }
+
+    #[test]
+    fn guide_line_segments_geometry_table_and_flag_counts() {
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let all_on = GuidesState {
+            show_center_lines: true,
+            show_thirds_grid: true,
+            show_title_safe: true,
+            show_action_safe: true,
+        };
+        // Exact paint order: centre V/H, thirds (1/3 V/H, 2/3 V/H),
+        // title-safe perimeter (top/right/bottom/left), action-safe
+        // perimeter.
+        let expected: [((f32, f32), (f32, f32)); 14] = [
+            ((60.0, 20.0), (60.0, 70.0)),
+            ((10.0, 45.0), (110.0, 45.0)),
+            ((43.3333, 20.0), (43.3333, 70.0)),
+            ((10.0, 36.6667), (110.0, 36.6667)),
+            ((76.6667, 20.0), (76.6667, 70.0)),
+            ((10.0, 53.3333), (110.0, 53.3333)),
+            ((20.0, 25.0), (100.0, 25.0)),
+            ((100.0, 25.0), (100.0, 65.0)),
+            ((100.0, 65.0), (20.0, 65.0)),
+            ((20.0, 65.0), (20.0, 25.0)),
+            ((15.0, 22.5), (105.0, 22.5)),
+            ((105.0, 22.5), (105.0, 67.5)),
+            ((105.0, 67.5), (15.0, 67.5)),
+            ((15.0, 67.5), (15.0, 22.5)),
+        ];
+        let segments = guide_line_segments(frame, &all_on);
+        assert_eq!(segments.len(), expected.len());
+        for (actual, ((ax, ay), (bx, by))) in segments.iter().zip(expected) {
+            let eps = 1e-3;
+            assert!((actual.0.x - ax).abs() < eps, "{actual:?} from.x != {ax}");
+            assert!((actual.0.y - ay).abs() < eps, "{actual:?} from.y != {ay}");
+            assert!((actual.1.x - bx).abs() < eps, "{actual:?} to.x != {bx}");
+            assert!((actual.1.y - by).abs() < eps, "{actual:?} to.y != {by}");
+        }
+
+        // Per-flag segment counts.
+        let count = |state: &GuidesState| guide_line_segments(frame, state).len();
+        assert_eq!(count(&GuidesState::default()), 0);
+        assert_eq!(
+            count(&GuidesState {
+                show_center_lines: true,
+                ..Default::default()
+            }),
+            2
+        );
+        assert_eq!(
+            count(&GuidesState {
+                show_thirds_grid: true,
+                ..Default::default()
+            }),
+            4
+        );
+        assert_eq!(
+            count(&GuidesState {
+                show_title_safe: true,
+                ..Default::default()
+            }),
+            4
+        );
+        assert_eq!(
+            count(&GuidesState {
+                show_action_safe: true,
+                ..Default::default()
+            }),
+            4
+        );
+        assert_eq!(count(&GuidesState::thirds_and_center()), 6);
+        let mut margins_only = GuidesState::default();
+        margins_only.set_safe_margins(true);
+        assert_eq!(count(&margins_only), 8);
+
+        // Invalid frames yield no segments even with every flag on.
+        for bad in [
+            Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::ZERO),
+            Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+            Rect::from_min_max(Pos2::new(0.0, f32::NAN), Pos2::new(10.0, 10.0)),
+        ] {
+            assert!(guide_line_segments(bad, &all_on).is_empty(), "{bad:?}");
+        }
+
+        // Odd-size frame: every endpoint stays inside the frame
+        // (edges inclusive) and the centre is the frame centre.
+        let odd = Rect::from_min_size(Pos2::new(3.0, 5.0), Vec2::new(99.0, 49.0));
+        let odd_segments = guide_line_segments(odd, &all_on);
+        assert_eq!(odd_segments.len(), 14);
+        for segment in &odd_segments {
+            for point in [segment.0, segment.1] {
+                assert!(
+                    point.x >= odd.left() - 1e-4
+                        && point.x <= odd.right() + 1e-4
+                        && point.y >= odd.top() - 1e-4
+                        && point.y <= odd.bottom() + 1e-4,
+                    "{point:?} outside {odd:?}"
+                );
+            }
+        }
+        assert!((odd_segments[0].0.x - 52.5).abs() < 1e-3, "centre x: {:?}", odd_segments[0]);
+        assert!((odd_segments[1].0.y - 29.5).abs() < 1e-3, "centre y: {:?}", odd_segments[1]);
+    }
+
+    #[test]
+    fn guides_follow_the_cropped_fitted_rect() {
+        // T2564 interplay: the grab/pump crop the pixels to cropped
+        // dims, `ui` fits *that* aspect, and the guides are computed
+        // over the fitted rect — so a horizontal crop of a 2:1 source
+        // to square must move the guides to the square fitted rect,
+        // not the uncropped letterbox.
+        let crop = CropRect::new(0.25, 0.0, 0.25, 0.0);
+        let (effective, grab_w, grab_h) = cropped_grab_dims(Some(&crop), 1000, 500);
+        assert!(effective.is_some());
+        assert_eq!((grab_w, grab_h), (500, 500));
+
+        let picture = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
+        let fitted = fit_rect(grab_w as f32, grab_h as f32, picture);
+        let eps = 1e-3;
+        assert!((fitted.min.x - 50.0).abs() < eps, "fitted min: {:?}", fitted.min);
+        assert!((fitted.min.y - 0.0).abs() < eps, "fitted min: {:?}", fitted.min);
+        assert!((fitted.max.x - 150.0).abs() < eps, "fitted max: {:?}", fitted.max);
+        assert!((fitted.max.y - 100.0).abs() < eps, "fitted max: {:?}", fitted.max);
+
+        let all_on = GuidesState {
+            show_center_lines: true,
+            show_thirds_grid: true,
+            show_title_safe: true,
+            show_action_safe: true,
+        };
+        let segments = guide_line_segments(fitted, &all_on);
+        assert_eq!(segments.len(), 14);
+        for segment in &segments {
+            for point in [segment.0, segment.1] {
+                assert!(
+                    point.x >= fitted.left() - eps && point.x <= fitted.right() + eps,
+                    "{point:?} x outside cropped fitted rect {fitted:?}"
+                );
+                assert!(
+                    point.y >= fitted.top() - eps && point.y <= fitted.bottom() + eps,
+                    "{point:?} y outside cropped fitted rect {fitted:?}"
+                );
+            }
+        }
+        // Centre cross of the square fitted rect, and its title-safe
+        // rect (10% of 100x100 inside (50,0)..(150,100)).
+        assert!((segments[0].0.x - 100.0).abs() < eps, "centre x: {:?}", segments[0]);
+        assert!((segments[0].0.y - 0.0).abs() < eps, "centre top: {:?}", segments[0]);
+        assert!((segments[0].1.x - 100.0).abs() < eps, "centre x: {:?}", segments[0]);
+        assert!((segments[0].1.y - 100.0).abs() < eps, "centre bottom: {:?}", segments[0]);
+        let title = title_safe_rect(fitted).expect("title-safe rect");
+        assert!((title.min.x - 60.0).abs() < eps, "title min: {:?}", title.min);
+        assert!((title.min.y - 10.0).abs() < eps, "title min: {:?}", title.min);
+        assert!((title.max.x - 140.0).abs() < eps, "title max: {:?}", title.max);
+        assert!((title.max.y - 90.0).abs() < eps, "title max: {:?}", title.max);
+        // The uncropped 2:1 fit would fill the whole picture and put
+        // its title-safe rect elsewhere — guides must not use it.
+        let uncropped = fit_rect(1000.0, 500.0, picture);
+        assert_ne!(title_safe_rect(fitted), title_safe_rect(uncropped));
+    }
+
+    #[test]
+    fn paint_guides_smoke_headless_and_degenerate() {
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let all_on = GuidesState {
+            show_center_lines: true,
+            show_thirds_grid: true,
+            show_title_safe: true,
+            show_action_safe: true,
+        };
+        let singles = [
+            GuidesState {
+                show_center_lines: true,
+                ..Default::default()
+            },
+            GuidesState {
+                show_thirds_grid: true,
+                ..Default::default()
+            },
+            GuidesState {
+                show_title_safe: true,
+                ..Default::default()
+            },
+            GuidesState {
+                show_action_safe: true,
+                ..Default::default()
+            },
+        ];
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let legacy = GuidesState::thirds_and_center();
+                for state in [&all_on, &legacy] {
+                    paint_guides(painter, frame, state);
+                }
+                for state in &singles {
+                    paint_guides(painter, frame, state);
+                }
+                // All-off and degenerate rects paint nothing (and
+                // must not panic); the clipped painter mirrors the
+                // zoomed-past-100 `ui` path.
+                paint_guides(painter, frame, &GuidesState::default());
+                for bad in [
+                    Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                    Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+                    Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(10.0, 10.0)),
+                ] {
+                    paint_guides(painter, bad, &all_on);
+                }
+                let clipped = painter.with_clip_rect(frame);
+                paint_guides(&clipped, frame, &all_on);
+
+                // The integrated `ui` paint path (no texture: the
+                // placeholder + transport bar still draw) with
+                // guides enabled must not panic.
+                let mut pane = PreviewPane::default();
+                pane.set_guides(all_on);
+                pane.ui(ui);
             });
         });
     }

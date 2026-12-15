@@ -6827,8 +6827,7 @@ pub fn run_native_export_with_options(
         None
     };
     if burn_in_ass.is_some() {
-        let subtitles_available = editor_core::ffmpeg::probe_filter_names(ffmpeg)
-            .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
+        let subtitles_available = editor_core::ffmpeg::subtitles_filter_available(ffmpeg);
         if !subtitles_available {
             return Err(
                 "stage 'extract': caption burn-in unavailable (ffmpeg has no 'subtitles' filter)"
@@ -18753,7 +18752,7 @@ mod tests {
                     clip.effects.push(model::Effect {
                         id: "fx-chroma".to_string(),
                         effect_type: "chromaKey".to_string(),
-                        params,
+                        params: params.into_iter().collect(),
                         enabled,
                         metadata: None,
                         extra: std::collections::BTreeMap::new(),

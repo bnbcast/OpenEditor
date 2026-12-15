@@ -38,6 +38,24 @@
 //! likewise the zero-count-in shortcut; the panel's Record button goes
 //! through `BeginCountdown` whenever the countdown pref is > 0 s.
 //!
+//! Punch-in session layer (T2629): [`plan_punch_in_start`] validates a
+//! record-while-playing request (timeline present, playback playing,
+//! valid playhead/punch range) and returns the transport-sync plan
+//! (seek target, play delay, count-in length, punch auto-stop and
+//! latency-compensated placement start); [`VoiceoverPanelState::try_begin_punch_in`]
+//! refuses honestly with a typed [`VoiceoverError`] -- mutating
+//! nothing -- instead of entering `Countdown`/`Recording` silently,
+//! and [`punch_in_playhead_action`] /
+//! [`VoiceoverPanelState::sync_punch_in_playhead`] map each frame's
+//! playhead to `WaitForPunchIn` / `BeginRecording` / `KeepRecording` /
+//! `AutoStop` / `Refused(..)`. There is no metronome/click track in
+//! the web recorder either (`voiceover-recorder.ts` start/stop/cancel
+//! is timers + playback lead-in only): the count-in is the numeric
+//! countdown plus playback running from `play_from`, exactly the
+//! [`resolve_record_plan`] geometry. Transport seek/play/pause and
+//! backend start/stop remain the app's job (see the docs on
+//! [`VoiceoverPanelState::try_begin_punch_in`]).
+//!
 //! Any event not listed for a state is **ignored**: the state comes back
 //! unchanged (after sanitizing, see below) instead of erroring, so a
 //! double-clicked Stop or a stray Tick can never corrupt a take.
@@ -889,6 +907,433 @@ pub fn plan_timings(plan: &RecordPlan) -> PlanTimings {
     PlanTimings {
         start_after_ms,
         auto_stop_after_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Punch-in session layer (T2629): validated record-while-playing entry
+// plus per-frame playhead sync, as pure functions over the pieces
+// above. Web counterpart: `voiceover-recorder.ts` `start()` (resolve
+// plan, pause, seek to `playFrom`, play after `playDelay`, countdown,
+// `beginRecording`, auto-stop timer) and its `stop()`/`cancel()`
+// (pause + seek back to the original playhead). This module still
+// owns no transport and no backend: the plan carries the seek/delay
+// numbers, the playhead action carries the per-frame decision, and
+// the app performs the transport/backend calls (see
+// `VoiceoverPanelState::try_begin_punch_in`).
+//
+// Deliberate native tightening vs. the web timers: a punch-in take is
+// REFUSED (not silently started/continued) when there is no timeline,
+// playback is not playing, or playback stops mid-take. The legacy
+// direct `Record`/`start_take` paths are untouched and still record
+// with the transport stopped; only this punch-in entry insists on a
+// rolling timeline, because a frozen/jumping playhead would capture
+// audio that cannot be placed at the planned start honestly.
+// ---------------------------------------------------------------------------
+
+/// Honest refusal of a punch-in start or of a mid-take playhead sync:
+/// no timeline, playback not rolling, bad playhead, or bad punch
+/// range. [`Self::message`] is display-ready; [`Self::to_error`]
+/// wraps it as [`VoiceoverError::InvalidTransition`] (`code()`
+/// `"invalid-transition"`, web kind `failed` -- the web recorder has
+/// no counterpart, it would have started timers instead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PunchInRefusal {
+    /// No timeline to record against: `timeline_duration_sec` is
+    /// non-finite or `<= 0.0` (the unbounded sentinel of
+    /// [`punch_plan`] is NOT accepted here -- punch-in needs a real
+    /// end to sync against).
+    NoTimeline,
+    /// Playback is not playing at punch-in start. Use Play first, or
+    /// the direct Record path for a stopped take.
+    PlaybackNotPlaying,
+    /// Playback stopped/paused mid-countdown or mid-take (the
+    /// per-frame counterpart of [`Self::PlaybackNotPlaying`]).
+    PlaybackStopped,
+    /// Non-finite playhead (start) or non-finite playhead sample
+    /// (mid-take sync). A finite negative playhead instead sanitizes
+    /// to `0.0`, the module convention.
+    InvalidPlayhead,
+    /// Sanitized playhead is at/after the (finite, positive) timeline
+    /// end: there is nothing left to play/record.
+    PlayheadBeyondTimeline,
+    /// Punch requested but the marks are missing, non-finite,
+    /// inverted, shorter than [`MIN_PUNCH_SECONDS`], or clamped by
+    /// the timeline end to shorter than that minimum.
+    InvalidPunchRange,
+    /// A take/countdown/save is already in flight (produced only by
+    /// [`VoiceoverPanelState::try_begin_punch_in`]; the pure planner
+    /// is stateless and never returns it).
+    AlreadyInProgress,
+}
+
+impl PunchInRefusal {
+    /// Display-ready refusal reason.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NoTimeline => {
+                "Punch-in recording needs a timeline: open or create a project with content, then record while playing"
+            }
+            Self::PlaybackNotPlaying => {
+                "Punch-in recording needs playback to be playing: press Play first (or use Record for a direct take)"
+            }
+            Self::PlaybackStopped => {
+                "Punch-in recording stopped because playback is no longer playing"
+            }
+            Self::InvalidPlayhead => "Punch-in recording has no valid playhead position",
+            Self::PlayheadBeyondTimeline => {
+                "Punch-in recording cannot start at or past the end of the timeline"
+            }
+            Self::InvalidPunchRange => {
+                "Punch-in needs valid In/Out marks at least 0.05s apart inside the timeline (set the timeline In/Out marks first)"
+            }
+            Self::AlreadyInProgress => {
+                "Punch-in recording is already in progress (or a take is being saved)"
+            }
+        }
+    }
+
+    /// This refusal as a typed [`VoiceoverError`].
+    pub fn to_error(&self) -> VoiceoverError {
+        VoiceoverError::InvalidTransition(self.message().to_string())
+    }
+}
+
+impl fmt::Display for PunchInRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+/// Inputs for one punch-in start ([`plan_punch_in_start`]). Times are
+/// seconds; sanitizing/clamping happens inside the planner, so dirty
+/// values are refused or cleaned there, never silently trusted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PunchInRequest {
+    /// Current playhead, seconds.
+    pub playhead_sec: f64,
+    /// Timeline duration, seconds. Must be finite and `> 0.0`
+    /// (see [`PunchInRefusal::NoTimeline`]).
+    pub timeline_duration_sec: f64,
+    /// Whether transport playback is currently playing. Punch-in
+    /// refuses unless `true` (see [`PunchInRefusal::PlaybackNotPlaying`]).
+    pub playback_playing: bool,
+    /// Record only between the In/Out marks (web `prefs.punch`).
+    pub punch_enabled: bool,
+    /// Punch-In mark, seconds (`None` = unset; refusing when
+    /// `punch_enabled`).
+    pub punch_in_sec: Option<f64>,
+    /// Punch-Out mark, seconds (`None` = unset; refusing when
+    /// `punch_enabled`).
+    pub punch_out_sec: Option<f64>,
+    /// Count-in/pre-roll seconds (web `prefs.preRoll`; rounded and
+    /// clamped `0..=5` by [`clamp_pre_roll`] in the plan).
+    pub countdown_sec: f64,
+    /// Reported input latency, seconds, for the placement start
+    /// ([`take_timeline_start`]; `None` = no compensation).
+    pub input_latency_sec: Option<f64>,
+}
+
+impl PunchInRequest {
+    /// Build a request from the panel's synced fields (playhead,
+    /// timeline duration, legacy punch marks, countdown pref) plus
+    /// the transport facts only the app owns (`playback_playing`,
+    /// whether the punch toggle is on, input latency). The app reads
+    /// `punch_enabled` from its timeline loop-range toggle/marks and
+    /// feeds both from the same source as the marks.
+    pub fn from_panel(
+        panel: &VoiceoverPanelState,
+        playback_playing: bool,
+        punch_enabled: bool,
+        input_latency_sec: Option<f64>,
+    ) -> Self {
+        Self {
+            playhead_sec: panel.playhead_sec,
+            timeline_duration_sec: panel.timeline_duration_sec,
+            playback_playing,
+            punch_enabled,
+            punch_in_sec: panel.punch_in_sec,
+            punch_out_sec: panel.punch_out_sec,
+            countdown_sec: f64::from(panel.prefs.effective_countdown_sec()),
+            input_latency_sec,
+        }
+    }
+}
+
+/// A validated punch-in start: everything the app needs to sync the
+/// transport and the panel, with no transport/backend touched here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PunchInStartPlan {
+    /// Web-faithful record plan ([`resolve_record_plan`] geometry,
+    /// with a punched `record_end_sec` additionally clamped to the
+    /// timeline end -- the [`punch_plan`] bound).
+    pub record_plan: RecordPlan,
+    /// Panel/countdown plan installed in the `Countdown` state and
+    /// the [`PunchCrossingTracker`].
+    pub punch_plan: PunchPlan,
+    /// Millisecond timings ([`plan_timings`]): count-in length and
+    /// punched auto-stop delay from recording start.
+    pub timings: PlanTimings,
+    /// Transport seek target before the count-in (`play_from`:
+    /// `pre_roll` before the record start, clamped at `0`).
+    pub seek_to_sec: f64,
+    /// Delay after the seek before transport Play, ms (`0` unless
+    /// the record start is closer to `0` than the pre-roll, the
+    /// wait-at-0 case of [`resolve_record_plan`]).
+    pub play_after_delay_ms: u64,
+    /// Playhead to restore on cancel/fail (web `originalPlayhead`):
+    /// the sanitized playhead at request time.
+    pub original_playhead_sec: f64,
+    /// Where the finished take is placed: the record start moved
+    /// earlier by the capped input latency
+    /// ([`take_timeline_start`]), never before `0`.
+    pub placement_start_sec: f64,
+}
+
+impl PunchInStartPlan {
+    /// Whether this take is bounded by punch-Out.
+    pub fn is_punched(&self) -> bool {
+        self.record_plan.punched
+    }
+}
+
+/// Validate a punch-in start and compute its transport-sync plan.
+/// Pure: no transport, device, clock, or panel is touched; on `Err`
+/// nothing anywhere has changed.
+///
+/// Refusals, checked in this order (first match wins):
+///
+/// 1. [`PunchInRefusal::NoTimeline`] -- `timeline_duration_sec`
+///    non-finite or `<= 0.0`.
+/// 2. [`PunchInRefusal::PlaybackNotPlaying`] -- `playback_playing`
+///    is `false`.
+/// 3. [`PunchInRefusal::InvalidPlayhead`] -- non-finite playhead. A
+///    finite negative playhead sanitizes to `0.0`.
+/// 4. [`PunchInRefusal::PlayheadBeyondTimeline`] -- sanitized
+///    playhead at/after the timeline end. (A playhead at/after
+///    punch-Out but inside the timeline is NOT refused: like the
+///    web, the plan seeks back to `play_from` and replays into the
+///    punch.)
+/// 5. [`PunchInRefusal::InvalidPunchRange`] -- punch requested but
+///    the marks are missing/non-finite/inverted/shorter than
+///    [`MIN_PUNCH_SECONDS`], or clamping Out to the timeline end
+///    shrinks the range below that minimum.
+///
+/// On `Ok`: unpunched takes record from the playhead until the user
+/// stops; punched takes record `[In, Out)` with Out clamped to the
+/// timeline end, start at In, and auto-stop at Out. Geometry is
+/// [`resolve_record_plan`]'s (playback starts `pre_roll` before the
+/// start, waiting at `0` when that would be negative) and placement
+/// is [`take_timeline_start`] on the record start.
+pub fn plan_punch_in_start(
+    request: &PunchInRequest,
+) -> Result<PunchInStartPlan, PunchInRefusal> {
+    if !request.timeline_duration_sec.is_finite() || request.timeline_duration_sec <= 0.0 {
+        return Err(PunchInRefusal::NoTimeline);
+    }
+    let timeline_duration_sec = request.timeline_duration_sec;
+    if !request.playback_playing {
+        return Err(PunchInRefusal::PlaybackNotPlaying);
+    }
+    if !request.playhead_sec.is_finite() {
+        return Err(PunchInRefusal::InvalidPlayhead);
+    }
+    let playhead_sec = sanitize_seconds(request.playhead_sec);
+    if playhead_sec >= timeline_duration_sec {
+        return Err(PunchInRefusal::PlayheadBeyondTimeline);
+    }
+
+    let (record_start_sec, record_end_sec, punch_plan) = if request.punch_enabled {
+        let (mark_in_sec, mark_out_sec) = match (request.punch_in_sec, request.punch_out_sec) {
+            (Some(mark_in_sec), Some(mark_out_sec)) => (mark_in_sec, mark_out_sec),
+            _ => return Err(PunchInRefusal::InvalidPunchRange),
+        };
+        if punch_marks_range(mark_in_sec, mark_out_sec).is_none() {
+            return Err(PunchInRefusal::InvalidPunchRange);
+        }
+        let plan = punch_plan(
+            playhead_sec,
+            Some(mark_in_sec),
+            Some(mark_out_sec),
+            timeline_duration_sec,
+        );
+        // `punch_plan` falls back to unpunched when the clamped
+        // range is too short (e.g. Out past the timeline end
+        // clamped to within MIN_PUNCH_SECONDS of In); for an
+        // explicit punch request that fallback is a refusal, not a
+        // silent unpunched take.
+        if !plan.is_punched() {
+            return Err(PunchInRefusal::InvalidPunchRange);
+        }
+        let record_end_sec = plan.stop_at_sec;
+        (plan.record_from_sec, record_end_sec, plan)
+    } else {
+        (
+            playhead_sec,
+            None,
+            PunchPlan {
+                record_from_sec: playhead_sec,
+                stop_at_sec: None,
+            },
+        )
+    };
+
+    // `resolve_record_plan` geometry, with the punched start/end
+    // already sanitized/clamped above (its own marks-only range is
+    // the unclamped one, so build the plan from the clamped pair).
+    let pre_roll_sec = clamp_pre_roll(request.countdown_sec);
+    let play_from_sec = (record_start_sec - pre_roll_sec).max(0.0);
+    let record_plan = RecordPlan {
+        punched: record_end_sec.is_some(),
+        record_start_sec,
+        record_end_sec,
+        pre_roll_sec,
+        play_from_sec,
+        play_delay_sec: (pre_roll_sec - (record_start_sec - play_from_sec)).max(0.0),
+    };
+    let timings = plan_timings(&record_plan);
+    Ok(PunchInStartPlan {
+        placement_start_sec: take_timeline_start(record_start_sec, request.input_latency_sec),
+        play_after_delay_ms: (record_plan.play_delay_sec * 1000.0).round() as u64,
+        seek_to_sec: play_from_sec,
+        original_playhead_sec: playhead_sec,
+        record_plan,
+        punch_plan,
+        timings,
+    })
+}
+
+/// One frame's punch-in decision from [`punch_in_playhead_action`]:
+/// what the app should do about the take on this playhead sample.
+/// The lifecycle state itself is never changed by the sync -- the
+/// app dispatches the existing Stop/BeginSaving (auto-stop), Tick
+/// (countdown expiry), or Cancel/Fail (refusal) paths, exactly as
+/// with [`VoiceoverPanelState::observe_playhead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PunchInPlayheadAction {
+    /// No punch-in take is syncing (idle/monitoring/saving/recorded/
+    /// error): samples are ignored in every transport state.
+    NoOp,
+    /// Counting down and the playhead has not reached the record
+    /// start yet. Keep counting (the `Tick` clock owns expiry).
+    WaitForPunchIn,
+    /// Counting down and the playhead reached the record start
+    /// (inside the punch, when punched): recording may begin. The
+    /// panel's `Tick` transition is the usual driver; integrations
+    /// without a tick clock may start capture on this action.
+    BeginRecording,
+    /// Recording and the playhead is before punch-Out / the timeline
+    /// end: keep capturing.
+    KeepRecording,
+    /// Recording (or a countdown frame that jumped over the whole
+    /// punch / past the timeline end): stop the take now -- the app
+    /// runs its normal stop/save/place flow. Punch-Out wins over
+    /// `BeginRecording` on a jump-over frame, mirroring
+    /// [`PunchCrossingTracker`].
+    AutoStop,
+    /// This sample cannot honestly continue the take (see
+    /// [`PunchInRefusal`]): the app should cancel the backend,
+    /// restore `original_playhead_sec`, and fail/cancel the panel
+    /// with the refusal's message instead of capturing on.
+    Refused(PunchInRefusal),
+}
+
+impl PunchInPlayheadAction {
+    /// Whether this action is [`Self::AutoStop`].
+    pub fn is_auto_stop(&self) -> bool {
+        matches!(self, Self::AutoStop)
+    }
+
+    /// The refusal behind this action, when it is [`Self::Refused`].
+    pub fn refusal(&self) -> Option<PunchInRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(*refusal),
+            _ => None,
+        }
+    }
+}
+
+/// Per-frame playhead sync for a punch-in take: map (`state`, active
+/// `plan`, this frame's playhead/playback/timeline) to a
+/// [`PunchInPlayheadAction`]. Pure and stateless (no edge detection
+/// -- that stays with [`PunchCrossingTracker`]); the same inputs
+/// always yield the same action.
+///
+/// Rules, in order:
+///
+/// - `Idle`/`Monitoring`/`Saving`/`Recorded`/`Error` -> `NoOp`,
+///   whatever the transport does (a finished take survives a late
+///   sync, like `Fail` from `Recorded`).
+/// - In `Countdown`/`Recording`: a non-finite playhead ->
+///   `Refused(InvalidPlayhead)`; playback not playing ->
+///   `Refused(PlaybackStopped)` (checked before auto-stop, so a
+///   paused transport past punch-Out refuses rather than saving a
+///   take whose playhead stopped moving); no finite positive
+///   timeline -> `Refused(NoTimeline)`.
+/// - Playhead at/after the timeline end -> `AutoStop` (punched or
+///   not); playhead at/after a punched plan's `stop_at_sec` ->
+///   `AutoStop` (the jump-over-the-whole-punch frame included).
+/// - `Countdown`: playhead at/after `record_from_sec` ->
+///   `BeginRecording`, else `WaitForPunchIn`. `Recording` ->
+///   `KeepRecording`.
+///
+/// `plan` is the take's plan when the caller has one (the panel
+/// passes the `Countdown` state's plan, or the installed
+/// [`PunchCrossingTracker`] plan while `Recording` -- the
+/// `Recording` state itself carries no plan). With `None`: a
+/// `Countdown` uses its embedded plan; a `Recording` is treated as
+/// unpunched (records until stopped or the timeline end).
+pub fn punch_in_playhead_action(
+    state: &VoiceoverState,
+    plan: Option<&PunchPlan>,
+    playhead_sec: f64,
+    playback_playing: bool,
+    timeline_duration_sec: f64,
+) -> PunchInPlayheadAction {
+    let state = state.sanitized();
+    if !matches!(
+        state,
+        VoiceoverState::Countdown { .. } | VoiceoverState::Recording { .. }
+    ) {
+        return PunchInPlayheadAction::NoOp;
+    }
+    if !playhead_sec.is_finite() {
+        return PunchInPlayheadAction::Refused(PunchInRefusal::InvalidPlayhead);
+    }
+    if !playback_playing {
+        return PunchInPlayheadAction::Refused(PunchInRefusal::PlaybackStopped);
+    }
+    if !timeline_duration_sec.is_finite() || timeline_duration_sec <= 0.0 {
+        return PunchInPlayheadAction::Refused(PunchInRefusal::NoTimeline);
+    }
+    let playhead_sec = sanitize_seconds(playhead_sec);
+    let plan = match plan {
+        Some(plan) => plan.sanitized(),
+        None => match &state {
+            VoiceoverState::Countdown { plan, .. } => plan.sanitized(),
+            _ => PunchPlan {
+                record_from_sec: playhead_sec,
+                stop_at_sec: None,
+            },
+        },
+    };
+    if playhead_sec >= timeline_duration_sec {
+        return PunchInPlayheadAction::AutoStop;
+    }
+    if let Some(stop_at_sec) = plan.stop_at_sec {
+        if playhead_sec >= stop_at_sec {
+            return PunchInPlayheadAction::AutoStop;
+        }
+    }
+    match state {
+        VoiceoverState::Countdown { .. } => {
+            if playhead_sec >= plan.record_from_sec {
+                PunchInPlayheadAction::BeginRecording
+            } else {
+                PunchInPlayheadAction::WaitForPunchIn
+            }
+        }
+        _ => PunchInPlayheadAction::KeepRecording,
     }
 }
 
@@ -3472,6 +3917,20 @@ pub fn backend_wired() -> bool {
     probe_backend().is_ok()
 }
 
+/// Enumerate input devices without holding a backend instance
+/// (T2629): the free-function form of
+/// [`CaptureBackend::enumerate_devices`] on a fresh
+/// [`CpalCaptureBackend`] (cpal is already a dependency of this
+/// module; no stream is opened). An empty list is `Ok(vec![])`;
+/// platform failures are the backend's typed [`VoiceoverError`]s --
+/// see the trait method for the full contract. Prefer the held
+/// backend's own enumeration when one exists (the app's
+/// `refresh_devices` path); this wrapper is for callers that only
+/// need the device list/summary.
+pub fn enumerate_input_devices() -> Result<Vec<CaptureDevice>, VoiceoverError> {
+    CaptureBackend::enumerate_devices(&CpalCaptureBackend::new())
+}
+
 /// Human one-liner for the default input, for panel/status labels:
 /// `"Default input: <name> (<rate>kHz, <channels>ch)"` -- e.g.
 /// `"Default input: USB Mic (48kHz, 2ch)"`, or `"No input device"`
@@ -4465,6 +4924,99 @@ impl VoiceoverPanelState {
         } else {
             self.record();
         }
+    }
+
+    /// Begin a validated punch-in take (T2629): the record-while-
+    /// playing entry point. Computes [`plan_punch_in_start`] first;
+    /// on refusal (`Err`, a typed [`VoiceoverError::InvalidTransition`]
+    /// via [`PunchInRefusal::to_error`]) **nothing is mutated** -- no
+    /// state, punch settings, marks, or tracker plan change. A busy
+    /// panel (`Countdown`/`Recording`/`Saving`) refuses with
+    /// [`PunchInRefusal::AlreadyInProgress`] before planning.
+    ///
+    /// On success: syncs `playhead_sec`/`timeline_duration_sec` and
+    /// the punch marks/settings from the request, installs the plan
+    /// in the [`PunchCrossingTracker`], and enters `Countdown` for
+    /// the plan's (web-rounded) pre-roll -- or `Recording` directly
+    /// at zero pre-roll, like `BeginCountdown` with `0`. Returns the
+    /// [`PunchInStartPlan`] for the app's transport sync.
+    ///
+    /// App wiring (follow-up, not in this module): on `Ok(plan)`,
+    /// seek the transport to `plan.seek_to_sec`, play after
+    /// `plan.play_after_delay_ms`, and drive the backend off the
+    /// panel transitions as today (monitor warm in `Countdown`,
+    /// `start_recording` on `Recording` entry); each frame call
+    /// [`Self::sync_punch_in_playhead`] and, on `AutoStop`, run the
+    /// normal stop/save/place flow, on `Refused(..)` cancel the
+    /// backend, seek back to `plan.original_playhead_sec`, and
+    /// cancel/fail the panel. Placement of the finished take uses
+    /// `plan.placement_start_sec` (or `placement_for_take*` with the
+    /// synced punch settings).
+    pub fn try_begin_punch_in(
+        &mut self,
+        request: &PunchInRequest,
+    ) -> Result<PunchInStartPlan, VoiceoverError> {
+        if matches!(
+            self.state,
+            VoiceoverState::Countdown { .. }
+                | VoiceoverState::Recording { .. }
+                | VoiceoverState::Saving { .. }
+        ) {
+            return Err(PunchInRefusal::AlreadyInProgress.to_error());
+        }
+        let plan = plan_punch_in_start(request).map_err(|refusal| refusal.to_error())?;
+        self.playhead_sec = sanitize_seconds(request.playhead_sec);
+        self.timeline_duration_sec = sanitize_seconds(request.timeline_duration_sec);
+        self.punch_in_sec = request.punch_in_sec.map(sanitize_seconds);
+        self.punch_out_sec = request.punch_out_sec.map(sanitize_seconds);
+        self.punch = PunchSettings::new(
+            request.punch_enabled,
+            request.punch_in_sec.map(sanitize_seconds).unwrap_or(0.0),
+            request.punch_out_sec.map(sanitize_seconds).unwrap_or(0.0),
+        );
+        self.punch_crossing_tracker
+            .set_plan(Some(plan.punch_plan.clone()));
+        if plan.record_plan.pre_roll_sec > 0.0 {
+            self.begin_countdown(plan.record_plan.pre_roll_sec, plan.punch_plan.clone());
+        } else {
+            self.record();
+        }
+        Ok(plan)
+    }
+
+    /// Per-frame punch-in playhead sync (T2629): store this frame's
+    /// playhead/timeline (a non-finite playhead keeps the stored
+    /// one) and return [`punch_in_playhead_action`] for the current
+    /// state -- the `Countdown` state's embedded plan while counting
+    /// down, the installed tracker plan while `Recording` (the
+    /// `Recording` state carries no plan), else `None` (unpunched).
+    ///
+    /// This never changes the lifecycle state and never feeds the
+    /// [`PunchCrossingTracker`] (call [`Self::observe_playhead`]
+    /// separately for edge crossings); on `AutoStop` the app runs
+    /// its stop/save/place flow, on `Refused(..)` it cancels the
+    /// backend and restores the start plan's original playhead.
+    pub fn sync_punch_in_playhead(
+        &mut self,
+        playhead_sec: f64,
+        playback_playing: bool,
+        timeline_duration_sec: f64,
+    ) -> PunchInPlayheadAction {
+        if playhead_sec.is_finite() {
+            self.playhead_sec = sanitize_seconds(playhead_sec);
+        }
+        self.timeline_duration_sec = sanitize_seconds(timeline_duration_sec);
+        let plan = match &self.state {
+            VoiceoverState::Countdown { plan, .. } => Some(plan.clone()),
+            _ => self.punch_crossing_tracker.plan.clone(),
+        };
+        punch_in_playhead_action(
+            &self.state,
+            plan.as_ref(),
+            playhead_sec,
+            playback_playing,
+            timeline_duration_sec,
+        )
     }
 
     /// `BeginSaving` event: capture finished, save/place in flight
@@ -8810,5 +9362,457 @@ mod tests {
             "error {missing_error:?} should name {}",
             path.display()
         );
+    }
+
+    // --- T2629: punch-in session layer (plan / refusals / playhead sync) ---
+
+    fn punch_in_request() -> PunchInRequest {
+        PunchInRequest {
+            playhead_sec: 10.0,
+            timeline_duration_sec: 60.0,
+            playback_playing: true,
+            punch_enabled: false,
+            punch_in_sec: None,
+            punch_out_sec: None,
+            countdown_sec: 3.0,
+            input_latency_sec: None,
+        }
+    }
+
+    #[test]
+    fn plan_punch_in_start_unpunched_and_punched_geometry() {
+        // Unpunched: record at the playhead, seek pre-roll before it.
+        let plan = plan_punch_in_start(&punch_in_request()).expect("valid unpunched start");
+        assert!(!plan.is_punched());
+        assert_eq!(
+            plan.record_plan,
+            RecordPlan {
+                punched: false,
+                record_start_sec: 10.0,
+                record_end_sec: None,
+                pre_roll_sec: 3.0,
+                play_from_sec: 7.0,
+                play_delay_sec: 0.0,
+            }
+        );
+        assert_eq!(
+            plan.punch_plan,
+            PunchPlan {
+                record_from_sec: 10.0,
+                stop_at_sec: None,
+            }
+        );
+        assert_eq!(
+            plan.timings,
+            PlanTimings {
+                start_after_ms: 3000,
+                auto_stop_after_ms: None,
+            }
+        );
+        assert_eq!(plan.seek_to_sec, 7.0);
+        assert_eq!(plan.play_after_delay_ms, 0);
+        assert_eq!(plan.original_playhead_sec, 10.0);
+        assert_eq!(plan.placement_start_sec, 10.0);
+
+        // Punched: start/end come from the marks (the playhead is
+        // only the restore point), placement shifts by capped latency.
+        let mut request = punch_in_request();
+        request.punch_enabled = true;
+        request.punch_in_sec = Some(20.0);
+        request.punch_out_sec = Some(30.0);
+        request.playhead_sec = 25.0;
+        request.input_latency_sec = Some(0.25);
+        let plan = plan_punch_in_start(&request).expect("valid punched start");
+        assert!(plan.is_punched());
+        assert_eq!(plan.record_plan.record_start_sec, 20.0);
+        assert_eq!(plan.record_plan.record_end_sec, Some(30.0));
+        assert_eq!(plan.record_plan.play_from_sec, 17.0);
+        assert_eq!(plan.seek_to_sec, 17.0);
+        assert_eq!(plan.original_playhead_sec, 25.0);
+        assert_eq!(plan.placement_start_sec, 19.75);
+        assert_eq!(
+            plan.timings,
+            PlanTimings {
+                start_after_ms: 3000,
+                auto_stop_after_ms: Some(10_000),
+            }
+        );
+
+        // Punch-Out past the timeline end clamps to the end.
+        let mut request = punch_in_request();
+        request.punch_enabled = true;
+        request.punch_in_sec = Some(55.0);
+        request.punch_out_sec = Some(90.0);
+        let plan = plan_punch_in_start(&request).expect("out clamped to timeline end");
+        assert_eq!(plan.record_plan.record_end_sec, Some(60.0));
+        assert_eq!(plan.timings.auto_stop_after_ms, Some(5_000));
+
+        // Wait-at-0: start closer to 0 than the pre-roll.
+        let mut request = punch_in_request();
+        request.playhead_sec = 1.0;
+        let plan = plan_punch_in_start(&request).expect("valid start near zero");
+        assert_eq!(plan.seek_to_sec, 0.0);
+        assert_eq!(plan.record_plan.play_delay_sec, 2.0);
+        assert_eq!(plan.play_after_delay_ms, 2_000);
+        assert_eq!(plan.timings.start_after_ms, 3_000);
+
+        // A finite negative playhead sanitizes to 0, never refuses.
+        let mut request = punch_in_request();
+        request.playhead_sec = -5.0;
+        let plan = plan_punch_in_start(&request).expect("negative playhead sanitizes");
+        assert_eq!(plan.record_plan.record_start_sec, 0.0);
+        assert_eq!(plan.original_playhead_sec, 0.0);
+    }
+
+    #[test]
+    fn plan_punch_in_start_refusals_are_honest_and_ordered() {
+        // No timeline (incl. the unbounded sentinel) refuses first.
+        for timeline in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut request = punch_in_request();
+            request.timeline_duration_sec = timeline;
+            request.playback_playing = false;
+            assert_eq!(
+                plan_punch_in_start(&request),
+                Err(PunchInRefusal::NoTimeline),
+                "timeline {timeline}"
+            );
+        }
+        // Playback must be rolling (checked before the playhead).
+        let mut request = punch_in_request();
+        request.playback_playing = false;
+        request.playhead_sec = f64::NAN;
+        assert_eq!(
+            plan_punch_in_start(&request),
+            Err(PunchInRefusal::PlaybackNotPlaying)
+        );
+        // Non-finite playhead.
+        for playhead in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut request = punch_in_request();
+            request.playhead_sec = playhead;
+            assert_eq!(
+                plan_punch_in_start(&request),
+                Err(PunchInRefusal::InvalidPlayhead),
+                "playhead {playhead}"
+            );
+        }
+        // At/past the timeline end; just inside is fine.
+        let mut request = punch_in_request();
+        request.playhead_sec = 60.0;
+        assert_eq!(
+            plan_punch_in_start(&request),
+            Err(PunchInRefusal::PlayheadBeyondTimeline)
+        );
+        let mut request = punch_in_request();
+        request.playhead_sec = 59.9;
+        assert!(plan_punch_in_start(&request).is_ok());
+        // Explicit punch with missing/invalid/too-short marks refuses
+        // instead of silently falling back to an unpunched take.
+        for (mark_in, mark_out) in [
+            (None, None),
+            (Some(20.0), None),
+            (None, Some(30.0)),
+            (Some(30.0), Some(20.0)),
+            (Some(20.0), Some(20.04)),
+            (Some(f64::NAN), Some(30.0)),
+            (Some(20.0), Some(f64::INFINITY)),
+            // Valid raw range, but clamped by the timeline end to
+            // 0.01s -- below MIN_PUNCH_SECONDS.
+            (Some(59.99), Some(70.0)),
+        ] {
+            let mut request = punch_in_request();
+            request.punch_enabled = true;
+            request.punch_in_sec = mark_in;
+            request.punch_out_sec = mark_out;
+            assert_eq!(
+                plan_punch_in_start(&request),
+                Err(PunchInRefusal::InvalidPunchRange),
+                "marks {mark_in:?}..{mark_out:?}"
+            );
+        }
+        // A playhead already past punch-Out (inside the timeline) is
+        // NOT a refusal: the plan seeks back and replays into it.
+        let mut request = punch_in_request();
+        request.punch_enabled = true;
+        request.punch_in_sec = Some(20.0);
+        request.punch_out_sec = Some(30.0);
+        request.playhead_sec = 45.0;
+        let plan = plan_punch_in_start(&request).expect("seek-back replay is allowed");
+        assert_eq!(plan.original_playhead_sec, 45.0);
+        assert_eq!(plan.record_plan.record_start_sec, 20.0);
+
+        // Refusals carry their message into the typed error.
+        let error = PunchInRefusal::NoTimeline.to_error();
+        assert!(matches!(error, VoiceoverError::InvalidTransition(_)));
+        assert_eq!(error.code(), "invalid-transition");
+        assert!(error.to_string().contains("needs a timeline"), "{error}");
+        assert_eq!(
+            PunchInRefusal::PlaybackStopped.message(),
+            "Punch-in recording stopped because playback is no longer playing"
+        );
+    }
+
+    #[test]
+    fn punch_in_playhead_action_transitions_and_refusals() {
+        let plan = PunchPlan {
+            record_from_sec: 10.0,
+            stop_at_sec: Some(20.0),
+        };
+        let countdown = VoiceoverState::Countdown {
+            remaining_sec: 2.0,
+            plan: plan.clone(),
+        };
+        let at = |state: &VoiceoverState,
+                  plan: Option<&PunchPlan>,
+                  playhead: f64,
+                  playing: bool,
+                  timeline: f64| {
+            punch_in_playhead_action(state, plan, playhead, playing, timeline)
+        };
+        // Countdown: wait, begin at In, auto-stop on the jump over Out.
+        assert_eq!(
+            at(&countdown, Some(&plan), 5.0, true, 60.0),
+            PunchInPlayheadAction::WaitForPunchIn
+        );
+        assert_eq!(
+            at(&countdown, Some(&plan), 10.0, true, 60.0),
+            PunchInPlayheadAction::BeginRecording
+        );
+        assert_eq!(
+            at(&countdown, Some(&plan), 15.0, true, 60.0),
+            PunchInPlayheadAction::BeginRecording
+        );
+        assert_eq!(
+            at(&countdown, Some(&plan), 20.0, true, 60.0),
+            PunchInPlayheadAction::AutoStop
+        );
+        // The embedded Countdown plan is used when no plan is passed.
+        assert_eq!(
+            at(&countdown, None, 9.5, true, 60.0),
+            PunchInPlayheadAction::WaitForPunchIn
+        );
+        assert_eq!(
+            at(&countdown, None, 10.0, true, 60.0),
+            PunchInPlayheadAction::BeginRecording
+        );
+        // Recording: keep inside, auto-stop at Out / at the timeline end.
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), 15.0, true, 60.0),
+            PunchInPlayheadAction::KeepRecording
+        );
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), 20.0, true, 60.0),
+            PunchInPlayheadAction::AutoStop
+        );
+        assert!(PunchInPlayheadAction::AutoStop.is_auto_stop());
+        assert!(!PunchInPlayheadAction::KeepRecording.is_auto_stop());
+        // Unpunched recording (no plan): keep until the timeline end.
+        assert_eq!(
+            at(&recording(3.0), None, 59.0, true, 60.0),
+            PunchInPlayheadAction::KeepRecording
+        );
+        assert_eq!(
+            at(&recording(3.0), None, 60.0, true, 60.0),
+            PunchInPlayheadAction::AutoStop
+        );
+        // Mid-take refusals, checked before auto-stop.
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), 15.0, false, 60.0),
+            PunchInPlayheadAction::Refused(PunchInRefusal::PlaybackStopped)
+        );
+        assert_eq!(
+            at(&countdown, Some(&plan), 15.0, false, 60.0),
+            PunchInPlayheadAction::Refused(PunchInRefusal::PlaybackStopped)
+        );
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), 25.0, false, 60.0),
+            PunchInPlayheadAction::Refused(PunchInRefusal::PlaybackStopped),
+            "paused past punch-Out refuses rather than auto-saving"
+        );
+        assert_eq!(
+            PunchInPlayheadAction::Refused(PunchInRefusal::PlaybackStopped).refusal(),
+            Some(PunchInRefusal::PlaybackStopped)
+        );
+        assert_eq!(PunchInPlayheadAction::AutoStop.refusal(), None);
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), f64::NAN, true, 60.0),
+            PunchInPlayheadAction::Refused(PunchInRefusal::InvalidPlayhead)
+        );
+        assert_eq!(
+            at(&recording(3.0), Some(&plan), 15.0, true, 0.0),
+            PunchInPlayheadAction::Refused(PunchInRefusal::NoTimeline)
+        );
+        // A finite negative playhead sanitizes to 0 (still waiting).
+        assert_eq!(
+            at(&countdown, Some(&plan), -3.0, true, 60.0),
+            PunchInPlayheadAction::WaitForPunchIn
+        );
+        // Non-syncing states are NoOp in every transport state.
+        for state in [
+            VoiceoverState::Idle,
+            VoiceoverState::Monitoring,
+            VoiceoverState::Saving {
+                path: PathBuf::from("take.wav"),
+                duration_sec: 1.0,
+            },
+            recorded("take.wav", 1.0),
+            error("boom"),
+        ] {
+            assert_eq!(
+                at(&state, Some(&plan), f64::NAN, false, 0.0),
+                PunchInPlayheadAction::NoOp,
+                "state {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_begin_punch_in_drives_countdown_recording_stopped_lifecycle() {
+        let mut panel = VoiceoverPanelState::default();
+        panel.playhead_sec = 8.0;
+        panel.timeline_duration_sec = 60.0;
+        panel.punch_in_sec = Some(10.0);
+        panel.punch_out_sec = Some(12.0);
+        panel.set_countdown_sec(2.0);
+        let request = PunchInRequest::from_panel(&panel, true, true, None);
+        assert_eq!(request.countdown_sec, 2.0);
+        assert_eq!(request.punch_in_sec, Some(10.0));
+
+        // Idle -> Countdown (count-in), plan synced everywhere.
+        let plan = panel.try_begin_punch_in(&request).expect("valid punch-in");
+        assert!(plan.is_punched());
+        assert_eq!(plan.seek_to_sec, 8.0);
+        assert_eq!(plan.original_playhead_sec, 8.0);
+        assert_eq!(plan.placement_start_sec, 10.0);
+        assert_eq!(
+            plan.timings,
+            PlanTimings {
+                start_after_ms: 2000,
+                auto_stop_after_ms: Some(2_000),
+            }
+        );
+        assert_eq!(
+            panel.state,
+            VoiceoverState::Countdown {
+                remaining_sec: 2.0,
+                plan: PunchPlan {
+                    record_from_sec: 10.0,
+                    stop_at_sec: Some(12.0),
+                },
+            }
+        );
+        assert_eq!(panel.punch, PunchSettings::new(true, 10.0, 12.0));
+        // The tracker plan was installed: baseline, then the In edge.
+        assert_eq!(panel.observe_playhead(9.0), None);
+        assert_eq!(
+            panel.observe_playhead(10.0),
+            Some(PunchCrossing::EnteredPunch)
+        );
+
+        // Idle->countin sync waits for the punch; Tick expires the
+        // count-in into Recording exactly as before.
+        assert_eq!(
+            panel.sync_punch_in_playhead(9.5, true, 60.0),
+            PunchInPlayheadAction::WaitForPunchIn
+        );
+        panel.tick(2.0, &|_| 0.5);
+        assert_eq!(panel.state, recording(0.0));
+
+        // Recording sync: keep inside the punch, auto-stop at Out.
+        assert_eq!(
+            panel.sync_punch_in_playhead(11.0, true, 60.0),
+            PunchInPlayheadAction::KeepRecording
+        );
+        let action = panel.sync_punch_in_playhead(12.0, true, 60.0);
+        assert_eq!(action, PunchInPlayheadAction::AutoStop);
+        assert!(action.is_auto_stop());
+        // The sync itself never drives the lifecycle: the app stops.
+        assert_eq!(panel.state, recording(0.0));
+
+        // Stopped -> Saving -> Recorded via the existing two-step
+        // path, after which syncs are NoOp even with the transport off.
+        panel.begin_saving("take.wav", 2.0);
+        assert!(panel.state.is_saving());
+        panel.finish_saving();
+        assert!(panel.state.is_recorded());
+        assert_eq!(
+            panel.sync_punch_in_playhead(12.0, false, 0.0),
+            PunchInPlayheadAction::NoOp
+        );
+
+        // Zero pre-roll: straight into Recording, from Monitoring too.
+        let mut panel = VoiceoverPanelState::default();
+        panel.state = VoiceoverState::Monitoring;
+        let mut request = punch_in_request();
+        request.countdown_sec = 0.0;
+        let plan = panel.try_begin_punch_in(&request).expect("zero count-in");
+        assert_eq!(plan.timings.start_after_ms, 0);
+        assert_eq!(panel.state, recording(0.0));
+    }
+
+    #[test]
+    fn try_begin_punch_in_refusals_mutate_nothing() {
+        // Each refusal returns the typed error and leaves the whole
+        // panel (state, punch settings, marks, tracker) untouched.
+        let mut not_playing = punch_in_request();
+        not_playing.playback_playing = false;
+        let mut no_timeline = punch_in_request();
+        no_timeline.timeline_duration_sec = 0.0;
+        let mut bad_punch = punch_in_request();
+        bad_punch.punch_enabled = true;
+        for (request, refusal) in [
+            (not_playing, PunchInRefusal::PlaybackNotPlaying),
+            (no_timeline, PunchInRefusal::NoTimeline),
+            (bad_punch, PunchInRefusal::InvalidPunchRange),
+        ] {
+            let mut panel = VoiceoverPanelState::default();
+            panel.playhead_sec = 10.0;
+            panel.timeline_duration_sec = 60.0;
+            panel.punch_in_sec = Some(20.0);
+            panel.punch_out_sec = Some(30.0);
+            let before = panel.clone();
+            let error = panel
+                .try_begin_punch_in(&request)
+                .expect_err("refused start must error");
+            assert_eq!(error, refusal.to_error(), "request {request:?}");
+            assert_eq!(panel, before, "refusal must not mutate the panel");
+        }
+        // Busy panels refuse with AlreadyInProgress, also untouched.
+        for busy_state in [
+            VoiceoverState::Countdown {
+                remaining_sec: 1.0,
+                plan: PunchPlan::default(),
+            },
+            recording(1.0),
+            VoiceoverState::Saving {
+                path: PathBuf::from("take.wav"),
+                duration_sec: 1.0,
+            },
+        ] {
+            let mut panel = VoiceoverPanelState::default();
+            panel.state = busy_state;
+            let before = panel.clone();
+            let error = panel
+                .try_begin_punch_in(&punch_in_request())
+                .expect_err("busy panel must refuse");
+            assert_eq!(error, PunchInRefusal::AlreadyInProgress.to_error());
+            assert_eq!(panel, before);
+        }
+    }
+
+    #[test]
+    fn enumerate_input_devices_wrapper_is_shape_only_without_hardware() {
+        // cpal is already this module's backend dependency; the
+        // wrapper opens no stream. On a host with devices every name
+        // is usable/trimmed; headless, a typed Err is the honest
+        // shape (mirrors the backend-probe tests above).
+        match enumerate_input_devices() {
+            Ok(devices) => {
+                for device in &devices {
+                    assert!(!device.name.trim().is_empty());
+                    assert_eq!(device.name, device.name.trim());
+                }
+            }
+            Err(_) => {}
+        }
     }
 }

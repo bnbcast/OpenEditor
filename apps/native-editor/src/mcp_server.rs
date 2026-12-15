@@ -76,8 +76,9 @@
 //! desktop-tauri. `tools/call` is served in-process from the
 //! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
 //! `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
-//! `get_playback_state`, `list_pending_actions`, `list_clips` and
-//! `get_clip` are read-only
+//! `get_playback_state`, `list_pending_actions`, `list_clips`,
+//! `get_clip`, `get_capabilities`, `list_transitions` and
+//! `get_export_options` are read-only
 //! reports (`list_pending_actions` peeks at the snapshot's queued
 //! actions without draining them; draining remains the app-side
 //! [`NativeMcpState::take_pending_actions`] consumption point;
@@ -157,7 +158,8 @@
 //!   `get_timeline_state`, `get_selected_clip`, `seek`,
 //!   `get_project_info`, `get_playback_state`, `list_pending_actions`,
 //!   `select_clip`, `list_clips`, `get_clip`, `get_timeline_summary`,
-//!   `delete_clip`, `trim_clip`, `split_clip`),
+//!   `delete_clip`, `trim_clip`, `split_clip`, `get_capabilities`,
+//!   `list_transitions`, `get_export_options`),
 //!   each with its own
 //!   `inputSchema` ([`NativeToolInfo::input_schema`]): `seek` requires
 //!   numeric `time_sec`, `select_clip` requires string `label`,
@@ -174,6 +176,14 @@
 //!   empty until the app fills it in `update_mcp` (deferred app wiring,
 //!   see the wiring note above — an empty mirror lists empty and every
 //!   `get_clip` index is then an unknown-index `-32602` error).
+//!   The three catalog tools (`get_capabilities`, `list_transitions`,
+//!   `get_export_options`) are pure: they read the static built-in
+//!   tables in `crate::transitions` / `crate::export` /
+//!   `crate::effects` (plus, for `get_capabilities`, this snapshot's
+//!   registered tool names), so they answer identically over HTTP
+//!   and stdio with no app mirroring. Project/library/user presets
+//!   and per-clip effect instances are NOT served (no such snapshot
+//!   mirror exists yet).
 //! - Token rotation, status query, and stop are lib-level functions
 //!   over [`NativeMcpState`] ([`rotate_mcp_token`] /
 //!   [`mcp_server_status`] / [`stop_native_mcp`], the desktop-tauri
@@ -674,6 +684,41 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
             NativeToolAnnotations::IDEMPOTENT,
         )
         .with_input_schema(split_clip_input_schema()),
+        NativeToolInfo::new_with_annotations(
+            "get_capabilities",
+            "Report the native host's static catalogs: registered tool \
+             names (tools/toolCount, split into readOnlyTools and \
+             mutatingTools), transition types with per-kind duration \
+             ranges and segmented params, video-effect adjustment \
+             parameter ranges and built-in effect-preset names, and \
+             the export options (see list_transitions / \
+             get_export_options for the full tables). Valid enums + \
+             parameter ranges for this host. Read-only; pure (no \
+             project, media or preset-library state is read).",
+            NativeToolAnnotations::READ_ONLY,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "list_transitions",
+            "List the native transition catalog: count and types \
+             (type wire name, label, description, defaultDurationSec / \
+             minDurationSec / maxDurationSec, and supported segmented \
+             params with their values), plus the global duration \
+             range. Read-only; pure static table \
+             (crate::transitions), with no project or library \
+             presets and no default transition.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "get_export_options",
+            "List what the native export can do: formats (mp4, mkv), \
+             presets (label, width, height, frameRate, \
+             videoBitrateKbps, audioBitrateKbps, format), \
+             resolutionPresets (name, width, height) and the export \
+             defaults. Read-only; pure static tables \
+             (crate::export). Call before requesting any export \
+             shape beyond the defaults.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
     ]
 }
 
@@ -786,10 +831,13 @@ pub enum McpConfirmationPolicy {
 /// every other default tool (`get_app_state`, `get_timeline_state`,
 /// `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
 /// `get_playback_state`, `list_pending_actions`, `list_clips`,
-/// `get_clip`) is a read-only snapshot report whose branch enqueues
+/// `get_clip`, `get_capabilities`, `list_transitions`,
+/// `get_export_options`) is a read-only snapshot report whose branch enqueues
 /// nothing (`list_pending_actions` only peeks at the queue). These
 /// five are also exactly the tools gated by
 /// [`McpConfirmationPolicy::ConfirmMutations`] in `call_tool`.
+/// (The catalog tools `get_capabilities` / `list_transitions` /
+/// `get_export_options` are read-only and never gated.)
 pub const MUTATING_MCP_TOOLS: &[&str] = &[
     "seek",
     "select_clip",
@@ -1223,7 +1271,8 @@ impl NativeMcpState {
     /// `get_selected_clip`, `seek`, `get_project_info`,
     /// `get_playback_state`, `list_pending_actions`, `select_clip`,
     /// `list_clips`, `get_clip`, `get_timeline_summary`, `delete_clip`,
-    /// `trim_clip`, `split_clip`) have handlers
+    /// `trim_clip`, `split_clip`, `get_capabilities`, `list_transitions`,
+    /// `get_export_options`) have handlers
     /// in this minimal host.
     /// Re-registering an existing name updates only its description (its
     /// annotations and input schema are kept); a newly registered tool
@@ -2706,6 +2755,155 @@ pub fn pending_actions_snapshot(state: &NativeMcpState) -> Value {
     })
 }
 
+/// `list_transitions` catalog object: every native transition kind
+/// from the static `crate::transitions::TRANSITION_KIND_INFOS` table
+/// (wire `type`, `label`, `description`, per-kind duration range and
+/// the segmented `params` that kind supports, keyed by param name
+/// with their allowed wire values), plus the global duration range
+/// (`crate::transitions::MIN_DURATION_SEC`..=`MAX_DURATION_SEC`,
+/// default `DEFAULT_DURATION_SEC`). Pure: reads no state, so it
+/// answers identically with or without an open project. There is no
+/// project/library preset or default-transition concept in this
+/// table — none is invented.
+pub fn transitions_snapshot() -> Value {
+    let types: Vec<Value> = crate::transitions::TRANSITION_KIND_INFOS
+        .iter()
+        .map(|info| {
+            let support = crate::transitions::param_support(info.kind);
+            let mut params = serde_json::Map::new();
+            for key in crate::transitions::TRANSITION_PARAM_KEYS {
+                if let Some(values) = support.values_for(key) {
+                    params.insert(key.to_string(), json!(values));
+                }
+            }
+            json!({
+                "type": info.kind.as_str(),
+                "label": info.display_name,
+                "description": info.description,
+                "defaultDurationSec": info.default_duration_sec,
+                "minDurationSec": info.min_duration_sec,
+                "maxDurationSec": info.max_duration_sec,
+                "params": Value::Object(params),
+            })
+        })
+        .collect();
+    json!({
+        "count": types.len(),
+        "types": types,
+        "durationSec": {
+            "min": crate::transitions::MIN_DURATION_SEC,
+            "max": crate::transitions::MAX_DURATION_SEC,
+            "default": crate::transitions::DEFAULT_DURATION_SEC,
+        },
+    })
+}
+
+/// `get_export_options` catalog object: the native export formats
+/// (`mp4` / `mkv`, from `crate::export::ExportFormat`), the one-click
+/// presets (`crate::export::export_presets`, each resolved through
+/// `ExportPreset::settings` so width/height/frameRate/bitrates are
+/// the values an export would actually use), the resolution presets
+/// (`crate::export::EXPORT_RESOLUTION_PRESETS`) and the
+/// `ExportSettings::default()` values. Pure: reads no state.
+pub fn export_options_snapshot() -> Value {
+    let presets: Vec<Value> = crate::export::export_presets()
+        .iter()
+        .map(|preset| {
+            let settings = preset.settings(String::new());
+            json!({
+                "label": preset.label(),
+                "width": settings.width,
+                "height": settings.height,
+                "frameRate": settings.fps,
+                "videoBitrateKbps": settings.video_bitrate_kbps,
+                "audioBitrateKbps": settings.audio_bitrate_kbps,
+                "format": settings.format.as_str(),
+            })
+        })
+        .collect();
+    let preset_count = presets.len();
+    let resolution_presets: Vec<Value> = crate::export::EXPORT_RESOLUTION_PRESETS
+        .iter()
+        .map(|preset| {
+            json!({
+                "name": preset.name,
+                "width": preset.width,
+                "height": preset.height,
+            })
+        })
+        .collect();
+    let defaults = crate::export::ExportSettings::default();
+    json!({
+        "presetCount": preset_count,
+        "presets": presets,
+        "resolutionPresets": resolution_presets,
+        "formats": [
+            crate::export::ExportFormat::Mp4.as_str(),
+            crate::export::ExportFormat::Mkv.as_str(),
+        ],
+        "defaults": {
+            "width": defaults.width,
+            "height": defaults.height,
+            "frameRate": defaults.fps,
+            "videoBitrateKbps": defaults.video_bitrate_kbps,
+            "audioBitrateKbps": defaults.audio_bitrate_kbps,
+            "format": defaults.format.as_str(),
+        },
+    })
+}
+
+/// `get_capabilities` catalog object: the valid enums and ranges a
+/// client needs before calling the other tools — this snapshot's
+/// registered tools split into `readOnlyTools` / `mutatingTools`
+/// (see [`MUTATING_MCP_TOOLS`]), the transition wire types and
+/// global duration range, the video-effect adjustment parameter
+/// ranges (`brightness` / `contrast` / `saturation` in
+/// `crate::effects::MIN_ADJUSTMENT`..=`MAX_ADJUSTMENT`, `blurPx` in
+/// `MIN_BLUR_PX`..=`MAX_BLUR_PX`, all neutral at `0`) with the
+/// built-in effect-preset names, and the full
+/// [`export_options_snapshot`]. Pure apart from the tool-name lists,
+/// which mirror the snapshot registry exactly; no project, media or
+/// user-preset state is read (the `limitations` field says so).
+pub fn capabilities_snapshot(state: &NativeMcpState) -> Value {
+    let tools: Vec<&str> = state.tools.iter().map(|tool| tool.name.as_str()).collect();
+    let read_only_tools: Vec<&str> = state
+        .tools
+        .iter()
+        .filter(|tool| !is_mutating_mcp_tool(&tool.name))
+        .map(|tool| tool.name.as_str())
+        .collect();
+    json!({
+        "tools": tools,
+        "toolCount": state.tools.len(),
+        "readOnlyTools": read_only_tools,
+        "mutatingTools": MUTATING_MCP_TOOLS,
+        "transitions": crate::transitions::TRANSITION_KIND_INFOS
+            .iter()
+            .map(|info| info.kind.as_str())
+            .collect::<Vec<_>>(),
+        "transitionDurationSec": {
+            "min": crate::transitions::MIN_DURATION_SEC,
+            "max": crate::transitions::MAX_DURATION_SEC,
+            "default": crate::transitions::DEFAULT_DURATION_SEC,
+        },
+        "videoEffects": {
+            "params": {
+                "brightness": {"min": crate::effects::MIN_ADJUSTMENT, "max": crate::effects::MAX_ADJUSTMENT, "default": 0.0},
+                "contrast": {"min": crate::effects::MIN_ADJUSTMENT, "max": crate::effects::MAX_ADJUSTMENT, "default": 0.0},
+                "saturation": {"min": crate::effects::MIN_ADJUSTMENT, "max": crate::effects::MAX_ADJUSTMENT, "default": 0.0},
+                "blurPx": {"min": crate::effects::MIN_BLUR_PX, "max": crate::effects::MAX_BLUR_PX, "default": 0.0},
+            },
+            "presetNames": crate::effects::EFFECT_PRESETS
+                .iter()
+                .map(|preset| preset.name)
+                .collect::<Vec<_>>(),
+            "presetCount": crate::effects::EFFECT_PRESETS.len(),
+        },
+        "exportOptions": export_options_snapshot(),
+        "limitations": "Native-host catalogs are the static built-in tables (transitions, export presets/resolutions, effect adjustment ranges and built-in effect presets). Project/library transition presets, user effect presets and per-clip effect instances are not served: this host has no snapshot mirror for them yet. The only mutating tools are seek, select_clip, delete_clip, trim_clip and split_clip (queued for the app to apply).",
+    })
+}
+
 /// Successful MCP tool result: the structured payload as both text
 /// content and `structuredContent`, like the desktop bridge.
 fn make_tool_ok(structured: Value) -> Value {
@@ -2885,7 +3083,11 @@ fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Val
 /// tools (`get_app_state`, `get_timeline_state`, `get_timeline_summary`,
 /// `get_selected_clip`, `get_project_info`, `get_playback_state`,
 /// `list_pending_actions`, `list_clips`, `get_clip`) report snapshot
-/// fields only;
+/// fields only; the catalog tools (`get_capabilities`,
+/// `list_transitions`, `get_export_options`) report the static
+/// built-in tables (see [`capabilities_snapshot`] /
+/// [`transitions_snapshot`] / [`export_options_snapshot`]) and read
+/// no snapshot fields beyond the registry names;
 /// `list_pending_actions` peeks at the snapshot's pending copy and
 /// never drains it (draining remains the app-side consumption point).
 /// `seek` validates and clamps its `time_sec` argument (`positionSec`
@@ -2973,6 +3175,9 @@ fn call_tool(
         // production handler snapshots per request, so it already
         // includes queued actions); never takes/drains the live queue.
         "list_pending_actions" => make_tool_ok(pending_actions_snapshot(state)),
+        "get_capabilities" => make_tool_ok(capabilities_snapshot(state)),
+        "list_transitions" => make_tool_ok(transitions_snapshot()),
+        "get_export_options" => make_tool_ok(export_options_snapshot()),
         "list_clips" => make_tool_ok(clips_snapshot(state)),
         "get_clip" => match clip_index_arg(arguments)
             .and_then(|index| clip_snapshot(state, index).map(|clip| (index, clip)))
@@ -3266,7 +3471,7 @@ fn call_tool(
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips, get_clip, delete_clip, trim_clip and split_clip only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips, get_clip, delete_clip, trim_clip, split_clip, get_capabilities, list_transitions and get_export_options only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -3691,7 +3896,7 @@ mod tests {
         // Field spellings mirror `packages/agent/src/mcp-tools.ts`
         // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
         let tools = default_tools();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 17);
 
         // Struct level, looping over `default_tools()`: every read-only
         // tool has `readOnlyHint` true; the mutating tools do not.
@@ -3739,7 +3944,7 @@ mod tests {
         // with name/inputSchema unchanged (tool count unaffected).
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
-        assert_eq!(array.len(), 14);
+        assert_eq!(array.len(), 17);
         let read_only = json!({
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3809,7 +4014,10 @@ mod tests {
                 "get_timeline_summary",
                 "delete_clip",
                 "trim_clip",
-                "split_clip"
+                "split_clip",
+                "get_capabilities",
+                "list_transitions",
+                "get_export_options"
             ]
         );
         assert_eq!(state.route, "welcome");
@@ -3866,11 +4074,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 14);
+        assert_eq!(state.tools.len(), 17);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 15);
-        assert_eq!(state.tools[14].name, "other_tool");
+        assert_eq!(state.tools.len(), 18);
+        assert_eq!(state.tools[17].name, "other_tool");
     }
 
     #[test]
@@ -3955,7 +4163,10 @@ mod tests {
                 "get_timeline_summary",
                 "delete_clip",
                 "trim_clip",
-                "split_clip"
+                "split_clip",
+                "get_capabilities",
+                "list_transitions",
+                "get_export_options"
             ]
         );
         // Every listed tool carries a per-tool inputSchema (specific
@@ -3965,6 +4176,192 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
             assert_eq!(tool["inputSchema"]["additionalProperties"], json!(true));
         }
+    }
+
+    #[test]
+    fn catalog_tools_registered_readonly_with_permissive_schemas() {
+        // The pure catalog batch (`get_capabilities`,
+        // `list_transitions`, `get_export_options`): registered with
+        // READ_ONLY annotations (never mutating, never gated by the
+        // confirmation policy) and the permissive no-argument schema
+        // the web registry declares for the same-named tools
+        // (`obj({})` — an object with no properties, additional
+        // properties allowed, nothing required).
+        let tools = default_tools();
+        for name in ["get_capabilities", "list_transitions", "get_export_options"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} must be a default tool"));
+            assert_eq!(
+                tool.annotations,
+                NativeToolAnnotations::READ_ONLY,
+                "{name} annotations"
+            );
+            assert!(!is_mutating_mcp_tool(name), "{name} is read-only");
+            assert!(
+                !mcp_tool_requires_confirmation(McpConfirmationPolicy::ConfirmMutations, name),
+                "{name} must never require confirmation"
+            );
+            let schema = mcp_tool_schema(name).unwrap_or_else(|| panic!("{name} schema"));
+            assert_eq!(schema["type"], json!("object"), "{name}");
+            assert_eq!(schema["properties"], json!({}), "{name}");
+            assert_eq!(schema["additionalProperties"], json!(true), "{name}");
+            assert!(schema.get("required").is_none(), "{name}: {schema}");
+            assert_eq!(schema, tool.input_schema, "{name}");
+        }
+    }
+
+    #[test]
+    fn list_transitions_tool_call_returns_static_transition_catalog() {
+        // Pure static table: served identically from a bare default
+        // state (no project/mirror needed).
+        let state = NativeMcpState::default();
+        let result = call_tool(&state, "list_transitions", &json!({}), None);
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        let types = structured["types"].as_array().expect("types array");
+        assert_eq!(
+            structured["count"],
+            json!(crate::transitions::TRANSITION_KIND_INFOS.len())
+        );
+        assert_eq!(types.len(), crate::transitions::TRANSITION_KIND_INFOS.len());
+        // First kind in core TRANSITION_TYPES order, with its
+        // per-kind default duration and no segmented params.
+        assert_eq!(types[0]["type"], json!("crossfade"));
+        assert_eq!(types[0]["label"], json!("Crossfade"));
+        assert_eq!(types[0]["defaultDurationSec"], json!(1.0));
+        assert_eq!(types[0]["params"], json!({}));
+        // A four-way-direction kind carries its allowed values.
+        let wipe = types
+            .iter()
+            .find(|entry| entry["type"] == json!("wipe"))
+            .expect("wipe transition");
+        assert_eq!(
+            wipe["params"]["direction"],
+            json!(["left", "right", "up", "down"])
+        );
+        // The last core kind is present too.
+        assert!(
+            types.iter().any(|entry| entry["type"] == json!("morphCut")),
+            "morphCut must be listed"
+        );
+        assert_eq!(structured["durationSec"]["min"], json!(0.1));
+        assert_eq!(structured["durationSec"]["max"], json!(2.0));
+        assert_eq!(structured["durationSec"]["default"], json!(1.0));
+    }
+
+    #[test]
+    fn get_export_options_tool_call_returns_presets_resolutions_and_defaults() {
+        let state = NativeMcpState::default();
+        let result = call_tool(&state, "get_export_options", &json!({}), None);
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["formats"], json!(["mp4", "mkv"]));
+        // One-click presets resolved through ExportPreset::settings.
+        assert_eq!(structured["presetCount"], json!(3));
+        let presets = structured["presets"].as_array().expect("presets array");
+        assert_eq!(presets[0]["label"], json!("Smallest (720p)"));
+        assert_eq!(presets[0]["width"], json!(1280));
+        assert_eq!(presets[0]["height"], json!(720));
+        assert_eq!(presets[0]["frameRate"], json!(30.0));
+        assert_eq!(presets[0]["videoBitrateKbps"], json!(8000));
+        assert_eq!(presets[0]["audioBitrateKbps"], json!(192));
+        assert_eq!(presets[0]["format"], json!("mp4"));
+        assert_eq!(presets[2]["label"], json!("Ultra (4K)"));
+        assert_eq!(presets[2]["width"], json!(3840));
+        assert_eq!(presets[2]["height"], json!(2160));
+        assert_eq!(presets[2]["videoBitrateKbps"], json!(50000));
+        // Resolution presets (dimensions only).
+        let resolutions = structured["resolutionPresets"]
+            .as_array()
+            .expect("resolutionPresets array");
+        assert_eq!(resolutions.len(), crate::export::EXPORT_RESOLUTION_PRESETS.len());
+        assert_eq!(resolutions[0]["name"], json!("720p"));
+        assert_eq!(resolutions[0]["width"], json!(1280));
+        assert_eq!(resolutions[0]["height"], json!(720));
+        assert!(
+            resolutions
+                .iter()
+                .any(|entry| entry["name"] == json!("Vertical")
+                    && entry["width"] == json!(1080)
+                    && entry["height"] == json!(1920)),
+            "Vertical resolution preset: {resolutions:?}"
+        );
+        // ExportSettings::default() mirror.
+        let defaults = &structured["defaults"];
+        assert_eq!(defaults["width"], json!(1920));
+        assert_eq!(defaults["height"], json!(1080));
+        assert_eq!(defaults["frameRate"], json!(30.0));
+        assert_eq!(defaults["videoBitrateKbps"], json!(5000));
+        assert_eq!(defaults["audioBitrateKbps"], json!(192));
+        assert_eq!(defaults["format"], json!("mp4"));
+    }
+
+    #[test]
+    fn get_capabilities_tool_call_returns_catalog_summary() {
+        let state = NativeMcpState::default();
+        let result = call_tool(&state, "get_capabilities", &json!({}), None);
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["toolCount"], json!(17));
+        assert_eq!(
+            structured["mutatingTools"],
+            json!(["seek", "select_clip", "delete_clip", "trim_clip", "split_clip"])
+        );
+        let tools = structured["tools"].as_array().expect("tools array");
+        for name in ["get_capabilities", "list_transitions", "get_export_options"] {
+            assert!(
+                tools.iter().any(|tool| tool == &json!(name)),
+                "{name} in capabilities.tools"
+            );
+        }
+        let read_only = structured["readOnlyTools"]
+            .as_array()
+            .expect("readOnlyTools array");
+        assert!(read_only.contains(&json!("get_capabilities")));
+        assert!(!read_only.contains(&json!("seek")));
+        // Transition wire types + global duration range.
+        let transitions = structured["transitions"]
+            .as_array()
+            .expect("transitions array");
+        assert_eq!(transitions.len(), crate::transitions::TRANSITION_KIND_INFOS.len());
+        assert!(transitions.contains(&json!("crossfade")));
+        assert!(transitions.contains(&json!("morphCut")));
+        assert_eq!(structured["transitionDurationSec"]["min"], json!(0.1));
+        assert_eq!(structured["transitionDurationSec"]["max"], json!(2.0));
+        // Effect adjustment ranges + built-in preset names.
+        let params = &structured["videoEffects"]["params"];
+        assert_eq!(params["brightness"]["min"], json!(-100.0));
+        assert_eq!(params["brightness"]["max"], json!(100.0));
+        assert_eq!(params["contrast"]["max"], json!(100.0));
+        assert_eq!(params["saturation"]["min"], json!(-100.0));
+        assert_eq!(params["blurPx"]["min"], json!(0.0));
+        assert_eq!(params["blurPx"]["max"], json!(100.0));
+        assert_eq!(
+            structured["videoEffects"]["presetCount"],
+            json!(crate::effects::EFFECT_PRESETS.len())
+        );
+        assert_eq!(structured["videoEffects"]["presetNames"][0], json!("Vivid"));
+        // Full export catalog embedded; limitations stated honestly.
+        assert_eq!(structured["exportOptions"]["presetCount"], json!(3));
+        let limitations = structured["limitations"].as_str().expect("limitations text");
+        assert!(!limitations.is_empty());
+        assert!(limitations.contains("not served"), "limitations: {limitations}");
+    }
+
+    #[test]
+    fn catalog_tools_never_require_confirmation_and_queue_nothing() {
+        // Read-only classification mirror: under ConfirmMutations the
+        // catalog tools still answer (only MUTATING_MCP_TOOLS gate)
+        // and enqueue nothing on either dispatch path.
+        let state = NativeMcpState::default()
+            .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        for name in ["get_capabilities", "list_transitions", "get_export_options"] {
+            let result = call_tool(&state, name, &json!({}), None);
+            assert_eq!(result["isError"], json!(false), "{name}");
+        }
+        assert!(state.pending.is_empty());
     }
 
     #[test]
@@ -5480,7 +5877,7 @@ mod tests {
         // tool and removes none).
         let mut state =
             NativeMcpState::default().with_allowed_roots([PathBuf::from("/tmp/foo")]);
-        assert_eq!(state.tools.len(), 14);
+        assert_eq!(state.tools.len(), 17);
         assert_eq!(
             state.path_guard,
             McpPathGuard::new(vec![PathBuf::from("/tmp/foo")])
@@ -5811,7 +6208,7 @@ mod tests {
         assert_eq!(status.port, None);
         assert_eq!(status.endpoint_path, None);
         assert_eq!(status.tool_count, state.tools.len());
-        assert_eq!(status.tool_count, 14);
+        assert_eq!(status.tool_count, 17);
         assert_eq!(status.connections_served, 0);
         assert!(!state.running);
         assert!(state.token.is_empty());
@@ -6138,8 +6535,8 @@ mod tests {
         assert!(!is_mutating_mcp_tool(""));
         assert!(!is_mutating_mcp_tool("unknown_tool"));
 
-        // Every read-only default tool (incl. `get_timeline_summary`)
-        // is registered but not mutating.
+        // Every read-only default tool (incl. `get_timeline_summary`
+        // and the pure catalog tools) is registered but not mutating.
         for name in [
             "get_app_state",
             "get_timeline_state",
@@ -6150,6 +6547,9 @@ mod tests {
             "list_pending_actions",
             "list_clips",
             "get_clip",
+            "get_capabilities",
+            "list_transitions",
+            "get_export_options",
         ] {
             assert!(
                 default_names.contains(&name),
@@ -6171,6 +6571,9 @@ mod tests {
             "list_pending_actions",
             "list_clips",
             "get_clip",
+            "get_capabilities",
+            "list_transitions",
+            "get_export_options",
         ];
 
         // `AllowAll` (the default): nothing ever requires confirmation.

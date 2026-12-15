@@ -1092,6 +1092,37 @@ fn collab_client_id() -> String {
 /// CollabDesign §6: 100 ms + dedupe; no 250 ms in tree/designs).
 const COLLAB_PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Pure collab follow-mode decision (T2627, gap 3.12.1 remainder):
+/// the seek target the local playhead should mirror this tick, if
+/// any. Returns `Some(peer_sec)` only when a peer is being followed,
+/// that peer is in the smoothed snapshot, both values are finite,
+/// and they differ by more than collab's snap threshold
+/// ([`crate::collab::SNAP_THRESHOLD_SEC`], 0.05 s — the same epsilon
+/// below which smoothed playheads snap onto their target, so a
+/// follower does not seek every frame for sub-threshold drift).
+/// Every other case is `None`: not following, peer absent from the
+/// snapshot, already mirrored within the epsilon, or non-finite
+/// input. Callers distinguish "peer gone" (clear the follow) from
+/// "within epsilon" (keep it) via the session roster — see
+/// `apply_collab_follow_peer`. The returned sec is raw; the caller
+/// passes it through `Transport::seek_clamped`, which clamps it.
+fn collab_follow_seek_target(
+    follow_peer: Option<&str>,
+    peer_playheads: &[(String, f64)],
+    local_playhead_sec: f64,
+) -> Option<f64> {
+    let name = follow_peer?;
+    let (_, peer_sec) = peer_playheads.iter().find(|(n, _)| n == name)?;
+    if !peer_sec.is_finite() || !local_playhead_sec.is_finite() {
+        return None;
+    }
+    if (peer_sec - local_playhead_sec).abs() > crate::collab::SNAP_THRESHOLD_SEC {
+        Some(*peer_sec)
+    } else {
+        None
+    }
+}
+
 /// Seconds an export-terminal toast stays up (AUDIT-LAYOUT-3x,
 /// T1870): long enough to read the output path / failure, short
 /// enough not to linger over the next edit (`status_line` keeps the
@@ -5684,6 +5715,14 @@ pub struct NativeEditorApp {
     /// type as `transcribe_rx` above.
     captions_translate_rx:
         Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    /// Undo label latched by a captions-translate apply that changed
+    /// at least one cue text (T2630): `Some` from
+    /// `apply_captions_translations` until `captions_window`'s
+    /// `take_changed` write-back consumes it, where it becomes the
+    /// ONE `SnapshotCommand` label for the write-back (multicam
+    /// pattern; a no-op apply latches `None` so no fake step is
+    /// recorded). Cleared on project rebuild alongside the receiver.
+    captions_translate_undo_label: Option<String>,
     /// Measured word timings of the last successful transcription
     /// whose generated captions have not been written back yet
     /// (T2179, path (b)): set by `poll_transcribe` alongside the
@@ -5702,6 +5741,16 @@ pub struct NativeEditorApp {
     /// `markers_window` snapshot-compares the panel vec against this
     /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
     markers_last_snapshot: Vec<crate::markers::MarkerView>,
+    /// Shared-handle mirror of the panel markers vec that marker
+    /// undo snapshots mutate (T2625, the `undo_clips` pattern):
+    /// `markers_window`'s write-back executes one
+    /// `undo::SnapshotCommand` over this handle per discrete change,
+    /// and `do_undo`/`do_redo`/history jumps copy it back into
+    /// `markers_panel.markers` (then re-apply to the typed model).
+    /// Synced from the panel on seed (`rebuild_from_project`) and on
+    /// every write-back, so a clip undo (which never touches this
+    /// handle) leaves the panel exactly as it was.
+    undo_markers: undo::SharedClips<crate::markers::MarkerView>,
     /// Transitions panel state (T757): per-cut transitions for the
     /// selected clip's track. T2303 (MIGRATION 3.6.4): seeded from the
     /// typed tracks in `rebuild_from_project` (first track) and on
@@ -5886,6 +5935,23 @@ pub struct NativeEditorApp {
     /// these in the timeline is the follow-up ticket in
     /// `timeline.rs`, not done here.
     pub peer_playheads: Vec<(String, f64)>,
+    /// Collab follow mode (T2627, gap 3.12.1 remainder): name of the
+    /// peer whose smoothed playhead this playhead mirrors, if any.
+    /// The name is a sanitized `peer_names()`/snapshot key (the same
+    /// key `peer_playheads` uses — `Participant` carries no playhead
+    /// field). A single `Option` makes following mutually exclusive:
+    /// following a second peer replaces the first. Web audit
+    /// (read-only): web has NO follow mode to mirror — `RemotePresence.tsx`
+    /// only paints peer playheads and `CollaboratorAvatars.tsx` /
+    /// `CollaborationDialog.tsx` only list people, so there is no web
+    /// toggle and no web scrub-unfollow semantics. Chosen semantics
+    /// here: a local scrub does NOT unfollow (detecting seek source
+    /// would mean plumbing through every `seek_clamped` call site);
+    /// while following, the next `collab_peer_playheads_tick` simply
+    /// re-mirrors the peer. Toggle Follow off to scrub freely. If the
+    /// followed peer leaves, the tick clears this and says so on
+    /// `status_line`. Seeded `None`.
+    collab_follow_peer: Option<String>,
     /// Share panel state (T757): last generated link for the current
     /// project id (the panel clears stale-project links itself).
     share_state: crate::share::ShareState,
@@ -6019,6 +6085,76 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 18] = [
 /// skipping the Window menu entirely).
 fn window_toggle_defs() -> &'static [(&'static str, WindowToggle)] {
     &WINDOW_TOGGLE_DEFS
+}
+
+/// Marker colour palette offered by the Markers window's selected-marker
+/// row (T2625; web `MARKER_COLORS` in
+/// `apps/web/src/services/marker-commands.ts:22-31`, name + `#rrggbb`).
+/// The first entry is the default colour a newly added marker carries
+/// (`crate::markers::DEFAULT_MARKER_COLOR`).
+const MARKER_COLOR_PALETTE: [(&str, &str); 8] = [
+    ("Blue", "#3b82f6"),
+    ("Red", "#ef4444"),
+    ("Green", "#22c55e"),
+    ("Yellow", "#facc15"),
+    ("Purple", "#a855f7"),
+    ("Cyan", "#22d3ee"),
+    ("Magenta", "#d946ef"),
+    ("White", "#ffffff"),
+];
+
+/// Set the colour of the marker at `index` to a palette value
+/// (`MARKER_COLOR_PALETTE`); returns `true` on success. Any other
+/// value (including a free-form hex typed nowhere in the panel) and
+/// any out-of-bounds index return `false` with the slice unchanged, so
+/// the panel can only store canonical palette colours. Pure.
+fn set_marker_color(
+    markers: &mut [crate::markers::MarkerView],
+    index: usize,
+    color: &str,
+) -> bool {
+    if !MARKER_COLOR_PALETTE.iter().any(|(_, value)| *value == color) {
+        return false;
+    }
+    match markers.get_mut(index) {
+        Some(marker) => {
+            marker.color = color.to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Undo label for a markers-panel change (T2625): a shrinking list is
+/// a deletion (the web single-click delete), a growing list an add,
+/// anything else (rename/recolour/time edit) a generic edit. Pure.
+fn marker_change_label(
+    before: &[crate::markers::MarkerView],
+    after: &[crate::markers::MarkerView],
+) -> &'static str {
+    if after.len() < before.len() {
+        "Delete marker"
+    } else if after.len() > before.len() {
+        "Add marker"
+    } else {
+        "Edit marker"
+    }
+}
+
+/// Whether the only difference between two marker lists is label text
+/// (same length, and every position agrees on id/time/colour). The
+/// panel's selected-marker label `TextEdit` fires per keystroke, so a
+/// label-only change writes back to the model without pushing an undo
+/// entry per character (T2625); adds, deletes and recolours still
+/// record one snapshot step each. Pure.
+fn marker_change_is_label_only(
+    before: &[crate::markers::MarkerView],
+    after: &[crate::markers::MarkerView],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(b, a)| {
+            b.id == a.id && b.time_sec == a.time_sec && b.color == a.color
+        })
 }
 
 impl NativeEditorApp {
@@ -6200,10 +6336,12 @@ impl NativeEditorApp {
             transcript_open: false,
             transcribe_rx: None,
             captions_translate_rx: None,
+            captions_translate_undo_label: None,
             pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
             markers_last_snapshot: Vec::new(),
+            undo_markers: Rc::new(RefCell::new(Vec::new())),
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_track: None,
             transitions_open: false,
@@ -6250,6 +6388,7 @@ impl NativeEditorApp {
             collab_last_presence_at: None,
             collab_last_sent_playhead: 0.0,
             peer_playheads: Vec::new(),
+            collab_follow_peer: None,
             share_state: crate::share::ShareState::default(),
             share_open: false,
             share_upload_path: None,
@@ -8942,6 +9081,8 @@ impl NativeEditorApp {
         if let Some(index) = jump_request {
             if self.undo_stack.jump_to_history_index(index) {
                 self.timeline_clips = self.undo_clips.borrow().clone();
+                // T2625: same marker-mirror restore as `do_undo`.
+                self.restore_markers_from_undo_mirror();
                 // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
@@ -9245,7 +9386,11 @@ impl NativeEditorApp {
     /// cues whose text actually changed (zip-diff against the
     /// pre-apply cues, so a blank or identical translation does not
     /// count). The selection is left in place: indices, times and
-    /// order are unchanged by a positional replace.
+    /// order are unchanged by a positional replace. When at least
+    /// one cue text changed, the undo label for the write-back's
+    /// single `SnapshotCommand` is latched in
+    /// `captions_translate_undo_label` (T2630); a no-op apply (blank,
+    /// identical, missing, or no cues) latches `None`.
     fn apply_captions_translations(&mut self, translations: &[String]) {
         let translated = crate::captions::translated_cues_with_fallback(
             &self.captions_panel.cues,
@@ -9269,6 +9414,11 @@ impl NativeEditorApp {
         {
             Some((_, language_label)) => (*language_label).to_string(),
             None => code.clone(),
+        };
+        self.captions_translate_undo_label = if changed > 0 {
+            Some(format!("Translate captions to {label} ({code})"))
+        } else {
+            None
         };
         self.status_line = format!("Translated {changed}/{total} captions to {label} ({code})");
     }
@@ -9615,6 +9765,21 @@ impl NativeEditorApp {
             } else {
                 None
             };
+            // T2630: a translate apply latched its undo label; taken
+            // only with a cue write-back (a style-card-only pass must
+            // not consume it), mirroring `pending_words` above. The
+            // before-mirror is captured here, before the model write,
+            // and executed as ONE `SnapshotCommand` after it settles
+            // (the multicam-record pattern). Honest limit, shared
+            // with loudness normalize: the snapshot holds timeline
+            // mirror clips only, so undo/redo restores the mirror
+            // list — it does not revert the subtitle texts.
+            let translate_undo_label = if captions_changed {
+                self.captions_translate_undo_label.take()
+            } else {
+                None
+            };
+            let before_timeline = self.timeline_clips.clone();
             let mut styled_subtitles = 0usize;
             let applied = {
                 if let Some(f) = self.project_file.as_mut() {
@@ -9646,6 +9811,16 @@ impl NativeEditorApp {
                 // indices are all out of bounds styles nothing and,
                 // with no cue change, stays clean.
                 if captions_changed || styled_subtitles > 0 {
+                    if let Some(label) = &translate_undo_label {
+                        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+                            self.undo_clips.clone(),
+                            label.clone(),
+                            &before_timeline,
+                            &self.timeline_clips,
+                        )));
+                        self.sync_undo_clips_from_timeline();
+                        self.sync_active_sequence_to_store();
+                    }
                     self.mark_dirty();
                 }
             } else {
@@ -9873,12 +10048,113 @@ impl NativeEditorApp {
         true
     }
 
+    /// Sync the shared undo mirror from the live panel vec (the
+    /// `sync_undo_clips_from_timeline` pattern, for markers; T2625).
+    fn sync_undo_markers_from_panel(&mut self) {
+        *self.undo_markers.borrow_mut() = self.markers_panel.markers.clone();
+    }
+
+    /// Apply a marker-row seek target to the transport (T2625):
+    /// `transport.seek` clamps into the known duration (the panel
+    /// already clamped to the same duration via
+    /// `seek_target_clamped`, so this is the belt-and-braces clamp).
+    fn apply_marker_seek(&mut self, sec: f64) {
+        self.transport.seek(sec);
+    }
+
+    /// Copy the shared undo mirror back into the panel after an
+    /// undo/redo/history jump touched it (T2625): a no-op when the
+    /// mirror already equals the panel (every clip-only undo — the
+    /// mirror is synced on seed/write-back, so only a marker snapshot
+    /// can diverge it). Selection is clamped into the restored list,
+    /// the snapshot is consumed (`markers_last_snapshot` = restored,
+    /// so `markers_window` does not re-detect the restore as a fresh
+    /// edit), and the restored vec is re-applied to the typed model
+    /// and flushed to the active-sequence store (T2603). Dirty is the
+    /// caller's (`do_undo`/`do_redo`/history jump already mark dirty).
+    fn restore_markers_from_undo_mirror(&mut self) {
+        let restored = self.undo_markers.borrow().clone();
+        if restored == self.markers_panel.markers {
+            return;
+        }
+        let len = restored.len();
+        self.markers_panel.markers = restored;
+        self.markers_panel.selected = match self.markers_panel.selected {
+            Some(idx) if idx < len => Some(idx),
+            Some(_) => len.checked_sub(1),
+            None => None,
+        };
+        self.markers_last_snapshot = self.markers_panel.markers.clone();
+        if let Some(f) = self.project_file.as_mut() {
+            let current = self.markers_panel.markers.clone();
+            crate::markers::apply_markers_to_project(&mut f.project, &current);
+        }
+        self.sync_active_sequence_to_store();
+    }
+
+    /// Snapshot-compare write-back for the markers panel (T1248 §2.3,
+    /// factored out of `markers_window` so headless tests drive it
+    /// without egui; T2625): compares the panel vec against
+    /// `markers_last_snapshot`, applies BEFORE `mark_dirty()` (§0.2),
+    /// and flushes the active sequence to the store (T2603
+    /// `sync_active_sequence_to_store`). Returns `true` iff applied to
+    /// a typed project; with none, the snapshot is still consumed so
+    /// the §0.4 status does not repeat every frame.
+    ///
+    /// Undo (T2625): a discrete change (add/delete/recolour — see
+    /// `marker_change_is_label_only`) executes one
+    /// `undo::SnapshotCommand` over `undo_markers` (the multicam/loudness
+    /// snapshot pattern), labelled by `marker_change_label`; undo then
+    /// restores the marker via `restore_markers_from_undo_mirror`.
+    /// A label-only change (per-keystroke rename in the panel's
+    /// `TextEdit`) writes back without an undo entry.
+    fn write_back_markers_if_changed(&mut self) -> bool {
+        let current = self.markers_panel.markers.clone();
+        if current == self.markers_last_snapshot {
+            return false;
+        }
+        let before = self.markers_last_snapshot.clone();
+        self.markers_last_snapshot = current.clone();
+        if !marker_change_is_label_only(&before, &current) {
+            self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+                self.undo_markers.clone(),
+                marker_change_label(&before, &current),
+                &before,
+                &current,
+            )));
+        }
+        self.sync_undo_markers_from_panel();
+        let applied = {
+            if let Some(f) = self.project_file.as_mut() {
+                crate::markers::apply_markers_to_project(&mut f.project, &current);
+                true
+            } else {
+                false
+            }
+        };
+        if applied {
+            self.sync_active_sequence_to_store();
+            self.mark_dirty();
+        } else {
+            self.status_line =
+                "Marker edits cannot be saved: no typed project open".to_string();
+        }
+        applied
+    }
+
     /// Markers panel (T757): toggled window hosting
     /// `render_markers_panel`, seeded from the project's markers.
     /// A clicked marker seeks the transport (clamped by the panel
     /// to the timeline duration). Edits write back via
     /// `apply_markers_to_project` (snapshot-compare, T1248 §2 — markers
     /// has no `take_changed`), BEFORE `mark_dirty()` (§0.2).
+    ///
+    /// T2625: below the panel, the selected marker gets a colour row
+    /// (the web `MARKER_COLORS` palette, `MARKER_COLOR_PALETTE` /
+    /// `set_marker_color`) — `model::Marker.color` is the one panel
+    /// field the lib render only displays as text. Row clicks seek via
+    /// `apply_marker_seek`; the write-back (undo snapshot + sequence
+    /// flush) lives in `write_back_markers_if_changed`.
     ///
     /// Beat markers (T2100): after the markers panel, the same window
     /// hosts `crate::markers::render_beat_markers_section` on the typed
@@ -9916,6 +10192,30 @@ impl NativeEditorApp {
                     playhead_sec,
                     duration_sec,
                 );
+                // T2625: colour row for the selected marker (the lib
+                // render shows the colour as row text but edits only
+                // the label). Palette buttons go through
+                // `set_marker_color`, so only canonical web colours
+                // are stored; the change is picked up by the
+                // snapshot write-back below (one undo step).
+                let selected_marker = self
+                    .markers_panel
+                    .selected
+                    .filter(|idx| *idx < self.markers_panel.markers.len());
+                if let Some(idx) = selected_marker {
+                    ui.horizontal(|ui| {
+                        ui.label("Marker colour");
+                        for &(name, value) in &MARKER_COLOR_PALETTE {
+                            if ui.small_button(name).clicked() {
+                                set_marker_color(
+                                    &mut self.markers_panel.markers,
+                                    idx,
+                                    value,
+                                );
+                            }
+                        }
+                    });
+                }
                 // T2100 beat-markers section (see fn docs): typed
                 // projects only; mirror-only mode shows the skip label.
                 match self.project_file.as_mut() {
@@ -9939,7 +10239,7 @@ impl NativeEditorApp {
             });
         self.markers_open = open;
         if let Some(sec) = seek_target {
-            self.transport.seek_clamped(sec);
+            self.apply_marker_seek(sec);
         }
         // T2100: beats were mutated in place on the typed model during
         // the render above; dirty iff the post-render vec differs from
@@ -9952,32 +10252,16 @@ impl NativeEditorApp {
                 .and_then(|f| f.project.timeline.beat_markers.as_ref())
                 .map_or(false, |after| after != before);
             if changed {
+                // T2625: beats were mutated directly on the typed
+                // model above, so flush the active sequence too
+                // (T2603) before dirtying, like the markers path.
+                self.sync_active_sequence_to_store();
                 self.mark_dirty();
             }
         }
-        // T1248 §2.3 snapshot method: compare the panel vec against the
-        // last written-back snapshot (`markers_last_snapshot`, seeded in
-        // `rebuild_from_project`). Apply BEFORE `mark_dirty()` (§0.2);
-        // consume the snapshot either way so the §0.4 status does not
-        // repeat every frame with no typed project.
-        let current = self.markers_panel.markers.clone();
-        if current != self.markers_last_snapshot {
-            self.markers_last_snapshot = current.clone();
-            let applied = {
-                if let Some(f) = self.project_file.as_mut() {
-                    crate::markers::apply_markers_to_project(&mut f.project, &current);
-                    true
-                } else {
-                    false
-                }
-            };
-            if applied {
-                self.mark_dirty();
-            } else {
-                self.status_line =
-                    "Marker edits cannot be saved: no typed project open".to_string();
-            }
-        }
+        // T1248 §2.3 snapshot write-back (factored, T2625): undo
+        // snapshot + model apply + sequence flush + dirty.
+        self.write_back_markers_if_changed();
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -14325,9 +14609,50 @@ impl NativeEditorApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::collab::show_presence_panel(ui, &mut self.collab_session.state);
+                self.collab_follow_rows_ui(ui);
             });
         self.collab_open = open;
         self.collab_after_panel(was_connected, was_url, was_error);
+    }
+
+    /// Per-peer Follow toggles under the presence panel (T2627, gap
+    /// 3.12.1 remainder), one row per remote participant
+    /// (`CollabSession::peer_names` — sanitized snapshot keys, sorted;
+    /// `Participant` itself carries no playhead). The row shows the
+    /// peer's current smoothed playhead when they have reported one;
+    /// Follow is enabled only then (a peer who has joined but not yet
+    /// sent presence has nothing to mirror), except that an already
+    /// followed peer can always be toggled off. Clicking Follow on a
+    /// second peer replaces the first (single `Option` state via
+    /// `collab_toggle_follow_peer`); the tick in
+    /// `collab_peer_playheads_tick` does the mirroring.
+    fn collab_follow_rows_ui(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label("Follow a collaborator's playhead");
+        let names = self.collab_session.peer_names();
+        if names.is_empty() {
+            ui.label("No collaborators to follow");
+            return;
+        }
+        for name in &names {
+            let sec = self
+                .peer_playheads
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, s)| *s);
+            let following = self.collab_follow_peer.as_deref() == Some(name.as_str());
+            ui.horizontal(|ui| {
+                ui.label(name.as_str());
+                if let Some(sec) = sec {
+                    ui.label(format!("{sec:.2}s"));
+                }
+                let button =
+                    egui::Button::new(if following { "Following" } else { "Follow" });
+                if ui.add_enabled(sec.is_some() || following, button).clicked() {
+                    self.collab_toggle_follow_peer(name);
+                }
+            });
+        }
     }
 
     /// Reconcile one frame of stub-panel transitions into the real
@@ -14543,6 +14868,60 @@ impl NativeEditorApp {
     fn collab_peer_playheads_tick(&mut self, dt_sec: f64) {
         let _ = self.collab_session.tick_peer_playheads(dt_sec);
         self.peer_playheads = self.collab_session.peer_playheads_snapshot();
+        // T2627: follow mode mirrors the followed peer's smoothed
+        // playhead right after the snapshot update (so `poll_collab`,
+        // which calls this every frame after `pump()`, seeks in the
+        // same frame the new snapshot lands).
+        self.apply_collab_follow_peer();
+    }
+
+    /// Toggle follow mode for `name` (T2627): following `name` when
+    /// not already following them (replacing any previously followed
+    /// peer — the single `Option` is the mutual exclusion), or stop
+    /// following when already following them. `name` is a sanitized
+    /// `peer_names()`/snapshot key, as stored by the panel rows.
+    fn collab_toggle_follow_peer(&mut self, name: &str) {
+        if self.collab_follow_peer.as_deref() == Some(name) {
+            self.collab_follow_peer = None;
+        } else {
+            self.collab_follow_peer = Some(name.to_string());
+        }
+    }
+
+    /// Apply one tick of collab follow mode (T2627) against the
+    /// just-refreshed [`Self::peer_playheads`] snapshot: seek the
+    /// transport to the followed peer's smoothed sec when
+    /// [`collab_follow_seek_target`] says it moved beyond the snap
+    /// epsilon. "Peer gone" — left the roster (`ParticipantLeft` and
+    /// disconnect both drop the roster entry and the snapshot entry)
+    /// — clears the follow and reports it honestly on `status_line`;
+    /// a followed peer still on the roster but momentarily without a
+    /// playhead, or already mirrored within the epsilon, keeps the
+    /// follow. A local scrub does NOT clear the follow (web has no
+    /// follow mode / scrub-unfollow semantics to mirror — see the
+    /// `collab_follow_peer` field doc): the next tick re-mirrors.
+    fn apply_collab_follow_peer(&mut self) {
+        let Some(name) = self.collab_follow_peer.clone() else {
+            return;
+        };
+        if let Some(sec) = collab_follow_seek_target(
+            Some(&name),
+            &self.peer_playheads,
+            self.transport.playhead_sec,
+        ) {
+            self.transport.seek_clamped(sec);
+            return;
+        }
+        if !self
+            .collab_session
+            .peer_names()
+            .iter()
+            .any(|n| n == &name)
+        {
+            self.collab_follow_peer = None;
+            self.status_line =
+                format!("Collaboration: stopped following {name} — they left the session");
+        }
     }
 
     /// Slice-1 inbound doc-sync intercept (spec §3.2, split from
@@ -18137,6 +18516,7 @@ impl NativeEditorApp {
         // generated captions, whose panel was just reset above.
         self.transcribe_rx = None;
         self.captions_translate_rx = None;
+        self.captions_translate_undo_label = None;
         // T2586: likewise drop any in-flight loudness measure (the
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
@@ -18151,6 +18531,9 @@ impl NativeEditorApp {
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
+        // T2625: the markers undo mirror resets with the panel (the
+        // typed seed below re-syncs it in `rebuild_from_project`).
+        *self.undo_markers.borrow_mut() = Vec::new();
         // T1263 §A8.1: a collab session belongs to one project room,
         // and cloud share provenance is `None` there — drop both on
         // every project switch (rebuild is the single funnel).
@@ -18330,6 +18713,10 @@ impl NativeEditorApp {
             // T1248 §2: snapshot the seeded vec so merely opening the
             // panel (or a selection click) never counts as a change.
             self.markers_last_snapshot = self.markers_panel.markers.clone();
+            // T2625: seed the markers undo mirror with the same vec, so
+            // a clip-only undo leaves the mirror equal to the panel
+            // (the `restore_markers_from_undo_mirror` no-op guard).
+            self.sync_undo_markers_from_panel();
             // T2303 (MIGRATION 3.6.4): seed the transitions panel
             // from the first typed track's stored pair transitions
             // (`transition_cuts_from_track` inverse of the panel
@@ -21093,6 +21480,8 @@ impl NativeEditorApp {
         merged.transition_cut_index = None;
         merged.multicam = None;
         merged.crop = None;
+        merged.blend = None;
+        merged.anchor = None;
         merged.speed_keyframes.clear();
         merged
     }
@@ -21958,6 +22347,7 @@ impl NativeEditorApp {
         let mut clip_changed = false;
         let mut crop_applied = false;
         let mut greenscreen_applied = false;
+        let mut blend_applied = false;
         {
             let Some(f) = self.project_file.as_mut() else {
                 return false;
@@ -21998,6 +22388,25 @@ impl NativeEditorApp {
                 if inspector::greenscreen_props_differ_from_model(p, clip) {
                     clip.chroma_key = p.to_model_chroma_key_option();
                     greenscreen_applied = true;
+                }
+            }
+            // T2624: Blending + Anchor writes AFTER
+            // `apply_to_model_clip` (it back-solves transform.opacity
+            // from the stored blend factor — writing blend first
+            // would silently re-derive it).
+            if let Some(p) = &view.blend {
+                if inspector::blend_props_differ_from_model(p, clip) {
+                    clip.blend_mode = p.to_model_blend_mode_option();
+                    clip.blend_opacity = p.to_model_blend_opacity_option();
+                    blend_applied = true;
+                }
+            }
+            if let Some(p) = &view.anchor {
+                if inspector::anchor_props_differ_from_model(p, clip) {
+                    let (ax, ay) = p.to_model_anchor_pair();
+                    clip.transform.anchor.x = ax;
+                    clip.transform.anchor.y = ay;
+                    blend_applied = true;
                 }
             }
         }
@@ -22146,7 +22555,7 @@ impl NativeEditorApp {
         // sync undo + dirty here; when either fired above their
         // autosave snapshots already include the crop write (it ran
         // inside the mut block, before both).
-        if (crop_applied || greenscreen_applied)
+        if (crop_applied || greenscreen_applied || blend_applied)
             && !clip_changed
             && !transition_applied
             && !multicam_applied
@@ -22154,7 +22563,7 @@ impl NativeEditorApp {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -22569,6 +22978,9 @@ impl NativeEditorApp {
     fn do_undo(&mut self) {
         if self.undo_stack.undo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            // T2625: a marker snapshot restores through its own
+            // mirror (no-op for clip-only undos).
+            self.restore_markers_from_undo_mirror();
             // T1261 T4b: undo restores only the mirror; re-sync text
             // timings into the view + model so they cannot diverge.
             for idx in 0..self.timeline_clips.len() {
@@ -22587,6 +22999,8 @@ impl NativeEditorApp {
     fn do_redo(&mut self) {
         if self.undo_stack.redo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            // T2625: see `do_undo`.
+            self.restore_markers_from_undo_mirror();
             // T1261 T4b: see `do_undo`.
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
@@ -24245,6 +24659,12 @@ impl NativeEditorApp {
                     })
                     .collect();
                 self.timeline.feed_peer_playheads(peers);
+                // T2626: beat markers paint from the typed carrier.
+                self.timeline.feed_beat_markers_from_model(
+                    self.project_file
+                        .as_ref()
+                        .and_then(|f| f.project.timeline.beat_markers.as_deref()),
+                );
                 // T2329 (MIGRATION 3.6.4): pass the seeded track's
                 // transition zones into the widget so they paint on
                 // the timeline instead of being invisible between
@@ -24303,6 +24723,19 @@ impl NativeEditorApp {
                     None => Vec::new(),
                 };
                 self.timeline.transition_spans = transition_spans;
+                // T2625: feed the ruler markers into the widget so
+                // they actually paint. The timeline paint itself
+                // (diamonds + stems + hover labels, T601) already
+                // exists in `timeline.rs`
+                // (`TimelineState::markers` -> `marker_x` /
+                // `marker_paint_color` / `marker_hover_text`), but the
+                // app never populated the field, so no marker ever
+                // showed. The panel vec is the live source (seeded
+                // from the model, kept time-sorted by the panel
+                // render this frame, and the same vec the Markers
+                // window edits/writes back), cloned per frame like
+                // `transition_spans` above.
+                self.timeline.markers = self.markers_panel.markers.clone();
                 outcome =
                     timeline::timeline_ui(ui, &mut self.timeline, &mut self.timeline_clips);
             });
@@ -24842,6 +25275,24 @@ impl NativeEditorApp {
         // T2617: mirror the current clip's chroma key beside crop;
         // the pane's grab+pump consume it like crop.
         self.preview.set_chroma_key(self.current_preview_chroma());
+        // T2621: feed the current clip's typed masks (preview
+        // rasterizer applies them on grab/pump frames).
+        let preview_masks = self
+            .model_clip_under_playhead()
+            .or_else(|| self.selected_model_clip())
+            .map(|clip| {
+                self.project_file
+                    .as_ref()
+                    .map(|f| {
+                        crate::model::masks_for_clip(&f.project, &clip.id)
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        self.preview.set_masks(preview_masks);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):
@@ -33976,6 +34427,139 @@ mod tests {
             "in-flight guard must not replace the running worker"
         );
         assert_eq!(app.status_line, "previous status");
+    }
+
+    #[test]
+    fn apply_captions_translations_missing_and_blank_lines_keep_originals() {
+        // T2630: index pairing with honest fallback — a short
+        // translations slice keeps the originals past its end, and a
+        // no-op apply (all blank, or no cues at all) latches no undo
+        // label, so the write-back records no fake snapshot step.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
+            crate::captions::CaptionCueView::new(2.0, 3.0, "Second", None),
+            crate::captions::CaptionCueView::new(4.0, 5.0, "Third", None),
+        ];
+        app.apply_captions_translations(&["Uno".to_string()]);
+        assert_eq!(app.captions_panel.cues[0].text, "Uno");
+        assert_eq!(app.captions_panel.cues[1].text, "Second", "missing line keeps original");
+        assert_eq!(app.captions_panel.cues[2].text, "Third", "missing line keeps original");
+        assert_eq!(app.status_line, "Translated 1/3 captions to Spanish (es)");
+        assert_eq!(
+            app.captions_translate_undo_label.as_deref(),
+            Some("Translate captions to Spanish (es)")
+        );
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            0.0,
+            1.0,
+            "Hello",
+            None,
+        )];
+        app.apply_captions_translations(&["   ".to_string()]);
+        assert_eq!(app.captions_panel.cues[0].text, "Hello");
+        assert_eq!(app.status_line, "Translated 0/1 captions to Spanish (es)");
+        assert_eq!(
+            app.captions_translate_undo_label, None,
+            "a no-op apply must not latch an undo step"
+        );
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.apply_captions_translations(&[]);
+        assert_eq!(app.status_line, "Translated 0/0 captions to Spanish (es)");
+        assert_eq!(app.captions_translate_undo_label, None);
+    }
+
+    #[test]
+    fn apply_captions_translations_uses_selected_language_for_status_and_undo_label() {
+        // T2630: the ComboBox-written target code drives both the
+        // status line and the latched undo label (known code ->
+        // display label; unknown code -> the raw code, never a
+        // guessed name).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            0.0,
+            1.0,
+            "Hello",
+            None,
+        )];
+        app.captions_translate_target = "fr".to_string();
+        app.apply_captions_translations(&["Bonjour".to_string()]);
+        assert_eq!(app.status_line, "Translated 1/1 captions to French (fr)");
+        assert_eq!(
+            app.captions_translate_undo_label.as_deref(),
+            Some("Translate captions to French (fr)")
+        );
+
+        app.captions_translate_target = "xx".to_string();
+        app.apply_captions_translations(&["Hola".to_string()]);
+        assert_eq!(app.status_line, "Translated 1/1 captions to xx (xx)");
+        assert_eq!(
+            app.captions_translate_undo_label.as_deref(),
+            Some("Translate captions to xx (xx)")
+        );
+    }
+
+    #[test]
+    fn captions_translate_writeback_records_one_snapshot_and_flushes_sequence() {
+        // T2630: the window write-back of a translate apply replaces
+        // the model subtitle texts, records exactly ONE undo
+        // `SnapshotCommand` with the latched label, consumes the
+        // latch, dirties, and flushes the active sequence store
+        // (stored seq-a picks up the translated subtitles).
+        let mut app = t2603_multi_sequence_app();
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(1.0, 2.0, "Hello", None),
+            crate::captions::CaptionCueView::new(3.0, 4.0, "Second", None),
+        ];
+        app.apply_captions_translations(&["Hola".to_string(), "Dos".to_string()]);
+        assert_eq!(
+            app.captions_translate_undo_label.as_deref(),
+            Some("Translate captions to Spanish (es)")
+        );
+        assert!(!app.undo_stack.can_undo(), "no snapshot before write-back");
+
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+
+        assert!(app.dirty, "translate write-back must dirty");
+        assert_eq!(app.captions_translate_undo_label, None, "latch consumed");
+        let file = app.project_file.as_ref().expect("typed project");
+        let texts: Vec<&str> = file
+            .project
+            .timeline
+            .subtitles
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(texts, ["Hola", "Dos"]);
+        let stored = file
+            .project
+            .get_sequence("seq-a")
+            .expect("stored seq-a")
+            .timeline
+            .subtitles
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored, ["Hola", "Dos"], "active sequence flushed on write-back");
+        assert!(app.undo_stack.can_undo(), "one snapshot recorded");
+        assert_eq!(
+            app.undo_stack.history_labels().last().map(String::as_str),
+            Some("Translate captions to Spanish (es)")
+        );
     }
 
     #[test]
@@ -43222,6 +43806,192 @@ mod tests {
     }
 
     #[test]
+    fn marker_change_label_and_label_only_pure_helpers() {
+        // T2625 pure helpers: growth/shrinkage name the undo entry,
+        // and a label-only diff (per-keystroke rename) is recognised
+        // so it writes back without an undo entry.
+        let view = |label: &str, color: &str| {
+            crate::markers::MarkerView::new_with_id("m1", 1.5, label, color)
+        };
+        let before = vec![view("Intro", "#ff0000")];
+        assert_eq!(marker_change_label(&before, &[]), "Delete marker");
+        assert_eq!(
+            marker_change_label(&before, &[view("Intro", "#ff0000"), view("B", "#00ff00")]),
+            "Add marker"
+        );
+        assert_eq!(
+            marker_change_label(&before, &[view("Renamed", "#ff0000")]),
+            "Edit marker"
+        );
+        assert!(marker_change_is_label_only(
+            &before,
+            &[view("Renamed", "#ff0000")]
+        ));
+        assert!(!marker_change_is_label_only(
+            &before,
+            &[view("Intro", "#00ff00")]
+        ));
+        assert!(!marker_change_is_label_only(&before, &[]));
+        assert!(marker_change_is_label_only(&before, &before));
+    }
+
+    #[test]
+    fn set_marker_color_accepts_only_palette_values() {
+        // T2625: the colour row stores canonical web palette colours
+        // only; free-form values and stale indices are refused.
+        let mut markers = vec![
+            crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000"),
+        ];
+        assert!(set_marker_color(&mut markers, 0, "#22c55e"));
+        assert_eq!(markers[0].color, "#22c55e");
+        assert!(!set_marker_color(&mut markers, 0, "#12345"));
+        assert!(!set_marker_color(&mut markers, 0, "red"));
+        assert!(!set_marker_color(&mut markers, 9, "#22c55e"));
+        assert_eq!(markers[0].color, "#22c55e", "refusals leave the vec untouched");
+    }
+
+    #[test]
+    fn apply_marker_seek_clamps_through_transport() {
+        // T2625 extracted seek action: a marker row click seeks the
+        // playhead through `transport.seek` (clamped both ends).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_duration(10.0);
+        app.apply_marker_seek(4.5);
+        assert_eq!(app.transport.playhead_sec, 4.5);
+        app.apply_marker_seek(25.0);
+        assert_eq!(app.transport.playhead_sec, 10.0);
+        app.apply_marker_seek(-3.0);
+        assert_eq!(app.transport.playhead_sec, 0.0);
+    }
+
+    #[test]
+    fn markers_delete_write_back_pushes_undo_and_restores_model() {
+        // T2625: deleting a panel marker writes back to the typed
+        // model, records one "Delete marker" snapshot step, and
+        // undo/redo round-trips panel AND model.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.markers = vec![
+            crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000")
+                .to_model(),
+            crate::markers::MarkerView::new_with_id("m2", 4.0, "Outro", "#00ff00")
+                .to_model(),
+        ];
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.markers_panel.markers.len(), 2);
+        assert_eq!(*app.undo_markers.borrow(), app.markers_panel.markers);
+
+        app.markers_panel.remove_marker_at(0);
+        assert!(app.write_back_markers_if_changed());
+        assert_eq!(app.markers_panel.markers.len(), 1);
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].id, "m2");
+        assert!(app.dirty, "write-back dirties after the model apply");
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("Delete marker"));
+
+        app.do_undo();
+        assert_eq!(app.markers_panel.markers.len(), 2, "undo restores the panel");
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.timeline.markers.len(), 2, "undo restores the model");
+
+        app.do_redo();
+        assert_eq!(app.markers_panel.markers.len(), 1, "redo re-deletes in the panel");
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.timeline.markers.len(), 1, "redo re-deletes in the model");
+    }
+
+    #[test]
+    fn markers_label_only_write_back_skips_undo_but_applies() {
+        // T2625: a per-keystroke rename applies + dirties without
+        // recording an undo entry.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.markers = vec![
+            crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000")
+                .to_model(),
+        ];
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app.markers_panel.markers[0].label = "Renamed".to_string();
+        assert!(app.write_back_markers_if_changed());
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.timeline.markers[0].label, "Renamed");
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 0, "label-only change pushes no undo");
+        assert!(!app.write_back_markers_if_changed(), "snapshot consumed");
+    }
+
+    #[test]
+    fn markers_write_back_flushes_active_sequence_store() {
+        // T2625/T2603: a marker add through the write-back lands in
+        // the stored active sequence entry, not only the main mirror.
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.timeline.markers = vec![
+                crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000")
+                    .to_model(),
+            ];
+        }
+        app.rebuild_from_project();
+        assert_eq!(app.markers_panel.markers.len(), 1);
+        app.markers_panel.add_marker_at_playhead(2.0, 10.0);
+        assert!(app.write_back_markers_if_changed());
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.timeline.markers.len(), 2);
+        let seq_a = project.get_sequence("seq-a").expect("seq-a");
+        assert_eq!(
+            seq_a.timeline.markers.len(),
+            2,
+            "active-sequence flush carries the new marker into the store"
+        );
+        assert!(seq_a
+            .timeline
+            .markers
+            .iter()
+            .any(|m| m.label == "Marker 2"));
+    }
+
+    #[test]
+    fn markers_window_closed_is_noop_headless() {
+        // T2625 smoke: with the window closed, `markers_window`
+        // returns before rendering — no seek, no write-back, no dirty,
+        // no undo entry (panel seeded markers stay exactly as seeded).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.markers = vec![
+            crate::markers::MarkerView::new_with_id("m1", 1.5, "Intro", "#ff0000")
+                .to_model(),
+        ];
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert!(!app.markers_open);
+        let before = app.markers_panel.markers.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        assert_eq!(app.markers_panel.markers, before);
+        assert!(!app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+    }
+
+    #[test]
     fn autosave_restart_gates_and_mark_dirty_coalesces() {
         // Disabled seed: the spawned worker must never write a real
         // autosave file during this gate/coalesce test.
@@ -43438,6 +44208,142 @@ mod tests {
 
         app.collab_disconnect(false);
         peer.disconnect();
+    }
+
+    #[test]
+    fn collab_follow_seek_target_table() {
+        let peers: Vec<(String, f64)> = vec![
+            ("Ada Lovelace".to_string(), 12.0),
+            ("Grace Hopper".to_string(), 3.0),
+        ];
+        // (follow, local_sec, want_seek): Some only when following a
+        // present peer whose sec is beyond the snap epsilon (0.05 s)
+        // from the local playhead, in either direction.
+        let cases: Vec<(Option<&str>, f64, Option<f64>)> = vec![
+            (None, 0.0, None),
+            (Some("Ada Lovelace"), 12.0, None),
+            (Some("Ada Lovelace"), 11.99, None),
+            (Some("Ada Lovelace"), 11.9, Some(12.0)),
+            (Some("Ada Lovelace"), 0.0, Some(12.0)),
+            (Some("Grace Hopper"), 5.0, Some(3.0)),
+            (Some("Grace Hopper"), 3.04, None),
+            (Some("Nobody Here"), 0.0, None),
+        ];
+        for (follow, local, want) in cases {
+            assert_eq!(
+                collab_follow_seek_target(follow, &peers, local),
+                want,
+                "follow={follow:?} local={local}"
+            );
+        }
+        // Non-finite inputs never seek.
+        assert_eq!(
+            collab_follow_seek_target(Some("Ada Lovelace"), &peers, f64::NAN),
+            None
+        );
+        let bad_peers = vec![("Ada Lovelace".to_string(), f64::INFINITY)];
+        assert_eq!(
+            collab_follow_seek_target(Some("Ada Lovelace"), &bad_peers, 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn collab_follow_toggle_is_mutually_exclusive_and_toggles_off() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.collab_follow_peer, None, "blank seed: not following");
+        app.collab_toggle_follow_peer("Ada Lovelace");
+        assert_eq!(app.collab_follow_peer.as_deref(), Some("Ada Lovelace"));
+        // Following a second peer replaces the first.
+        app.collab_toggle_follow_peer("Grace Hopper");
+        assert_eq!(app.collab_follow_peer.as_deref(), Some("Grace Hopper"));
+        app.collab_toggle_follow_peer("Grace Hopper");
+        assert_eq!(app.collab_follow_peer, None);
+    }
+
+    #[test]
+    fn poll_collab_follow_mirrors_peer_then_clears_when_peer_leaves() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2627-follow");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_active = true;
+        assert_eq!(app.collab_follow_peer, None, "blank seed: not following");
+
+        // Peer session in the same loopback room announces at 2 s
+        // (mirrors the t2378 fixture above).
+        let mut peer = crate::collab::CollabSession::loopback_session("t2627-follow");
+        peer.state.add_participant(
+            crate::collab::Participant::with_default_color("Ada Lovelace", true),
+        );
+        peer.sync_from_state_with_playhead(2.0);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.poll_collab(ctx),
+        );
+        assert_eq!(
+            app.peer_playheads,
+            vec![("Ada Lovelace".to_string(), 2.0)],
+            "first observe seeds the smoothed snapshot"
+        );
+        assert_eq!(
+            app.transport.playhead_sec, 0.0,
+            "no follow yet: local playhead untouched"
+        );
+
+        app.collab_follow_peer = Some("Ada Lovelace".to_string());
+
+        // Peer jumps to 12 s: one tau of smoothing lands at
+        // 2 + (12 - 2) * (1 - exp(-1)) = 8.321205588285576 (t2378),
+        // and the follow tick seeks the transport to the snapshot.
+        peer.sync_from_state_with_playhead(12.0);
+        app.collab_session.pump();
+        app.collab_peer_playheads_tick(crate::collab::SMOOTH_TAU_SEC);
+        assert!(
+            (app.transport.playhead_sec - 8.321205588285576).abs() < 1e-9,
+            "follow mirrors the smoothed snapshot, got {}",
+            app.transport.playhead_sec
+        );
+        assert_eq!(app.collab_follow_peer.as_deref(), Some("Ada Lovelace"));
+
+        // Chosen semantics (web has no follow mode to mirror): a
+        // local scrub does NOT unfollow; the next tick re-mirrors
+        // the (still advancing) smoothed peer playhead.
+        app.transport.seek_clamped(0.0);
+        app.collab_peer_playheads_tick(crate::collab::SMOOTH_TAU_SEC);
+        assert_eq!(
+            app.collab_follow_peer.as_deref(),
+            Some("Ada Lovelace"),
+            "local scrub keeps the follow"
+        );
+        assert_eq!(
+            app.transport.playhead_sec, app.peer_playheads[0].1,
+            "next tick re-mirrors the peer"
+        );
+        assert!(app.transport.playhead_sec > 8.321205588285576);
+
+        // Peer leaves: the leave drops roster + snapshot entries, so
+        // the tick clears the follow and says so honestly.
+        peer.disconnect();
+        app.collab_session.pump();
+        app.collab_peer_playheads_tick(crate::collab::SMOOTH_TAU_SEC);
+        assert!(app.peer_playheads.is_empty());
+        assert_eq!(app.collab_follow_peer, None);
+        assert_eq!(
+            app.status_line,
+            "Collaboration: stopped following Ada Lovelace — they left the session"
+        );
+
+        app.collab_disconnect(false);
     }
 
     // -- slice-1 inbound doc-sync intercept (T2234) -------------------

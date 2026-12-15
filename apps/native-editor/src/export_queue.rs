@@ -2979,8 +2979,7 @@ impl ExportRunner {
         // the plan carries no burn-in -- every pre-existing row is
         // byte-identical.
         if plan.burn_in_runs() {
-            let subtitles_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
-                .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
+            let subtitles_available = editor_core::ffmpeg::subtitles_filter_available(&ffmpeg);
             if !subtitles_available {
                 return Err("stage 'extract': caption burn-in unavailable (ffmpeg has no \
                             'subtitles' filter)"
@@ -3025,8 +3024,7 @@ impl ExportRunner {
                 crate::color::lut_export_filter_chain_for_path(&lut.lut_path, lut.intensity)
                     .map_err(|e| format!("stage 'video': {e}"))?;
             if lut_segment.is_some() {
-                let lut3d_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
-                    .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "lut3d"));
+                let lut3d_available = editor_core::ffmpeg::lut3d_available(&ffmpeg);
                 if !lut3d_available {
                     return Err(
                         "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
