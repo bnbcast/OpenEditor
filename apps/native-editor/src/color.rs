@@ -244,7 +244,23 @@
 //! [`UNTITLED_COLOR_GRADE_PRESET_NAME`]), while saving rejects a list
 //! containing a blank-named preset with an `Err` (see
 //! [`save_color_grade_presets`]).
+//!
+//! Clip colour-grade carrier conversions (T2550):
+//! [`crate::model::ClipColorGrading`] is the typed web-wire carrier on
+//! `Clip.color_grading` (see `model.rs`). This module converts
+//! between it and the panel state: [`white_balance_from_color_grading`]
+//! / [`with_white_balance`] (web temperature/tint offsets ↔ panel
+//! kelvin/tint — a documented linear approximation, no exact
+//! equivalence exists), [`color_panel_state_from_color_grading`]
+//! seeds a [`ColorPanelState`], and
+//! [`color_grade_state_from_color_grading`] /
+//! [`with_color_grade_state`] convert the wheels/HSL/curves grade
+//! (also approximate; each mapping documents its loss). Conversions
+//! are pure and carrier-only: they do not change preview apply
+//! (white balance only, per T2542) — the app-side seed/write-back
+//! wiring in `app.rs` is the integrator's follow-up.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use egui::epaint::PathShape;
@@ -252,6 +268,7 @@ use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::effects::EffectState;
+use crate::model::{ClipColorGrading, ColorWheelValues, CurvePoint, CurvesValues, HslValues};
 
 /// Grid buttons per row in [`render_color_panel`].
 pub const PRESETS_PER_ROW: usize = 3;
@@ -3847,6 +3864,395 @@ pub fn color_grade_filter_chain(grade: &ColorGradeState) -> Option<String> {
     } else {
         Some(segments.join(","))
     }
+}
+
+// --- clip colour-grade carrier conversions (T2550) -------------------------
+//
+// `crate::model::ClipColorGrading` is the persisted web wire shape;
+// the panel state here is `ColorPanelState` (kelvin/tint) +
+// `ColorGradeState` (wheels/HSL/curves). None of the mappings below
+// is an exact equivalence — each fn documents its chosen
+// approximation and what it loses. Merges (`with_*`) clone the
+// carrier and overwrite only the fields the panel owns, preserving
+// everything else (LUT tables, tone, vignette, hue curves, pipeline
+// version, and every `extra`) verbatim. Conversions are pure and
+// sanitizing: non-finite inputs fall back to neutral and finite
+// inputs clamp to the panel ranges, mirroring the existing
+// `sanitize_*` rules in this module.
+
+/// Web white-balance offset range half-width: web
+/// `temperature`/`tint` are stored in `-100..=100` with neutral `0`
+/// (`white-balance-eyedropper.ts:35-36` `WB_RANGE`,
+/// `capabilities/manifest.ts:398-399`).
+pub const WEB_WB_OFFSET_RANGE: f64 = 100.0;
+
+/// Half-span of the linear temperature-offset ↔ kelvin map (see
+/// [`web_temperature_offset_to_kelvin`]): offset `+100` (full warm)
+/// maps to `6500 - 4500 = 2000` K and `-100` (full cool) to
+/// `6500 + 4500 = 11000` K. A documented choice, not a measured
+/// equivalence (see that function).
+pub const WEB_WB_KELVIN_SPAN: f64 = 4500.0;
+
+/// Sanitize one web white-balance offset: finite values clamp to
+/// `-100..=100`; non-finite values become neutral `0` (the web
+/// offset fn's own rule, `white-balance-eyedropper.ts:48-49`).
+fn sanitize_web_wb_offset(offset: f64) -> f64 {
+    if offset.is_finite() {
+        offset.clamp(-WEB_WB_OFFSET_RANGE, WEB_WB_OFFSET_RANGE)
+    } else {
+        0.0
+    }
+}
+
+/// Convert a web temperature offset (`-100..=100`, neutral `0`) to
+/// native panel kelvin. Documented approximation — no exact
+/// equivalence exists: the web model ADDS a fixed per-channel offset
+/// (`r += 0.2T`, `g += kT`, `b -= 0.2T` with `T = offset/100` and the
+/// green coefficient `k` switching `0.1` warm / `0.05` cool;
+/// `white-balance-eyedropper.ts:10-16`, `video-effects-engine.ts:317-325`),
+/// while the native model MULTIPLIES by green-normalised blackbody
+/// gains (see [`kelvin_to_rgb_gains`]), so the effect differs by
+/// pixel level (additive shifts shadows relatively more) and the
+/// web green kink at `T = 0` has no native counterpart.
+///
+/// Chosen map (linear, direction-preserving, exact at neutral): a
+/// positive web offset warms the picture (more red, less blue), and
+/// native LOW kelvin also warms (red gain up, blue gain down), so
+/// `kelvin = 6500 - (offset/100) * 4500` ([`WEB_WB_KELVIN_SPAN`]),
+/// i.e. full warm `+100` -> `2000` K, full cool `-100` -> `11000` K,
+/// sanitized to the native `1000..=40000` range. Non-finite offsets
+/// are neutral (`6500` K); finite offsets clamp to `-100..=100`
+/// first. Monotonically decreasing in the offset; the exact inverse
+/// (within the clamped range) is [`kelvin_to_web_temperature_offset`].
+pub fn web_temperature_offset_to_kelvin(offset: f64) -> f64 {
+    let t = sanitize_web_wb_offset(offset) / WEB_WB_OFFSET_RANGE;
+    sanitize_white_balance_kelvin(
+        WHITE_BALANCE_DEFAULT_KELVIN - t * WEB_WB_KELVIN_SPAN,
+    )
+}
+
+/// Convert native panel kelvin back to a web temperature offset:
+/// the inverse linear map of [`web_temperature_offset_to_kelvin`],
+/// `offset = (6500 - kelvin_sanitized) / 4500 * 100`, clamped to
+/// `-100..=100`. Exact inverse inside the web range (offsets
+/// `-100..=100` ↔ kelvin `2000..=11000`); LOSSY outside it — panel
+/// kelvin below `2000` or above `11000` clamps to the corresponding
+/// full offset, so a panel round-trip through the carrier cannot
+/// represent those extremes. Non-finite kelvin sanitizes to
+/// `6500` K first, hence offset `0`.
+pub fn kelvin_to_web_temperature_offset(kelvin: f64) -> f64 {
+    let kelvin = sanitize_white_balance_kelvin(kelvin);
+    sanitize_web_wb_offset(
+        (WHITE_BALANCE_DEFAULT_KELVIN - kelvin) / WEB_WB_KELVIN_SPAN * WEB_WB_OFFSET_RANGE,
+    )
+}
+
+/// Convert a web tint offset (`-100..=100`, neutral `0`) to native
+/// panel tint (`-1.0..=1.0`). Direction check: web positive tint is
+/// magenta (adds red/blue, subtracts green:
+/// `white-balance-eyedropper.ts:10-12`, `video-effects-engine.ts:347-349`)
+/// and native positive tint is also magenta (green gain cut, see
+/// [`kelvin_to_rgb_gains`]), so the normalized scales map 1:1 —
+/// `offset / 100`, sanitized. Like temperature this is approximate
+/// (additive vs multiplicative), exact only at neutral and in sign.
+pub fn web_tint_offset_to_native_tint(offset: f64) -> f64 {
+    sanitize_white_balance_tint_f64(
+        sanitize_web_wb_offset(offset) / WEB_WB_OFFSET_RANGE,
+    )
+}
+
+/// Convert native panel tint (`-1.0..=1.0`) back to a web tint
+/// offset: the exact inverse of [`web_tint_offset_to_native_tint`]
+/// (`tint * 100` after native sanitization).
+pub fn native_tint_to_web_tint_offset(tint: f64) -> f64 {
+    sanitize_web_wb_offset(sanitize_white_balance_tint_f64(tint) * WEB_WB_OFFSET_RANGE)
+}
+
+/// The panel white balance `(kelvin, tint)` for a persisted grading:
+/// [`web_temperature_offset_to_kelvin`] of `temperature` and
+/// [`web_tint_offset_to_native_tint`] of `tint`, with absent fields
+/// reading as neutral (`0`), matching the web neutrality rule
+/// (`color-grading-defaults.ts:201-202`). A neutral/absent grading
+/// yields exactly `(6500, 0.0)`. Pure.
+pub fn white_balance_from_color_grading(grading: &ClipColorGrading) -> (f64, f64) {
+    (
+        web_temperature_offset_to_kelvin(grading.temperature.unwrap_or(0.0)),
+        web_tint_offset_to_native_tint(grading.tint.unwrap_or(0.0)),
+    )
+}
+
+/// Merge panel white balance into a persisted grading: clones
+/// `grading` and overwrites only `temperature`/`tint` with the
+/// inverse-mapped offsets ([`kelvin_to_web_temperature_offset`] /
+/// [`native_tint_to_web_tint_offset`], after panel sanitization).
+/// Every other field — wheels, curves, LUTs, HSL, tone, vignette,
+/// hue curves, pipeline version, and all `extra` keys — is preserved
+/// verbatim. Writing the neutral panel (`6500` K / tint `0`) stores
+/// explicit `0.0` offsets (web-neutral) rather than clearing the
+/// fields. Pure.
+pub fn with_white_balance(
+    grading: &ClipColorGrading,
+    kelvin: f64,
+    tint: f64,
+) -> ClipColorGrading {
+    let mut out = grading.clone();
+    out.temperature = Some(kelvin_to_web_temperature_offset(kelvin));
+    out.tint = Some(native_tint_to_web_tint_offset(tint));
+    out
+}
+
+/// A [`ColorPanelState`] seeded from a persisted grading (see
+/// [`white_balance_from_color_grading`]); the scope cache stays
+/// empty. The integrator's seed for the white-balance panel when a
+/// clip with a stored grade is selected (T2550 app wiring).
+pub fn color_panel_state_from_color_grading(
+    grading: &ClipColorGrading,
+) -> ColorPanelState {
+    let (kelvin, tint) = white_balance_from_color_grading(grading);
+    ColorPanelState {
+        kelvin,
+        tint: tint as f32,
+        ..ColorPanelState::default()
+    }
+}
+
+/// Arithmetic mean of three values (finite by construction at the
+/// call sites, which sanitize first).
+fn mean_of_3(values: [f64; 3]) -> f64 {
+    values.iter().sum::<f64>() / 3.0
+}
+
+/// Mean of the finite entries of `values` (`0.0` when there are
+/// none). Used to collapse web per-sector arrays to a native scalar.
+fn mean_finite(values: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &value in values {
+        if value.is_finite() {
+            sum += value;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}
+
+/// Web wheels -> native wheels (see
+/// [`color_grade_state_from_color_grading`] for the mapping and its
+/// losses). The web shader computes
+/// `rgb += shadows[c]*sw + lift*sw (+ midtones/highlights terms)`,
+/// then `pow(rgb, 1/midtonesGamma)`, then multiplies highlights
+/// (`color-grading-engine.ts:184-189`), so the shadow terms compose
+/// exactly under one sum.
+fn color_wheels_from_web(wheels: &ColorWheelValues) -> ColorWheels {
+    // Mirror the web engine's guard: a non-positive/non-finite
+    // gamma reads as neutral `1`, not as the native clamp floor
+    // (`color-grading-engine.ts:770`).
+    let gamma = if wheels.midtones_gamma.is_finite() && wheels.midtones_gamma > 0.0 {
+        wheels.midtones_gamma
+    } else {
+        1.0
+    };
+    let lift = wheels.shadows_lift;
+    let mut native = ColorWheels {
+        // Exact composition: `shadows[c]` and scalar `shadowsLift`
+        // are both added with the same shadow weight in the shader.
+        lift: [
+            (wheels.shadows.r + lift) as f32,
+            (wheels.shadows.g + lift) as f32,
+            (wheels.shadows.b + lift) as f32,
+        ],
+        gamma: [gamma as f32; 3],
+        // Additive-then-multiplier composed into one multiplier,
+        // exact at full white: web white moves by
+        // `(1 + highlights[c]) * highlightsGain - 1`, which is the
+        // native filter's `gain - 1` offset (see `wheels_filter_chain`).
+        gain: [
+            ((1.0 + wheels.highlights.r) * wheels.highlights_gain) as f32,
+            ((1.0 + wheels.highlights.g) * wheels.highlights_gain) as f32,
+            ((1.0 + wheels.highlights.b) * wheels.highlights_gain) as f32,
+        ],
+    };
+    native.sanitize();
+    native
+}
+
+/// Native wheels -> web wheels, merged into any existing web wheels
+/// (see [`with_color_grade_state`]). Decomposition: scalar lift is
+/// the channel mean and `shadows[c]` keeps the residual (so the
+/// web->native sum recomposes the native lift exactly); scalar
+/// gamma/gain are channel means and `highlights[c]` keeps the
+/// per-channel gain residual via `gain[c]/mean - 1` (exact when the
+/// mean is positive). The web `midtones[c]` additive offsets have
+/// no native counterpart and are PRESERVED from `existing` (or `0`
+/// for a new wheel set) instead of being clobbered.
+fn web_wheels_from_native(
+    existing: Option<&ColorWheelValues>,
+    wheels: &ColorWheels,
+) -> ColorWheelValues {
+    let mut clean = *wheels;
+    clean.sanitize();
+    let lift = [
+        f64::from(clean.lift[0]),
+        f64::from(clean.lift[1]),
+        f64::from(clean.lift[2]),
+    ];
+    let gamma = [
+        f64::from(clean.gamma[0]),
+        f64::from(clean.gamma[1]),
+        f64::from(clean.gamma[2]),
+    ];
+    let gain = [
+        f64::from(clean.gain[0]),
+        f64::from(clean.gain[1]),
+        f64::from(clean.gain[2]),
+    ];
+    let shadows_lift = mean_of_3(lift);
+    let highlights_gain = mean_of_3(gain);
+    let mut shadows = existing.map(|w| w.shadows.clone()).unwrap_or_default();
+    shadows.r = lift[0] - shadows_lift;
+    shadows.g = lift[1] - shadows_lift;
+    shadows.b = lift[2] - shadows_lift;
+    let mut highlights = existing.map(|w| w.highlights.clone()).unwrap_or_default();
+    // A zero mean gain (black highlights on every channel) has no
+    // residual decomposition; `highlightsGain = 0` with zero offsets
+    // is the documented lossy fallback.
+    if highlights_gain > 0.0 {
+        highlights.r = gain[0] / highlights_gain - 1.0;
+        highlights.g = gain[1] / highlights_gain - 1.0;
+        highlights.b = gain[2] / highlights_gain - 1.0;
+    } else {
+        highlights.r = 0.0;
+        highlights.g = 0.0;
+        highlights.b = 0.0;
+    }
+    ColorWheelValues {
+        shadows,
+        midtones: existing.map(|w| w.midtones.clone()).unwrap_or_default(),
+        highlights,
+        shadows_lift,
+        midtones_gamma: mean_of_3(gamma),
+        highlights_gain,
+        extra: existing.map(|w| w.extra.clone()).unwrap_or_default(),
+    }
+}
+
+/// Web HSL -> native HSL: each 8-sector array collapses to its mean
+/// (finite entries only; empty -> `0`). Stored scales match native
+/// units directly (hue degrees; saturation/luminance fractions —
+/// see `crate::model::HslValues`), then native sanitize clamps. LOSS:
+/// per-sector variation is discarded (the carrier keeps it; only
+/// the panel state is scalar).
+fn hsl_adjustment_from_web(hsl: &HslValues) -> HslAdjustment {
+    let mut adjustment = HslAdjustment {
+        hue_shift_deg: mean_finite(&hsl.hue),
+        saturation: mean_finite(&hsl.saturation),
+        lightness: mean_finite(&hsl.luminance),
+    };
+    adjustment.sanitize();
+    adjustment
+}
+
+/// Native HSL -> web HSL: broadcast the scalar to all 8 sectors
+/// (the panel adjustment is global; a panel edit therefore
+/// normalizes any per-sector web variation to a uniform array of
+/// the default length `8`). The existing sub-object's `extra` is
+/// preserved.
+fn web_hsl_from_native(
+    existing: Option<&HslValues>,
+    adjustment: &HslAdjustment,
+) -> HslValues {
+    let mut clean = *adjustment;
+    clean.sanitize();
+    HslValues {
+        hue: vec![clean.hue_shift_deg; 8],
+        saturation: vec![clean.saturation; 8],
+        luminance: vec![clean.lightness; 8],
+        extra: existing.map(|h| h.extra.clone()).unwrap_or_default(),
+    }
+}
+
+/// Web curves -> native points: the master `rgb` curve verbatim
+/// (no endpoint forcing here — the native filter sanitizes at apply
+/// time, see `sanitize_curve_points`). LOSS in panel state only:
+/// the per-channel `red`/`green`/`blue` curves have no native
+/// counterpart; the carrier retains them.
+fn curves_points_from_web(curves: &CurvesValues) -> Vec<(f64, f64)> {
+    curves.rgb.iter().map(|point| (point.x, point.y)).collect()
+}
+
+/// Native points -> web curves, merged: the single native list is
+/// written to the `rgb` (master) channel ONLY; `red`/`green`/`blue`
+/// and `extra` are preserved from `existing` (identity defaults
+/// when de novo). Note the native filter emits this list on the
+/// `r=` channel (see `curves_filter_chain`), so a native-authored
+/// curve is red-only at apply time — the carrier writing it to the
+/// web master channel is a deliberate, documented asymmetry.
+fn web_curves_from_native(
+    existing: Option<&CurvesValues>,
+    points: &[(f64, f64)],
+) -> CurvesValues {
+    let mut curves = existing.map(|c| c.clone()).unwrap_or_default();
+    curves.rgb = points
+        .iter()
+        .map(|&(x, y)| CurvePoint { x, y, extra: BTreeMap::new() })
+        .collect();
+    curves
+}
+
+/// The panel grade state for a persisted grading: wheels, HSL and
+/// curves_points converted per the helpers above; absent web
+/// sub-objects read as the native identity defaults. The web
+/// white balance is NOT part of `ColorGradeState` — seed it via
+/// [`color_panel_state_from_color_grading`]. Carrier-only: nothing
+/// here changes preview apply (still white-balance only, T2542).
+pub fn color_grade_state_from_color_grading(
+    grading: &ClipColorGrading,
+) -> ColorGradeState {
+    ColorGradeState {
+        wheels: grading
+            .color_wheels
+            .as_ref()
+            .map(color_wheels_from_web)
+            .unwrap_or_default(),
+        hsl: grading
+            .hsl
+            .as_ref()
+            .map(hsl_adjustment_from_web)
+            .unwrap_or_default(),
+        curves_points: grading
+            .curves
+            .as_ref()
+            .map(curves_points_from_web)
+            .unwrap_or_else(|| CURVE_IDENTITY_POINTS.to_vec()),
+    }
+}
+
+/// Merge the panel grade state into a persisted grading: clones
+/// `grading` and overwrites only `color_wheels`, `hsl` and `curves`
+/// (per the `web_*_from_native` helpers; web-inexpressible parts —
+/// wheel `midtones[c]` offsets, per-channel curves, nested `extra`s
+/// — are preserved). White balance, LUTs, tone, vignette, hue
+/// curves, pipeline version and top-level `extra` are untouched;
+/// call [`with_white_balance`] for those. Pure.
+pub fn with_color_grade_state(
+    grading: &ClipColorGrading,
+    grade: &ColorGradeState,
+) -> ClipColorGrading {
+    let mut out = grading.clone();
+    out.color_wheels = Some(web_wheels_from_native(
+        grading.color_wheels.as_ref(),
+        &grade.wheels,
+    ));
+    out.hsl = Some(web_hsl_from_native(grading.hsl.as_ref(), &grade.hsl));
+    out.curves = Some(web_curves_from_native(
+        grading.curves.as_ref(),
+        &grade.curves_points,
+    ));
+    out
 }
 
 /// Build the ffmpeg `lut3d` segment for one `.cube` file (T2023), as a
@@ -7660,5 +8066,315 @@ LUT_3D_SIZE 2
             lut_export_filter_chain_for_path(Path::new(""), 1.0),
             Err("LUT cube path must not be empty".to_string())
         );
+    }
+
+    // --- clip colour-grade carrier conversions (T2550) ---------------------
+
+    /// Parse a web grading fixture into the typed carrier.
+    fn carrier_grading_from_json(value: serde_json::Value) -> ClipColorGrading {
+        serde_json::from_value(value).expect("web grading fixture must parse")
+    }
+
+    #[test]
+    fn wb_offset_kelvin_identity_at_neutral_and_exact_round_trip() {
+        // Neutral is exact in both directions.
+        assert_eq!(white_balance_from_color_grading(&ClipColorGrading::default()), (6500.0, 0.0));
+        assert_eq!(web_temperature_offset_to_kelvin(0.0), 6500.0);
+        assert_eq!(kelvin_to_web_temperature_offset(6500.0), 0.0);
+        assert_eq!(web_tint_offset_to_native_tint(0.0), 0.0);
+        assert_eq!(native_tint_to_web_tint_offset(0.0), 0.0);
+
+        // The documented linear vectors (4500 K half-span): exact in
+        // f64 at these dyadic points, and exactly invertible.
+        for (offset, kelvin) in [
+            (-100.0, 11000.0),
+            (-50.0, 8750.0),
+            (0.0, 6500.0),
+            (50.0, 4250.0),
+            (100.0, 2000.0),
+        ] {
+            assert_eq!(web_temperature_offset_to_kelvin(offset), kelvin, "offset {offset}");
+            assert_eq!(kelvin_to_web_temperature_offset(kelvin), offset, "kelvin {kelvin}");
+        }
+        for (offset, tint) in [
+            (-100.0, -1.0),
+            (-50.0, -0.5),
+            (0.0, 0.0),
+            (50.0, 0.5),
+            (100.0, 1.0),
+        ] {
+            assert_eq!(web_tint_offset_to_native_tint(offset), tint, "offset {offset}");
+            assert_eq!(native_tint_to_web_tint_offset(tint), offset, "tint {tint}");
+        }
+    }
+
+    #[test]
+    fn wb_conversions_direction_monotonic_and_sanitized() {
+        // Direction: warm web offset <-> low kelvin (both warm the
+        // picture); tint signs agree (positive = magenta on both).
+        assert!(web_temperature_offset_to_kelvin(100.0) < 6500.0);
+        assert!(web_temperature_offset_to_kelvin(-100.0) > 6500.0);
+        assert!(kelvin_to_web_temperature_offset(3200.0) > 0.0);
+        assert!(kelvin_to_web_temperature_offset(9000.0) < 0.0);
+        assert!(web_tint_offset_to_native_tint(100.0) > 0.0);
+        assert!(native_tint_to_web_tint_offset(1.0) > 0.0);
+        // Monotonic: warmer offset -> strictly lower kelvin.
+        let kelvins: Vec<f64> = [-100.0, -50.0, 0.0, 50.0, 100.0]
+            .iter()
+            .map(|&o| web_temperature_offset_to_kelvin(o))
+            .collect();
+        assert!(kelvins.windows(2).all(|w| w[0] > w[1]), "{kelvins:?}");
+
+        // Sanitization: non-finite -> neutral; finite clamps. Panel
+        // kelvin outside the web-authorable 2000..=11000 band clamps
+        // to the full offset (documented loss).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(web_temperature_offset_to_kelvin(bad), 6500.0, "{bad}");
+            assert_eq!(kelvin_to_web_temperature_offset(bad), 0.0, "{bad}");
+            assert_eq!(web_tint_offset_to_native_tint(bad), 0.0, "{bad}");
+            assert_eq!(native_tint_to_web_tint_offset(bad), 0.0, "{bad}");
+        }
+        assert_eq!(web_temperature_offset_to_kelvin(9999.0), 2000.0);
+        assert_eq!(web_temperature_offset_to_kelvin(-9999.0), 11000.0);
+        assert_eq!(kelvin_to_web_temperature_offset(1000.0), 100.0);
+        assert_eq!(kelvin_to_web_temperature_offset(40_000.0), -100.0);
+        assert_eq!(native_tint_to_web_tint_offset(7.0), 100.0);
+    }
+
+    #[test]
+    fn with_white_balance_merges_and_preserves_untouched_keys() {
+        let grading = carrier_grading_from_json(serde_json::json!({
+            "temperature": 10, "tint": 10,
+            "lut": {"data": [1, 2], "size": 1, "intensity": 0.5},
+            "futureGradingField": {"keep": true}
+        }));
+        let merged = with_white_balance(&grading, 3200.0, 0.5);
+        // (6500 - 3200) / 4500 * 100 = 73.333... (warm, positive).
+        let temperature = merged.temperature.expect("temperature written");
+        assert!((temperature - 73.333_333_333_333_33).abs() < 1e-9, "{temperature}");
+        assert_eq!(merged.tint, Some(50.0));
+        // Untouched keys preserved verbatim.
+        assert_eq!(merged.lut, grading.lut);
+        assert_eq!(merged.extra, grading.extra);
+        assert_eq!(merged.color_wheels, None);
+        assert_eq!(merged.pipeline_version, None);
+        // Original untouched (pure merge).
+        assert_eq!(grading.temperature, Some(10.0));
+
+        // Neutral panel writes explicit web-neutral zeroes.
+        let neutral = with_white_balance(&grading, 6500.0, 0.0);
+        assert_eq!(neutral.temperature, Some(0.0));
+        assert_eq!(neutral.tint, Some(0.0));
+        assert_eq!(neutral.lut, grading.lut);
+    }
+
+    #[test]
+    fn color_panel_state_seeds_from_grading() {
+        let grading = carrier_grading_from_json(
+            serde_json::json!({"temperature": -100, "tint": 100}),
+        );
+        let state = color_panel_state_from_color_grading(&grading);
+        assert_eq!(state.kelvin, 11000.0);
+        assert_eq!(state.tint, 1.0);
+        // Neutral/absent seeds exactly the daylight-neutral default.
+        assert_eq!(
+            color_panel_state_from_color_grading(&ClipColorGrading::default()),
+            ColorPanelState::default()
+        );
+    }
+
+    #[test]
+    fn wheels_web_to_native_composes_shadow_and_highlight_terms() {
+        let grading = carrier_grading_from_json(serde_json::json!({
+            "colorWheels": {
+                "shadows": {"r": 0.1, "g": -0.1, "b": 0.0},
+                "midtones": {"r": 0.05, "g": -0.05, "b": 0.02},
+                "highlights": {"r": 0.1, "g": 0.0, "b": -0.2},
+                "shadowsLift": 0.2, "midtonesGamma": 1.5, "highlightsGain": 1.2
+            }
+        }));
+        let wheels = color_grade_state_from_color_grading(&grading).wheels;
+        // lift[c] = shadows[c] + shadowsLift (exact shader sum).
+        assert!((f64::from(wheels.lift[0]) - 0.3).abs() < 1e-6, "{:?}", wheels.lift);
+        assert!((f64::from(wheels.lift[1]) - 0.1).abs() < 1e-6, "{:?}", wheels.lift);
+        assert!((f64::from(wheels.lift[2]) - 0.2).abs() < 1e-6, "{:?}", wheels.lift);
+        // Scalar gamma broadcast to all channels.
+        assert_eq!(wheels.gamma, [1.5, 1.5, 1.5]);
+        // gain[c] = (1 + highlights[c]) * highlightsGain.
+        assert!((f64::from(wheels.gain[0]) - 1.32).abs() < 1e-6, "{:?}", wheels.gain);
+        assert!((f64::from(wheels.gain[1]) - 1.2).abs() < 1e-6, "{:?}", wheels.gain);
+        assert!((f64::from(wheels.gain[2]) - 0.96).abs() < 1e-6, "{:?}", wheels.gain);
+
+        // The web engine's gamma guard: non-positive gamma reads as
+        // neutral 1 (not the native 0.25 clamp floor).
+        for gamma in [0.0_f64, -1.0] {
+            let grading = carrier_grading_from_json(serde_json::json!({
+                "colorWheels": {"midtonesGamma": gamma}
+            }));
+            let wheels = color_grade_state_from_color_grading(&grading).wheels;
+            assert_eq!(wheels.gamma, [1.0, 1.0, 1.0], "gamma {gamma}");
+        }
+    }
+
+    #[test]
+    fn wheels_native_to_web_round_trip_and_midtones_preserved() {
+        // Existing web midtones offsets (native-inexpressible) must
+        // survive a panel write-back merge.
+        let grading = carrier_grading_from_json(serde_json::json!({
+            "colorWheels": {
+                "shadows": {"r": 9.0, "g": 9.0, "b": 9.0},
+                "midtones": {"r": 0.05, "g": -0.05, "b": 0.02},
+                "highlights": {"r": 9.0, "g": 9.0, "b": 9.0},
+                "shadowsLift": 9.0, "midtonesGamma": 9.0, "highlightsGain": 9.0
+            },
+            "temperature": 15
+        }));
+        let grade = ColorGradeState {
+            wheels: ColorWheels {
+                lift: [0.3, 0.1, 0.2],
+                gamma: [1.2, 1.5, 1.8],
+                gain: [1.32, 1.2, 0.96],
+            },
+            hsl: HslAdjustment::default(),
+            curves_points: CURVE_IDENTITY_POINTS.to_vec(),
+        };
+        let merged = with_color_grade_state(&grading, &grade);
+        // White balance untouched by a grade merge.
+        assert_eq!(merged.temperature, Some(15.0));
+        let wheels = merged.color_wheels.as_ref().expect("wheels written");
+        // Scalar lift = mean; shadows keep the residual.
+        assert!((wheels.shadows_lift - 0.2).abs() < 1e-6, "{}", wheels.shadows_lift);
+        assert!((wheels.shadows.r - 0.1).abs() < 1e-6, "{}", wheels.shadows.r);
+        assert!((wheels.shadows.g + 0.1).abs() < 1e-6, "{}", wheels.shadows.g);
+        assert!(wheels.shadows.b.abs() < 1e-6, "{}", wheels.shadows.b);
+        // Scalar gamma/gain = channel means; highlights residual.
+        assert!((wheels.midtones_gamma - 1.5).abs() < 1e-6, "{}", wheels.midtones_gamma);
+        assert!((wheels.highlights_gain - 1.16).abs() < 1e-6, "{}", wheels.highlights_gain);
+        assert!(
+            (wheels.highlights.r - (1.32 / 1.16 - 1.0)).abs() < 1e-6,
+            "{}",
+            wheels.highlights.r
+        );
+        // Preserved, not clobbered.
+        assert_eq!(wheels.midtones.r, 0.05);
+        assert_eq!(wheels.midtones.g, -0.05);
+        assert_eq!(wheels.midtones.b, 0.02);
+
+        // Round-trip: lift and gain recompose exactly; per-channel
+        // gamma collapses to the mean (documented loss).
+        let back = color_grade_state_from_color_grading(&merged).wheels;
+        for channel in 0..3 {
+            assert!(
+                (back.lift[channel] - grade.wheels.lift[channel]).abs() < 1e-6,
+                "lift channel {channel}: {:?} vs {:?}",
+                back.lift,
+                grade.wheels.lift
+            );
+            assert!(
+                (back.gain[channel] - grade.wheels.gain[channel]).abs() < 1e-6,
+                "gain channel {channel}: {:?} vs {:?}",
+                back.gain,
+                grade.wheels.gain
+            );
+            assert!((back.gamma[channel] - 1.5).abs() < 1e-6, "gamma channel {channel}");
+        }
+    }
+
+    #[test]
+    fn hsl_mean_collapses_and_broadcast_round_trips() {
+        let grading = carrier_grading_from_json(serde_json::json!({
+            "hsl": {
+                "hue": [16, 8, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.4, 0.2, 0, 0, 0, 0, 0, 0],
+                "luminance": [-0.2, 0, 0, 0, 0, 0, 0, 0]
+            }
+        }));
+        let hsl = color_grade_state_from_color_grading(&grading).hsl;
+        assert!((hsl.hue_shift_deg - 3.0).abs() < 1e-12, "{}", hsl.hue_shift_deg);
+        assert!((hsl.saturation - 0.075).abs() < 1e-12, "{}", hsl.saturation);
+        assert!((hsl.lightness + 0.025).abs() < 1e-12, "{}", hsl.lightness);
+
+        // Empty sector arrays read as neutral.
+        let grading = carrier_grading_from_json(
+            serde_json::json!({"hsl": {"hue": [], "saturation": [], "luminance": []}}),
+        );
+        assert_eq!(
+            color_grade_state_from_color_grading(&grading).hsl,
+            HslAdjustment::default()
+        );
+
+        // Native -> web broadcasts all 8 sectors; back-conversion
+        // returns the same scalar adjustment.
+        let adjustment = HslAdjustment {
+            hue_shift_deg: 30.0,
+            saturation: 0.25,
+            lightness: -0.5,
+        };
+        let grade = ColorGradeState {
+            hsl: adjustment,
+            ..ColorGradeState::default()
+        };
+        let merged = with_color_grade_state(&ClipColorGrading::default(), &grade);
+        let hsl = merged.hsl.as_ref().expect("hsl written");
+        assert_eq!(hsl.hue, vec![30.0; 8]);
+        assert_eq!(hsl.saturation, vec![0.25; 8]);
+        assert_eq!(hsl.luminance, vec![-0.5; 8]);
+        assert_eq!(color_grade_state_from_color_grading(&merged).hsl, adjustment);
+    }
+
+    #[test]
+    fn curves_rgb_only_mapping_preserves_per_channel_curves() {
+        let grading = carrier_grading_from_json(serde_json::json!({
+            "curves": {
+                "rgb": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.25}, {"x": 1, "y": 1}],
+                "red": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.9}, {"x": 1, "y": 1}],
+                "green": [{"x": 0, "y": 0.1}, {"x": 1, "y": 1}],
+                "blue": [{"x": 0, "y": 0}, {"x": 1, "y": 1}]
+            }
+        }));
+        // Native state carries the master curve only.
+        let state = color_grade_state_from_color_grading(&grading);
+        assert_eq!(state.curves_points, vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]);
+
+        // Panel edit writes `rgb` only; per-channel curves preserved.
+        let grade = ColorGradeState {
+            curves_points: vec![(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)],
+            ..ColorGradeState::default()
+        };
+        let merged = with_color_grade_state(&grading, &grade);
+        let curves = merged.curves.as_ref().expect("curves written");
+        let rgb: Vec<(f64, f64)> = curves.rgb.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(rgb, vec![(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)]);
+        let red: Vec<(f64, f64)> = curves.red.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(red, vec![(0.0, 0.0), (0.5, 0.9), (1.0, 1.0)]);
+        assert_eq!(curves.green[0].y, 0.1);
+
+        // De novo: per-channel curves default to identity diagonals.
+        let merged = with_color_grade_state(&ClipColorGrading::default(), &grade);
+        let curves = merged.curves.as_ref().expect("curves written");
+        for channel in [&curves.red, &curves.green, &curves.blue] {
+            let pts: Vec<(f64, f64)> = channel.iter().map(|p| (p.x, p.y)).collect();
+            assert_eq!(pts, vec![(0.0, 0.0), (1.0, 1.0)]);
+        }
+    }
+
+    #[test]
+    fn grade_state_absent_is_identity_and_identity_merge_shapes() {
+        // Absent grading -> native identity state.
+        assert_eq!(
+            color_grade_state_from_color_grading(&ClipColorGrading::default()),
+            ColorGradeState::default()
+        );
+        // Merging the identity native grade de novo writes web-neutral
+        // sub-objects equal to the web `DEFAULT_*` shapes, and leaves
+        // absent white balance absent.
+        let merged =
+            with_color_grade_state(&ClipColorGrading::default(), &ColorGradeState::default());
+        assert_eq!(merged.color_wheels, Some(ColorWheelValues::default()));
+        assert_eq!(merged.hsl, Some(HslValues::default()));
+        assert_eq!(merged.curves, Some(CurvesValues::default()));
+        assert_eq!(merged.temperature, None);
+        assert_eq!(merged.tint, None);
+        assert_eq!(merged.lut, None);
     }
 }

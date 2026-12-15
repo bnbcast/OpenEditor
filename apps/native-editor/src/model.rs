@@ -27,10 +27,11 @@
 //! - Unknown fields are preserved, not dropped: every struct carries a
 //!   flattened `extra: BTreeMap<String, Value>` (mandated on `Project` and
 //!   `Clip`; applied uniformly here). Deep TS subsystems that are not yet
-//!   ported (colour grading, stabilisation, VR/OCIO settings, motion and
-//!   compound compositions, template instances, saved styles, ...) are
-//!   typed as `serde_json::Value` so they round-trip verbatim until they
-//!   earn a real struct.
+//!   ported (stabilisation, VR/OCIO settings, motion and compound
+//!   compositions, template instances, saved styles, ...) are typed as
+//!   `serde_json::Value` so they round-trip verbatim until they earn a
+//!   real struct. Colour grading earned its typed carrier at T2550
+//!   ([`ClipColorGrading`]); only its LUT tables stay `Value` inside it.
 //! - Open-ended TS string unions (effect/transition/easing/blend types,
 //!   labels, roles) are `String`; closed two-to-five-member unions that
 //!   select behaviour (`MediaType`, `TrackType`) are enums.
@@ -178,6 +179,27 @@ where
             .filter_map(|entry| serde_json::from_value::<MulticamSource>(entry).ok())
             .collect(),
         _ => Vec::new(),
+    })
+}
+
+/// Lenient `Clip.color_grading` deserializer (T2550): absent/`null`/
+/// non-object values yield `None`, and an object that fails
+/// [`ClipColorGrading`] validation (e.g. a wrong-typed known field)
+/// also yields `None` — the whole grade drops per-object, mirroring
+/// the per-entry multicam drop above, instead of failing the whole
+/// project load. A well-formed web grade is preserved typed, with
+/// unknown keys in [`ClipColorGrading::extra`] (and the nested
+/// structs' own `extra`s), so it round-trips.
+fn deserialize_lenient_color_grading<'de, D>(
+    deserializer: D,
+) -> Result<Option<ClipColorGrading>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(v @ Value::Object(_)) => serde_json::from_value::<ClipColorGrading>(v).ok(),
+        _ => None,
     })
 }
 
@@ -907,9 +929,15 @@ pub struct Clip {
     pub blend_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend_opacity: Option<f64>,
-    /// `ClipColorGrading`; not yet ported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_grading: Option<Value>,
+    /// `ClipColorGrading` (web wire shape; see [`ClipColorGrading`],
+    /// the T2550 typed carrier). Lenient deserializer: a malformed
+    /// grade drops to `None` instead of failing the load.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_color_grading",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color_grading: Option<ClipColorGrading>,
     #[serde(default = "default_one")]
     pub volume: f64,
     /// `SurroundPan`; not yet ported.
@@ -1051,6 +1079,327 @@ impl Clip {
     // the kind is resolved via `media_id` -> `MediaItem.media_type`
     // in the project media library, so it is not derivable from a
     // `Clip` alone (`audio_type` is a dialogue/music/... role).
+}
+
+fn default_half() -> f64 {
+    0.5
+}
+
+/// `DEFAULT_CURVES` channel (`color-grading-defaults.ts:21-38`): the
+/// identity diagonal `[(0, 0), (1, 1)]`.
+fn default_identity_curve_points() -> Vec<CurvePoint> {
+    vec![
+        CurvePoint { x: 0.0, y: 0.0, extra: BTreeMap::new() },
+        CurvePoint { x: 1.0, y: 1.0, extra: BTreeMap::new() },
+    ]
+}
+
+/// `DEFAULT_HUE_CURVES` channel (`hue-curves.ts:68-84`): the flat
+/// neutral line `[(0, 0.5), (1, 0.5)]` (0.5 is neutral there).
+fn default_flat_hue_curve_points() -> Vec<CurvePoint> {
+    vec![
+        CurvePoint { x: 0.0, y: 0.5, extra: BTreeMap::new() },
+        CurvePoint { x: 1.0, y: 0.5, extra: BTreeMap::new() },
+    ]
+}
+
+/// `DEFAULT_HSL` sector array (`color-grading-defaults.ts:40-44`):
+/// eight neutral zeroes (one per hue sector).
+fn default_hsl_sector_zeroes() -> Vec<f64> {
+    vec![0.0; 8]
+}
+
+/// `ClipColorGrading` from `video/color-grading-engine.ts:110-138`
+/// (the web wire shape stored on `Clip.colorGrading`,
+/// `types/timeline.ts:414`): the T2550 typed carrier replacing the
+/// former opaque `Option<Value>`, so native code can read/write the
+/// grade (via the `crate::color` conversions) without losing web
+/// keys. Every field is optional with `skip_serializing_if`, so
+/// partial web objects (e.g. `{temperature: 10}`) stay partial, and
+/// unknown keys at every level land in the flattened `extra` and
+/// round-trip. Missing fields inside a *present* sub-object fill
+/// from the web `DEFAULT_*` values (`color-grading-defaults.ts:12-60`,
+/// `hue-curves.ts:75-84`) via the sub-structs' `Default`s — the same
+/// values web readers substitute (e.g. `wheels?.shadowsLift ?? 0`,
+/// `color-grading-engine.ts:769-770`).
+///
+/// `lut`/`input_lut` stay `Option<Value>` deliberately: they are the
+/// JSON-safe LUT tables (`ClipLutJson`, `color-grading-engine.ts:84-102`
+/// — potentially size³ number arrays) which native code does not yet
+/// interpret; verbatim `Value` is the lossless carrier for them.
+/// `temperature`/`tint` are the web additive offsets in `-100..=100`
+/// with neutral `0` (`color-grading-defaults.ts:201-202`,
+/// `white-balance-eyedropper.ts:4,36`), NOT native kelvin/tint —
+/// convert via `crate::color`, never write panel kelvin into them.
+/// `pipeline_version` is the web `1 | 2` processing-order tag
+/// (`color-grading-engine.ts:131-137`); kept as a plain `i64` so an
+/// unknown future value round-trips instead of failing the load.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipColorGrading {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_wheels: Option<ColorWheelValues>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<CurvesValues>,
+    /// `ClipLutJson`; kept verbatim (see the struct docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut: Option<Value>,
+    /// Input LUT (camera log to working space), applied before the
+    /// grade (`color-grading-engine.ts:114-118`); kept verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_lut: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hsl: Option<HslValues>,
+    /// Web temperature offset `-100..=100` (neutral `0`, absent = neutral).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Web tint offset `-100..=100` (neutral `0`, absent = neutral).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f64>,
+    /// Lumetri Basic Correction; absent means neutral
+    /// (`color-grading-engine.ts:122-123`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<ToneValues>,
+    /// Radial vignette; absent means off
+    /// (`color-grading-engine.ts:124-125`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<VignetteValues>,
+    /// Hue-keyed curves; only rendered on `pipelineVersion` 2
+    /// (`color-grading-engine.ts:126-130`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_curves: Option<HueCurvesValues>,
+    /// Processing order tag (`1` classic / `2` Premiere-style).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_version: Option<i64>,
+    /// Unknown grading keys (newer web writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// One `{r, g, b}` colour-wheel channel from `ColorWheelValues`
+/// (`color-grading-engine.ts:13-15`): per-channel additive offsets.
+/// Missing components default to `0.0` (web writers always emit all
+/// three; the default only matters for partial/hand-edited grades).
+/// Distinct from [`Rgb`] (ChromaKey `keyColor`) so those defaults do
+/// not leak into chroma-key parsing.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WheelRgb {
+    #[serde(default)]
+    pub r: f64,
+    #[serde(default)]
+    pub g: f64,
+    #[serde(default)]
+    pub b: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `ColorWheelValues` from `color-grading-engine.ts:12-19`: per-channel
+/// additive wheel offsets plus the scalar lift/gamma/gain applied
+/// after them in the shader (`rgb = pow(rgb, 1/midtonesGamma)` etc.,
+/// `color-grading-engine.ts:184-189`). Defaults are
+/// `DEFAULT_COLOR_WHEELS` (`color-grading-defaults.ts:12-19`):
+/// channels `0`, `shadowsLift` `0`, `midtonesGamma`/`highlightsGain` `1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorWheelValues {
+    #[serde(default)]
+    pub shadows: WheelRgb,
+    #[serde(default)]
+    pub midtones: WheelRgb,
+    #[serde(default)]
+    pub highlights: WheelRgb,
+    #[serde(default)]
+    pub shadows_lift: f64,
+    #[serde(default = "default_one")]
+    pub midtones_gamma: f64,
+    #[serde(default = "default_one")]
+    pub highlights_gain: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for ColorWheelValues {
+    fn default() -> Self {
+        Self {
+            shadows: WheelRgb::default(),
+            midtones: WheelRgb::default(),
+            highlights: WheelRgb::default(),
+            shadows_lift: 0.0,
+            midtones_gamma: 1.0,
+            highlights_gain: 1.0,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `CurvesValues` from `color-grading-engine.ts:21-26`: the master
+/// (`rgb`) curve applied after the per-channel `red`/`green`/`blue`
+/// curves (`color-grading-engine.ts:206-211`). Defaults are
+/// `DEFAULT_CURVES` (`color-grading-defaults.ts:21-38`): identity
+/// diagonals on all four channels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvesValues {
+    #[serde(default = "default_identity_curve_points")]
+    pub rgb: Vec<CurvePoint>,
+    #[serde(default = "default_identity_curve_points")]
+    pub red: Vec<CurvePoint>,
+    #[serde(default = "default_identity_curve_points")]
+    pub green: Vec<CurvePoint>,
+    #[serde(default = "default_identity_curve_points")]
+    pub blue: Vec<CurvePoint>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for CurvesValues {
+    fn default() -> Self {
+        Self {
+            rgb: default_identity_curve_points(),
+            red: default_identity_curve_points(),
+            green: default_identity_curve_points(),
+            blue: default_identity_curve_points(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `HSLValues` from `color-grading-engine.ts:28-32`: per-hue-sector
+/// (8 sectors) adjustments. Stored scales (CPU reference
+/// `applyHslToData`, `color-grading-engine.ts:1019-1026`): `hue` is
+/// DEGREES added `/360` turns, while `saturation`/`luminance` are
+/// FRACTIONS added directly to HSL s/l (the `-100..=100` values in
+/// `capabilities/manifest.ts:400-402` are UI slider units, not the
+/// stored scale). Defaults are `DEFAULT_HSL`
+/// (`color-grading-defaults.ts:40-44`): eight zeroes per array.
+/// Arrays are `Vec`, not `[f64; 8]`, so a shorter/longer stored
+/// array round-trips verbatim; conversions in `crate::color` handle
+/// any length.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HslValues {
+    #[serde(default = "default_hsl_sector_zeroes")]
+    pub hue: Vec<f64>,
+    #[serde(default = "default_hsl_sector_zeroes")]
+    pub saturation: Vec<f64>,
+    #[serde(default = "default_hsl_sector_zeroes")]
+    pub luminance: Vec<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for HslValues {
+    fn default() -> Self {
+        Self {
+            hue: default_hsl_sector_zeroes(),
+            saturation: default_hsl_sector_zeroes(),
+            luminance: default_hsl_sector_zeroes(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `ToneValues` from `color-grading-engine.ts:38-45`: every field is
+/// `-1..=1` with `0` neutral. Defaults are `DEFAULT_TONE`
+/// (`color-grading-defaults.ts:46-53`): all zeroes.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToneValues {
+    #[serde(default)]
+    pub exposure: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub highlights: f64,
+    #[serde(default)]
+    pub shadows: f64,
+    #[serde(default)]
+    pub whites: f64,
+    #[serde(default)]
+    pub blacks: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `VignetteValues` from `color-grading-engine.ts:52-57`: `amount`
+/// `-1..=1` (negative darkens; `0` is off regardless of shape), the
+/// rest shape the falloff. Defaults are `DEFAULT_VIGNETTE`
+/// (`color-grading-defaults.ts:55-60`): `amount`/`roundness` `0`,
+/// `midpoint`/`feather` `0.5`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VignetteValues {
+    #[serde(default)]
+    pub amount: f64,
+    #[serde(default = "default_half")]
+    pub midpoint: f64,
+    #[serde(default)]
+    pub roundness: f64,
+    #[serde(default = "default_half")]
+    pub feather: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for VignetteValues {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            midpoint: 0.5,
+            roundness: 0.0,
+            feather: 0.5,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `HueCurvesValues` from `hue-curves.ts:20,30`: one curve per
+/// hue-curve kind (`hueVsSat`/`hueVsHue`/`hueVsLuma`/`lumaVsSat`),
+/// stored as `Record<HueCurveKind, CurvePoint[]>`. Defaults are
+/// `DEFAULT_HUE_CURVES` (`hue-curves.ts:75-84`): flat `0.5` lines
+/// (0.5 is neutral on every hue curve, `hue-curves.ts:7-12`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HueCurvesValues {
+    #[serde(default = "default_flat_hue_curve_points")]
+    pub hue_vs_sat: Vec<CurvePoint>,
+    #[serde(default = "default_flat_hue_curve_points")]
+    pub hue_vs_hue: Vec<CurvePoint>,
+    #[serde(default = "default_flat_hue_curve_points")]
+    pub hue_vs_luma: Vec<CurvePoint>,
+    #[serde(default = "default_flat_hue_curve_points")]
+    pub luma_vs_sat: Vec<CurvePoint>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for HueCurvesValues {
+    fn default() -> Self {
+        Self {
+            hue_vs_sat: default_flat_hue_curve_points(),
+            hue_vs_hue: default_flat_hue_curve_points(),
+            hue_vs_luma: default_flat_hue_curve_points(),
+            luma_vs_sat: default_flat_hue_curve_points(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `CurvePoint` from `types/effects.ts:632-635`: `(input, output)`,
+/// both `0..1` on the wire. Missing components default to `0.0` so a
+/// partial point parses instead of dropping the whole grade (the
+/// lenient-carrier posture). See [`Point`] on why this is not `Copy`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvePoint {
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// Inline `Clip.automation` object from `types/timeline.ts`.
@@ -3464,5 +3813,235 @@ mod tests {
             serde_json::to_value(&plain).expect("plain point to value"),
             serde_json::json!({"x": 0.5, "y": 0.5})
         );
+    }
+
+    /// Minimal clip document carrying `grading` as `colorGrading`
+    /// (T2550 carrier tests).
+    fn clip_json_with_color_grading(grading: Value) -> Value {
+        serde_json::json!({
+            "id": "clip-grade", "mediaId": "media-1", "trackId": "track-1",
+            "startTime": 0, "duration": 2, "inPoint": 0, "outPoint": 2,
+            "transform": {
+                "position": {"x": 0.5, "y": 0.5}, "scale": {"x": 1, "y": 1},
+                "rotation": 0, "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1
+            },
+            "colorGrading": grading
+        })
+    }
+
+    #[test]
+    fn clip_color_grading_web_fixture_round_trips_typed() {
+        // Web fixture shape built from `DEFAULT_*`
+        // (`color-grading-defaults.ts:12-60`) + engine types
+        // (`color-grading-engine.ts:12-138`), made non-neutral, plus
+        // unknown keys at three levels that must round-trip in `extra`.
+        let grading = serde_json::json!({
+            "temperature": 15, "tint": -20,
+            "colorWheels": {
+                "shadows": {"r": 0.1, "g": 0, "b": -0.1, "futureChannelField": 1},
+                "midtones": {"r": 0, "g": 0.05, "b": 0},
+                "highlights": {"r": 0, "g": 0, "b": 0.1},
+                "shadowsLift": 0.05, "midtonesGamma": 1.2, "highlightsGain": 1.1,
+                "futureWheelField": true
+            },
+            "curves": {
+                "rgb": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.4}, {"x": 1, "y": 1}],
+                "red": [{"x": 0, "y": 0}, {"x": 1, "y": 1}],
+                "green": [{"x": 0, "y": 0.1}, {"x": 1, "y": 1}],
+                "blue": [{"x": 0, "y": 0}, {"x": 1, "y": 1}]
+            },
+            "hsl": {
+                "hue": [10, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.1, 0, 0, 0, 0, 0, 0, 0],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            },
+            "tone": {"exposure": 0.1, "contrast": 0, "highlights": 0,
+                     "shadows": 0, "whites": 0, "blacks": 0},
+            "vignette": {"amount": -0.3, "midpoint": 0.5, "roundness": 0, "feather": 0.5},
+            "hueCurves": {
+                "hueVsSat": [{"x": 0, "y": 0.5}, {"x": 1, "y": 0.5}],
+                "hueVsHue": [{"x": 0, "y": 0.5}, {"x": 1, "y": 0.5}],
+                "hueVsLuma": [{"x": 0, "y": 0.5}, {"x": 1, "y": 0.5}],
+                "lumaVsSat": [{"x": 0, "y": 0.5}, {"x": 1, "y": 0.5}]
+            },
+            "lut": {"data": [0, 128, 255], "size": 2, "intensity": 0.8},
+            "pipelineVersion": 2,
+            "futureGradingField": {"x": 1}
+        });
+        let clip: Clip = serde_json::from_value(clip_json_with_color_grading(grading))
+            .expect("clip with web colorGrading must parse");
+        let g = clip.color_grading.as_ref().expect("typed grading present");
+        assert_eq!(g.temperature, Some(15.0));
+        assert_eq!(g.tint, Some(-20.0));
+        assert_eq!(g.pipeline_version, Some(2));
+        let wheels = g.color_wheels.as_ref().expect("wheels present");
+        assert!((wheels.shadows.r - 0.1).abs() < 1e-12);
+        assert!((wheels.midtones_gamma - 1.2).abs() < 1e-12);
+        assert!((wheels.highlights_gain - 1.1).abs() < 1e-12);
+        assert_eq!(
+            wheels.shadows.extra.get("futureChannelField"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(
+            wheels.extra.get("futureWheelField"),
+            Some(&serde_json::json!(true))
+        );
+        let curves = g.curves.as_ref().expect("curves present");
+        assert_eq!(curves.rgb.len(), 3);
+        assert!((curves.rgb[1].y - 0.4).abs() < 1e-12);
+        assert!((curves.green[0].y - 0.1).abs() < 1e-12);
+        let hsl = g.hsl.as_ref().expect("hsl present");
+        assert_eq!(hsl.hue.len(), 8);
+        assert_eq!(hsl.hue[0], 10.0);
+        assert!((hsl.saturation[0] - 0.1).abs() < 1e-12);
+        // LUT stays verbatim `Value` (see `ClipColorGrading` docs).
+        assert_eq!(
+            g.lut,
+            Some(serde_json::json!({"data": [0, 128, 255], "size": 2, "intensity": 0.8}))
+        );
+        assert_eq!(
+            g.extra.get("futureGradingField"),
+            Some(&serde_json::json!({"x": 1}))
+        );
+
+        let json = serde_json::to_string(&clip).expect("serialize clip");
+        assert_eq!(
+            json.matches("\"colorGrading\"").count(),
+            1,
+            "colorGrading must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        let cg = &value["colorGrading"];
+        assert_eq!(cg["temperature"].as_f64(), Some(15.0));
+        assert_eq!(cg["tint"].as_f64(), Some(-20.0));
+        assert_eq!(cg["pipelineVersion"].as_i64(), Some(2));
+        assert_eq!(cg["futureGradingField"]["x"], serde_json::json!(1));
+        assert_eq!(cg["colorWheels"]["futureWheelField"], serde_json::json!(true));
+        assert_eq!(
+            cg["colorWheels"]["shadows"]["futureChannelField"],
+            serde_json::json!(1)
+        );
+        assert_eq!(cg["lut"]["size"], serde_json::json!(2));
+        let reparsed: Clip = serde_json::from_str(&json).expect("re-parse clip");
+        assert_eq!(reparsed, clip);
+    }
+
+    #[test]
+    fn clip_color_grading_partial_stays_partial_and_absent_omitted() {
+        // Partial web object: only the written key re-serializes.
+        let clip: Clip =
+            serde_json::from_value(clip_json_with_color_grading(serde_json::json!({"temperature": 10})))
+                .expect("partial grading must parse");
+        let g = clip.color_grading.as_ref().expect("partial grading present");
+        assert_eq!(g.temperature, Some(10.0));
+        assert_eq!(g.tint, None);
+        assert!(g.color_wheels.is_none() && g.curves.is_none() && g.hsl.is_none());
+        let value = serde_json::to_value(&clip).expect("serialize clip");
+        let cg = value["colorGrading"].as_object().expect("grading object");
+        assert_eq!(cg.len(), 1, "partial grading grew keys: {cg}");
+        assert_eq!(cg["temperature"].as_f64(), Some(10.0));
+
+        // Empty object is a present-but-neutral grade.
+        let clip: Clip =
+            serde_json::from_value(clip_json_with_color_grading(serde_json::json!({})))
+                .expect("empty grading must parse");
+        assert_eq!(clip.color_grading, Some(ClipColorGrading::default()));
+
+        // Absent key: `None`, and serialize omits the key entirely
+        // (existing fixtures without a grade are byte-unchanged).
+        let mut document = clip_json_with_color_grading(serde_json::json!({"temperature": 10}));
+        document
+            .as_object_mut()
+            .expect("clip object")
+            .remove("colorGrading");
+        let clip: Clip =
+            serde_json::from_value(document).expect("clip without grading must parse");
+        assert_eq!(clip.color_grading, None);
+        let value = serde_json::to_value(&clip).expect("serialize clip");
+        assert!(
+            value.as_object().expect("clip object").get("colorGrading").is_none(),
+            "absent grading must not re-invent the key: {value}"
+        );
+    }
+
+    #[test]
+    fn clip_color_grading_lenient_bad_shapes_drop_not_fail() {
+        // Malformed grades drop to `None` per-object (the multicam
+        // lenient posture): the load never fails, nothing lands in
+        // `Clip.extra`, and serialize never re-invents the key.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("warm"),
+            serde_json::json!(42),
+            serde_json::json!([1, 2]),
+            serde_json::json!({"temperature": "hot"}),
+            serde_json::json!({"colorWheels": {"shadowsLift": "x"}}),
+            serde_json::json!({"hsl": {"hue": "wide"}}),
+        ] {
+            let clip: Clip = serde_json::from_value(clip_json_with_color_grading(bad.clone()))
+                .expect("lenient colorGrading must never fail the clip load");
+            assert_eq!(clip.color_grading, None, "bad grading {bad} must drop");
+            assert!(!clip.extra.contains_key("colorGrading"), "bad value {bad}");
+            let value = serde_json::to_value(&clip).expect("serialize clip");
+            assert!(
+                value.as_object().expect("clip object").get("colorGrading").is_none(),
+                "dropped grading {bad} must not re-invent the key: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_color_grading_subobject_defaults_fill_web_defaults() {
+        // Present-but-empty sub-objects fill from the web `DEFAULT_*`
+        // values (`color-grading-defaults.ts:12-60`, `hue-curves.ts:75-84`).
+        let grading = serde_json::json!({
+            "colorWheels": {}, "curves": {}, "hsl": {},
+            "tone": {}, "vignette": {}, "hueCurves": {}
+        });
+        let clip: Clip = serde_json::from_value(clip_json_with_color_grading(grading))
+            .expect("empty sub-objects must parse");
+        let g = clip.color_grading.as_ref().expect("grading present");
+
+        let wheels = g.color_wheels.as_ref().expect("wheels present");
+        assert_eq!(wheels, &ColorWheelValues::default());
+        assert_eq!(wheels.midtones_gamma, 1.0);
+        assert_eq!(wheels.highlights_gain, 1.0);
+        assert_eq!(wheels.shadows_lift, 0.0);
+
+        let curves = g.curves.as_ref().expect("curves present");
+        assert_eq!(curves, &CurvesValues::default());
+        for channel in [&curves.rgb, &curves.red, &curves.green, &curves.blue] {
+            assert_eq!(channel.len(), 2);
+            assert_eq!((channel[0].x, channel[0].y), (0.0, 0.0));
+            assert_eq!((channel[1].x, channel[1].y), (1.0, 1.0));
+        }
+
+        let hsl = g.hsl.as_ref().expect("hsl present");
+        assert_eq!(hsl, &HslValues::default());
+        assert_eq!(hsl.hue, vec![0.0; 8]);
+        assert_eq!(hsl.saturation, vec![0.0; 8]);
+        assert_eq!(hsl.luminance, vec![0.0; 8]);
+
+        let tone = g.tone.as_ref().expect("tone present");
+        assert_eq!(tone, &ToneValues::default());
+
+        let vignette = g.vignette.as_ref().expect("vignette present");
+        assert_eq!(vignette, &VignetteValues::default());
+        assert_eq!(vignette.midpoint, 0.5);
+        assert_eq!(vignette.feather, 0.5);
+        assert_eq!(vignette.amount, 0.0);
+
+        let hue_curves = g.hue_curves.as_ref().expect("hue curves present");
+        assert_eq!(hue_curves, &HueCurvesValues::default());
+        for curve in [
+            &hue_curves.hue_vs_sat,
+            &hue_curves.hue_vs_hue,
+            &hue_curves.hue_vs_luma,
+            &hue_curves.luma_vs_sat,
+        ] {
+            assert_eq!(curve.len(), 2);
+            assert_eq!((curve[0].x, curve[0].y), (0.0, 0.5));
+            assert_eq!((curve[1].x, curve[1].y), (1.0, 0.5));
+        }
     }
 }

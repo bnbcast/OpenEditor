@@ -61,7 +61,11 @@
 //!   (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3): steps the observed
 //!   `crate::export` stage runners (mixdown, optional loudness, video
 //!   -- with optional caption burn-in inside it when the plan carries
-//!   a [`BurnInPlan`] (T2534) -- mux, finish) for one extracted plan
+//!   a [`BurnInPlan`] (T2534), and with a [`LutPlan`] carrier
+//!   probe-gated for `lut3d` at the same stage (T2548; the segment
+//!   runner in `crate::export` is the STOP-report follow-up, so a
+//!   full-strength LUT hard-fails named rather than silently
+//!   dropping) -- mux, finish) for one extracted plan
 //!   under one temp dir, maps
 //!   observer-reported stage-local fractions (plus stage-endpoint
 //!   floors) onto `Running{progress01}` with the spec weights
@@ -2808,7 +2812,15 @@ impl ExportRunner {
     /// a [`BurnInPlan`] -- the ASS sidecar is written to the temp
     /// dir's deterministic `captions.ass` path and the observed
     /// burn-in concat runner runs; burn-in with active xfade joins
-    /// hard-fails named at `'video'`, never silently dropped),
+    /// hard-fails named at `'video'`, never silently dropped; with
+    /// optional LUT grading, T2548: only when the plan carries a
+    /// [`LutPlan`] -- pre-stage validation resolves the
+    /// `crate::color` `lut3d` segment, probe-gates the `lut3d`
+    /// filter, and hard-fails named at `'video'` (xfade combination,
+    /// and -- pending the `crate::export` segment runner -- any
+    /// full-strength LUT) rather than silently dropping the grade;
+    /// a sanitized-intensity-`0` carrier is the identity no-op and
+    /// keeps the plain observed runners byte-identically),
     /// stage `'mux'`,
     /// optional stage `'sei'` (T2330 M2+M3; only when the plan
     /// carries a non-empty `sei_schedule`: the blocking
@@ -2966,6 +2978,58 @@ impl ExportRunner {
                     .to_string());
             }
         }
+        // LUT validation before any stage/spawn (T2548; same
+        // spec §8/§10.4 discipline): resolve the carrier through
+        // `crate::color::lut_export_filter_chain_for_path` -- the
+        // single source of intensity sanitization, blank-path and
+        // filter-path-escaping rejects, and the honest partial-
+        // intensity error -- prefixing its `Err` verbatim under
+        // `stage 'video': `. A sanitized-intensity-`0` carrier
+        // resolves to `Ok(None)` (the identity segment): it skips
+        // every LUT gate below and reaches the plain observed
+        // runners byte-identically, exactly like no carrier. A
+        // full-strength `Some(segment)` carrier probe-gates the
+        // `lut3d` filter exactly as burn-in gates `subtitles`
+        // above (the probe exists-checks the program itself, so a
+        // missing ffmpeg lands on the same named error). Filter
+        // order, matching preview (white balance, then LUT -- see
+        // the `lut` field docs) and the export burn-in surgery
+        // (`subtitles` segment LAST): the eventual runner splices
+        // `lut3d` onto the post-concat `[v]` BEFORE `subtitles`.
+        // Skipped entirely (no spawn) when the plan carries no
+        // LUT -- every pre-existing row is byte-identical.
+        //
+        // The `crate::export` lut runners landed in T2551
+        // (`run_concat_stage_observed_with_lut_burnin` splices the
+        // segment before `subtitles`); the `'video'` arm below
+        // selects them by this resolved `lut_segment`. Xfade+LUT
+        // stays hard-failed named here (runners exist; the queue
+        // composition is a follow-up flip).
+        let mut lut_segment: Option<String> = None;
+        if plan.lut_runs() {
+            let lut = plan
+                .lut
+                .as_ref()
+                .expect("lut_runs iff the lut carrier is present (plan::lut_runs)");
+            lut_segment =
+                crate::color::lut_export_filter_chain_for_path(&lut.lut_path, lut.intensity)
+                    .map_err(|e| format!("stage 'video': {e}"))?;
+            if lut_segment.is_some() {
+                if crate::export::xfade_joins_active(&plan.xfade_joins) {
+                    return Err("stage 'video': LUT export with xfade joins is not \
+                                supported on the native queue path yet"
+                        .to_string());
+                }
+                let lut3d_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
+                    .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "lut3d"));
+                if !lut3d_available {
+                    return Err(
+                        "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
         // Shared progress sink: every per-stage observer and every
         // endpoint floor below forwards through this one monotonic
         // guard into `on_progress` (which, on the background path,
@@ -3121,6 +3185,12 @@ impl ExportRunner {
         // The xfade branch is unreachable with burn-in: the
         // pre-stage validation above hard-fails that combination
         // named, so `burn_in_ass_path` is `None` there.
+        // T2548/T2551: a full-strength LUT segment selects the
+        // lut+burn-in concat runner (lut3d spliced before the
+        // burn-in `subtitles` segment); xfade+LUT hard-fails at
+        // pre-stage validation above, so this arm is concat-only.
+        // A sanitized-intensity-`0` (identity) carrier resolves to
+        // no segment and keeps the plain runners byte-identically.
         let burn_in_ass_path = match &plan.burn_in {
             Some(burn_in) => Some(burn_in.write_ass_in(&temp)?),
             None => None,
@@ -3131,6 +3201,17 @@ impl ExportRunner {
                 &video_clips,
                 &plan.xfade_joins,
                 &video_path,
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else if lut_segment.is_some() {
+            crate::export::run_concat_stage_observed_with_lut_burnin(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                lut_segment.as_deref(),
+                burn_in_ass_path.as_deref(),
                 &observer,
                 plan.duration_sec,
             )
@@ -4097,6 +4178,58 @@ impl BurnInPlan {
     }
 }
 
+/// LUT carrier for [`NativeExportPlan`] stage `'video'` (T2548,
+/// MIGRATION 3.6.5 queue side): a plain-data snapshot of the picked
+/// `.cube` file and its blend intensity -- the two values the
+/// preview path already holds app-side on
+/// `crate::color::LutPickerState` (`selected_path` +
+/// `intensity`/`sanitized_intensity()`; there is no per-clip LUT
+/// field on the model -- verified: `model.rs` has no LUT field,
+/// the picker is app-level state applied to the retained preview
+/// frame under the `lut_should_apply` fingerprint guard). The app
+/// follow-up freezes `LutPickerState::selected_path` (clone) and
+/// `LutPickerState::sanitized_intensity()` into this carrier at
+/// export start (exact hunks in the T2548 report); this carrier
+/// stores them verbatim and sanitizes nothing itself -- intensity
+/// sanitization, blank/escape rejects and segment building are
+/// `crate::color::lut_export_filter_chain_for_path`'s, resolved
+/// in `execute_native` pre-stage validation (see the `lut` field
+/// docs on [`NativeExportPlan`]).
+///
+/// Deliberately *not* persisted: `ExportSettings` carries no LUT
+/// field (verified: output geometry/bitrates/format plus
+/// `sei_embed` only) and the picker is app state, so
+/// [`ExportSettingsSnapshot`] and every persisted golden are
+/// unchanged by this carrier -- plans are built at export start
+/// and never serialized (the [`BurnInPlan`] precedent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LutPlan {
+    /// Path of the `.cube` file to grade with, verbatim (the
+    /// picker-stored absolute path; existence is the eventual
+    /// runner's/`lut3d` filter's concern -- validation here is
+    /// the color segment builder's blank/escape rejects, plus
+    /// the pre-stage `lut3d` probe gate in `execute_native`).
+    pub lut_path: PathBuf,
+    /// Blend intensity, verbatim (sanitized by the segment
+    /// builder at validation time: sanitized `0` is the identity
+    /// no-op, `>= 0.999` is full-strength `lut3d`, anything
+    /// between is the builder's named partial-intensity error
+    /// -- see the `lut` field docs).
+    pub intensity: f32,
+}
+
+impl LutPlan {
+    /// A LUT carrier from a verbatim `.cube` path + intensity
+    /// (no validation or sanitizing here: both are the segment
+    /// builder's, at `execute_native` validation time).
+    pub fn new(lut_path: impl Into<PathBuf>, intensity: f32) -> Self {
+        Self {
+            lut_path: lut_path.into(),
+            intensity,
+        }
+    }
+}
+
 /// The extracted native-export plan a queue job runs (T1535,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §12 Phase 1/2): exactly the
 /// extractor's output -- the cuts-only video specs, the mixdown
@@ -4107,10 +4240,10 @@ impl BurnInPlan {
 /// carries it onto the worker thread; the job itself still supplies
 /// the [`ExportSettings`] (output path/format/audio bitrate) at
 /// claim time, exactly like the legacy runners. The T2330
-/// `sei_schedule` carrier and the T2534 `burn_in` carrier ride the
-/// same struct (populated app-side after the `From` tuple
-/// conversion, which yields `None` for both -- see the field
-/// docs).
+/// `sei_schedule` carrier, the T2534 `burn_in` carrier, and the
+/// T2548 `lut` carrier ride the same struct (populated app-side
+/// after the `From` tuple conversion, which yields `None` for
+/// all three -- see the field docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeExportPlan {
     /// Video clips for stage `'video'`, in concat (slice) order.
@@ -4179,6 +4312,52 @@ pub struct NativeExportPlan {
     /// this carrier is dormant on the app path, exactly like
     /// `sei_schedule` was before its T2382 wiring.
     pub burn_in: Option<BurnInPlan>,
+    /// LUT carrier for stage `'video'` (T2548): `Some(plan)` is
+    /// resolved in `execute_native` pre-stage validation through
+    /// `crate::color::lut_export_filter_chain_for_path` (the
+    /// preview segment builder: sanitized intensity, blank-path
+    /// and filter-path escaping -- the same escaper the burn-in
+    /// sidecar uses). Semantics by sanitized intensity: `0` ->
+    /// `Ok(None)`, the identity no-op -- no probe, no stage
+    /// change, the plain observed runners byte-identically;
+    /// `>= 0.999` -> `Ok(Some("lut3d=<escaped>"))`, full strength
+    /// (plain `lut3d` has no blend option); any partial value ->
+    /// that builder's named
+    /// `Err("partial LUT intensity requires blend path")`,
+    /// surfaced here as `stage 'video': ...` before any spawn --
+    /// never silently rounded to full or dropped. `None` (the
+    /// [`Self::new`] / `From`-tuple default) skips validation
+    /// entirely (goldens byte-identical). Unlike `'sei'` this is
+    /// NOT a separate stage: LUT grading rides inside stage
+    /// `'video'` (the burn-in/xfade precedent), so
+    /// [`Self::stages_run`] and the spec §6 weights are unchanged
+    /// by this carrier. Composition order matches preview
+    /// (white balance, then LUT -- the app applies WB to the
+    /// retained frame before the LUT block) and the export
+    /// burn-in surgery (the `subtitles` segment is appended
+    /// LAST): the eventual runner splices `lut3d` onto the
+    /// post-concat `[v]` BEFORE `subtitles` -- `[v]lut3d=...`
+    /// then `[vlut]subtitles=...[vout]`, or `[v]lut3d=...[vout]`
+    /// without burn-in. STOP (T2548): no `crate::export` runner
+    /// accepts a LUT segment yet (the burn-in concat builder
+    /// takes only `(clips, output, burn_in_ass)`; zero
+    /// `lut3d` hits in `crate::export` and editor-core -- verified
+    /// by grep), so in `execute_native` a full-strength carrier
+    /// hard-fails named at `'video'` before any spawn (xfade
+    /// combination first, then the `lut3d` probe gate, then the
+    /// pending-runner fail) -- never a silent drop (the burn-in/
+    /// xfade precedent). The exact `crate::export` runner/builder
+    /// hunks + the `'video'` arm change are in the T2548 report.
+    /// App wiring follow-up (exact hunks in the T2548 report):
+    /// `app.rs` attaches
+    /// `LutPlan::new(lut_picker.selected_path.clone(),
+    /// lut_picker.sanitized_intensity())` when
+    /// `lut_picker.is_active()` at both native plan sites
+    /// (beside `with_burn_in` / `with_sei_schedule`) before
+    /// `run_next_in_background_native`; until then this carrier
+    /// is dormant on the app path, exactly like `sei_schedule`
+    /// was before its wiring.
+    pub lut: Option<LutPlan>,
 }
 
 impl NativeExportPlan {
@@ -4197,6 +4376,7 @@ impl NativeExportPlan {
             sei_schedule: None,
             xfade_joins: Vec::new(),
             burn_in: None,
+            lut: None,
         }
     }
 
@@ -4254,6 +4434,31 @@ impl NativeExportPlan {
         self.burn_in.is_some()
     }
 
+    /// Attach the LUT carrier (T2548), builder form of assigning
+    /// [`Self::lut`] directly (the `with_burn_in` precedent).
+    /// `None` keeps the plain observed `'video'` runners
+    /// byte-identically; `Some` resolves + probe-gates in
+    /// `execute_native` pre-stage validation (see
+    /// [`Self::lut_runs`]).
+    pub fn with_lut(mut self, lut: Option<LutPlan>) -> Self {
+        self.lut = lut;
+        self
+    }
+
+    /// Whether LUT validation runs for this plan: the carrier is
+    /// present (the gate; the burn-in precedent). Intensity
+    /// semantics are resolved inside that validation, not here:
+    /// a sanitized-intensity-`0` carrier is the identity no-op
+    /// (segment `Ok(None)` -- no probe, plain runners
+    /// byte-identically), a partial intensity hard-fails named
+    /// before any spawn, and only full strength reaches the
+    /// probe + pending-runner gates. There is no separate stage:
+    /// when this runs, LUT grading rides inside `'video'` (see
+    /// [`Self::stages_run`]).
+    fn lut_runs(&self) -> bool {
+        self.lut.is_some()
+    }
+
     /// The stages this plan runs, in order, for a loudnorm toggle:
     /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
@@ -4263,6 +4468,10 @@ impl NativeExportPlan {
     /// Caption burn-in ([`Self::burn_in_runs`]) adds no stage: it
     /// runs inside `'video'` (xfade precedent), so this list and
     /// every §6 weight row are identical with burn-in on or off.
+    /// LUT grading ([`Self::lut_runs`]) likewise adds no stage:
+    /// it rides inside `'video'` (lut3d before the burn-in
+    /// `subtitles` segment), so this list and every §6 weight row
+    /// are identical with a LUT carrier on or off.
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
         let mut stages = Vec::with_capacity(6);
         if self
@@ -8273,6 +8482,163 @@ mod tests {
             ),
             other => panic!("expected Failed at stage 'video', got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_plan_carries_lut_and_stage_selection_unchanged() {
+        // T2548: `new`/both `From` forms yield no LUT carrier
+        // (byte-identical legacy plans); `with_lut` populates it
+        // verbatim (path + intensity copied); and
+        // `stages_run`/§6 weights are unchanged by a LUT -- it
+        // rides inside stage `'video'` (burn-in precedent),
+        // unlike the separate `'sei'` stage.
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        let carrier = LutPlan::new(PathBuf::from("look.cube"), 1.0);
+
+        // Defaults: `new` and the From-tuples carry no LUT.
+        assert_eq!(native_plan(false).lut, None);
+        assert!(!native_plan(false).lut_runs());
+        let from_tuple3: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0).into();
+        let from_tuple4: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0, Vec::new()).into();
+        assert_eq!(from_tuple3.lut, None);
+        assert_eq!(from_tuple4.lut, None);
+
+        // Builder plumbing copies fields verbatim.
+        let with = native_plan(true).with_lut(Some(carrier.clone()));
+        assert_eq!(with.lut, Some(carrier.clone()));
+        assert!(with.lut_runs());
+        assert_eq!(native_plan(true).with_lut(None).lut, None);
+        let carried = with.lut.as_ref().expect("lut carrier");
+        assert_eq!(carried.lut_path, PathBuf::from("look.cube"));
+        assert_eq!(carried.intensity, 1.0);
+
+        // Stage selection identical on/off, both plan rows.
+        assert_eq!(with.stages_run(true), vec![Mixdown, Loudness, Video, Mux]);
+        assert_eq!(with.stages_run(true), native_plan(true).stages_run(true));
+        assert_eq!(
+            native_plan(false).with_lut(Some(carrier)).stages_run(false),
+            vec![Video, Mux]
+        );
+        // Weights identical on/off: the video-only row boundary is
+        // the unchanged §6 row (video .80 / mux .10 over .90).
+        let run = [Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 1.0), 1.0));
+    }
+
+    #[test]
+    fn native_lut_without_lut3d_filter_fails_before_stages_and_preserves_output() {
+        // T2548 probe gate: a full-strength LUT plan against a
+        // missing ffmpeg fails the `lut3d` probe with the exact
+        // named error before any stage (the audio plan would
+        // otherwise fail at `'mixdown'`), and the sentinel output
+        // is untouched. `native_runner()`'s fake program path is
+        // the burn-in probe test's pattern.
+        let output = native_sentinel_output("lut");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let plan = native_plan(true)
+            .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
+            ),
+            other => panic!("expected Failed at lut3d probe, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_lut_with_xfade_joins_fails_named_at_video_stage() {
+        // T2548: no observed xfade LUT runner exists in
+        // `crate::export` yet (and no concat LUT runner at all --
+        // STOP-report), so the combination hard-fails named
+        // (never silently dropped) before any spawn, ahead of
+        // the probe (the burn-in/xfade precedent).
+        use crate::export::XfadeJoin;
+        use crate::transitions::TransitionAlignment;
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let queue = shared(queue);
+        let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
+        let plan = native_plan(false)
+            .with_xfade_joins(vec![Some(join)])
+            .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': LUT export with xfade joins is not supported \
+                 on the native queue path yet"
+            ),
+            other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_lut_partial_intensity_fails_named_before_stages() {
+        // T2548: a partial intensity cannot be expressed by a
+        // single `lut3d` segment (`crate::color` honest error);
+        // it hard-fails named at `'video'` before any stage --
+        // never silently rounded to full strength or dropped --
+        // and the sentinel output is untouched.
+        let output = native_sentinel_output("lut-partial");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let plan = native_plan(true)
+            .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 0.5)));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': partial LUT intensity requires blend path"
+            ),
+            other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

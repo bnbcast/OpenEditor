@@ -13596,6 +13596,17 @@ impl NativeEditorApp {
                 self.captions_panel.ass_style.clone(),
             ));
         }
+        // T2548: attach the preview LUT selection to the plan
+        // (full-strength segments splice in the queue; partial
+        // intensity hard-fails named there, never silently drops).
+        if self.lut_picker.is_active() {
+            if let Some(path) = self.lut_picker.selected_path.clone() {
+                plan = plan.with_lut(Some(crate::export_queue::LutPlan::new(
+                    path,
+                    self.lut_picker.sanitized_intensity(),
+                )));
+            }
+        }
         let burn_in_on = plan.burn_in.is_some();
         // §9 start-status counts, computed before `plan` moves into
         // the worker call: "{n} clips{, with audio}{, captions
@@ -14124,6 +14135,17 @@ impl NativeEditorApp {
                 }
             };
             plan = plan.with_sei_schedule(Some(schedule));
+        }
+        // T2548: queued re-export attaches the current preview LUT
+        // selection the same way (burn-in stays dormant here — its
+        // toggle is dialog-state-only and not persisted in jobs).
+        if self.lut_picker.is_active() {
+            if let Some(path) = self.lut_picker.selected_path.clone() {
+                plan = plan.with_lut(Some(crate::export_queue::LutPlan::new(
+                    path,
+                    self.lut_picker.sanitized_intensity(),
+                )));
+            }
         }
         let clip_scope = if plan.audio_clips.is_empty() {
             format!("{} clips", plan.video_clips.len())

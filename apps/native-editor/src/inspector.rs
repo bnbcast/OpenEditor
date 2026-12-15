@@ -131,6 +131,32 @@
 //! *switching* is not duplicated here — it stays in the app's Multicam
 //! tab/bridge (T2444/T2452).
 //!
+//! Crop section (T2549, migration 3.3.3): [`render_crop_section`]
+//! mounts in [`render_inspector`] after Transform for visual kinds
+//! whenever the view carries a [`ClipPropsView::crop`] snapshot. The
+//! snapshot is the T2505 pattern shrunk to clip-local data: unlike
+//! multicam sources, the crop lives directly on the clip
+//! (`model::Clip::transform.crop`, a normalised-fraction
+//! `{x, y, width, height}` rect), so `from_model_clip*` seeds it
+//! *resolved* via [`crop_props_from_model_clip`] (absent crop ->
+//! resolved identity, so a crop can be created where none existed;
+//! [`ClipPropsView::new`] has no clip and stays `None`). Edits mutate
+//! only the snapshot's per-edge shave fractions
+//! ([`CropProps::left`] / `top` / `right` / `bottom`, the
+//! `crate::crop::CropRect` spelling of the model rect).
+//! [`ClipPropsView::apply_to_model_clip`] deliberately does not write
+//! it back and neither `changed_fields` list reports it (the app
+//! boundary owns the write, exactly like the multicam snapshot):
+//! the host re-seeds with [`crop_props_from_model_clip`] in
+//! `reconcile_inspector` and, on apply, diffs with
+//! [`crop_props_differ_from_model`] and writes
+//! [`CropProps::to_model_crop_option`] into `clip.transform.crop`
+//! plus `mark_dirty` (STOP-reported app hunks — see the field docs).
+//! Preview application is likewise app-owned: `preview.rs` already
+//! grabs through `crop_filter_string` / `CropRect` and paints a
+//! `PreviewPane::crop` UV sub-rect, but no app caller reads the model
+//! crop yet.
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -386,6 +412,14 @@ pub const TRANSITION_VIEW_ONLY_NOTE: &str =
 /// T2537).
 pub const MULTICAM_APPLY_NOTE: &str =
     "Angles + audio mode live on the project multicam source, not this clip — edits save via the app's multicam apply (audio rebuilds the Multicam Audio track; offset changes refuse while clips use the source)";
+/// Honest scope note shown in the Crop section (T2549): the crop is
+/// stored on this clip (`model::Transform::crop`), but the inspector
+/// section only edits the view snapshot — persistence is the app
+/// host's apply-time write of [`CropProps::to_model_crop_option`]
+/// gated by [`crop_props_differ_from_model`] (see
+/// [`ClipPropsView::crop`]); `apply_to_model_clip` never writes it.
+pub const CROP_APPLY_NOTE: &str =
+    "Crop lives on this clip's transform — edits save via the app's inspector apply (the model adapter preserves the stored crop untouched)";
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
 /// clip whose `media_id` is `compound:<sequenceId>` nests that
 /// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
@@ -1663,6 +1697,41 @@ pub struct ClipPropsView {
     /// against the `MulticamSource`, see
     /// [`multicam_props_differ_from_source`]).
     pub multicam: Option<MulticamProps>,
+    /// Crop snapshot for the Crop section (T2549, migration 3.3.3):
+    /// this clip's per-edge crop shaves as texture fractions
+    /// ([`CropProps`]); `None` only on unseeded views
+    /// ([`ClipPropsView::new`] — no clip to read). Only shown for
+    /// visual kinds when `Some` (see [`render_inspector`], after
+    /// Transform).
+    ///
+    /// Seeding needs no project/track context — unlike
+    /// [`multicam`](Self::multicam), the crop lives on the clip
+    /// itself (`model::Clip::transform.crop: Option<model::Crop>`,
+    /// normalised texture fractions `{x, y, width, height}`), so
+    /// `from_model_clip*` seeds it *resolved* via
+    /// [`crop_props_from_model_clip`]: a stored crop maps through
+    /// `CropRect::from_model_crop`, and an absent crop seeds the
+    /// resolved identity rect (all edges `0.0`) so the section can
+    /// create a crop where none existed. The app host re-seeds the
+    /// same helper in `reconcile_inspector` (STOP-reported hunk A —
+    /// idempotent with the `from_model_clip*` seed, kept so a view
+    /// rebuilt by other paths still gains a snapshot).
+    ///
+    /// App-boundary seam (like [`multicam`](Self::multicam), unlike
+    /// clip-level fields such as `speed_rate`):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot back —
+    /// `clip.transform.crop` (including any unknown `Crop::extra`
+    /// keys) is preserved untouched, and the snapshot is never
+    /// reported by either `changed_fields` list. Persistence is the
+    /// app host's job at apply time: diff with
+    /// [`crop_props_differ_from_model`], then write
+    /// [`CropProps::to_model_crop_option`] (identity -> `None`) into
+    /// `clip.transform.crop` and `mark_dirty` (STOP-reported hunk
+    /// B). Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_crop_props`] (`CropRect` invariants: edges
+    /// `0.0..=0.9`, opposite pairs `<= 0.99`).
+    pub crop: Option<CropProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -1812,6 +1881,7 @@ impl ClipPropsView {
             transition: None,
             transition_cut_index: None,
             multicam: None,
+            crop: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1867,6 +1937,15 @@ impl ClipPropsView {
         // `sanitize_multicam_props`); a blank source id drops the
         // whole snapshot (it can never name a rendered section).
         sanitize_multicam_view(&mut self.multicam);
+        // Crop snapshot (T2549): `CropRect` invariants via
+        // `sanitize_crop_props` (edges finite-or-0, clamped
+        // `0.0..=0.9`, opposite pairs scaled to `<= 0.99`). Unlike
+        // multicam there is no blank-id drop rule: an identity
+        // snapshot is a meaningful resolved state (no crop), so
+        // `Some` stays `Some`.
+        if let Some(crop) = self.crop.as_mut() {
+            sanitize_crop_props(crop);
+        }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
         // Font family (T2304): trimmed, blank -> model default. The
@@ -2226,6 +2305,12 @@ impl ClipPropsView {
             // never receives; the app host resolves it via
             // `multicam_props_from_clip_and_sources` (see `multicam`).
             multicam: multicam_props_from_model_clip(clip),
+            // Crop snapshot (T2549): seeded *resolved* from the
+            // clip's own `transform.crop` here (absent -> resolved
+            // identity) — the data is clip-local, so unlike multicam
+            // no app-host resolution is needed (the host re-seeds
+            // the same helper anyway; see `crop`).
+            crop: crop_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2382,7 +2467,13 @@ impl ClipPropsView {
     /// reach (it takes only `&mut model::Clip`), and the clip's own
     /// `metadata.multicam` tag is preserved untouched — the app host
     /// applies multicam edits against the source at its boundary
-    /// (see that field). All other
+    /// (see that field). [`crop`](Self::crop) is likewise not
+    /// written (T2549 seam, multicam-shaped even though the crop is
+    /// clip-local): `clip.transform.crop` — including unknown
+    /// `Crop::extra` keys — is preserved untouched; the app host
+    /// diffs with [`crop_props_differ_from_model`] and writes
+    /// [`CropProps::to_model_crop_option`] at its boundary (see that
+    /// field). All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -2461,6 +2552,11 @@ impl ClipPropsView {
         // `transition`/`transition_cut_index` are likewise
         // deliberately not written (T2331 seam, see the doc
         // comment): a model clip has no transition storage.
+        // `crop` is likewise deliberately not written (T2549 seam,
+        // see the doc comment): `clip.transform.crop` is preserved
+        // untouched — unknown `Crop::extra` keys included — and the
+        // app host writes it at apply time on a
+        // `crop_props_differ_from_model` diff.
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -2541,7 +2637,13 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// [`ClipPropsView::apply_to_model_clip`], and the source data lives
 /// on `model::Project::multicam_sources`, not on the clip, so it has
 /// no model-backed entry here either; the host diffs against the
-/// source via [`multicam_props_differ_from_source`]), and
+/// source via [`multicam_props_differ_from_source`]),
+/// `crop` (the Crop section's model-seeded snapshot, T2549 — also
+/// not written back by
+/// [`ClipPropsView::apply_to_model_clip`]; although the crop lives
+/// on the clip at `transform.crop`, the app-boundary seam keeps it
+/// out of this list exactly like `multicam`, and the host diffs it
+/// against the clip via [`crop_props_differ_from_model`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -2699,7 +2801,10 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// as a modification against a seeded baseline view. Other view-only
 /// fields (see [`changed_fields`], including `name`) are never
 /// reported; a stabilization-only difference between views counts
-/// as a change (one entry per differing stabilization field).
+/// as a change (one entry per differing stabilization field). The
+/// `crop` snapshot (T2549) is likewise never reported here — it is
+/// diffed against the model clip by the app host via
+/// [`crop_props_differ_from_model`], not view-vs-view.
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -3771,6 +3876,259 @@ fn show_multicam_controls(ui: &mut egui::Ui, multicam: &mut MulticamProps) {
     ui.label(egui::RichText::new(MULTICAM_APPLY_NOTE).small().weak());
 }
 
+/// Editable crop snapshot for the Crop section (T2549, migration
+/// 3.3.3): one clip's per-edge crop shaves as fractions of the source
+/// texture dimension on that axis — the
+/// [`crate::crop::CropRect`] spelling of the model rect
+/// (`model::Crop`: `x = left`, `y = top`, `width = 1 - left - right`,
+/// `height = 1 - top - bottom`; all normalised texture fractions,
+/// `crop.rs` read-first). Stored on [`ClipPropsView::crop`]; see that
+/// field for the seeding/resolution split and the app-boundary apply
+/// seam — this struct itself writes nothing to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CropProps {
+    /// Fraction shaved off the left edge (model `crop.x`).
+    pub left: f32,
+    /// Fraction shaved off the top edge (model `crop.y`).
+    pub top: f32,
+    /// Fraction shaved off the right edge
+    /// (`1 - x - width` on the model side).
+    pub right: f32,
+    /// Fraction shaved off the bottom edge
+    /// (`1 - y - height` on the model side).
+    pub bottom: f32,
+    /// Whether the edges were seeded from the actual model crop on
+    /// the clip (`true` — including the resolved-identity seed for an
+    /// absent crop, see [`crop_props_from_model_clip`]) or are an
+    /// unseeded placeholder (`false`, the [`Default`]). The section
+    /// shows an honest unavailable note and no editors while `false`,
+    /// and [`crop_props_differ_from_model`] never reports a diff for
+    /// one (the T2505 unresolved rule). Unlike multicam there is no
+    /// second data level to resolve from, so `from_model_clip*`
+    /// always seeds `true`.
+    pub resolved: bool,
+}
+
+impl Default for CropProps {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            resolved: false,
+        }
+    }
+}
+
+impl CropProps {
+    /// Sanitize in place (see [`sanitize_crop_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_crop_props(self);
+    }
+
+    /// The snapshot as a [`crate::crop::CropRect`] (raw edges —
+    /// callers sanitize via `CropRect::sanitized` where needed; the
+    /// conversion fns in this module sanitize first).
+    pub fn rect(&self) -> crate::crop::CropRect {
+        crate::crop::CropRect {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+        }
+    }
+
+    /// Snapshot from a `CropRect`, sanitized and marked resolved
+    /// (the rect is the seeded model spelling — see
+    /// [`crop_props_from_model_clip`]).
+    pub fn from_rect(rect: crate::crop::CropRect) -> Self {
+        let clean = rect.sanitized();
+        Self {
+            left: clean.left,
+            top: clean.top,
+            right: clean.right,
+            bottom: clean.bottom,
+            resolved: true,
+        }
+    }
+
+    /// Restore the identity crop (all edges `0.0`), keeping
+    /// [`resolved`](Self::resolved) as-is — the section's Reset
+    /// button. Pure view state: the model clip changes only when the
+    /// app host applies a resulting diff.
+    pub fn reset(&mut self) {
+        self.left = 0.0;
+        self.top = 0.0;
+        self.right = 0.0;
+        self.bottom = 0.0;
+    }
+
+    /// The model spelling of this snapshot:
+    /// `Some(model::Crop)` via `CropRect::to_model_crop`
+    /// (`x = left`, `y = top`, `width = 1 - left - right`,
+    /// `height = 1 - top - bottom`, sanitized on a copy), or `None`
+    /// for the identity rect — so callers can store an absent
+    /// `Transform.crop` instead of a full-frame one. Pure conversion
+    /// (reads the sanitized rect only); callers must gate the write
+    /// on [`crop_props_differ_from_model`] so an unresolved
+    /// placeholder never lands (and so an `extra`-carrying model
+    /// crop is not churned by an unrelated apply).
+    pub fn to_model_crop_option(&self) -> Option<model::Crop> {
+        self.rect().to_model_crop_option()
+    }
+}
+
+/// Sanitize a [`CropProps`] snapshot in place (T2549): every edge
+/// goes through `CropRect::sanitize` — non-finite edges fall back to
+/// `0.0`, edges clamp into `0.0..=0.9` (a fraction of the texture
+/// dimension; the model `Crop` units are normalised fractions —
+/// `x`/`y`/`width`/`height` of the frame — so the `0.9` cap sits
+/// inside the web's `0..=1` fraction range), and each opposite pair
+/// is scaled back proportionally when `left + right` / `top + bottom`
+/// would exceed `0.99`, leaving at least `MIN_VISIBLE_FRACTION` of
+/// the texture visible so a renderer never divides by a
+/// zero/negative visible area (the `crate::crop` invariants — the
+/// same clamp the model conversions apply). `-0.0` edges normalise
+/// to `0.0` via the clamp. [`resolved`](CropProps::resolved) is
+/// left untouched, and an identity snapshot stays `Some` (unlike
+/// the multicam blank-id drop: identity is a real, resolved state).
+pub fn sanitize_crop_props(props: &mut CropProps) {
+    let clean = props.rect().sanitized();
+    props.left = clean.left;
+    props.top = clean.top;
+    props.right = clean.right;
+    props.bottom = clean.bottom;
+}
+
+/// Resolved crop snapshot from a model clip (T2549) — the seeding
+/// entry point for `from_model_clip*` and the app host's
+/// `reconcile_inspector` re-seed (STOP-reported hunk A): always
+/// `Some`, [`resolved`](CropProps::resolved) `true`, because the
+/// crop is clip-local data (`clip.transform.crop`) fully readable
+/// here. A stored `model::Crop` maps through
+/// `CropRect::from_model_crop` (`left = x`, `top = y`,
+/// `right = 1 - x - width`, `bottom = 1 - y - height`, clamped to
+/// the `CropRect` invariants — unrepresentable crops such as an
+/// edge over `0.9` are clamped, exactly as in `crop.rs`); an absent
+/// crop (`None`, the common case) seeds the resolved identity rect
+/// so the Crop section can create a crop where none existed — its
+/// [`to_model_crop_option`](CropProps::to_model_crop_option) still
+/// converts back to `None`, and
+/// [`crop_props_differ_from_model`] reports no diff against the
+/// absent crop. Pure: reads `clip` only.
+pub fn crop_props_from_model_clip(clip: &model::Clip) -> Option<CropProps> {
+    let rect = match &clip.transform.crop {
+        Some(crop) => crate::crop::CropRect::from_model_crop(crop),
+        None => crate::crop::CropRect::default(),
+    };
+    Some(CropProps::from_rect(rect))
+}
+
+/// Whether a crop snapshot's sanitized edges differ from the model
+/// clip's crop (T2549) — the app host's apply-time diff (the
+/// multicam snapshot's [`multicam_props_differ_from_source`] is the
+/// precedent; here the comparison target is the clip itself, since
+/// the crop is clip-local): `true` when the snapshot's sanitized
+/// rect differs from the rect seeded by
+/// [`crop_props_from_model_clip`] (absent model crop == identity
+/// rect, so an untouched identity snapshot never differs, and a
+/// Reset back to identity differs exactly when the model still
+/// carries a crop — writing `None` then clears it). Unknown
+/// `model::Crop::extra` keys have no snapshot counterpart and are
+/// never compared (they survive unless the app write replaces the
+/// crop — see [`CropProps::to_model_crop_option`]). Always `false`
+/// for unresolved snapshots: there is no seeded model data to
+/// persist, so an unseeded placeholder never writes (the T2505
+/// unresolved rule). Exact `==` on sanitized rects, matching the
+/// file's no-epsilon convention. Pure: reads both inputs only.
+pub fn crop_props_differ_from_model(props: &CropProps, clip: &model::Clip) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let seeded = crop_props_from_model_clip(clip).expect("crop seed is always Some");
+    props.rect().sanitized() != seeded.rect().sanitized()
+}
+
+/// Render the Crop section (T2549, migration 3.3.3): a "Crop"
+/// collapsing section over a [`CropProps`] snapshot, sanitized
+/// first. One `DragValue` row per edge (Left / Top / Right / Bottom,
+/// texture fractions `0.0..=1.0`, sanitized after each row so an
+/// over-full opposite pair scales back before the next row reads
+/// it — the `crate::crop::render_crop_panel` pattern, reimplemented
+/// as rows because that panel heads itself with `ui.heading("Crop")`
+/// and needs a source texture size for its aspect presets, neither
+/// of which the inspector has), a visible-size readout, a Reset
+/// button, and [`CROP_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — persistence is the
+/// app host's apply (see [`ClipPropsView::crop`]), and no preview
+/// drag handles are offered here (on-preview handles stay a
+/// follow-up; `crate::crop`'s handle geometry exists unwired). An
+/// unresolved snapshot (placeholder — only manually built views;
+/// `from_model_clip*` always seeds resolved) shows an unavailable
+/// note with no editors. [`render_inspector`] calls this for visual
+/// kinds carrying a snapshot, after Transform; also callable
+/// standalone.
+pub fn render_crop_section(ui: &mut egui::Ui, crop: &mut CropProps) {
+    sanitize_crop_props(crop);
+    let _ = egui::CollapsingHeader::new("Crop")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_crop_controls(ui, crop);
+        });
+}
+
+/// Crop controls without the section heading (factored out of
+/// [`render_crop_section`] like the multicam/stabilization
+/// controls): per-edge `DragValue` rows, the visible-size readout,
+/// and Reset. Sanitizes first (idempotent) and after each row.
+fn show_crop_controls(ui: &mut egui::Ui, crop: &mut CropProps) {
+    sanitize_crop_props(crop);
+    if !crop.resolved {
+        ui.label(
+            egui::RichText::new("Crop unavailable — no model crop was seeded for this clip")
+                .small()
+                .weak(),
+        );
+        ui.label(egui::RichText::new(CROP_APPLY_NOTE).small().weak());
+        return;
+    }
+    // One DragValue per edge, fraction of the texture width/height
+    // on that axis (0.0..=1.0 widget range; `sanitize_crop_props`
+    // then applies the CropRect cap/pair rules). Sanitize after
+    // each row so a pair over-fill is scaled back immediately.
+    let edge_row = |ui: &mut egui::Ui, value: &mut f32, text: &str| {
+        ui.horizontal(|ui| {
+            ui.label(text);
+            ui.add(
+                DragValue::new(value)
+                    .range(0.0..=1.0)
+                    .speed(0.01),
+            );
+        });
+    };
+    edge_row(ui, &mut crop.left, "Left");
+    sanitize_crop_props(crop);
+    edge_row(ui, &mut crop.top, "Top");
+    sanitize_crop_props(crop);
+    edge_row(ui, &mut crop.right, "Right");
+    sanitize_crop_props(crop);
+    edge_row(ui, &mut crop.bottom, "Bottom");
+    sanitize_crop_props(crop);
+
+    let rect = crop.rect().sanitized();
+    ui.label(format!(
+        "Visible {:.0}% × {:.0}%",
+        rect.width_fraction() * 100.0,
+        rect.height_fraction() * 100.0
+    ));
+    if ui.button("Reset").clicked() {
+        crop.reset();
+    }
+    ui.label(egui::RichText::new(CROP_APPLY_NOTE).small().weak());
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -4081,22 +4439,25 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///    [`render_multicam_section`] (mounted T2505; see
 ///    [`ClipPropsView::multicam`]).
 /// 5. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
-/// 6. `"Linked"` — only when the view carries a linked-group
+/// 6. `"Crop"` — visual kinds carrying a crop snapshot, via
+///    [`render_crop_section`] (mounted T2549; see
+///    [`ClipPropsView::crop`]).
+/// 7. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 7. `"Nested sequence"` — only when the view carries a nested-
+/// 8. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
-/// 8. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 9. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
-/// 9. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 10. `"Audio effects"` — audio-carrying kinds, via
+/// 10. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 11. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 11. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 12. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–11 that its kind/snapshots
+/// clip renders only the subset in rows 1–12 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -4109,6 +4470,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Transition",
     "Multicam",
     "Transform",
+    "Crop",
     "Linked",
     "Nested sequence",
     "Stabilization",
@@ -4168,7 +4530,8 @@ pub fn inspector_section_count() -> usize {
 /// clip: that gating stays in [`render_inspector`] (Timing for every
 /// kind, Speed and Transition for Video/Audio clips, Multicam when
 /// the view carries a multicam snapshot, Transform for
-/// visual kinds, Linked / Nested sequence when the view carries
+/// visual kinds, Crop for visual kinds carrying a crop snapshot,
+/// Linked / Nested sequence when the view carries
 /// those snapshots,
 /// Stabilization for video, Audio and Audio effects for
 /// audio-carrying kinds, Text for text clips). A
@@ -4192,7 +4555,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `11` — one tab per section title, so tab index == section index (see
+/// `12` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -4208,7 +4571,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `10`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `11`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -4685,11 +5048,12 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 1 | 2 => matches!(clip.kind, ClipKind::Video | ClipKind::Audio),
                 3 => clip.multicam.is_some(),
                 4 => clip.kind.is_visual(),
-                5 => clip.group_id.is_some(),
-                6 => clip.nested_sequence_id.is_some(),
-                7 => clip.kind.is_video(),
-                8 | 9 => clip.kind.has_audio(),
-                10 => clip.kind.is_text(),
+                5 => clip.kind.is_visual() && clip.crop.is_some(),
+                6 => clip.group_id.is_some(),
+                7 => clip.nested_sequence_id.is_some(),
+                8 => clip.kind.is_video(),
+                9 | 10 => clip.kind.has_audio(),
+                11 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -4975,6 +5339,27 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         }
                     });
                 ui.add_space(8.0);
+            }
+
+            // Crop (T2549, migration 3.3.3): placed after Transform
+            // (its canvas-geometry neighbour), before Linked, and
+            // shown for visual kinds when the view carries a crop
+            // snapshot (seeded resolved by `from_model_clip*` —
+            // identity when the clip has no crop yet — see
+            // `ClipPropsView::crop`). The section edits the snapshot
+            // only; persistence is the app host's apply, and its own
+            // `CROP_APPLY_NOTE` says as much in-panel.
+            if clip.kind.is_visual() {
+                let crop_is_some = clip.crop.is_some();
+                if crop_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Crop") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(crop) = clip.crop.as_mut() {
+                        render_crop_section(ui, crop);
+                    }
+                    ui.add_space(8.0);
+                }
             }
 
             // Linked group & nested sequence (T1728, migration 3.5.2
@@ -9324,8 +9709,8 @@ mod tests {
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
-        // Linked / Nested sequence / Stabilization / Audio / Audio
-        // effects / Text).
+        // Crop / Linked / Nested sequence / Stabilization / Audio /
+        // Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -9334,6 +9719,7 @@ mod tests {
                 "Transition",
                 "Multicam",
                 "Transform",
+                "Crop",
                 "Linked",
                 "Nested sequence",
                 "Stabilization",
@@ -9343,7 +9729,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 11);
+        assert_eq!(inspector_section_count(), 12);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -9357,12 +9743,13 @@ mod tests {
         assert_eq!(inspector_section_tab("Transition"), 2);
         assert_eq!(inspector_section_tab("Multicam"), 3);
         assert_eq!(inspector_section_tab("Transform"), 4);
-        assert_eq!(inspector_section_tab("Linked"), 5);
-        assert_eq!(inspector_section_tab("Nested sequence"), 6);
-        assert_eq!(inspector_section_tab("Stabilization"), 7);
-        assert_eq!(inspector_section_tab("Audio"), 8);
-        assert_eq!(inspector_section_tab("Audio effects"), 9);
-        assert_eq!(inspector_section_tab("Text"), 10);
+        assert_eq!(inspector_section_tab("Crop"), 5);
+        assert_eq!(inspector_section_tab("Linked"), 6);
+        assert_eq!(inspector_section_tab("Nested sequence"), 7);
+        assert_eq!(inspector_section_tab("Stabilization"), 8);
+        assert_eq!(inspector_section_tab("Audio"), 9);
+        assert_eq!(inspector_section_tab("Audio effects"), 10);
+        assert_eq!(inspector_section_tab("Text"), 11);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -9375,7 +9762,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 11);
+        assert_eq!(inspector_tab_count(), 12);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -9388,6 +9775,7 @@ mod tests {
             "Transition",
             "Multicam",
             "Transform",
+            "Crop",
             "Linked",
             "Nested sequence",
             "Stabilization",
@@ -9417,7 +9805,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [11, 12, 100, usize::MAX] {
+        for tab in [12, 13, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -9427,18 +9815,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (10, "Text").
-        assert_eq!(inspector_tab_count(), 11);
+        // out-of-bounds clamps to the last tab (11, "Text").
+        assert_eq!(inspector_tab_count(), 12);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [11, 12, 100, usize::MAX] {
+        for tab in [12, 13, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 10, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 11, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -9458,10 +9846,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [11, usize::MAX] {
+        for forged in [12, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 10, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 11, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -9479,9 +9867,10 @@ mod tests {
         assert!(!pending_inspector_tab_scroll(None, "Timing"));
         assert!(pending_inspector_tab_scroll(Some(0), "Timing"));
         assert!(pending_inspector_tab_scroll(Some(3), "Multicam"));
-        assert!(pending_inspector_tab_scroll(Some(10), "Text"));
-        assert!(!pending_inspector_tab_scroll(Some(10), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(5), "Crop"));
+        assert!(pending_inspector_tab_scroll(Some(11), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(11), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(12), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -9513,6 +9902,7 @@ mod tests {
             "render_transition_snapshot_section(ui, clip)",
             "render_multicam_section(ui, multicam)",
             "CollapsingHeader::new(\"Transform\")",
+            "render_crop_section(ui, crop)",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
@@ -9539,6 +9929,7 @@ mod tests {
         // helpers (called above in order): pin those titles too.
         for marker in [
             "CollapsingHeader::new(\"Multicam\")",
+            "CollapsingHeader::new(\"Crop\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Audio effects\")",
@@ -10213,5 +10604,294 @@ mod tests {
         let snapshot = view.multicam.expect("tag-only snapshot survives");
         assert!(!snapshot.resolved);
         assert_eq!(snapshot.source_id, "mcsrc_1");
+    }
+
+    // --- crop snapshot (T2549, migration 3.3.3) ---
+
+    /// Model clip carrying a stored crop (exact binary fractions so
+    /// the f64 -> f32 -> f64 round trip is exact) plus an unknown
+    /// extra key: `x=0.125, y=0.25, width=0.5, height=0.625`, i.e.
+    /// per-edge shaves left=0.125, top=0.25, right=0.375,
+    /// bottom=0.125.
+    fn cropped_model_clip() -> crate::model::Clip {
+        let mut clip = sample_model_clip();
+        clip.transform.crop = Some(crate::model::Crop {
+            x: 0.125,
+            y: 0.25,
+            width: 0.5,
+            height: 0.625,
+            extra: std::collections::BTreeMap::from([(
+                "futureCropField".to_string(),
+                serde_json::json!("feather"),
+            )]),
+        });
+        clip
+    }
+
+    #[test]
+    fn crop_props_from_model_seeding_and_roundtrip() {
+        // Absent model crop: resolved identity seed (so a crop can be
+        // created where none existed), in the free helper and in
+        // `from_model_clip*`; `new()` (no clip) stays `None`.
+        let plain = sample_model_clip();
+        assert_eq!(plain.transform.crop, None);
+        let seeded = crop_props_from_model_clip(&plain).expect("always seeds Some");
+        assert!(seeded.resolved);
+        assert_eq!(seeded.rect(), crate::crop::CropRect::default());
+        assert_eq!(seeded.to_model_crop_option(), None);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).crop,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").crop, None);
+        assert_eq!(CropProps::default().resolved, false);
+
+        // Stored crop: edges map x/y/1-x-w/1-y-h exactly, resolved,
+        // and convert back to the same model rect (extra keys have
+        // no snapshot counterpart and drop on conversion — the
+        // differ never churns them, see the differ test).
+        let clip = cropped_model_clip();
+        let seeded = crop_props_from_model_clip(&clip).expect("stored crop seeds");
+        assert!(seeded.resolved);
+        assert_eq!(seeded.left, 0.125);
+        assert_eq!(seeded.top, 0.25);
+        assert_eq!(seeded.right, 0.375);
+        assert_eq!(seeded.bottom, 0.125);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&clip).crop,
+            Some(seeded.clone())
+        );
+        let model = seeded
+            .to_model_crop_option()
+            .expect("non-identity converts to Some");
+        assert_eq!(model.x, 0.125);
+        assert_eq!(model.y, 0.25);
+        assert_eq!(model.width, 0.5);
+        assert_eq!(model.height, 0.625);
+
+        // Full-frame stored crop seeds the identity rect (and
+        // converts back to `None`, the absent spelling).
+        let mut full = sample_model_clip();
+        full.transform.crop = Some(crate::model::Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            extra: std::collections::BTreeMap::new(),
+        });
+        let seeded = crop_props_from_model_clip(&full).expect("full-frame seeds");
+        assert!(seeded.resolved);
+        assert_eq!(seeded.rect(), crate::crop::CropRect::default());
+        assert_eq!(seeded.to_model_crop_option(), None);
+    }
+
+    #[test]
+    fn crop_sanitize_clamps_edges_and_pairs() {
+        // Per-edge: below 0 -> 0, above the CropRect cap -> 0.9
+        // (inside the 0..=1 fraction range), non-finite -> 0.
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.crop = Some(CropProps {
+            left: -0.5,
+            top: 1.5,
+            right: f32::NAN,
+            bottom: f32::INFINITY,
+            resolved: true,
+        });
+        view.sanitize();
+        let props = view.crop.expect("identity-ish snapshot stays Some");
+        assert_eq!(props.left, 0.0);
+        assert_eq!(props.top, crate::crop::MAX_EDGE_FRACTION);
+        assert!(props.top <= 1.0);
+        assert_eq!(props.right, 0.0);
+        assert_eq!(props.bottom, 0.0);
+        assert!(props.resolved);
+
+        // -0.0 normalises to +0.0 through the clamp.
+        let mut props = CropProps {
+            left: -0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            resolved: true,
+        };
+        sanitize_crop_props(&mut props);
+        assert_eq!(props.left, 0.0);
+        assert!(props.left.is_sign_positive());
+
+        // Opposite pair over-fill scales back proportionally to the
+        // 0.99 pair bound (visible sliver preserved).
+        let mut props = CropProps {
+            left: 0.8,
+            right: 0.8,
+            top: 0.0,
+            bottom: 0.0,
+            resolved: true,
+        };
+        props.sanitize();
+        assert!(
+            (props.left + props.right - crate::crop::MAX_EDGE_PAIR_FRACTION).abs() < 1e-5,
+            "pair sum {}",
+            props.left + props.right
+        );
+        assert!((props.left - props.right).abs() < 1e-6);
+
+        // In-range edges are kept verbatim (idempotent sanitize).
+        let mut props = CropProps {
+            left: 0.125,
+            top: 0.25,
+            right: 0.375,
+            bottom: 0.125,
+            resolved: true,
+        };
+        let before = props.clone();
+        sanitize_crop_props(&mut props);
+        assert_eq!(props, before);
+    }
+
+    #[test]
+    fn crop_differ_from_model_cases() {
+        // Freshly seeded snapshots never differ (stored crop,
+        // absent crop, and full-frame spellings alike).
+        let cropped = cropped_model_clip();
+        let seeded = crop_props_from_model_clip(&cropped).expect("seeded");
+        assert!(!crop_props_differ_from_model(&seeded, &cropped));
+
+        let plain = sample_model_clip();
+        let identity = crop_props_from_model_clip(&plain).expect("seeded identity");
+        assert!(!crop_props_differ_from_model(&identity, &plain));
+
+        // Any edge edit differs; Reset restores the no-diff state
+        // against an uncropped clip, and is itself a diff against a
+        // cropped clip (applying it writes `None`, clearing).
+        let mut edited = identity.clone();
+        edited.left = 0.25;
+        assert!(crop_props_differ_from_model(&edited, &plain));
+        edited.reset();
+        assert!(!crop_props_differ_from_model(&edited, &plain));
+
+        let mut cleared = seeded.clone();
+        cleared.reset();
+        assert!(crop_props_differ_from_model(&cleared, &cropped));
+        assert_eq!(cleared.to_model_crop_option(), None);
+
+        // Cross-clip: the identity snapshot differs from a cropped
+        // model clip, the cropped seed differs from an uncropped one.
+        assert!(crop_props_differ_from_model(&identity, &cropped));
+        assert!(crop_props_differ_from_model(&seeded, &plain));
+
+        // Unresolved placeholders never differ (nothing seeded to
+        // persist), whatever their edges hold.
+        let mut placeholder = CropProps::default();
+        placeholder.left = 0.5;
+        assert!(!placeholder.resolved);
+        assert!(!crop_props_differ_from_model(&placeholder, &cropped));
+        assert!(!crop_props_differ_from_model(&placeholder, &plain));
+    }
+
+    #[test]
+    fn crop_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2549): `apply_to_model_clip` preserves
+        // `transform.crop` (incl. unknown extra keys) untouched, and
+        // neither changed-fields list reports the snapshot — the
+        // app host diffs via `crop_props_differ_from_model`.
+        let mut clip = cropped_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.crop = Some(CropProps {
+            left: 0.5,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            resolved: true,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        let crop_before = clip.transform.crop.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.transform.crop, crop_before);
+
+        let mut baseline_clip = cropped_model_clip();
+        ClipPropsView::from_model_clip(&cropped_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn crop_section_and_inspector_render_headless() {
+        // Standalone section over a resolved, sanitized snapshot:
+        // rendering alone mutates nothing.
+        let expected = CropProps {
+            left: 0.125,
+            top: 0.25,
+            right: 0.375,
+            bottom: 0.125,
+            resolved: true,
+        };
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_crop_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Unresolved placeholder also renders headlessly (the
+        // honest unavailable section) and stays unresolved.
+        let mut props = CropProps::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_crop_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props, CropProps::default());
+
+        // Full inspector, resolved snapshot seeded by hand on a
+        // `new` view: selection + snapshot survive the render.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.crop = Some(expected.clone());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.crop, Some(expected));
+
+        // Full inspector from_model_clip* (resolved seed incl. the
+        // stored-crop edges): survives render untouched.
+        let clip = cropped_model_clip();
+        let seeded = crop_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.crop, seeded);
+
+        // None case: an unseeded `new` view renders the inspector
+        // without a Crop section and keeps `crop == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.crop, None);
     }
 }

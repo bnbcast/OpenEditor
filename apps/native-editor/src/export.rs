@@ -165,6 +165,23 @@
 //! unchanged (their error strings are golden-pinned), so the spawn
 //! logic is deliberately duplicated rather than refactored through
 //! the observed path.
+//!
+//! LUT grading (T2551) rides the same stage-`'video'` surgery: a
+//! generalized segment-append helper splices a pre-escaped
+//! `lut3d=...` segment (resolved by queue validation through
+//! `crate::color::lut_export_filter_chain_for_path`; `None` there
+//! is the identity no-segment case) onto the concat/xfade
+//! terminal `[v]` BEFORE the burn-in `subtitles` segment --
+//! `[v]<lut>[vlut]` then `[vlut]subtitles=...[vout]`, or
+//! `[v]<lut>[vout]` without burn-in -- in
+//! [`build_concat_export_args_with_lut_burnin`] /
+//! [`build_xfade_export_args_with_lut_burnin`] and their sync and
+//! observed `run_*_with_lut_burnin` runners. The segment is
+//! spliced verbatim (never re-escaped here). This is deliberately
+//! NOT threaded through [`NativeExportStages`] or
+//! [`run_native_export_with_options`] (their `burn_in_ass` plain
+//! path is unchanged); the export-queue path resolves the segment
+//! itself and selects these runners directly.
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -3068,14 +3085,33 @@ pub fn build_concat_export_args_with_burnin(
     Ok(args)
 }
 
-/// Append the post-`[v]` `subtitles` burn-in segment to a built
-/// concat/xfade argv (T2462 extraction of the surgery
-/// [`build_concat_export_args_with_burnin`] used to inline, shared
-/// with [`build_xfade_export_args_with_burnin`]): the
-/// `-filter_complex` value gains `;[v]subtitles=<escaped>[vout]`
-/// LAST and the single `-map` switches from `[v]` to `[vout]`.
-/// `escaped` is the already-escaped sidecar path.
-fn apply_burnin_to_export_args(args: &mut Vec<OsString>, escaped: &str) -> Result<(), String> {
+/// Append one post-terminal filter segment to a built concat/xfade
+/// argv (T2551 generalization of the T2462 burn-in surgery below;
+/// shared by the burn-in and LUT builders): the
+/// `-filter_complex` value gains
+/// `;[{input_label}]{segment}[{out_label}]` LAST and the single
+/// `-map` switches to `[{out_label}]`. `input_label`/`out_label`
+/// are bare labels (no brackets, e.g. `v`, `vlut`, `vout`) and
+/// `segment` is spliced verbatim -- callers pass an already-built,
+/// already-escaped segment (for burn-in `subtitles=<escaped>`; for
+/// LUT the `lut3d=<escaped>` string from
+/// `crate::color::lut_export_filter_chain_for_path`), never a raw
+/// path.
+///
+/// Mechanics and error order are exactly the former inline
+/// burn-in surgery, preserved so burn-in argv stays
+/// byte-identical: find `-filter_complex` (else the named
+/// internal error), require its value, append the segment to that
+/// one element, then find `-map` (else its named internal error),
+/// require its value, and rewrite it to the output label. The
+/// graph is mutated before the `-map` checks, as before; callers
+/// discard `args` on `Err`, so no partially-spliced argv escapes.
+fn apply_segment_to_export_args(
+    args: &mut Vec<OsString>,
+    input_label: &str,
+    segment: &str,
+    out_label: &str,
+) -> Result<(), String> {
     let Some(graph_index) = args.iter().position(|arg| arg.to_str() == Some("-filter_complex"))
     else {
         return Err(
@@ -3087,15 +3123,77 @@ fn apply_burnin_to_export_args(args: &mut Vec<OsString>, escaped: &str) -> Resul
         return Err("internal error: ffmpeg -filter_complex value is missing".to_string());
     }
     let existing = args[graph_value_index].to_string_lossy().into_owned();
-    args[graph_value_index] = OsString::from(format!("{existing};[v]subtitles={escaped}[vout]"));
+    args[graph_value_index] =
+        OsString::from(format!("{existing};[{input_label}]{segment}[{out_label}]"));
     let Some(map_index) = args.iter().position(|arg| arg.to_str() == Some("-map")) else {
         return Err("internal error: ffmpeg args are missing the -map output".to_string());
     };
     if map_index + 1 >= args.len() {
         return Err("internal error: ffmpeg -map value is missing".to_string());
     }
-    args[map_index + 1] = OsString::from("[vout]");
+    args[map_index + 1] = OsString::from(format!("[{out_label}]"));
     Ok(())
+}
+
+/// Append the post-`[v]` `subtitles` burn-in segment to a built
+/// concat/xfade argv (T2462 extraction of the surgery
+/// [`build_concat_export_args_with_burnin`] used to inline, shared
+/// with [`build_xfade_export_args_with_burnin`]): the
+/// `-filter_complex` value gains `;[v]subtitles=<escaped>[vout]`
+/// LAST and the single `-map` switches from `[v]` to `[vout]`.
+/// `escaped` is the already-escaped sidecar path. Thin
+/// specialization of [`apply_segment_to_export_args`] (`v` ->
+/// `subtitles=<escaped>` -> `vout`), so its argv -- graph suffix
+/// and `-map` value alike -- is byte-identical to the pre-T2551
+/// inline surgery the golden tests pin.
+fn apply_burnin_to_export_args(args: &mut Vec<OsString>, escaped: &str) -> Result<(), String> {
+    apply_segment_to_export_args(args, "v", &format!("subtitles={escaped}"), "vout")
+}
+
+/// Splice the optional LUT and burn-in segments onto a built
+/// concat/xfade argv's terminal `[v]` label, LUT first (T2551;
+/// shared by [`build_concat_export_args_with_lut_burnin`] and
+/// [`build_xfade_export_args_with_lut_burnin`], whose terminal
+/// label is `[v]` in every shape -- concat node, single-clip
+/// scale chain, or the xfade fold's final join). `lut_segment`
+/// is the pre-escaped segment verbatim (`None` is the identity
+/// case and splices nothing); `escaped_burn_in` is the
+/// already-escaped sidecar path. Compositions: neither ->
+/// untouched (builders delegate before calling, so this arm is
+/// only a defensive no-op); LUT only ->
+/// `;[v]<lut>[vout]`; burn-in only -> the exact
+/// [`apply_burnin_to_export_args`] segment; both ->
+/// `;[v]<lut>[vlut];[vlut]subtitles=<escaped>[vout]` (the
+/// intermediate `[vlut]` label collides with nothing: per-input
+/// labels are `[v{i}]`/`[x{i}]`, the fold terminal is `[v]`, and
+/// `[vout]` is reserved for the map target). Each splice also
+/// rewrites `-map`, so the both-present case ends mapped to
+/// `[vout]` with `subtitles` LAST.
+fn apply_lut_burnin_segments(
+    args: &mut Vec<OsString>,
+    lut_segment: Option<&str>,
+    escaped_burn_in: Option<&str>,
+) -> Result<(), String> {
+    match (lut_segment, escaped_burn_in) {
+        (None, None) => Ok(()),
+        (Some(lut_segment), None) => {
+            apply_segment_to_export_args(args, "v", lut_segment, "vout")
+        }
+        (None, Some(escaped_burn_in)) => {
+            apply_burnin_to_export_args(args, escaped_burn_in)
+        }
+        (Some(lut_segment), Some(escaped_burn_in)) => {
+            apply_segment_to_export_args(args, "v", lut_segment, "vlut")?;
+            // Burn-in surgery retargeted at the LUT output: the
+            // `subtitles` segment reads `[vlut]`, not `[v]`.
+            apply_segment_to_export_args(
+                args,
+                "vlut",
+                &format!("subtitles={escaped_burn_in}"),
+                "vout",
+            )
+        }
+    }
 }
 
 /// Model-B xfade variant of [`build_concat_export_args_with_burnin`]
@@ -3121,6 +3219,103 @@ pub fn build_xfade_export_args_with_burnin(
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
     let mut args = build_xfade_export_args(clips, joins, output)?;
     apply_burnin_to_export_args(&mut args, &escaped)?;
+    Ok(args)
+}
+
+/// Build the ffmpeg argv for a P0 cuts-only concat export, with an
+/// optional LUT grade and optional caption burn-in appended after
+/// the concat (T2551; the LUT+burn-in variant of
+/// [`build_concat_export_args_with_burnin`]).
+///
+/// `lut_segment` is a complete, already-escaped filter segment
+/// spliced VERBATIM onto the post-concat `[v]` label -- in
+/// practice the `lut3d=<escaped>` string from
+/// `crate::color::lut_export_filter_chain_for_path` at full
+/// strength; this builder never re-escapes, probes, or validates
+/// it. `None` is the identity case (that resolver's
+/// sanitized-intensity-`0` result) and splices nothing; a caller
+/// with no LUT segment passes `None`, not `Some("")`. The four
+/// compositions, exactly:
+///
+/// - both `None`: delegates to [`build_concat_export_args`],
+///   byte-identical;
+/// - LUT only: `;[v]<lut_segment>[vout]` appended LAST to the
+///   one `-filter_complex` element, `-map [vout]`;
+/// - burn-in only: exactly [`build_concat_export_args_with_burnin`]
+///   (`;[v]subtitles=<escaped>[vout]`, `-map [vout]`);
+/// - both: `;[v]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vout]`
+///   -- LUT BEFORE burn-in (matching preview order and burn-in's
+///   subtitles-LAST rule), the intermediate `[vlut]` label
+///   colliding with nothing, `-map [vout]`.
+///
+/// A single clip has no concat node (its scale chain labels `[v]`
+/// directly, as in the burn-in builder) and gets the same trailing
+/// composition. When `burn_in_ass` is `Some` the sidecar path is
+/// escaped first by [`escape_subtitles_filter_path`] -- its named
+/// `Err` propagates verbatim before any argv is built, winning
+/// over clip validation exactly as in
+/// [`build_concat_export_args_with_burnin`]; otherwise
+/// clip/output validation errors are exactly
+/// [`build_concat_export_args`]'s. No `-i` input is added for the
+/// sidecar or the `.cube` file (the filters open them), so the
+/// `-protocol_whitelist file` per-input invariant is untouched.
+///
+/// Pure: this builder assumes the caller has already decided the
+/// `lut3d`/`subtitles` filters are available (the export queue
+/// probe-gates both; see `execute_native`'s LUT validation) and
+/// has resolved (or rejected) the LUT intensity -- spawning this
+/// argv against an ffmpeg without `lut3d` fails at filtergraph
+/// initialisation under the runners' `stage 'video': ` errors.
+pub fn build_concat_export_args_with_lut_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    // Escape before building any argv, as in the burn-in variant:
+    // an unrepresentable path is a named Err here, never a corrupt
+    // filtergraph at spawn time.
+    let escaped_burn_in = burn_in_ass.map(escape_subtitles_filter_path).transpose()?;
+    if lut_segment.is_none() && escaped_burn_in.is_none() {
+        return build_concat_export_args(clips, output);
+    }
+    let mut args = build_concat_export_args(clips, output)?;
+    apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
+    Ok(args)
+}
+
+/// Model-B xfade variant of
+/// [`build_concat_export_args_with_lut_burnin`] (T2551): the same
+/// four compositions spliced onto the xfade graph's terminal
+/// label, which is `[v]` -- the fold's final join output, exactly
+/// as the concat builder's `[v]` is its concat output (and the
+/// label the plain/delegated graphs map and end at, so all-`None`/
+/// single-clip delegation keeps the same terminal). With both
+/// arguments `None` this delegates to [`build_xfade_export_args`]
+/// byte-identically (including its all-`None`/single-clip concat
+/// delegation); LUT only appends `;[v]<lut_segment>[vout]`;
+/// burn-in only is exactly
+/// [`build_xfade_export_args_with_burnin`]; both appends
+/// `;[v]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vout]`
+/// (LUT before subtitles, `-map [vout]`). The segment contract,
+/// escape-first `Err` precedence, and purity/probe assumptions
+/// are [`build_concat_export_args_with_lut_burnin`]'s; otherwise
+/// clip/join/output validation errors are exactly
+/// [`build_xfade_export_args`]'s.
+pub fn build_xfade_export_args_with_lut_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    // Escape before building any argv, as in the concat variant.
+    let escaped_burn_in = burn_in_ass.map(escape_subtitles_filter_path).transpose()?;
+    if lut_segment.is_none() && escaped_burn_in.is_none() {
+        return build_xfade_export_args(clips, joins, output);
+    }
+    let mut args = build_xfade_export_args(clips, joins, output)?;
+    apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
     Ok(args)
 }
 
@@ -3258,9 +3453,51 @@ pub fn run_concat_stage_with_burnin(
     check_output_file(output).map_err(|e| format!("stage 'video': {e}"))
 }
 
+/// LUT+burn-in variant of [`run_concat_stage_with_burnin`]
+/// (stage `'video'`, T2551): identical exists-check-first order
+/// and `stage 'video': `-prefixed errors, but the argv is built by
+/// [`build_concat_export_args_with_lut_burnin`] with
+/// `lut_segment` (spliced verbatim; `None` the identity case) and
+/// `burn_in_ass` threaded through -- both `None`/`None` spawns
+/// exactly [`run_concat_stage`]'s argv, LUT-only splices the LUT
+/// segment post-concat, burn-in-only is
+/// [`run_concat_stage_with_burnin`]'s argv, and both grades before
+/// drawing captions. `ffmpeg` is still checked with
+/// `ffmpeg.exists()` before the builder runs, so a missing binary
+/// wins over clip, escape-path, and builder errors. The spawn
+/// tail delegates to [`run_video_filter_stage_args`] (the T2462
+/// shared tail carrying the same
+/// spawn/exit/output-check errors) rather than duplicating
+/// [`run_concat_stage_with_burnin`]'s inline copy. This runner
+/// deliberately does **not** probe for the `lut3d` or `subtitles`
+/// filters: probing and LUT-segment resolution are the caller's
+/// job (the export queue gates them in pre-stage validation), and
+/// a caller that bypasses them gets the usual spawn/filtergraph
+/// failure under the `stage 'video': ` prefix. The plain and
+/// burn-in runners are unchanged.
+pub fn run_concat_stage_with_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_lut_burnin(clips, output, lut_segment, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
 /// Spawn a built stage-'video' argv and verify its output (T2462
 /// shared tail of [`run_xfade_stage`] /
-/// [`run_xfade_stage_with_burnin`]): the same spawn/`Command::output`
+/// [`run_xfade_stage_with_burnin`] /
+/// [`run_concat_stage_with_lut_burnin`] /
+/// [`run_xfade_stage_with_lut_burnin`]): the same spawn/`Command::output`
 /// + `stage 'video': `-prefixed error handling as
 /// [`run_concat_stage`], minus its exists-check (the xfade runners
 /// do that first, before building, so a missing binary wins over
@@ -3343,6 +3580,44 @@ pub fn run_xfade_stage_with_burnin(
     }
     let args = build_xfade_export_args_with_burnin(clips, joins, output, burn_in_ass)
         .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// LUT+burn-in variant of [`run_xfade_stage_with_burnin`]
+/// (stage `'video'`, T2551): the argv is built by
+/// [`build_xfade_export_args_with_lut_burnin`] with `lut_segment`
+/// (verbatim; `None` the identity case) and `burn_in_ass`
+/// threaded through -- both `None` spawns exactly
+/// [`run_xfade_stage`]'s argv, burn-in-only is
+/// [`run_xfade_stage_with_burnin`]'s argv, and a LUT segment
+/// grades the xfade fold's terminal `[v]` stream before any
+/// burn-in. Same exists-check-first order and `stage 'video': `
+/// errors; like its burn-in sibling it probes for neither the
+/// `lut3d` nor the `subtitles` filter (the caller's validation
+/// gates own those -- the export queue probe-gates `lut3d` and
+/// resolves the segment before selecting a runner).
+pub fn run_xfade_stage_with_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_lut_burnin(
+        clips,
+        joins,
+        output,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
     run_video_filter_stage_args(ffmpeg, &args, output)
 }
 
@@ -4304,6 +4579,46 @@ pub fn run_concat_stage_observed_with_burnin(
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
+/// LUT+burn-in variant of [`run_concat_stage_observed_with_burnin`]
+/// (stage `'video'`, T2551): same cancellation-first,
+/// exists-check-next order and stage-named errors, but the argv
+/// is built by [`build_concat_export_args_with_lut_burnin`] with
+/// `lut_segment` (verbatim; `None` the identity case) and
+/// `burn_in_ass` threaded through -- `None`/`None` spawns exactly
+/// the observed plain runner's argv and burn-in-only is the
+/// observed burn-in runner's argv. A pre-set cancel flag yields
+/// the bare [`STAGE_CANCELLED_ERROR`] before the exists-check,
+/// the builder, and any spawn, exactly as in
+/// [`run_concat_stage_observed_with_burnin`]; the built argv is
+/// spawned through [`spawn_with_progress`] under stage name
+/// `"video"`. Like its burn-in sibling it probes for neither
+/// filter: LUT-segment resolution (from
+/// `crate::color::lut_export_filter_chain_for_path`) and the
+/// `lut3d`/`subtitles` probe gates are the caller's (the export
+/// queue's pre-stage validation), never this runner's.
+pub fn run_concat_stage_observed_with_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_lut_burnin(clips, output, lut_segment, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
 /// Observed Model-B xfade variant of [`run_concat_stage_observed`]
 /// (stage `'video'`, T2462): same cancellation-first,
 /// exists-check-next order and stage-named errors, but the argv is
@@ -4332,6 +4647,54 @@ pub fn run_xfade_stage_observed(
     }
     let args =
         build_xfade_export_args(clips, joins, output).map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// LUT+burn-in observed variant of [`run_xfade_stage_observed`]
+/// (stage `'video'`, T2551; the observed xfade form did not exist
+/// before this runner -- only the plain sync
+/// [`run_xfade_stage_with_lut_burnin`] and the plain observed
+/// [`run_xfade_stage_observed`]): same cancellation-first,
+/// exists-check-next order and stage-named errors as the observed
+/// plain runner, but the argv is built by
+/// [`build_xfade_export_args_with_lut_burnin`] for `clips` +
+/// `joins` with `lut_segment` (verbatim; `None` the identity
+/// case) and `burn_in_ass` threaded through -- `None`/`None`
+/// spawns exactly [`run_xfade_stage_observed`]'s argv (an
+/// all-`None` `joins` keeps the observed concat argv by the
+/// builder's delegation). A pre-set cancel flag yields the bare
+/// [`STAGE_CANCELLED_ERROR`] before any spawn; the built argv is
+/// spawned through [`spawn_with_progress`] under stage name
+/// `"video"`. Like the other LUT runners it resolves and
+/// probe-gates nothing itself (the export queue's pre-stage LUT
+/// validation owns segment resolution and the `lut3d` probe).
+pub fn run_xfade_stage_observed_with_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_lut_burnin(
+        clips,
+        joins,
+        output,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
@@ -4708,6 +5071,16 @@ pub struct NativeExportStages {
     /// longer `Copy`. Probing for the `subtitles` filter does not
     /// happen here: [`run_native_export_with_options`] gates it, and
     /// the dialog gate remains the app-level double-gate.
+    ///
+    /// LUT grading is deliberately NOT threaded through this
+    /// struct (T2551, out of scope there): there is no LUT segment
+    /// field, and [`run_native_export_with_options`] /
+    /// [`run_native_export_stages`] keep spawning the plain and
+    /// burn-in runners above byte-identically. The export-queue
+    /// path instead resolves its pre-escaped `lut3d=...` segment
+    /// (`crate::color::lut_export_filter_chain_for_path`) during
+    /// pre-stage validation and selects the
+    /// `run_*_with_lut_burnin` runners directly.
     pub burn_in_ass: Option<PathBuf>,
     /// Per-spec-boundary xfade joins for stage `'video'` (T2462,
     /// Model B): parallel to the `specs` slice passed to
@@ -13176,6 +13549,285 @@ mod tests {
         assert!(err.contains("clips must not be empty"), "{err}");
     }
 
+    // --- LUT+burn-in builders: *_with_lut_burnin (T2551) ----------------
+    // The terminal label is `[v]` in every concat/xfade shape, so
+    // LUT splices there BEFORE any `subtitles` segment (which is
+    // retargeted at `[vlut]` when both are present); neither-argument
+    // calls delegate to the plain builders byte-identically and
+    // burn-in-only calls reproduce the burn-in builders' argv.
+
+    #[test]
+    fn build_concat_export_args_with_lut_burnin_neither_delegates_and_burnin_only_matches() {
+        for clips in [
+            vec![concat_clip("only.mp4", 0.0, 1.0, 0.0, 640, 360)],
+            vec![
+                concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+                concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+            ],
+        ] {
+            // Neither: byte-identical to the plain builder.
+            assert_eq!(
+                build_concat_export_args_with_lut_burnin(
+                    &clips,
+                    Path::new("joined.mp4"),
+                    None,
+                    None,
+                )
+                .expect("neither LUT nor burn-in builds"),
+                build_concat_export_args(&clips, Path::new("joined.mp4"))
+                    .expect("plain concat builds")
+            );
+            // Burn-in only: exactly the burn-in builder's argv (the
+            // T2551 surgery generalization is byte-identical here).
+            assert_eq!(
+                build_concat_export_args_with_lut_burnin(
+                    &clips,
+                    Path::new("joined.mp4"),
+                    None,
+                    Some(Path::new("/tmp/captions.ass")),
+                )
+                .expect("burn-in only builds"),
+                build_concat_export_args_with_burnin(
+                    &clips,
+                    Path::new("joined.mp4"),
+                    Some(Path::new("/tmp/captions.ass")),
+                )
+                .expect("burn-in builder builds")
+            );
+        }
+    }
+
+    #[test]
+    fn build_concat_export_args_with_lut_burnin_lut_only_golden_verbatim_segment() {
+        // Golden argv: the plain two-clip graph plus
+        // `;[v]<segment>[vout]` LAST, `-map [vout]`. The segment
+        // arrives pre-escaped (as `crate::color` builds it) and is
+        // spliced VERBATIM -- the escaped drive colon, space, and
+        // comma inside its quotes reach the graph untouched.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let lut_segment = r"lut3d='C\:/Users/A B/look,cube.cube'";
+        let args = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Some(lut_segment),
+            None,
+        )
+        .expect("two clips with LUT build");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                r#"[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v];[v]lut3d='C\:/Users/A B/look,cube.cube'[vout]"#
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[v]"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x.contains("subtitles=")), "{}", a.join(" "));
+        // Verbatim-splice proof: the exact segment bytes sit
+        // between the terminal labels, unescaped/unreshaped, and
+        // no extra `-i` is added for the `.cube` file.
+        let graph_pos = a
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .expect("-filter_complex present");
+        assert!(
+            a[graph_pos + 1].ends_with(&format!(";[v]{lut_segment}[vout]")),
+            "{}",
+            a[graph_pos + 1]
+        );
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 2);
+    }
+
+    #[test]
+    fn build_concat_export_args_with_lut_burnin_both_orders_lut_before_subtitles() {
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let args = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("two clips with LUT and burn-in build");
+        let a = str_args(&args);
+        // `[v]lut...[vlut]` then `[vlut]subtitles...[vout]`: the
+        // burn-in surgery retargeted at `[vlut]`, subtitles LAST.
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v];[v]lut3d='/tmp/look.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[vlut]"), "{}", a.join(" "));
+        let graph_pos = a
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .expect("-filter_complex present");
+        let graph = &a[graph_pos + 1];
+        let lut_pos = graph.find("lut3d=").expect("LUT segment present");
+        let subtitles_pos = graph.find("subtitles=").expect("subtitles segment present");
+        assert!(lut_pos < subtitles_pos, "LUT must precede subtitles: {graph}");
+        // Escape-first still holds with a LUT segment present: an
+        // unrepresentable sidecar rejects verbatim, before clip
+        // validation (empty clips would fail in the base builder).
+        let bad_path = Path::new(r"C:\Users\O'Brien\captions.ass");
+        let err = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(bad_path),
+        )
+        .expect_err("apostrophe burn-in path must fail before any argv is built");
+        assert_eq!(
+            err,
+            escape_subtitles_filter_path(bad_path)
+                .expect_err("the escaper itself must reject this path")
+        );
+        let err = build_concat_export_args_with_lut_burnin(
+            &[],
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(bad_path),
+        )
+        .expect_err("escape error must win over empty-clips validation");
+        assert!(err.contains("single quote"), "{err}");
+    }
+
+    #[test]
+    fn build_xfade_export_args_with_lut_burnin_golden_and_none_delegates() {
+        use crate::transitions::TransitionAlignment;
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let joins = [Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade"))];
+        let lut_segment = "lut3d='/tmp/look.cube'";
+        // Neither delegates to the plain xfade builder byte-identically.
+        assert_eq!(
+            build_xfade_export_args_with_lut_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                None,
+                None,
+            )
+            .expect("None/None delegates"),
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4"))
+                .expect("plain xfade builds")
+        );
+        // Burn-in only is exactly the xfade burn-in builder's argv.
+        assert_eq!(
+            build_xfade_export_args_with_lut_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                None,
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("burn-in only builds"),
+            build_xfade_export_args_with_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("xfade burn-in builder builds")
+        );
+        // All-`None` joins delegate through the concat graph and
+        // its `[v]` terminal, so LUT composition matches the
+        // concat LUT builder exactly.
+        assert_eq!(
+            build_xfade_export_args_with_lut_burnin(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                None,
+            )
+            .expect("all-None joins with LUT build"),
+            build_concat_export_args_with_lut_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                None,
+            )
+            .expect("concat with LUT builds")
+        );
+        // LUT only splices onto the xfade fold's terminal `[v]`.
+        let args = build_xfade_export_args_with_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(lut_segment),
+            None,
+        )
+        .expect("xfade with LUT builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v];[v]lut3d='/tmp/look.cube'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[v]"), "{}", a.join(" "));
+        // Both: LUT before subtitles, burn-in retargeted at `[vlut]`.
+        let args = build_xfade_export_args_with_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("xfade with LUT and burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v];[v]lut3d='/tmp/look.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        let graph_pos = a
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .expect("-filter_complex present");
+        let graph = &a[graph_pos + 1];
+        assert!(
+            graph.find("lut3d=").expect("LUT segment present")
+                < graph.find("subtitles=").expect("subtitles segment present"),
+            "LUT must precede subtitles: {graph}"
+        );
+        // Escape-first precedence matches the xfade burn-in builder.
+        let err = build_xfade_export_args_with_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/cap'test/captions.ass")),
+        )
+        .expect_err("apostrophe burn-in path must fail");
+        assert!(err.contains("single quote"), "{err}");
+    }
+
     // --- stage runner: run_concat_stage (Phase 1, stage 'video') -------
     //
     // No real ffmpeg is spawned in these tests: the missing-binary
@@ -13326,6 +13978,139 @@ mod tests {
             Some(Path::new("/tmp/captions.ass")),
             &cancelled_stage_observer(),
             2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_concat_stage_with_lut_burnin_missing_ffmpeg_is_stage_named_not_found() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_with_lut_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Exists-first: even an unrepresentable burn-in path (which
+        // the builder would reject) still reports the missing binary.
+        let err = run_concat_stage_with_lut_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new(r"C:\Users\O'Brien\captions.ass")),
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // And the xfade sync sibling keeps the same order.
+        let err = run_xfade_stage_with_lut_burnin(
+            &ffmpeg,
+            &clips,
+            &[],
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            None,
+        )
+        .expect_err("missing ffmpeg must be rejected by the xfade LUT runner too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_concat_stage_observed_with_lut_burnin_missing_ffmpeg_and_cancel_first() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_observed_with_lut_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation still wins over everything (bare, no prefix).
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2551-cancelled-concat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_concat_stage_observed_with_lut_burnin(
+            Path::new("."),
+            &clips,
+            &output,
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_xfade_stage_observed_with_lut_burnin_missing_ffmpeg_and_cancel_first() {
+        use crate::transitions::TransitionAlignment;
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let joins = [Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade"))];
+        let err = run_xfade_stage_observed_with_lut_burnin(
+            &ffmpeg,
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/look.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation first, exactly as in the concat observed
+        // runners: bare string, no spawn, no output.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2551-cancelled-xfade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_xfade_stage_observed_with_lut_burnin(
+            Path::new("."),
+            &clips,
+            &joins,
+            &output,
+            Some("lut3d='/tmp/look.cube'"),
+            None,
+            &cancelled_stage_observer(),
+            5.0,
         )
         .expect_err("pre-set cancellation must be rejected before spawn");
         assert_eq!(err, STAGE_CANCELLED_ERROR);
