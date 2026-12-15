@@ -4956,6 +4956,436 @@ pub(crate) fn beat_snap_targets_for_timeline(timeline: &model::Timeline) -> Vec<
     crate::markers::beat_target_times(beats, transform)
 }
 
+/// Track index holding the clip beats were detected on (T2801): the
+/// track containing `beat_analysis.source_clip_id`'s clip, or `None`
+/// when there is no analysis/source id or the clip is absent.
+/// Non-cut beat sync excludes this track (web `getAvailableTracks`
+/// excludes the audio track, `audio-text-sync-bridge.ts:310-317`).
+/// Pure.
+pub(crate) fn beat_sync_music_track_index(timeline: &model::Timeline) -> Option<usize> {
+    let source_clip_id = timeline
+        .beat_analysis
+        .as_ref()
+        .and_then(|analysis| analysis.source_clip_id.as_deref())?;
+    timeline
+        .tracks
+        .iter()
+        .position(|track| track.clips.iter().any(|clip| clip.id == source_clip_id))
+}
+
+/// Whether `clip` on `track` carries video (T2801, web cut-mode
+/// eligibility `audio-text-sync-bridge.ts:316`): the typed media
+/// item's type wins when the item is in the library; a missing item
+/// falls back to the track's `track_type` (mirror fixtures carry
+/// clips whose media is not in the typed library). Pure.
+fn beat_sync_clip_is_video(
+    track: &model::Track,
+    clip: &model::Clip,
+    media_items: &[model::MediaItem],
+) -> bool {
+    match media_items.iter().find(|item| item.id == clip.media_id) {
+        Some(item) => item.media_type == model::MediaType::Video,
+        None => track.track_type == model::TrackType::Video,
+    }
+}
+
+/// Eligible beat-sync track indices for `config` (T2801, web
+/// `getAvailableTracks`, `audio-text-sync-bridge.ts:314-317`):
+/// unlocked tracks only; cut-to-beats keeps video-bearing tracks
+/// (see [`beat_sync_clip_is_video`]), the other modes keep
+/// non-empty tracks except the music/source track (see
+/// [`beat_sync_music_track_index`]; no resolvable source clip
+/// excludes nothing). Pure.
+pub(crate) fn beat_sync_eligible_track_indices(
+    timeline: &model::Timeline,
+    config: &crate::markers::BeatSyncConfig,
+    media_items: &[model::MediaItem],
+) -> Vec<usize> {
+    let music_track = beat_sync_music_track_index(timeline);
+    let cut_to_beats = config.sync_mode == crate::markers::BeatSyncMode::CutToBeats;
+    timeline
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(index, track)| {
+            if track.locked {
+                return false;
+            }
+            if cut_to_beats {
+                track
+                    .clips
+                    .iter()
+                    .any(|clip| beat_sync_clip_is_video(track, clip, media_items))
+            } else {
+                Some(*index) != music_track && !track.clips.is_empty()
+            }
+        })
+        .map(|(index, _track)| *index)
+        .collect()
+}
+
+/// Effective planner speed for one clip (T2801): `clip.speed`
+/// (`None` = 1.0), with speed-keyframed state folded into the speed
+/// refusal field — the planner has no keyframe field (see the
+/// `calculate_synced_timings` docs): a non-unity keyframe rate wins
+/// (the first such rate), else a unity base speed with keyframes
+/// present maps to the `0.0` sentinel (variable retime; `0.0 != 1.0`
+/// so the planner refuses it as speed-retimed). Pure.
+fn beat_sync_speed_for_clip(clip: &model::Clip) -> f64 {
+    let base_speed = clip.speed.unwrap_or(1.0);
+    if let Some(frames) = clip
+        .speed_keyframes
+        .as_ref()
+        .filter(|frames| !frames.is_empty())
+    {
+        if let Some(frame) = frames.iter().find(|frame| frame.speed != 1.0) {
+            return frame.speed;
+        }
+        if base_speed == 1.0 {
+            return 0.0;
+        }
+    }
+    base_speed
+}
+
+/// One model clip folded to a planner input (T2801): id/start/
+/// duration/in-point verbatim; `reversed` from the clip, `frozen`
+/// from a non-empty `freeze_frames`, `grouped` from the track's
+/// non-empty `group_id`, `has_transition` from the track's
+/// transitions, and `speed` via [`beat_sync_speed_for_clip`]. Pure.
+pub(crate) fn beat_sync_clip_input_for_clip(
+    track: &model::Track,
+    clip: &model::Clip,
+) -> crate::markers::BeatSyncClipInput {
+    let mut input = crate::markers::BeatSyncClipInput::new(
+        clip.id.clone(),
+        clip.start_time,
+        clip.duration,
+        clip.in_point,
+    );
+    input.speed = beat_sync_speed_for_clip(clip);
+    input.reversed = clip.reversed.unwrap_or(false);
+    input.frozen = clip
+        .freeze_frames
+        .as_ref()
+        .is_some_and(|frames| !frames.is_empty());
+    input.grouped = track
+        .group_id
+        .as_ref()
+        .is_some_and(|group_id| !group_id.is_empty());
+    input.has_transition = !track.transitions.is_empty();
+    input
+}
+
+/// Planner inputs for one selected track (T2801): every clip except
+/// the music/source clip itself (web `updateClipsToSync`,
+/// `audio-text-sync-bridge.ts:110`); cut-to-beats further keeps only
+/// video clips (:111). Track/clip order preserved. Pure.
+pub(crate) fn beat_sync_clip_inputs_for_track(
+    track: &model::Track,
+    config: &crate::markers::BeatSyncConfig,
+    media_items: &[model::MediaItem],
+    source_clip_id: Option<&str>,
+) -> Vec<crate::markers::BeatSyncClipInput> {
+    let cut_to_beats = config.sync_mode == crate::markers::BeatSyncMode::CutToBeats;
+    track
+        .clips
+        .iter()
+        .filter(|clip| {
+            if Some(clip.id.as_str()) == source_clip_id {
+                return false;
+            }
+            !cut_to_beats || beat_sync_clip_is_video(track, clip, media_items)
+        })
+        .map(|clip| beat_sync_clip_input_for_clip(track, clip))
+        .collect()
+}
+
+/// Timeline-domain beats for the beat-sync preview (T2801): the
+/// stored beats pre-filtered to the music clip's audible span
+/// `[in_point, out_point]`, then mapped with
+/// `crate::markers::beat_target_times` under
+/// [`beat_snap_transform_for_clip`] (the planner docs' caller-side
+/// transform). `Err` names why no beats are usable: none stored, no
+/// resolvable source clip, a source clip refusing the transform, or
+/// no beat inside the audible span. Pure; writes nothing.
+pub(crate) fn beat_sync_timeline_beats(
+    timeline: &model::Timeline,
+) -> Result<Vec<f64>, String> {
+    let beats = timeline
+        .beat_markers
+        .as_deref()
+        .filter(|beats| !beats.is_empty())
+        .ok_or_else(|| {
+            "No beats to sync to; detect beats on the music clip first.".to_string()
+        })?;
+    let source_clip_id = timeline
+        .beat_analysis
+        .as_ref()
+        .and_then(|analysis| analysis.source_clip_id.as_deref())
+        .ok_or_else(|| "Beat sync needs the music clip beats were detected on.".to_string())?;
+    let source_clip = timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| clip.id == source_clip_id)
+        .ok_or_else(|| "Beat sync needs the music clip beats were detected on.".to_string())?;
+    let transform = beat_snap_transform_for_clip(source_clip).ok_or_else(|| {
+        "Reset the music clip speed, reverse and freeze frames before beat sync.".to_string()
+    })?;
+    let audible: Vec<crate::markers::BeatMarker> = beats
+        .iter()
+        .filter(|beat| beat.time >= source_clip.in_point && beat.time <= source_clip.out_point)
+        .cloned()
+        .collect();
+    let targets = crate::markers::beat_target_times(&audible, transform);
+    if targets.is_empty() {
+        return Err("No beats fall inside the music clip's trimmed range.".to_string());
+    }
+    Ok(targets)
+}
+
+/// Beat-sync preview snapshot (T2801): `(key, text)` where `key` is
+/// the stale-guard fingerprint — sanitized config, timeline-beat
+/// fingerprint (or the beats error), and the selected eligible
+/// tracks' planner inputs — and `text` is the planner `Err` string
+/// for the first failing track or
+/// `crate::markers::format_beat_sync_preview` over all tracks'
+/// timings. The planner runs once per track (cut-to-beats restarts
+/// at beat 0 per track — the planner docs' deviation note); tracks
+/// are visited in timeline order and only when eligible (see
+/// [`beat_sync_eligible_track_indices`]) and selected. Pure.
+pub(crate) fn beat_sync_preview_snapshot(
+    timeline: &model::Timeline,
+    media_items: &[model::MediaItem],
+    config: &crate::markers::BeatSyncConfig,
+    selected_track_ids: &[String],
+) -> (String, String) {
+    let config = config.sanitize();
+    let source_clip_id = timeline
+        .beat_analysis
+        .as_ref()
+        .and_then(|analysis| analysis.source_clip_id.as_deref());
+    let beats = beat_sync_timeline_beats(timeline);
+    let mut per_track: Vec<(String, Vec<crate::markers::BeatSyncClipInput>)> = Vec::new();
+    for index in beat_sync_eligible_track_indices(timeline, &config, media_items) {
+        let track = &timeline.tracks[index];
+        if selected_track_ids.contains(&track.id) {
+            let inputs =
+                beat_sync_clip_inputs_for_track(track, &config, media_items, source_clip_id);
+            per_track.push((track.id.clone(), inputs));
+        }
+    }
+
+    let mut key = format!(
+        "mode={};bpc={};sub={};off={:.6};down={}",
+        config.sync_mode.web_spelling(),
+        config.beats_per_clip,
+        config.beat_subdivision,
+        config.offset_sec,
+        config.downbeats_only
+    );
+    key.push_str(";beats=");
+    match &beats {
+        Ok(times) => {
+            for time in times {
+                key.push_str(&format!("{time:.6},"));
+            }
+        }
+        Err(error) => key.push_str(error),
+    }
+    for (track_id, inputs) in &per_track {
+        key.push_str(&format!(";track={track_id}:"));
+        for input in inputs {
+            key.push_str(&format!(
+                "{}/{:.6}/{:.6}/{:.6}/{:.6}/{}/{}/{}/{};",
+                input.id,
+                input.start,
+                input.duration,
+                input.in_point,
+                input.speed,
+                input.reversed,
+                input.frozen,
+                input.grouped,
+                input.has_transition
+            ));
+        }
+    }
+
+    let text = match &beats {
+        Err(error) => error.clone(),
+        Ok(times) => {
+            let mut timings = Vec::new();
+            let mut failure: Option<String> = None;
+            for (_track_id, inputs) in &per_track {
+                match crate::markers::calculate_synced_timings(inputs, times, &config) {
+                    Ok(track_timings) => timings.extend(track_timings),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            match failure {
+                Some(error) => error,
+                None => crate::markers::format_beat_sync_preview(&timings),
+            }
+        }
+    };
+    (key, text)
+}
+
+/// Beat-sync preview section of the markers window (T2801; the web
+/// `AudioTextSyncPanel` controls): track multi-select (eligible
+/// tracks only, disabled until beats are stored), mode radios,
+/// cut-only beats-per-clip buttons, non-cut subdivision +
+/// downbeats, and the ±0.5 s offset slider — all editing the
+/// caller's config/selection directly. After the controls, when
+/// beats are present, the preview snapshot is refreshed against
+/// `preview_key` (see [`beat_sync_preview_snapshot`]) and shown
+/// below them; the Apply button renders disabled with its hover
+/// naming the blocker (the apply/undo companion has not landed —
+/// preview only on this slice, so nothing latches and nothing
+/// writes to the model). Selection is pruned to the currently
+/// eligible tracks on entry; a mode change re-derives eligibility
+/// in the snapshot immediately and in the checkbox rows next frame.
+fn render_beat_sync_section(
+    ui: &mut egui::Ui,
+    config: &mut crate::markers::BeatSyncConfig,
+    selected_track_ids: &mut Vec<String>,
+    preview: &mut String,
+    preview_key: &mut String,
+    timeline: &model::Timeline,
+    media_items: &[model::MediaItem],
+) {
+    let has_beats = timeline
+        .beat_markers
+        .as_ref()
+        .is_some_and(|beats| !beats.is_empty());
+    let source_clip_id = timeline
+        .beat_analysis
+        .as_ref()
+        .and_then(|analysis| analysis.source_clip_id.clone());
+    let config_ref: &crate::markers::BeatSyncConfig = config;
+    let eligible_rows: Vec<(String, String, usize)> =
+        beat_sync_eligible_track_indices(timeline, config_ref, media_items)
+            .iter()
+            .map(|&index| {
+                let track = &timeline.tracks[index];
+                let clip_count = beat_sync_clip_inputs_for_track(
+                    track,
+                    config_ref,
+                    media_items,
+                    source_clip_id.as_deref(),
+                )
+                .len();
+                (track.id.clone(), track.display_name(index), clip_count)
+            })
+            .collect();
+    let eligible_ids: Vec<String> = eligible_rows
+        .iter()
+        .map(|(track_id, _label, _count)| track_id.clone())
+        .collect();
+    selected_track_ids.retain(|track_id| eligible_ids.contains(track_id));
+
+    ui.separator();
+    ui.label("Beat sync");
+    if !has_beats {
+        ui.weak("Detect beats on the music clip to enable track selection.");
+    }
+    ui.label("Tracks to sync");
+    if eligible_rows.is_empty() {
+        ui.weak("No eligible unlocked tracks.");
+    }
+    for (track_id, label, clip_count) in &eligible_rows {
+        let mut selected = selected_track_ids.contains(track_id);
+        let text = format!(
+            "{label} ({clip_count} {})",
+            if *clip_count == 1 { "clip" } else { "clips" }
+        );
+        if ui
+            .add_enabled(has_beats, egui::Checkbox::new(&mut selected, text))
+            .changed()
+        {
+            if selected {
+                if !selected_track_ids.contains(track_id) {
+                    selected_track_ids.push(track_id.clone());
+                }
+            } else {
+                selected_track_ids.retain(|id| id.as_str() != track_id.as_str());
+            }
+        }
+    }
+    ui.label("Sync mode");
+    for mode in crate::markers::BeatSyncMode::ALL {
+        let label = match mode {
+            crate::markers::BeatSyncMode::CutToBeats => "Cut Video to Beats",
+            crate::markers::BeatSyncMode::Smart => "Smart",
+            crate::markers::BeatSyncMode::OnePerBeat => "One per Beat",
+            crate::markers::BeatSyncMode::PreserveDuration => "Preserve Duration",
+        };
+        ui.radio_value(&mut config.sync_mode, mode, label);
+    }
+    if config.sync_mode == crate::markers::BeatSyncMode::CutToBeats {
+        ui.label("Cut every");
+        let mut beats_per_clip = config.beats_per_clip;
+        ui.horizontal(|ui| {
+            for &beats in &crate::markers::BEAT_SYNC_BEATS_PER_CLIP_OPTIONS {
+                if ui
+                    .selectable_label(
+                        beats_per_clip == beats,
+                        format!("{beats} {}", if beats == 1 { "beat" } else { "beats" }),
+                    )
+                    .clicked()
+                {
+                    beats_per_clip = beats;
+                }
+            }
+        });
+        config.beats_per_clip = beats_per_clip;
+    } else {
+        ui.label("Beat subdivision");
+        let mut beat_subdivision = config.beat_subdivision;
+        ui.horizontal(|ui| {
+            for &subdivision in &crate::markers::BEAT_SYNC_SUBDIVISION_OPTIONS {
+                if ui
+                    .selectable_label(beat_subdivision == subdivision, format!("1/{subdivision}"))
+                    .clicked()
+                {
+                    beat_subdivision = subdivision;
+                }
+            }
+        });
+        config.beat_subdivision = beat_subdivision;
+        ui.checkbox(&mut config.downbeats_only, "Downbeats only");
+    }
+    ui.label(format!("Offset: {:.2} s", config.offset_sec));
+    ui.add(
+        egui::Slider::new(
+            &mut config.offset_sec,
+            -crate::markers::MAX_BEAT_SYNC_OFFSET_SEC..=crate::markers::MAX_BEAT_SYNC_OFFSET_SEC,
+        )
+        .step_by(0.01)
+        .show_value(false),
+    );
+    if has_beats {
+        let (key, text) =
+            beat_sync_preview_snapshot(timeline, media_items, config, selected_track_ids);
+        if key != *preview_key {
+            *preview_key = key;
+            *preview = text;
+        }
+        if preview.is_empty() {
+            ui.weak("No preview available for the current selection.");
+        } else {
+            ui.label("Preview:");
+            ui.label(preview.as_str());
+        }
+    }
+    ui.add_enabled(false, egui::Button::new("Apply beat sync"))
+        .on_hover_text("Apply lands with undo-coherence fix");
+}
+
 /// One beat-detection job, run entirely off the UI thread
 /// (T2732): spawn the mono 8 kHz decode
 /// ([`crate::waveform::spawn_mono_decode`], the
@@ -8379,6 +8809,18 @@ pub struct NativeEditorApp {
     /// `markers_window` snapshot-compares the panel vec against this
     /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
     markers_last_snapshot: Vec<crate::markers::MarkerView>,
+    /// Beat-sync preview state (T2801): the markers-window beat-sync
+    /// section's config (web `BeatSyncConfig` mirror, ephemeral),
+    /// its selected track ids (multi-select, pruned to eligible
+    /// tracks while the section renders), and the last preview
+    /// snapshot with the fingerprint it was computed under (the
+    /// stale guard: the stored snapshot is replaced only when the
+    /// key changes). Preview only — no apply state until the
+    /// undo companion lands.
+    beat_sync_config: crate::markers::BeatSyncConfig,
+    beat_sync_selected_track_ids: Vec<String>,
+    beat_sync_preview: String,
+    beat_sync_preview_key: String,
     /// Shared-handle mirror of the panel markers vec that marker
     /// undo snapshots mutate (T2625, the `undo_clips` pattern):
     /// `markers_window`'s write-back executes one
@@ -9207,6 +9649,10 @@ impl NativeEditorApp {
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
             markers_last_snapshot: Vec::new(),
+            beat_sync_config: crate::markers::BeatSyncConfig::default(),
+            beat_sync_selected_track_ids: Vec::new(),
+            beat_sync_preview: String::new(),
+            beat_sync_preview_key: String::new(),
             undo_markers: Rc::new(RefCell::new(Vec::new())),
             undo_automation_lanes: Rc::new(RefCell::new(Vec::new())),
             transitions_state: crate::transitions::TransitionsState::default(),
@@ -13742,6 +14188,14 @@ impl NativeEditorApp {
     /// spawn never happens mid-frame inside the closure). A
     /// stored `beat_analysis` summary shows beside it as a weak
     /// label. Landing results are written by `poll_beat_detection`.
+    ///
+    /// T2801: below the detect row (typed projects only), the
+    /// beat-sync preview section (`render_beat_sync_section`):
+    /// track multi-select + mode/stride/subdivision/offset controls
+    /// feeding `beat_sync_preview_snapshot` per frame while beats
+    /// are stored. Preview only on this slice — the Apply button
+    /// renders disabled (hover names the undo-coherence blocker);
+    /// nothing here writes the typed model or dirties the project.
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -13829,6 +14283,19 @@ impl NativeEditorApp {
                                 analysis.bpm, analysis.confidence
                             ));
                         }
+                        // T2801: beat-sync preview section (preview
+                        // only — apply is disabled until the
+                        // out-point undo companion lands; see
+                        // `render_beat_sync_section`).
+                        render_beat_sync_section(
+                            ui,
+                            &mut self.beat_sync_config,
+                            &mut self.beat_sync_selected_track_ids,
+                            &mut self.beat_sync_preview,
+                            &mut self.beat_sync_preview_key,
+                            &f.project.timeline,
+                            &f.project.media_library.items,
+                        );
                     }
                     None => {
                         ui.weak("Beat markers need a project");
@@ -22852,6 +23319,11 @@ impl NativeEditorApp {
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
+        // T2801: beat-sync selection/preview belonged to the replaced
+        // project (the config is ephemeral user state and is kept).
+        self.beat_sync_selected_track_ids = Vec::new();
+        self.beat_sync_preview = String::new();
+        self.beat_sync_preview_key = String::new();
         // T2625: the markers undo mirror resets with the panel (the
         // typed seed below re-syncs it in `rebuild_from_project`).
         *self.undo_markers.borrow_mut() = Vec::new();
@@ -55030,6 +55502,468 @@ mod tests {
         // Clearing through the setter empties the state list.
         timeline_state.set_beat_snap_targets(&beat_snap_targets_for_timeline(&no_analysis));
         assert!(timeline_state.beat_snap_targets.is_empty());
+    }
+
+    #[test]
+    fn beat_sync_clip_input_builder_table() {
+        // T2801 pure builder: a model clip + its track context fold
+        // to the planner input, including every refusal fold.
+        fn base_clip(id: &str) -> model::Clip {
+            let mut clip = model_clip_for_pool(
+                id.to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "Clip".to_string(),
+                1.5,
+                2.5,
+            );
+            clip.in_point = 0.25;
+            clip
+        }
+        fn speed_frame(speed: f64) -> model::SpeedKeyframe {
+            model::SpeedKeyframe {
+                id: "sk1".to_string(),
+                time: 0.0,
+                speed,
+                easing: "linear".to_string(),
+                extra: BTreeMap::new(),
+            }
+        }
+        let plain_track =
+            empty_track("track-1".to_string(), model::TrackType::Video, "V1".to_string());
+
+        // Plain clip: exact planner defaults.
+        let plain = beat_sync_clip_input_for_clip(&plain_track, &base_clip("c1"));
+        assert_eq!(
+            plain,
+            crate::markers::BeatSyncClipInput::new("c1", 1.5, 2.5, 0.25)
+        );
+
+        // Speed folds: an explicit rate passes through; a
+        // non-unity keyframe rate wins over a unity base; all-unity
+        // keyframes fold to the 0.0 sentinel; a non-unity base is
+        // kept beside all-unity keyframes; empty keyframes pass.
+        let mut speed2 = base_clip("c2");
+        speed2.speed = Some(2.0);
+        assert_eq!(
+            beat_sync_clip_input_for_clip(&plain_track, &speed2).speed,
+            2.0
+        );
+        let mut keyframed = base_clip("c3");
+        keyframed.speed_keyframes = Some(vec![speed_frame(1.0), speed_frame(0.5)]);
+        assert_eq!(
+            beat_sync_clip_input_for_clip(&plain_track, &keyframed).speed,
+            0.5
+        );
+        let mut unity_keyframed = base_clip("c4");
+        unity_keyframed.speed_keyframes = Some(vec![speed_frame(1.0)]);
+        assert_eq!(
+            beat_sync_clip_input_for_clip(&plain_track, &unity_keyframed).speed,
+            0.0
+        );
+        let mut retimed_keyframed = base_clip("c5");
+        retimed_keyframed.speed = Some(2.0);
+        retimed_keyframed.speed_keyframes = Some(vec![speed_frame(1.0)]);
+        assert_eq!(
+            beat_sync_clip_input_for_clip(&plain_track, &retimed_keyframed).speed,
+            2.0
+        );
+        let mut empty_keyframes = base_clip("c6");
+        empty_keyframes.speed_keyframes = Some(Vec::new());
+        assert_eq!(
+            beat_sync_clip_input_for_clip(&plain_track, &empty_keyframes).speed,
+            1.0
+        );
+
+        // Reversed / frozen folds (empty freeze lists pass, like
+        // the beat-snap transform).
+        let mut reversed = base_clip("c7");
+        reversed.reversed = Some(true);
+        assert!(beat_sync_clip_input_for_clip(&plain_track, &reversed).reversed);
+        let mut not_reversed = base_clip("c8");
+        not_reversed.reversed = Some(false);
+        assert!(!beat_sync_clip_input_for_clip(&plain_track, &not_reversed).reversed);
+        let mut frozen = base_clip("c9");
+        frozen.freeze_frames = Some(vec![model::FreezeFrame {
+            id: "ff1".to_string(),
+            clip_id: "c9".to_string(),
+            source_time: 1.0,
+            start_time: 0.0,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        }]);
+        assert!(beat_sync_clip_input_for_clip(&plain_track, &frozen).frozen);
+        let mut empty_freeze = base_clip("c10");
+        empty_freeze.freeze_frames = Some(Vec::new());
+        assert!(!beat_sync_clip_input_for_clip(&plain_track, &empty_freeze).frozen);
+
+        // Track folds: grouped from a non-empty group_id (blank is
+        // ungrouped), has_transition from any stored transition.
+        let mut grouped_track = plain_track.clone();
+        grouped_track.group_id = Some("g1".to_string());
+        assert!(beat_sync_clip_input_for_clip(&grouped_track, &base_clip("c11")).grouped);
+        let mut blank_group_track = plain_track.clone();
+        blank_group_track.group_id = Some(String::new());
+        assert!(!beat_sync_clip_input_for_clip(&blank_group_track, &base_clip("c12")).grouped);
+        let mut transition_track = plain_track.clone();
+        transition_track.transitions = vec![model::Transition {
+            id: "t1".to_string(),
+            clip_a_id: "c13".to_string(),
+            clip_b_id: None,
+            edge: None,
+            transition_type: "crossfade".to_string(),
+            duration: 0.5,
+            params: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }];
+        let transitioned = beat_sync_clip_input_for_clip(&transition_track, &base_clip("c13"));
+        assert!(transitioned.has_transition);
+        assert!(!transitioned.grouped);
+    }
+
+    #[test]
+    fn beat_sync_eligibility_and_track_input_filtering() {
+        // T2801: web `getAvailableTracks` eligibility + per-track
+        // clip filtering (the source clip is always out; cut mode
+        // keeps video clips only, with typed media winning over
+        // track_type).
+        fn media_item(id: &str, media_type: &str) -> model::MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": id,
+                "type": media_type,
+                "metadata": { "duration": 30.0, "frameRate": 30.0 },
+                "nativeSource": {
+                    "path": format!("{id}.bin"), "codec": "", "width": 1920, "height": 1080,
+                    "frameRate": 30.0, "rotation": null
+                }
+            }))
+            .expect("typed media item fixture")
+        }
+        fn pool_clip(id: &str, media_id: &str, start: f64) -> model::Clip {
+            model_clip_for_pool(
+                id.to_string(),
+                media_id.to_string(),
+                "t".to_string(),
+                "C".to_string(),
+                start,
+                1.0,
+            )
+        }
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        // Track 0: video track holding a video clip and an
+        // (explicitly audio-typed) clip.
+        let mut video_track =
+            empty_track("track-v".to_string(), model::TrackType::Video, "Video".to_string());
+        video_track.clips = vec![pool_clip("v1", "m-video", 0.0), pool_clip("a-on-video", "m-audio", 1.0)];
+        // Track 1: the music/source track.
+        let mut music_track =
+            empty_track("track-m".to_string(), model::TrackType::Audio, "Music".to_string());
+        music_track.clips = vec![pool_clip("music-1", "m-audio", 0.0)];
+        // Track 2: locked video track. Track 3: empty. Track 4:
+        // unlocked audio track with a clip.
+        let mut locked_track =
+            empty_track("track-l".to_string(), model::TrackType::Video, "Locked".to_string());
+        locked_track.locked = true;
+        locked_track.clips = vec![pool_clip("v2", "m-video", 0.0)];
+        let empty =
+            empty_track("track-e".to_string(), model::TrackType::Audio, "Empty".to_string());
+        let mut audio_track =
+            empty_track("track-a".to_string(), model::TrackType::Audio, "Audio".to_string());
+        audio_track.clips = vec![pool_clip("a1", "m-audio", 0.0)];
+        file.project.timeline.tracks =
+            vec![video_track, music_track, locked_track, empty, audio_track];
+        file.project.timeline.beat_analysis = Some(model::BeatAnalysis {
+            bpm: 120.0,
+            confidence: 0.9,
+            source_clip_id: Some("music-1".to_string()),
+            analyzed_at: 7,
+            extra: Default::default(),
+        });
+        let media_items = vec![media_item("m-video", "video"), media_item("m-audio", "audio")];
+        let timeline = &file.project.timeline;
+
+        assert_eq!(beat_sync_music_track_index(timeline), Some(1));
+
+        let cut = crate::markers::BeatSyncConfig::default();
+        assert_eq!(cut.sync_mode, crate::markers::BeatSyncMode::CutToBeats);
+        assert_eq!(
+            beat_sync_eligible_track_indices(timeline, &cut, &media_items),
+            vec![0],
+            "cut mode: unlocked video-bearing tracks only"
+        );
+        let mut smart = cut;
+        smart.sync_mode = crate::markers::BeatSyncMode::Smart;
+        assert_eq!(
+            beat_sync_eligible_track_indices(timeline, &smart, &media_items),
+            vec![0, 4],
+            "non-cut: unlocked non-empty tracks except the music track"
+        );
+
+        // Per-track filtering.
+        let video_inputs = beat_sync_clip_inputs_for_track(
+            &timeline.tracks[0],
+            &cut,
+            &media_items,
+            Some("music-1"),
+        );
+        assert_eq!(video_inputs.len(), 1, "cut mode drops the audio clip");
+        assert_eq!(video_inputs[0].id, "v1");
+        let smart_video_inputs = beat_sync_clip_inputs_for_track(
+            &timeline.tracks[0],
+            &smart,
+            &media_items,
+            Some("music-1"),
+        );
+        assert_eq!(smart_video_inputs.len(), 2, "non-cut keeps every clip");
+        let music_inputs = beat_sync_clip_inputs_for_track(
+            &timeline.tracks[1],
+            &smart,
+            &media_items,
+            Some("music-1"),
+        );
+        assert!(music_inputs.is_empty(), "source clip is never an input");
+        let audio_inputs = beat_sync_clip_inputs_for_track(
+            &timeline.tracks[4],
+            &cut,
+            &media_items,
+            Some("music-1"),
+        );
+        assert!(audio_inputs.is_empty(), "cut mode drops non-video clips");
+    }
+
+    #[test]
+    fn beat_sync_preview_snapshot_key_stability_and_text() {
+        // T2801 snapshot: audible-span pre-filter + transform, the
+        // per-track cut-mode preview text, and key stability
+        // (identical inputs -> identical key; config, beats,
+        // selection and clip-retime changes all move the key).
+        fn scenario() -> model::Timeline {
+            let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            let mut file = minimal_project_file(&state);
+            let mut video_track = empty_track(
+                "track-v".to_string(),
+                model::TrackType::Video,
+                "Video".to_string(),
+            );
+            video_track.clips = vec![
+                model_clip_for_pool(
+                    "v1".to_string(),
+                    "m-video".to_string(),
+                    "track-v".to_string(),
+                    "V1".to_string(),
+                    0.0,
+                    4.0,
+                ),
+                model_clip_for_pool(
+                    "v2".to_string(),
+                    "m-video".to_string(),
+                    "track-v".to_string(),
+                    "V2".to_string(),
+                    4.0,
+                    4.0,
+                ),
+            ];
+            let mut music_track = empty_track(
+                "track-m".to_string(),
+                model::TrackType::Audio,
+                "Music".to_string(),
+            );
+            let mut music = model_clip_for_pool(
+                "music-1".to_string(),
+                "m-music".to_string(),
+                "track-m".to_string(),
+                "Music".to_string(),
+                1.0,
+                10.0,
+            );
+            music.in_point = 2.0;
+            music.out_point = 12.0;
+            music_track.clips = vec![music];
+            file.project.timeline.tracks = vec![video_track, music_track];
+            file.project.timeline.beat_markers = Some(crate::markers::beats_from_times(&[
+                1.0, 2.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0,
+            ]));
+            file.project.timeline.beat_analysis = Some(model::BeatAnalysis {
+                bpm: 120.0,
+                confidence: 0.9,
+                source_clip_id: Some("music-1".to_string()),
+                analyzed_at: 7,
+                extra: Default::default(),
+            });
+            file.project.timeline
+        }
+        let timeline = scenario();
+        let media_items: Vec<model::MediaItem> = Vec::new();
+        let config = crate::markers::BeatSyncConfig {
+            beats_per_clip: 2,
+            ..crate::markers::BeatSyncConfig::default()
+        };
+        let selected = vec!["track-v".to_string()];
+
+        // 1.0 is trimmed out before in_point 2.0 and 13.0 is past
+        // out_point 12.0; the rest map (start 1.0, in 2.0) onto
+        // [1, 2, 4, 6, 8, 10].
+        assert_eq!(
+            beat_sync_timeline_beats(&timeline),
+            Ok(vec![1.0, 2.0, 4.0, 6.0, 8.0, 10.0])
+        );
+        let mut no_beats = timeline.clone();
+        no_beats.beat_markers = None;
+        assert!(
+            beat_sync_timeline_beats(&no_beats)
+                .unwrap_err()
+                .contains("No beats")
+        );
+        let mut no_source = timeline.clone();
+        no_source.beat_analysis = None;
+        assert!(
+            beat_sync_timeline_beats(&no_source)
+                .unwrap_err()
+                .contains("music clip")
+        );
+        let mut retimed_music = timeline.clone();
+        retimed_music.tracks[1].clips[0].speed = Some(2.0);
+        assert!(
+            beat_sync_timeline_beats(&retimed_music)
+                .unwrap_err()
+                .contains("Reset the music clip")
+        );
+        let mut out_of_range = timeline.clone();
+        out_of_range.beat_markers = Some(crate::markers::beats_from_times(&[1.0]));
+        assert!(
+            beat_sync_timeline_beats(&out_of_range)
+                .unwrap_err()
+                .contains("trimmed range")
+        );
+
+        let expected = "Clip 1: 1.00s \u{2013} 4.00s\nClip 2: 4.00s \u{2013} 8.00s";
+        let (key1, text1) = beat_sync_preview_snapshot(&timeline, &media_items, &config, &selected);
+        assert_eq!(text1, expected);
+        assert!(!key1.is_empty());
+        // Stability: identical inputs reproduce key and text exactly.
+        let (key2, text2) = beat_sync_preview_snapshot(&timeline, &media_items, &config, &selected);
+        assert_eq!(key1, key2);
+        assert_eq!(text1, text2);
+
+        let mut offset_config = config;
+        offset_config.offset_sec = 0.1;
+        let (key3, text3) =
+            beat_sync_preview_snapshot(&timeline, &media_items, &offset_config, &selected);
+        assert_ne!(key3, key1, "offset change must move the key");
+        assert!(text3.starts_with("Clip 1: 1.10s"), "{text3}");
+
+        let mut more_beats = timeline.clone();
+        more_beats.beat_markers = Some(crate::markers::beats_from_times(&[
+            1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 9.0, 11.0, 13.0,
+        ]));
+        let (key4, _) = beat_sync_preview_snapshot(&more_beats, &media_items, &config, &selected);
+        assert_ne!(key4, key1, "beat change must move the key");
+
+        let (key5, text5) =
+            beat_sync_preview_snapshot(&timeline, &media_items, &config, &[]);
+        assert_ne!(key5, key1, "selection change must move the key");
+        assert_eq!(text5, "", "no selected tracks preview nothing");
+
+        let mut retimed = timeline.clone();
+        retimed.tracks[0].clips[0].speed = Some(2.0);
+        let (key6, refusal) =
+            beat_sync_preview_snapshot(&retimed, &media_items, &config, &selected);
+        assert_ne!(key6, key1, "clip retime must move the key");
+        assert!(refusal.contains("v1"), "{refusal}");
+        assert!(refusal.contains("speed-retimed"), "{refusal}");
+    }
+
+    #[test]
+    fn markers_window_beat_sync_preview_smoke() {
+        // T2801 headless smoke (the T2100 markers_window pattern):
+        // one no-click frame with a typed project, beats and a
+        // selected video track fills the preview snapshot, writes
+        // nothing to the model, and dirties nothing.
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let mut video_track = empty_track(
+            "track-v".to_string(),
+            model::TrackType::Video,
+            "Video".to_string(),
+        );
+        video_track.clips = vec![
+            model_clip_for_pool(
+                "v1".to_string(),
+                "m-video".to_string(),
+                "track-v".to_string(),
+                "V1".to_string(),
+                0.0,
+                4.0,
+            ),
+            model_clip_for_pool(
+                "v2".to_string(),
+                "m-video".to_string(),
+                "track-v".to_string(),
+                "V2".to_string(),
+                4.0,
+                4.0,
+            ),
+        ];
+        let mut music_track = empty_track(
+            "track-m".to_string(),
+            model::TrackType::Audio,
+            "Music".to_string(),
+        );
+        let mut music = model_clip_for_pool(
+            "music-1".to_string(),
+            "m-music".to_string(),
+            "track-m".to_string(),
+            "Music".to_string(),
+            1.0,
+            10.0,
+        );
+        music.in_point = 2.0;
+        music.out_point = 12.0;
+        music_track.clips = vec![music];
+        file.project.timeline.tracks = vec![video_track, music_track];
+        file.project.timeline.beat_markers = Some(crate::markers::beats_from_times(&[
+            1.0, 2.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0,
+        ]));
+        file.project.timeline.beat_analysis = Some(model::BeatAnalysis {
+            bpm: 120.0,
+            confidence: 0.9,
+            source_clip_id: Some("music-1".to_string()),
+            analyzed_at: 7,
+            extra: Default::default(),
+        });
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(file);
+        app.markers_open = true;
+        app.beat_sync_selected_track_ids = vec!["track-v".to_string()];
+        app.beat_sync_config.beats_per_clip = 2;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        assert!(app.markers_open, "window stays open with no clicks");
+        assert!(!app.dirty, "preview-only section must not dirty");
+        assert_eq!(
+            app.beat_sync_preview,
+            "Clip 1: 1.00s \u{2013} 4.00s\nClip 2: 4.00s \u{2013} 8.00s"
+        );
+        assert!(!app.beat_sync_preview_key.is_empty());
+        let after = app
+            .project_file
+            .as_ref()
+            .expect("typed project");
+        assert_eq!(after.project.timeline.tracks[0].clips[0].start_time, 0.0);
+        assert_eq!(after.project.timeline.tracks[0].clips[0].duration, 4.0);
+        assert_eq!(after.project.timeline.tracks[0].clips[1].start_time, 4.0);
+        assert_eq!(after.project.timeline.tracks[0].clips[1].duration, 4.0);
     }
 
     #[test]
