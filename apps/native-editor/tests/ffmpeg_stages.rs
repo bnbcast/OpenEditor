@@ -319,6 +319,7 @@ fn run_two_clip_concat(ffmpeg: &Path, out: &Path) {
             role: main::export::ClipRole::Base,
             crop: None,
             chroma_key: None,
+            masks: Vec::new(),
         },
         ExportClipSpec {
             source: fixture2(ffmpeg).to_path_buf(),
@@ -334,6 +335,7 @@ fn run_two_clip_concat(ffmpeg: &Path, out: &Path) {
             role: main::export::ClipRole::Base,
             crop: None,
             chroma_key: None,
+            masks: Vec::new(),
         },
     ];
     run_concat_stage(ffmpeg, &clips, out).expect("run_concat_stage");

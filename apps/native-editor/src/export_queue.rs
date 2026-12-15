@@ -7784,6 +7784,7 @@ mod tests {
             role: crate::export::ClipRole::Base,
             crop: None,
             chroma_key: None,
+            masks: Vec::new(),
         }
     }
 
