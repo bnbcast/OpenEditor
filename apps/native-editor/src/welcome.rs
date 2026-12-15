@@ -50,6 +50,27 @@
 //! app-shell follow-up, and [`sanitize_spec`] remains the
 //! creation-boundary trim/clamp for hand-built specs.
 //!
+//! Two create paths, one outcome (T2693, T2632 R1 remainder): the
+//! web welcome home (`WelcomeScreen.tsx`) has a *single* create
+//! flow — its three preset format cards call `handleCreateProject`
+//! with the preset's dimensions, and it has no custom-size form on
+//! home (templates/recents are separate full-screen view modes
+//! there, not stacked sections). Native keeps both create paths
+//! because they differ in spec source only: the preset cards in
+//! [`show_welcome_with_thumb_loader`] emit
+//! `WelcomeAction::NewProject(format.spec())` (preset dimensions,
+//! `Untitled`, 30 fps — the web-parity flow), while the app shell
+//! mounts [`render_new_project_form`] above this screen as its
+//! "Custom size" section (name/fps/width/height typed by the user)
+//! and its Create button emits the same
+//! `WelcomeAction::NewProject(sanitize_spec(draft))`. Both land in
+//! `apply_welcome_action` as `DefaultProjectState::new(spec)`, so
+//! neither is removed; instead the cards' heading is
+//! [`NEW_PROJECT_PRESETS_HEADING_TEXT`] ("New project presets")
+//! so the pair reads as presets vs. custom size, mirroring the web
+//! cards as *the* preset flow (the app shell's "Custom size"
+//! heading was the T2384 half of this label split).
+//!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
 //! [`crate::autosave::recovery_decision`] (against the sibling path
@@ -290,6 +311,98 @@ pub const BROWSE_PROJECT_TEXT: &str = "Browse for project…";
 /// Exact fallback returned by [`recovery_summary`] (T1845) for a
 /// recovered project whose timeline holds no clips in total.
 pub const RECOVERY_NO_CLIPS_TEXT: &str = "No clips yet";
+
+/// Heading above the three preset format cards in
+/// [`show_welcome_with_thumb_loader`] (T2693): "New project
+/// presets", not a bare "New project". The app shell mounts the
+/// custom name/fps/dimensions form ([`render_new_project_form`])
+/// above this screen under a "Custom size" heading, and both
+/// paths emit [`WelcomeAction::NewProject`] — so the bare heading
+/// made the preset cards and the custom form read as the same
+/// action (T2632 R1). Web parity: the web welcome home's only
+/// create flow is its preset cards (`WelcomeScreen.tsx`
+/// `FORMAT_OPTIONS` -> `handleCreateProject(preset)`); naming the
+/// native cards "presets" keeps that flow recognisable while the
+/// custom form stays available as the distinct advanced path.
+pub const NEW_PROJECT_PRESETS_HEADING_TEXT: &str = "New project presets";
+
+/// Minimum height of the templates-gallery scroll viewport on the
+/// welcome screen (T2693, was 240.0): the floor in
+/// [`gallery_max_height`]. It only binds when the height remaining
+/// after the content above the gallery and the recents reserve
+/// (see the cap site in [`show_welcome_with_thumb_loader`]) drops
+/// below it; then it steals `160 - remaining` px from that budget,
+/// pushing recents further down the page-level scroll area
+/// (T2401) — at 240 px the forced overflow was 80 px worse and,
+/// in the T2632 screenshot, left the first template row and the
+/// recents below the fold.
+///
+/// Layout math for 160: the gallery's own chrome inside the
+/// viewport (`templates.rs` `show_templates_gallery_inner`:
+/// heading ~28 px + separator + pill row ~28 px + 8 px space
+/// ≈ 68 px) plus a first-card slice at its minimum size
+/// (thumbnail clamped to >= 56 px — cell width is clamped to
+/// >= 120 px, so `120 * 9/16 ≈ 68` px — plus the 4 px space and
+/// the ~20 px name line ≈ 88-92 px) lands at ≈ 160 px. At wider
+/// windows the thumbnail is taller (132 px at a 235 px cell) and
+/// the first row still scrolls inside the gallery viewport —
+/// acceptable for a *floor*: its job is a usable, scrollable
+/// viewport at small heights, not a whole row, and the recents
+/// below stay reachable through the page scroll area.
+pub const GALLERY_MIN_HEIGHT: f32 = 160.0;
+
+/// Height cap for the templates-gallery viewport (T2693): the
+/// `page_height` (captured before the page-level scroll area)
+/// minus what was consumed above the gallery and minus the
+/// recents reserve, floored at [`GALLERY_MIN_HEIGHT`] so the
+/// gallery keeps a usable viewport at small window heights.
+/// Pure arithmetic (no layout reads), so the floor/budget
+/// behaviour is unit-testable without a render.
+pub fn gallery_max_height(
+    page_height: f32,
+    consumed_above_gallery: f32,
+    gallery_recents_reserve_height: f32,
+) -> f32 {
+    (page_height - consumed_above_gallery - gallery_recents_reserve_height)
+        .max(GALLERY_MIN_HEIGHT)
+}
+
+/// Painted width of the welcome page-level vertical scroll bar
+/// (T2698, T2632 N8: a ~4 px sliver at the right edge). egui
+/// 0.29.1 has no `ScrollArea::max_scroll_bar_width` (vendored
+/// `egui-0.29.1/src/containers/scroll_area.rs` exposes only
+/// `max_width`/`max_height` for the area and
+/// `scroll_bar_visibility` at `:288` for showing/hiding); the bar
+/// width lives in `Style.spacing.scroll`
+/// (`Spacing::scroll`, vendored `style.rs:413`; `ScrollStyle`
+/// fields at `style.rs:443-523`). The egui floating default
+/// (`ScrollStyle::floating()`, `style.rs:580-590`, inheriting
+/// `solid()` at `:533-553`) paints at rest at `floating_width`
+/// = 2.0 (only expanding to `bar_width` on hover,
+/// `scroll_area.rs:1012-1016`), and the global theme pin in
+/// `settings::apply_theme` sets `bar_width` to 10.0 but
+/// deliberately leaves `floating_width` at that 2.0 default —
+/// hence the sliver. Pinning both widths to 12.0 makes the
+/// at-rest and hovered paint the same readable width.
+pub const WELCOME_SCROLLBAR_WIDTH: f32 = 12.0;
+
+/// Apply [`WELCOME_SCROLLBAR_WIDTH`] to a scroll style (T2698):
+/// set both the at-rest floating width and the hover-expanded
+/// width, leaving `floating` / `floating_allocated_width`
+/// untouched so the bar stays floating with zero allocated
+/// gutter — paint-only, no content is resized (see
+/// `ScrollStyle::allocated_width`, vendored `style.rs:593-599`,
+/// read at `scroll_area.rs:549`). Callers reach this via
+/// `Ui::style_mut` on the page `ScrollArea`'s parent `Ui`:
+/// egui paints bars from that parent's spacing (`Prepared::end`
+/// receives it at `scroll_area.rs:787` and reads
+/// `ui.spacing().scroll` at `:973`), not from the content
+/// closure's `Ui`, so a `style_mut` inside the closure would
+/// not widen the bar.
+fn apply_welcome_scrollbar_width(style: &mut egui::Style) {
+    style.spacing.scroll.floating_width = WELCOME_SCROLLBAR_WIDTH;
+    style.spacing.scroll.bar_width = WELCOME_SCROLLBAR_WIDTH;
+}
 
 // ---------------------------------------------------------------------
 // Screen state
@@ -649,9 +762,15 @@ fn new_project_fps_label(fps: f64) -> String {
 /// (applying it per keystroke would eat trailing spaces mid-word
 /// and refill a just-cleared field), so the caller should pass
 /// `sanitize_spec(spec.clone())` when it turns the draft into
-/// [`WelcomeAction::NewProject`]. Mounting this form in the app
-/// welcome flow is the app-shell follow-up; the format cards in
-/// [`show_welcome_with_thumb_loader`] are unchanged.
+/// [`WelcomeAction::NewProject`]. The app shell mounts this form
+/// above the welcome screen as its "Custom size" section with its
+/// own Create button (T2189/T2384, T2693): the draft emits the
+/// same [`WelcomeAction::NewProject`] as the preset format cards
+/// in [`show_welcome_with_thumb_loader`] (headed
+/// [`NEW_PROJECT_PRESETS_HEADING_TEXT`]), differing only in spec
+/// source — typed name/fps/dimensions here, fixed preset there.
+/// Web's welcome home has only the preset flow; the custom form
+/// is the native advanced path, labelled to read as distinct.
 pub fn render_new_project_form(ui: &mut egui::Ui, spec: &mut NewProjectSpec) -> bool {
     let mut changed = false;
 
@@ -2969,6 +3088,24 @@ pub fn show_welcome_with_thumb_loader(
     // inside, from the column top — scroll-offset invariant) at
     // the cap site, preserving the pre-T2401 cap semantics.
     let page_height = ui.available_height();
+    // T2698 (T2632 N8): widen this page's scroll bar from the
+    // floating default's 2 px at-rest sliver to
+    // `WELCOME_SCROLLBAR_WIDTH`, scoped to this `ScrollArea`
+    // only. `Ui::style_mut` is clone-on-write
+    // (`Arc::make_mut`, vendored egui `ui.rs:398-400`), so the
+    // context-global style is never touched (no
+    // `ctx.style_mut` / `all_styles_mut` here, unlike the
+    // theme-wide pin in `settings::apply_theme`); saving the
+    // parent `Ui`'s style `Arc` first and restoring it with
+    // `Ui::set_style` (`ui.rs:405-407`) right after the
+    // `show` call keeps siblings rendered after this screen
+    // in the same panel (the app shell's status line) on the
+    // ambient style. The override must sit on this parent
+    // `ui` before `show` (see `apply_welcome_scrollbar_width`).
+    // Visibility is unchanged: the default
+    // `ScrollBarVisibility::VisibleWhenNeeded` still applies.
+    let saved_style = ui.style().clone();
+    apply_welcome_scrollbar_width(ui.style_mut());
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -3001,7 +3138,18 @@ pub fn show_welcome_with_thumb_loader(
                 }
                 ui.add_space(16.0);
 
-                ui.label(egui::RichText::new("New project").size(18.0).strong());
+                // T2693 (T2632 R1 remainder): "New project presets",
+                // not bare "New project" — the app shell's custom
+                // form above this screen is headed "Custom size"
+                // and both paths emit `WelcomeAction::NewProject`,
+                // so the old heading made them read as one action
+                // twice. These cards are the web-parity preset flow
+                // (see `NEW_PROJECT_PRESETS_HEADING_TEXT`).
+                ui.label(
+                    egui::RichText::new(NEW_PROJECT_PRESETS_HEADING_TEXT)
+                        .size(18.0)
+                        .strong(),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     // T2384 (R1): centre the card row under its centred
@@ -3071,10 +3219,19 @@ pub fn show_welcome_with_thumb_loader(
                 // 200 px T2202 used. The flat reserve over-estimated the
                 // empty-list section (the first-run screenshot case: its
                 // true height is ~120 px, so the cap landed on the
-                // 240 px floor and cut the first template row after its
-                // title line) and under-estimated a populated list
+                // then-240 px floor and cut the first template row after
+                // its title line) and under-estimated a populated list
                 // (each row is a [`THUMB_SLOT_HEIGHT`] thumbnail), which
-                // pushed recents past the fold. Pieces, top to bottom:
+                // pushed recents past the fold. T2693 (T2632 R1
+                // remainder) lowers that floor from 240 px to
+                // [`GALLERY_MIN_HEIGHT`] (160 px; layout math there):
+                // whenever the remaining budget fell under the floor,
+                // the floor stole the difference from the reserve and
+                // pushed the templates row + recents below the fold —
+                // the lower floor cuts that forced overflow by 80 px
+                // while the two nested scroll areas (gallery, then
+                // page, T2401) keep both sections reachable. Pieces,
+                // top to bottom:
                 // the 24 px space above "Recent projects", its header
                 // row, the 8 px space, the rows (or the single
                 // loading/empty/no-match label), the 16 px space and
@@ -3084,7 +3241,6 @@ pub fn show_welcome_with_thumb_loader(
                 // inter-widget item spacing between those blocks. The
                 // visible-row count is the same query the rows below
                 // render through, read before the gallery paints.
-                const GALLERY_MIN_HEIGHT: f32 = 240.0;
                 let visible_recent_rows = state.visible_ordered_recent_indices().len();
                 let recents_rows_height = if visible_recent_rows > 0 {
                     visible_recent_rows as f32 * THUMB_SLOT_HEIGHT
@@ -3110,12 +3266,14 @@ pub fn show_welcome_with_thumb_loader(
                 // `ScrollArea::both().max_height(..)` is the sole cap.
                 let consumed_above_gallery =
                     ui.next_widget_position().y - ui.min_rect().min.y;
-                let gallery_max_height = (page_height - consumed_above_gallery
-                    - gallery_recents_reserve_height)
-                    .max(GALLERY_MIN_HEIGHT);
+                let gallery_cap_height = gallery_max_height(
+                    page_height,
+                    consumed_above_gallery,
+                    gallery_recents_reserve_height,
+                );
                 let templates_action = egui::ScrollArea::both()
                     .auto_shrink([false, true])
-                    .max_height(gallery_max_height)
+                    .max_height(gallery_cap_height)
                     .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
                     .inner;
                 let mapped_action = WelcomeAction::from(templates_action);
@@ -4679,6 +4837,51 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_height_floor_is_160_and_budget_wins_above_it() {
+        // T2693 (T2632 R1 remainder): the gallery floor was lowered
+        // 240 -> 160 px. Pin the value so raising it back is a
+        // deliberate test change, and pin the budget semantics of
+        // `gallery_max_height`: remaining height (page - consumed
+        // above - recents reserve) wins whenever it is at/above
+        // the floor; below it the floor is the cap (the gallery
+        // scrolls internally, recents stay page-scroll reachable).
+        // No test previously pinned the 240 floor (the only 240s
+        // in this module are the unrelated fps clamp).
+        assert_eq!(GALLERY_MIN_HEIGHT, 160.0);
+        // Tall page: budget wins — 1200 - 400 - 140 = 660.
+        assert_eq!(gallery_max_height(1200.0, 400.0, 140.0), 660.0);
+        // Exactly at the floor: budget == floor.
+        assert_eq!(gallery_max_height(700.0, 400.0, 140.0), 160.0);
+        // Short page (the screenshot shape): budget 650-400-140 =
+        // 110 < floor, so the floor binds — but by 50 px of forced
+        // overflow, not the 130 px the old 240 floor forced.
+        assert_eq!(gallery_max_height(650.0, 400.0, 140.0), 160.0);
+        // Headless zero-size viewport (the render smokes above):
+        // negative budget still floors instead of going <= 0.
+        assert_eq!(gallery_max_height(0.0, 0.0, 140.0), GALLERY_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn preset_cards_heading_is_distinct_from_custom_size_form() {
+        // T2693: both create paths emit `WelcomeAction::NewProject`
+        // (presets here, typed custom size in the app shell's form),
+        // so their headings must not collide. The preset heading
+        // names the web-parity flow and is not the form's heading.
+        assert_eq!(NEW_PROJECT_PRESETS_HEADING_TEXT, "New project presets");
+        assert_ne!(NEW_PROJECT_PRESETS_HEADING_TEXT, "Custom size");
+        assert_ne!(NEW_PROJECT_PRESETS_HEADING_TEXT, "New project");
+        // Both paths converge on the same spec construction outcome:
+        // a preset card and a hand-built custom spec with the same
+        // dimensions/fps/name are the same `NewProject` payload.
+        assert_eq!(
+            WelcomeAction::NewProject(ProjectFormat::Horizontal.spec()),
+            WelcomeAction::NewProject(
+                NewProjectSpec::new(1920, 1080, 30.0),
+            )
+        );
     }
 
     #[test]

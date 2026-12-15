@@ -3,7 +3,8 @@
 //! forward-backward checking and an NCC patch score, a robust Umeyama
 //! similarity fit, a sequential iterator runner, and the web-compatible
 //! `workspaceMotionTrackingAnalysis` / `workspaceMotionTrackingApplication`
-//! metadata builders.
+//! metadata builders, plus pure apply materialization to transform
+//! keyframes (T2680, [`materialize_tracking_keyframes`]).
 //!
 //! Web references ported (read-only):
 //! - Pyramidal LK core, pyramid shape, FB tolerance (1.2 px) and mean
@@ -28,8 +29,10 @@
 //!   `motionTrackingSourceSignature`).
 //!
 //! Scope is deliberately the pure core only (audit T2659 option b):
-//! no ffmpeg spawn, no app/inspector wiring, no apply/materialization.
-//! The caller supplies decoded grayscale frames.
+//! no ffmpeg spawn and no app/inspector wiring. Apply materialization
+//! is pure ([`materialize_tracking_keyframes`], T2680); committing it
+//! into a clip (dirty/undo) is an app slice's job. The caller supplies
+//! decoded grayscale frames.
 //!
 //! Planar core (T2667): normalised-DLT homography estimation and
 //! seeded RANSAC ported from `planar-homography.ts:82-226`, a session
@@ -54,11 +57,22 @@
 //! freeze-frame clips, and kill+reap on cancel/timeout. None of that
 //! spawn/wiring lives in this module; [`GrayFrameSource`] is the seam.
 //!
-//! STOP (apply, deferred): writing tracking as transform keyframes needs
-//! the web `projectTrackedPoint` source->canvas mapping
-//! (`motion-tracking-edit.ts:113-124`), which needs the whole project,
-//! and native export currently rejects keyframed clips. Slice 1 ships
-//! only the metadata builders ([`build_tracking_application`]).
+//! STOP (app apply wiring, deferred): materialization is pure here
+//! (T2680): [`materialize_tracking_keyframes`] /
+//! [`materialize_tracking_application`] port the web
+//! `projectTrackedPoint` source->canvas mapping
+//! (`motion-tracking-edit.ts:113-124`) and `computeApplication`
+//! (`motion-tracking-edit.ts:141-201`) over explicit params (canvas and
+//! source/display sizes, source/target clip timing, transforms and
+//! keyframes, apply options), returning generated linear transform
+//! keyframes, the merged keyframe list, and the stored application
+//! envelope. Export already renders transform keyframes (T2677
+//! segmentation: `position.x`/`position.y`, `scale.x`/`scale.y`,
+//! `rotation`, `opacity` at clip-local times), so the former "export
+//! rejects keyframed clips" stop is gone. What remains elsewhere is
+//! only the app/inspector commit: an Apply action that calls the
+//! materializer and writes `merged_keyframes` + the application
+//! envelope into the target clip (dirty/undo follow-through).
 //!
 //! Signature hazard (audit §4.3): web reads a stored analysis back only
 //! when its `signature` string equals the one web recomputes from
@@ -72,7 +86,7 @@
 //! web's insertion order, web treats the analysis as stale and returns
 //! null ("track again") rather than corrupting the project.
 
-use crate::model::{BezierPath, BezierPoint, MaskKeyframe, ProjectMask};
+use crate::model::{BezierPath, BezierPoint, Keyframe, MaskKeyframe, ProjectMask, Transform};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -1871,11 +1885,10 @@ pub fn get_tracking_analysis(metadata: &Value) -> Option<TrackingAnalysis> {
     Some(analysis)
 }
 
-/// Build a stored [`MotionTrackingApplication`] value object (builder
-/// only — slice 1 does not materialize keyframes; see the module STOP
-/// note). `generated_ids` are the ids a future apply slice minted for
-/// its transform keyframes, `replaced_keys` the displaced web keyframe
-/// objects preserved verbatim.
+/// Build a stored [`MotionTrackingApplication`] value object.
+/// `generated_ids` are the ids [`materialize_tracking_application`]
+/// minted for its transform keyframes, `replaced_keys` the displaced
+/// web keyframe objects preserved verbatim.
 pub fn build_tracking_application(
     source_clip_id: &str,
     generated_ids: Vec<String>,

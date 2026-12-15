@@ -1087,6 +1087,22 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether the export queue's Retry control is enabled for a job in
+/// `state` with `attempts` prior retries (T2692): exactly the
+/// `crate::export_queue::retry_job` rules the app delegates to —
+/// `JobState::Failed` only, and under
+/// `crate::export_queue::MAX_JOB_ATTEMPTS` (the cap counts
+/// successful retries, which `retry_job` increments in place as the
+/// job returns to `Queued`). Pure; the table test below pins every
+/// state so the button never promises a retry the queue would refuse.
+fn export_job_retry_eligible(
+    state: &crate::export_queue::JobState,
+    attempts: u32,
+) -> bool {
+    matches!(state, crate::export_queue::JobState::Failed { .. })
+        && attempts < crate::export_queue::MAX_JOB_ATTEMPTS
+}
+
 /// Display name for a stored named version (T2580, MIGRATION 3.4.15):
 /// the trimmed stored name, or `"Untitled version"` when blank —
 /// the manual-kind arm of web `versionLabel`
@@ -1828,6 +1844,29 @@ fn sequence_tab_ids(project: &model::Project) -> Vec<String> {
         }
     }
     tabs
+}
+
+/// Whether the sequence tabs get their own row above the timeline
+/// (T2696, gui-30): exactly when at least one tab paints, i.e.
+/// [`sequence_tab_ids`] is non-empty. False only when no stored
+/// sequence resolves — absent/empty `sequences` (a fresh
+/// `minimal_project_file` project, or an un-ensured legacy carrier;
+/// dangling open ids alone paint nothing either, matching the row's
+/// `get_sequence` filter). True whenever any sequence exists, the
+/// fallback-all rule painting every stored sequence when
+/// `open_sequence_ids` is absent/empty/dangling.
+///
+/// Web parity: web's bar is unconditional (`SequenceTabs.tsx:183-291`,
+/// new-sequence `+` dropdown included) but never orphaned, because
+/// `useSequenceTabs` runs `ensureSequences`, which mints `seq_main`
+/// when none exists and unshifts the active id into the open list
+/// (`sequences.ts:177-205`). Native only ensures on the open path,
+/// so the zero-tab state reaches paint here instead; there the row
+/// is suppressed and creation moves into the Timeline header line
+/// (`sequence_new_button_ui`), since this row's `+` is
+/// `create_new_sequence`'s only generic caller. Pure.
+fn sequences_row_visible(project: &model::Project) -> bool {
+    !sequence_tab_ids(project).is_empty()
 }
 
 /// Flush the live main `timeline`/`settings` into the stored entry named
@@ -17231,18 +17270,22 @@ impl NativeEditorApp {
         true
     }
 
-    /// Sequence tabs row above the timeline (T2603): one selectable
-    /// tab per [`sequence_tab_ids`] entry (click activates, the active
-    /// sequence is selected), a `×` per tab (click closes the tab —
-    /// never deletes the sequence), and a `+` button creating a new
-    /// sequence (always shown for a typed project, including the
-    /// zero-sequences legacy state where it creates the first one).
-    /// Hidden entirely with no typed project. Entries snapshot
+    /// Sequence tabs row above the timeline (T2603, T2696): one
+    /// selectable tab per [`sequence_tab_ids`] entry (click
+    /// activates, the active sequence is selected), a `×` per tab
+    /// (click closes the tab — never deletes the sequence), and a
+    /// `+` button creating a new sequence. The own row paints only
+    /// when [`sequences_row_visible`] (at least one tab paints) and
+    /// is hidden entirely with no typed project; the zero-tab typed
+    /// state (fresh/un-ensured project) no longer renders the orphan
+    /// `Sequences: +` row (gui-30) — its creation entry moves into
+    /// the Timeline header line instead (see
+    /// [`Self::sequence_new_button_ui`]). Entries snapshot
     /// id/name/active up front so a mid-row activation rebuild cannot
     /// borrow `project_file` across the row.
     fn sequence_tabs_ui(&mut self, ui: &mut egui::Ui) {
         let entries: Vec<(String, String, bool)> = match &self.project_file {
-            Some(f) => {
+            Some(f) if sequences_row_visible(&f.project) => {
                 let tabs = sequence_tab_ids(&f.project);
                 let active = f.project.active_sequence_id.clone();
                 tabs.iter()
@@ -17257,11 +17300,8 @@ impl NativeEditorApp {
                     })
                     .collect()
             }
-            None => Vec::new(),
+            _ => return,
         };
-        if self.project_file.is_none() {
-            return;
-        }
         ui.horizontal(|ui| {
             ui.label("Sequences:");
             for (id, name, is_active) in &entries {
@@ -17276,6 +17316,30 @@ impl NativeEditorApp {
                 self.create_new_sequence();
             }
         });
+    }
+
+    /// Compact `+ New sequence` button for the Timeline header
+    /// line (T2696): painted only when a typed project exists but
+    /// [`sequences_row_visible`] is false (zero tabs — the suppressed
+    /// orphan row's state), so first-sequence creation stays
+    /// reachable without reserving its own row (this row's `+` is
+    /// `create_new_sequence`'s only generic caller; the selection-
+    /// gated "Nest selected clips" menu is not a substitute). When
+    /// the tabs row paints, its `+` is the creation entry and this
+    /// paints nothing. A click delegates to `create_new_sequence`,
+    /// which materializes `seq_main` first (`ensure_main_sequence_lite`),
+    /// so the next frame paints the tabs row instead.
+    fn sequence_new_button_ui(&mut self, ui: &mut egui::Ui) {
+        let show = self
+            .project_file
+            .as_ref()
+            .is_some_and(|f| !sequences_row_visible(&f.project));
+        if !show {
+            return;
+        }
+        if ui.button("+ New sequence").clicked() {
+            self.create_new_sequence();
+        }
     }
 
     /// Presence push at the canonical playhead (T1263 §A7): 100 ms
@@ -18939,6 +19003,99 @@ impl NativeEditorApp {
         cancelled
     }
 
+    /// Re-queue one failed export job (T2692): the Retry half of the
+    /// export-queue section, mirroring [`Self::cancel_export_by_id`].
+    /// The state flip is delegated under the queue lock to
+    /// [`crate::export_queue::ExportQueue::retry_job`] (`Failed` ->
+    /// `Queued` in place — queue position, settings and label kept,
+    /// recorded error/warning cleared, `attempts` + 1, capped at
+    /// [`crate::export_queue::MAX_JOB_ATTEMPTS`]; every other state
+    /// and unknown ids are refused untouched, see
+    /// [`export_job_retry_eligible`] for the UI-side mirror). A
+    /// successful transition persists the snapshot now (T1765
+    /// save-on-change, as cancel) and, when no export is running,
+    /// kicks the existing drain ([`Self::drain_next_queued_export`],
+    /// the `poll_export_job` join-gate trigger) so the re-queued job
+    /// starts without waiting for a job to finish; while another
+    /// export runs it simply waits `Queued` for the next join to
+    /// drain it. A refused retry (wrong state, unknown id, at the
+    /// cap) is a no-op (`false`, status untouched). Returns whether
+    /// the job was re-queued.
+    fn retry_export_by_id(&mut self, job_id: crate::export_queue::ExportJobId) -> bool {
+        let (retried, attempts, has_running) = {
+            let mut queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let retried = queue.retry_job(job_id);
+            let attempts = queue.get(job_id).map(|job| job.attempts).unwrap_or(0);
+            let has_running = queue.has_running_job();
+            (retried, attempts, has_running)
+        };
+        if !retried {
+            return false;
+        }
+        self.persist_export_queue();
+        let busy = self.export_job_id.is_some() || has_running;
+        self.status_line = format!(
+            "Re-queued export {job_id} (retry {attempts} of {})",
+            crate::export_queue::MAX_JOB_ATTEMPTS
+        );
+        if busy {
+            self.status_line.push_str("; will run after the current export");
+        } else {
+            // Idle: kick the drain now. It claims+spawns through
+            // `run_next_in_background_native` and overwrites the
+            // status above with its honest outcome (`Exporting
+            // {output}…`, or `Queued export {id} needs re-export: …`
+            // when no plan can be rebuilt / the worker cannot start,
+            // leaving the job `Queued`).
+            self.drain_next_queued_export();
+        }
+        retried
+    }
+
+    /// Re-queue every retryable failed export (T2692): the
+    /// Retry-all-failed button beside the per-job Retry rows.
+    /// Delegates under the queue lock to
+    /// [`crate::export_queue::ExportQueue::retry_all_failed`]
+    /// (per-job `retry_job` rules, queue order preserved; jobs at
+    /// the cap and in every other state are untouched and
+    /// uncounted). On any re-queue the snapshot persists (T1765)
+    /// and the drain is kicked exactly as in
+    /// [`Self::retry_export_by_id`] (one job starts now when idle;
+    /// the rest wait `Queued` for successive joins). `0` (nothing
+    /// retryable) is a no-op with the status untouched. Returns how
+    /// many jobs were re-queued.
+    fn retry_all_failed_exports(&mut self) -> usize {
+        let (retried, has_running) = {
+            let mut queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let retried = queue.retry_all_failed();
+            let has_running = queue.has_running_job();
+            (retried, has_running)
+        };
+        if retried == 0 {
+            return 0;
+        }
+        self.persist_export_queue();
+        let busy = self.export_job_id.is_some() || has_running;
+        self.status_line = format!(
+            "Re-queued {retried} failed export{}",
+            if retried == 1 { "" } else { "s" }
+        );
+        if busy {
+            self.status_line.push_str("; will run after the current export");
+        } else {
+            // Idle: kick the drain now (same honest overwrite as
+            // `retry_export_by_id`).
+            self.drain_next_queued_export();
+        }
+        retried
+    }
+
     /// Queue snapshot path to load from / save to (T1765): the seeded
     /// [`Self::queue_path`], falling back to
     /// [`crate::export_queue::default_queue_path`] only when the field
@@ -19451,7 +19608,13 @@ impl NativeEditorApp {
     /// queue — the queue is locked only for that render, its
     /// per-row Cancel merely records the id, and the cancel is
     /// applied after the lock (and the window closure) is released
-    /// via [`Self::cancel_export_by_id`].
+    /// via [`Self::cancel_export_by_id`]. Below the queue rows the
+    /// window also hosts the T2692 Retry controls (a Retry row per
+    /// failed job, enabled only while [`export_job_retry_eligible`],
+    /// plus Retry-all-failed when any job is eligible); clicks
+    /// merely record the id/request and are applied after the lock
+    /// via [`Self::retry_export_by_id`] /
+    /// [`Self::retry_all_failed_exports`].
     fn export_window(&mut self, ctx: &egui::Context) {
         self.poll_export_job(ctx);
         if !self.export_open {
@@ -19469,6 +19632,12 @@ impl NativeEditorApp {
         // after it via `cancel_export_by_id` (never while the queue
         // lock taken for the render is held).
         let mut queue_cancel_id: Option<crate::export_queue::ExportJobId> = None;
+        // T2692 queue-section retry requests: recorded by the Retry
+        // controls inside the window closure, applied after it via
+        // `retry_export_by_id` / `retry_all_failed_exports` (never
+        // while the queue lock taken for the render is held).
+        let mut queue_retry_id: Option<crate::export_queue::ExportJobId> = None;
+        let mut retry_all_clicked = false;
         egui::Window::new(title)
             .id(egui::Id::new("openeditor.export"))
             .open(&mut open)
@@ -19521,6 +19690,62 @@ impl NativeEditorApp {
                     if stats.total > 0 {
                         ui.label(crate::export_queue::queue_summary_line(stats));
                     }
+                    // T2692 Retry controls: `render_queue_section`
+                    // above offers Cancel only, so each failed job
+                    // gets a Retry row here — the button enabled
+                    // exactly while the queue's `retry_job` rules
+                    // allow a retry (`export_job_retry_eligible`;
+                    // at the attempts cap the button is disabled
+                    // and the row says why). Clicks only record the
+                    // id/request; the applied retry happens after
+                    // the lock (and window closure) is released.
+                    let failed_jobs: Vec<(
+                        crate::export_queue::ExportJobId,
+                        String,
+                        bool,
+                    )> = queue
+                        .jobs
+                        .iter()
+                        .filter(|job| {
+                            matches!(job.state, crate::export_queue::JobState::Failed { .. })
+                        })
+                        .map(|job| {
+                            (
+                                job.id,
+                                job.label.clone(),
+                                export_job_retry_eligible(&job.state, job.attempts),
+                            )
+                        })
+                        .collect();
+                    if failed_jobs.iter().any(|(_, _, eligible)| *eligible) {
+                        if ui
+                            .button("Retry all failed")
+                            .on_hover_text("Re-queue every failed export job")
+                            .clicked()
+                        {
+                            retry_all_clicked = true;
+                        }
+                    }
+                    for (job_id, label, eligible) in &failed_jobs {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{label} · Failed"));
+                            if ui
+                                .add_enabled(
+                                    *eligible,
+                                    egui::Button::new("Retry"),
+                                )
+                                .on_hover_text("Re-queue this failed export job")
+                                .clicked()
+                            {
+                                queue_retry_id = Some(*job_id);
+                            }
+                            if !*eligible {
+                                ui.label(
+                                    egui::RichText::new("retry limit reached").weak(),
+                                );
+                            }
+                        });
+                    }
                 }
             });
         self.export_open = open;
@@ -19530,6 +19755,19 @@ impl NativeEditorApp {
             // `cancel_export_by_id`.
             self.cancel_export_by_id(id);
             self.poll_export_job(ctx);
+        }
+        // T2692: apply the recorded retry request after the queue
+        // lock is released (persist + status in `retry_export_by_id`
+        // / `retry_all_failed_exports`, which also kick the drain
+        // when idle). Deliberately no `poll_export_job` here: the
+        // next frame's poll at `export_window` entry mirrors any
+        // drained job, while an immediate poll would overwrite the
+        // drain's honest needs-re-export status with `Export
+        // queued…`.
+        if retry_all_clicked {
+            self.retry_all_failed_exports();
+        } else if let Some(id) = queue_retry_id {
+            self.retry_export_by_id(id);
         }
         if cancel_clicked {
             self.cancel_export_job();
@@ -26607,6 +26845,20 @@ impl NativeEditorApp {
     /// budget.
     const RAIL_WIDTH: f32 = 72.0;
 
+    /// Bottom-panel creation order in `editor_ui` (T2697, T2632 N7):
+    /// `timeline_panel` is shown FIRST and `status_bar` SECOND.
+    /// egui 0.29 allocates each bottom panel from the then-current
+    /// available rect (the first bottom panel claims the bottom
+    /// edge, later ones stack above it), so this order puts the
+    /// timeline at the very bottom and the thin status bar
+    /// directly above it — the reverse of the pre-T2697 order,
+    /// which left `status_bar` (the persistent `status_line`
+    /// error surface) at the exposed bottom edge, first casualty
+    /// of the DX12 surface strip. Pinned by
+    /// `editor_bottom_panel_order_status_above_timeline`.
+    const EDITOR_BOTTOM_PANEL_ORDER: [&'static str; 2] =
+        ["timeline_panel", "status_bar"];
+
     // -- editor layout ---------------------------------------------------
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -27026,46 +27278,10 @@ impl NativeEditorApp {
         // T2525: multicam create-source dialog (MIGRATION 3.5.8).
         self.multicam_source_window(ctx);
 
-        // Bottom status bar (T2245, audit finding (d)): `status_line`
-        // on the left, project/dirty + clip count on the right. Shown
-        // BEFORE `timeline_panel` on purpose: egui 0.29 allocates
-        // each bottom panel from the then-current available rect
-        // (the first bottom panel claims the bottom edge, later
-        // ones stack above it), so this order puts the thin bar at
-        // the very bottom with the timeline above it. Default
-        // panel height is a single interact row + frame margins;
-        // non-resizable. Editor-only: this panel exists solely
-        // here, so the welcome screen has no status bar — it
-        // renders `status_line` as a weak label plus toasts in
-        // `update` instead (T2269).
-        // Values are snapshotted at this point in the frame;
-        // status changes made by the timeline handling below
-        // appear on the next frame.
-        egui::TopBottomPanel::bottom("status_bar")
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(self.status_line.as_str());
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            // Same name/dirty derivation as
-                            // `sync_window_title` (incl. the `*`
-                            // dirty suffix from `window_title`).
-                            ui.label(window_title(
-                                self.project_display_name().as_deref(),
-                                self.dirty,
-                            ));
-                            ui.label(format!("{} clips", self.timeline_clips.len()));
-                            if let Some(idx) = self.selected_clip {
-                                ui.label(format!("clip {idx} selected"));
-                            }
-                        },
-                    );
-                });
-            });
-
-        // Bottom: timeline.
+        // Bottom, shown FIRST (T2697): the timeline panel claims
+        // the bottom edge; `status_bar` is shown after it below
+        // so it stacks directly above the timeline (see
+        // `EDITOR_BOTTOM_PANEL_ORDER`).
         self.timeline.selected = self.selected_clip;
         self.timeline.duration_sec = self.transport.duration_sec as f32;
         self.timeline.playhead_sec = self.transport.playhead_sec as f32;
@@ -27092,10 +27308,13 @@ impl NativeEditorApp {
             .min_height(120.0)
             .show(ctx, |ui| {
                 // T2603: sequence tabs row above the timeline header
-                // (open-sequence tabs + close + new; hidden with no
-                // typed project). A click activates/creates through
-                // the activation funnel, so `timeline_ui` below paints
-                // the newly active sequence in this same frame.
+                // (open-sequence tabs + close + new; own row only
+                // when a tab paints, T2696 — zero-tab typed projects
+                // get `+ New sequence` in the header line below
+                // instead of an orphan row). A click
+                // activates/creates through the activation funnel,
+                // so `timeline_ui` below paints the newly active
+                // sequence in this same frame.
                 self.sequence_tabs_ui(ui);
                 ui.horizontal(|ui| {
                     // T2247 (ui-audit-timeline #4): log-scale zoom
@@ -27103,6 +27322,10 @@ impl NativeEditorApp {
                     // width: the panel inner width, used for Fit below.
                     let panel_width_px = ui.available_width();
                     ui.heading(self.i18n.t("Timeline", &[]));
+                    // T2696: zero-sequence creation entry, same row
+                    // as the Timeline title/tools (no-op whenever
+                    // the tabs row above paints).
+                    self.sequence_new_button_ui(ui);
                     let zoom_min = f64::from(timeline::MIN_PX_PER_SEC);
                     let zoom_max = f64::from(timeline::MAX_PX_PER_SEC);
                     // The slider binds normalized `t` (derived from the
@@ -27414,6 +27637,55 @@ impl NativeEditorApp {
                 self.timeline.markers = self.markers_panel.markers.clone();
                 outcome =
                     timeline::timeline_ui(ui, &mut self.timeline, &mut self.timeline_clips);
+            });
+
+        // Status bar (T2245, audit finding (d); relocated T2697,
+        // T2632 N7): `status_line` on the left, project/dirty +
+        // clip count on the right. Shown AFTER `timeline_panel`
+        // on purpose: egui 0.29 allocates each bottom panel from
+        // the then-current available rect (the first bottom panel
+        // claims the bottom edge, later ones stack above it), so
+        // the timeline (shown first) sits at the very bottom and
+        // this thin bar stacks directly above it
+        // (`EDITOR_BOTTOM_PANEL_ORDER`) instead of at the exposed
+        // bottom edge the DX12 surface strip eats — where it was
+        // the first casualty, invisible whenever the strip took
+        // the bottom. `status_line` is the primary persistent
+        // error surface (dual-surfaced with toasts, T2245), so it
+        // must stay always-visible. Web keeps its
+        // `editor-status-bar` footer below the timeline grid
+        // (`EditorInterface.tsx`); a deliberate native divergence
+        // for the DX12 strip. Panel id unchanged, so its stored
+        // `PanelState` still applies. Default panel height is a
+        // single interact row + frame margins; non-resizable.
+        // Editor-only: this panel exists solely here, so the
+        // welcome screen has no status bar — it renders
+        // `status_line` as a weak label plus toasts in `update`
+        // instead (T2269). Values are snapshotted at this point
+        // in the frame; status changes made by the timeline
+        // outcome handling below appear on the next frame.
+        egui::TopBottomPanel::bottom("status_bar")
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.status_line.as_str());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            // Same name/dirty derivation as
+                            // `sync_window_title` (incl. the `*`
+                            // dirty suffix from `window_title`).
+                            ui.label(window_title(
+                                self.project_display_name().as_deref(),
+                                self.dirty,
+                            ));
+                            ui.label(format!("{} clips", self.timeline_clips.len()));
+                            if let Some(idx) = self.selected_clip {
+                                ui.label(format!("clip {idx} selected"));
+                            }
+                        },
+                    );
+                });
             });
         self.timeline_view.px_per_sec = self.timeline.px_per_sec;
 
@@ -35987,6 +36259,35 @@ mod tests {
             |ctx| crate::crash::render_toasts(ctx, &mut app.toasts, now),
         );
         assert_eq!(app.toasts.len(), 1, "live toast must survive its render frame");
+    }
+
+    #[test]
+    fn editor_bottom_panel_order_status_above_timeline() {
+        // T2697 (T2632 N7): egui 0.29 allocates each bottom panel
+        // from the then-current available rect — the first bottom
+        // panel shown claims the bottom edge, later ones stack
+        // above it. `editor_ui` must therefore show
+        // `timeline_panel` FIRST and `status_bar` SECOND, so the
+        // timeline sits at the very bottom and the status bar
+        // (the persistent `status_line` error surface) stacks
+        // directly above it instead of at the bottom edge the
+        // DX12 surface strip eats. Pins the documented creation
+        // order in `EDITOR_BOTTOM_PANEL_ORDER`.
+        let order = NativeEditorApp::EDITOR_BOTTOM_PANEL_ORDER;
+        assert_eq!(order, ["timeline_panel", "status_bar"]);
+        let timeline_at = order
+            .iter()
+            .position(|panel| *panel == "timeline_panel")
+            .expect("timeline_panel must be a bottom panel in editor_ui");
+        let status_at = order
+            .iter()
+            .position(|panel| *panel == "status_bar")
+            .expect("status_bar must be a bottom panel in editor_ui");
+        assert!(
+            status_at > timeline_at,
+            "status_bar must be created after timeline_panel so egui stacks it above the timeline"
+        );
+        assert_eq!(order.len(), 2, "exactly the timeline + status bottom panels");
     }
 
     #[test]
@@ -45618,6 +45919,268 @@ mod tests {
     }
 
     #[test]
+    fn export_job_retry_eligible_matches_queue_retry_rules_table() {
+        // T2692: the Retry button's enablement is exactly the
+        // queue's `retry_job` rules — `Failed` only, under the
+        // `MAX_JOB_ATTEMPTS` cap (which counts successful retries).
+        use crate::export_queue::JobState;
+        let failed = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        let cases: Vec<(JobState, u32, bool)> = vec![
+            (JobState::Queued, 0, false),
+            (JobState::Queued, 2, false),
+            (JobState::Running { progress01: 0.5 }, 0, false),
+            (
+                JobState::Done {
+                    path: std::path::PathBuf::from("out.mp4"),
+                },
+                0,
+                false,
+            ),
+            (failed.clone(), 0, true),
+            (failed.clone(), 1, true),
+            (
+                failed.clone(),
+                crate::export_queue::MAX_JOB_ATTEMPTS - 1,
+                true,
+            ),
+            (
+                failed.clone(),
+                crate::export_queue::MAX_JOB_ATTEMPTS,
+                false,
+            ),
+            (
+                failed.clone(),
+                crate::export_queue::MAX_JOB_ATTEMPTS + 1,
+                false,
+            ),
+            (JobState::Cancelled, 0, false),
+            (JobState::Cancelled, 2, false),
+        ];
+        for (index, (state, attempts, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                export_job_retry_eligible(state, *attempts),
+                *expected,
+                "case {index}: {state:?} attempts={attempts}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_window_failed_job_survives_render_then_retry_by_id_requeues() {
+        // T2692 app side (the T2153 cancel test's pattern): a
+        // failed job survives a no-click headless export-window
+        // render untouched (no Retry fires), and applying the
+        // recorded id through `retry_export_by_id` re-queues it in
+        // place with `attempts` incremented, kicks the drain, and
+        // — on this blank app, which has no typed project to
+        // rebuild a plan from — lands on the drain's honest
+        // needs-re-export status with the job left `Queued`, never
+        // claimed without a worker.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Keep the retry's persist off the real snapshot path
+        // (the T1765 test pattern).
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2692-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+
+        let job_id = {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = queue.enqueue(
+                crate::export::ExportSettings::new("t2692-failed.mp4"),
+                "t2692-failed.mp4",
+            );
+            if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
+                job.state = crate::export_queue::JobState::Failed {
+                    error: "boom".to_string(),
+                };
+            }
+            id
+        };
+        assert_eq!(job_id.0, 1, "first job on a fresh queue");
+        app.open_export_dialog();
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.export_window(ctx),
+        );
+        assert!(app.export_open, "headless render must not close the window");
+        let state_after_render = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.get(job_id).map(|job| job.state.clone())
+        };
+        assert!(
+            matches!(
+                state_after_render,
+                Some(crate::export_queue::JobState::Failed { .. })
+            ),
+            "no-click render leaves the job Failed, got {state_after_render:?}"
+        );
+
+        assert!(app.retry_export_by_id(job_id), "failed job under cap retries");
+        let (state_after_retry, attempts_after_retry) = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let job = queue.get(job_id).expect("retried job stays in queue");
+            (job.state.clone(), job.attempts)
+        };
+        assert!(
+            matches!(state_after_retry, crate::export_queue::JobState::Queued),
+            "retry flips the job back to Queued, got {state_after_retry:?}"
+        );
+        assert_eq!(attempts_after_retry, 1, "retry increments attempts once");
+        assert!(
+            app.status_line
+                .contains(&format!("Queued export {job_id} needs re-export")),
+            "blank-app drain names the honest needs-re-export outcome, got: {}",
+            app.status_line
+        );
+        // A repeat retry of the now-Queued job is a no-op: no
+        // second attempts increment, status untouched.
+        let status_before = app.status_line.clone();
+        assert!(!app.retry_export_by_id(job_id));
+        assert_eq!(app.status_line, status_before);
+        let attempts_after_repeat = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.get(job_id).map(|job| job.attempts)
+        };
+        assert_eq!(attempts_after_repeat, Some(1));
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn retry_all_failed_exports_requeues_only_eligible_failed_jobs() {
+        // T2692: Retry-all delegates to the queue's
+        // `retry_all_failed` — the under-cap failed job re-queues
+        // (attempts + 1) while the at-cap failed job and the done
+        // job stay untouched; a second call with nothing retryable
+        // left returns 0 and leaves the status alone.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2692-retryall-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+
+        let (retryable_id, capped_id, done_id) = {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let retryable_id = queue.enqueue(
+                crate::export::ExportSettings::new("t2692-retryable.mp4"),
+                "t2692-retryable.mp4",
+            );
+            let capped_id = queue.enqueue(
+                crate::export::ExportSettings::new("t2692-capped.mp4"),
+                "t2692-capped.mp4",
+            );
+            let done_id = queue.enqueue(
+                crate::export::ExportSettings::new("t2692-done.mp4"),
+                "t2692-done.mp4",
+            );
+            for job in queue.jobs.iter_mut() {
+                match job.id {
+                    id if id == retryable_id => {
+                        job.state = crate::export_queue::JobState::Failed {
+                            error: "boom".to_string(),
+                        };
+                    }
+                    id if id == capped_id => {
+                        job.state = crate::export_queue::JobState::Failed {
+                            error: "still boom".to_string(),
+                        };
+                        job.attempts = crate::export_queue::MAX_JOB_ATTEMPTS;
+                    }
+                    id if id == done_id => {
+                        job.state = crate::export_queue::JobState::Done {
+                            path: std::path::PathBuf::from("t2692-done.mp4"),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            (retryable_id, capped_id, done_id)
+        };
+
+        assert_eq!(app.retry_all_failed_exports(), 1, "only the under-cap failed job re-queues");
+        let snapshot = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            [
+                queue.get(retryable_id).map(|job| (job.state.clone(), job.attempts)),
+                queue.get(capped_id).map(|job| (job.state.clone(), job.attempts)),
+                queue.get(done_id).map(|job| (job.state.clone(), job.attempts)),
+            ]
+        };
+        assert!(
+            matches!(
+                snapshot[0],
+                Some((crate::export_queue::JobState::Queued, 1))
+            ),
+            "retryable job re-queued with attempts=1, got {:?}",
+            snapshot[0]
+        );
+        assert!(
+            matches!(
+                snapshot[1],
+                Some((
+                    crate::export_queue::JobState::Failed { .. },
+                    crate::export_queue::MAX_JOB_ATTEMPTS
+                ))
+            ),
+            "at-cap job untouched, got {:?}",
+            snapshot[1]
+        );
+        assert!(
+            matches!(
+                snapshot[2],
+                Some((crate::export_queue::JobState::Done { .. }, 0))
+            ),
+            "done job untouched, got {:?}",
+            snapshot[2]
+        );
+
+        let status_before = app.status_line.clone();
+        assert_eq!(app.retry_all_failed_exports(), 0, "nothing retryable left");
+        assert_eq!(app.status_line, status_before);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
     fn start_export_typed_project_extract_err_is_named_no_spawn() {
         // T1318 demux gate: a typed but ineligible project (empty
         // timeline) fails by name with nothing spawned/enqueued.
@@ -51125,6 +51688,77 @@ mod tests {
         project.sequences = None;
         project.open_sequence_ids = None;
         assert!(sequence_tab_ids(&project).is_empty());
+    }
+
+    #[test]
+    fn sequences_row_visible_table_zero_tabs_hidden() {
+        // T2696 (gui-30): the tabs row paints iff a tab paints.
+        // Zero stored sequences (the fresh `minimal_project_file`
+        // shape / un-ensured legacy carrier) hide the row whatever
+        // the open/active ids say — dangling ids alone paint no
+        // tab — while any stored sequence shows it via the
+        // fallback-all rule. Web never reaches the zero state
+        // (`ensureSequences` mints `seq_main`); native suppresses
+        // the row and moves creation into the Timeline header.
+        let fixture = t2603_multi_sequence_file().project;
+        let cases: [(&str, fn(&mut model::Project), bool); 7] = [
+            (
+                "valid open tab",
+                |p| p.open_sequence_ids = Some(vec!["seq-b".to_string()]),
+                true,
+            ),
+            (
+                "sequences exist, open absent -> fallback all",
+                |p| p.open_sequence_ids = None,
+                true,
+            ),
+            (
+                "sequences exist, open empty -> fallback all",
+                |p| p.open_sequence_ids = Some(Vec::new()),
+                true,
+            ),
+            (
+                "sequences exist, open all dangling -> fallback all",
+                |p| p.open_sequence_ids = Some(vec!["gone".to_string()]),
+                true,
+            ),
+            (
+                "no sequences, no open/active (fresh project)",
+                |p| {
+                    p.sequences = None;
+                    p.open_sequence_ids = None;
+                    p.active_sequence_id = None;
+                },
+                false,
+            ),
+            (
+                "empty sequences, open absent",
+                |p| {
+                    p.sequences = Some(Vec::new());
+                    p.open_sequence_ids = None;
+                },
+                false,
+            ),
+            (
+                "no sequences, dangling open/active ids paint no tab",
+                |p| {
+                    p.sequences = None;
+                    p.open_sequence_ids = Some(vec!["seq-a".to_string()]);
+                    p.active_sequence_id = Some("seq-a".to_string());
+                },
+                false,
+            ),
+        ];
+        for (label, mutate, expected) in cases {
+            let mut project = fixture.clone();
+            mutate(&mut project);
+            assert_eq!(sequences_row_visible(&project), expected, "{label}");
+            assert_eq!(
+                sequences_row_visible(&project),
+                !sequence_tab_ids(&project).is_empty(),
+                "{label}: visible iff at least one tab paints"
+            );
+        }
     }
 
     #[test]

@@ -214,6 +214,27 @@
 //! (and dropping that app-side paint so the two do not double up) is
 //! the documented `app.rs` follow-up.
 //!
+//! Planar anchor quad overlay (T2682): [`PreviewPane::planar_quad`]
+//! (a flat `[f32; 8]` of normalized *source-frame* fractions,
+//! TL TR BR BL — the `planar_anchor_override` spelling the app
+//! inspector feeds numerically, T2674) is painted by
+//! [`PreviewPane::ui`] over the fitted (zoomed, when zoomed) program
+//! rect, after the guides: the quad outline, four corner handles
+//! labelled TL/TR/BR/BL, and pointer drag on the handle rects
+//! (web drags the same corners on its Program monitor). Because
+//! the grab/pump-cropped texture paints at full UV (T2564), a
+//! source fraction is mapped into the fitted rect through
+//! [`crop_uv_rect`] of the pane crop (the identity when uncropped)
+//! and clamped to the fitted rect at paint, so handles always sit
+//! on the painted picture. Paint/drag only: setting or dragging
+//! the quad never re-grabs a frame or restarts the pump. A drag
+//! mutates the pane field in place and sets
+//! [`PreviewPane::planar_quad_edited`]; [`PreviewPane::ui`] still
+//! returns `()`, so the embedder syncs the result back (inspector
+//! props + its planar anchor override) after `ui` — that `app.rs`
+//! feeding/sync wiring is the documented follow-up (see
+//! [`PreviewPane::set_planar_quad`]).
+//!
 //! Pane loop range (T2441): [`TransportState`] carries `loop_enabled` /
 //! `loop_in_sec` / `loop_out_sec` (defaults off/unset, cleared on
 //! source load/clear), mirroring canonical `transport::TransportState`
@@ -228,8 +249,8 @@
 //! search, else bare `"ffmpeg"` (see [`ffmpeg_path`]).
 
 use egui::{
-    Align2, Button, Color32, ColorImage, Context, FontId, Label, Painter, Pos2, Rect, Sense, Shape,
-    Slider, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Button, Color32, ColorImage, Context, CursorIcon, FontId, Id, Label, Painter, Pos2,
+    Rect, Sense, Shape, Slider, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::ffi::OsString;
 use std::io::Read;
@@ -3474,6 +3495,34 @@ pub struct PreviewPane {
     /// `clear_source` do not reset it. Set it via
     /// [`Self::set_guides`].
     pub guides: GuidesState,
+    /// Planar anchor quad overlay painted over the program frame in
+    /// [`Self::ui`] (T2682; see [`paint_planar_quad`]): the anchor
+    /// corners as a flat `[x0, y0, x1, y1, x2, y2, x3, y3]` of
+    /// normalized *source-frame* fractions in TL TR BR BL order —
+    /// exactly the app inspector's planar draft spelling
+    /// (`PlanarProps::anchor_fractions`, T2674) and the app's
+    /// `planar_anchor_override`. `None` (the default) paints no
+    /// quad and takes no handle drags, so a default pane is
+    /// byte-identical to the pre-T2682 paint. Paint-only: changing
+    /// it never re-grabs a frame or restarts the pump (unlike
+    /// [`crop`](Self::crop)). Caller-owned like `crop`/`guides`:
+    /// `load_source`/`clear_source` do not reset it. Set it via
+    /// [`Self::set_planar_quad`]; a drag in [`Self::ui`] mutates
+    /// this field in place (and sets
+    /// [`planar_quad_edited`](Self::planar_quad_edited)) for the
+    /// embedder to read back after `ui`.
+    pub planar_quad: Option<[f32; 8]>,
+    /// Whether a corner-handle drag in [`Self::ui`] changed
+    /// [`planar_quad`](Self::planar_quad) since the last consume
+    /// (T2682): set only by the drag (never by
+    /// [`Self::set_planar_quad`], which clears it), so the
+    /// embedder can tell its own per-frame feed from a user drag.
+    /// Read it (or call [`Self::take_planar_quad_edit`]) *after*
+    /// `ui`, then sync the quad into the inspector props and the
+    /// planar anchor override before feeding
+    /// [`Self::set_planar_quad`] again on the next frame — feeding
+    /// first would clear an unconsumed edit.
+    pub planar_quad_edited: bool,
     /// Effects applied to grabbed preview stills and pumped frames
     /// (T1223; pump threading T1301): when
     /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
@@ -3625,6 +3674,10 @@ impl Default for PreviewPane {
             // opting in is the embedder's explicit act, so default
             // panes paint byte-identically to the pre-guides path.
             guides: GuidesState::default(),
+            // Hidden by default (T2682), like the all-off guides:
+            // a default pane paints byte-identically to before.
+            planar_quad: None,
+            planar_quad_edited: false,
             effects: Vec::new(),
             external_playing: false,
             grab_cancel: None,
@@ -4130,6 +4183,116 @@ impl PreviewPane {
     /// [`Self::ui`] will paint over the next program frame.
     pub fn guides_state(&self) -> &GuidesState {
         &self.guides
+    }
+
+    /// Set the planar anchor quad overlay painted (and dragged) in
+    /// [`Self::ui`] (T2682; see the [`planar_quad`](Self::planar_quad)
+    /// field): stored sanitised ([`sanitized_planar_quad`] — every
+    /// component clamped to `0..=1` of the source frame, non-finite
+    /// falling back to the inset-10% default component), so the
+    /// field always reads back as what `ui` paints. Unlike
+    /// [`Self::set_crop`] this is paint-only: the quad changes no
+    /// grabbed pixels, enters no `RequestKey` fingerprint or pump
+    /// config, so it invalidates *nothing* (no re-grab, no pump
+    /// restart) and `load_source`/`clear_source` preserve it
+    /// (caller-owned, like [`crop`](Self::crop)). It also clears
+    /// [`planar_quad_edited`](Self::planar_quad_edited): this feed
+    /// is the embedder's own value, not a drag edit — consume a
+    /// pending drag edit (see [`Self::take_planar_quad_edit`])
+    /// after `ui` and *before* the next feed, or the feed discards
+    /// it. This setter is the seam the app follow-up feeds: call
+    /// e.g. `pane.set_planar_quad(props.planar.as_ref().map(|p|
+    /// p.anchor_fractions()))` before `ui` when the planar section
+    /// is shown for the selected clip, `set_planar_quad(None)`
+    /// otherwise.
+    pub fn set_planar_quad(&mut self, quad: Option<[f32; 8]>) {
+        self.planar_quad = quad.map(sanitized_planar_quad);
+        self.planar_quad_edited = false;
+    }
+
+    /// The planar anchor quad stored in
+    /// [`planar_quad`](Self::planar_quad) (T2682): sanitised on
+    /// read (see [`sanitized_planar_quad`]), so a direct field
+    /// write of garbage still reads back as the value `ui` will
+    /// paint with (the [`guides_state`](Self::guides_state) /
+    /// `zoom_percent` read pattern). `None` paints no overlay.
+    pub fn planar_quad_state(&self) -> Option<[f32; 8]> {
+        self.planar_quad.map(sanitized_planar_quad)
+    }
+
+    /// Consume a pending corner-drag edit (T2682): `Some(quad)`
+    /// (sanitised) iff a [`Self::ui`] handle drag changed the quad
+    /// since the last consume/feed, clearing
+    /// [`planar_quad_edited`](Self::planar_quad_edited) either way;
+    /// `None` when nothing was dragged (the common per-frame
+    /// case). This is the read-back half of the drag design —
+    /// `ui` returns `()`, so a drag cannot call out: it writes the
+    /// pane field and sets the flag, and the embedder calls this
+    /// after `ui` to sync the inspector props + planar anchor
+    /// override (the STOP-reported `app.rs` hunk; see
+    /// [`Self::set_planar_quad`] for the feed half and the
+    /// feed/consume ordering).
+    pub fn take_planar_quad_edit(&mut self) -> Option<[f32; 8]> {
+        if !self.planar_quad_edited {
+            return None;
+        }
+        self.planar_quad_edited = false;
+        self.planar_quad_state()
+    }
+
+    /// Corner-handle drag interaction for the planar quad overlay
+    /// (T2682): one `Sense::drag` interact rect per corner over
+    /// `frame_rect` (the zoomed fitted paint rect), clipped to
+    /// `visible_rect` (the picture rect, so a handle magnified
+    /// off-picture by >100% zoom cannot be grabbed invisibly). A
+    /// drag moves that corner by the per-frame `drag_delta`
+    /// through [`planar_quad_corner_after_drag`] (converted from
+    /// painted pixels into source-frame fractions against the
+    /// pane crop, clamped inside the fitted rect), writing the
+    /// result back into [`planar_quad`](Self::planar_quad) and
+    /// setting [`planar_quad_edited`](Self::planar_quad_edited)
+    /// — the only write-back path, since `ui` returns `()` (see
+    /// [`Self::take_planar_quad_edit`]). No-op when no quad is set
+    /// or the frame rect is invalid.
+    fn interact_planar_quad(&mut self, ui: &mut Ui, frame_rect: Rect, visible_rect: Rect) {
+        let Some(mut quad) = self.planar_quad_state() else {
+            return;
+        };
+        let Some(positions) =
+            planar_quad_screen_positions(frame_rect, self.crop.as_ref(), quad)
+        else {
+            return;
+        };
+        for (index, center) in positions.iter().enumerate() {
+            let visible = planar_handle_rect(*center).intersect(visible_rect);
+            if !visible.is_finite() || visible.width() <= 0.0 || visible.height() <= 0.0 {
+                continue;
+            }
+            let response = ui.interact(
+                visible,
+                Id::new(("preview.planar_corner", index)),
+                Sense::drag(),
+            );
+            if response.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                let next = planar_quad_corner_after_drag(
+                    quad,
+                    index,
+                    response.drag_delta(),
+                    frame_rect,
+                    self.crop.as_ref(),
+                );
+                if let Some(next) = next {
+                    if next != quad {
+                        self.planar_quad = Some(next);
+                        self.planar_quad_edited = true;
+                        quad = next;
+                    }
+                }
+            } else if response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+        }
     }
 
     /// Set the effects applied to grabbed preview stills (T1223; see
@@ -5756,7 +5919,10 @@ impl PreviewPane {
             painter.rect_filled(rect, 4.0, Color32::from_gray(22));
 
             let mut drew_texture = false;
-            if let Some(texture) = &self.texture {
+            // Copy the (Copy) texture id out so the planar-handle
+            // drag below can take `&mut self` without holding a
+            // borrow of the texture slot across the paint.
+            if let Some(texture_id) = self.texture.as_ref().map(|texture| texture.id()) {
                 // Fit the texture's own aspect and paint full UV
                 // (T2564): the grab/pump already cropped the pixels to
                 // the cropped dims, so the cropped aspect *is* the

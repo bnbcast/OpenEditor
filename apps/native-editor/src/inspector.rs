@@ -366,6 +366,66 @@
 //! math lands (STOP-reported hunk — see [`ClipPropsView::anchor`]
 //! and [`ANCHOR_APPLY_NOTE`]).
 //!
+//! Warp Stabilizer section (T2689, migration 3.5.5 PARTIAL):
+//! [`render_warp_section`] mounts in [`render_inspector`] after
+//! Stabilization for video kinds whenever the view carries a
+//! [`ClipPropsView::warp`] snapshot, mirroring the web inspector's
+//! "Warp Stabilizer" section (`StabilizationSection.tsx` — the
+//! heading the web stabilization section itself uses). Read-first
+//! verdict (T2689): there is NO typed warp carrier and NO warp
+//! mesh/grid editor on either platform. Natively,
+//! `model::Clip::stabilization` is an opaque `Option<Value>`
+//! (`model.rs`, "not yet ported") and the web warp keys are nested
+//! inside it — `stabilization.warp` (`WarpSettings`) and
+//! `stabilization.warpAnalysis` (`WarpAnalysis`), both in
+//! `packages/core/src/video/stabilization/warp/types.ts` and on
+//! `Clip.stabilization` in `types/timeline.ts:437-448` — not
+//! top-level `Clip` keys and not `Clip::extra` keys (no native or
+//! web writer stores them there; the stabilization bridge simply
+//! preserves them opaquely, T1421/T2020). Web warp is also not a
+//! grid of draggable mesh points: the analysis is measured
+//! per-frame camera motion (`FRAME_STRIDE = 8` values per frame:
+//! dx, dy, rotation, logScale, perspective x/y, shear x/y) and
+//! every user setting (Result, Smoothness, Method, Framing,
+//! Rolling Shutter, Crop Less / Smooth More) is *derived* from
+//! that analysis in `plan.ts` — changing a setting never
+//! re-analyses (`StabilizationSection.tsx`,
+//! `warp-stabilizer-service.ts`). It is likewise distinct from
+//! the legacy stabilization subset this file already edits
+//! (`{enabled, strength, cropMode}` — native export runs the
+//! ffmpeg vidstab two-pass from that subset only) and from lens
+//! warp (the separate `"lens-distortion"` pro effect: radial
+//! barrel/pincushion `amount`/`zoom`/`compensate`,
+//! `pro-effects.ts` — a different engine, also not implemented
+//! natively). So, following the masking precedent (T2599),
+//! `from_model_clip*` seeds a *resolved read-only* snapshot via
+//! [`warp_props_from_model_clip`] parsed from the opaque
+//! stabilization value (normalized settings plus an analysis
+//! readout: validity per web `isWarpAnalysis`, frame count,
+//! motion-value count — the full motion array is never copied
+//! into the view); [`ClipPropsView::new`] has no clip and stays
+//! `None`. The section renders labels only — no editors:
+//! neither preview (no stabilization read in `preview.rs` at
+//! all) nor export consumes a warp setting or analysis
+//! (`export.rs` derives its vidstab spec from the legacy
+//! [`StabilizationState`] only, and has no warp/remap/displace
+//! filter builder), and there is no native analysis worker, so
+//! warp controls would be fake editing. Editing is STOP-
+//! reported: it needs first a typed model carrier for
+//! `WarpSettings`/`WarpAnalysis` (or an explicit decision to
+//! keep editing the opaque nested keys), a native analysis
+//! worker (web `analyseWarpFootage`), a preview warp apply and
+//! an export filter builder (vidstab cannot express the web
+//! settings; a remap/displace-style builder would have to be
+//! derived from `plan.ts`) — see [`ClipPropsView::warp`] and
+//! [`WARP_APPLY_NOTE`]. [`ClipPropsView::apply_to_model_clip`]
+//! never writes the snapshot back (its stabilization merge
+//! preserves the stored `warp`/`warpAnalysis` keys untouched)
+//! and neither `changed_fields` list reports it; the pure
+//! seams a future editable slice would apply through are
+//! [`warp_props_differ_from_model`] and
+//! [`WarpProps::to_model_warp_value`].
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -446,6 +506,17 @@
 //! section into view; tabs for sections the current clip does not
 //! render are disabled.
 //!
+//! Empty state (T2694): with no clip selected, [`render_inspector`]
+//! renders [`render_inspector_empty_state`] instead of the tab bar —
+//! web parity (`InspectorPanel.tsx` `EmptyState`: the
+//! `WorkspaceTabs` bar is only rendered while a clip is selected).
+//! The state is the web trio — "Nothing selected" heading, guidance
+//! to select a clip on the timeline (native selection is a clip
+//! only, so web's "title or transition" is not offered), and a
+//! keyboard-shortcut list — plus an import step naming the Media
+//! Pool's real "Import media" / "Add to timeline" buttons. It is
+//! text only: `render_inspector` has no app handle, so no button
+//! could fire an import, and dead buttons are not offered.
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -771,6 +842,87 @@ pub const DEFAULT_ANCHOR_FRACTION: f32 = 0.5;
 /// the app host applies them (see [`ClipPropsView::anchor`]).
 pub const ANCHOR_APPLY_NOTE: &str =
     "Anchor lives on this clip's transform — preview paints centred (no anchor placement) and export accepts only a centre anchor, so edits save nowhere until the app applies them";
+/// Minimum warp percent (T2689): web `WarpSettings.smoothness`
+/// and `cropLessSmoothMore` are `0..=100` percentages
+/// (`types.ts` `clampPercent`; the `StabilizationSection.tsx`
+/// sliders run `min=0 max=100`). Distinct from the legacy
+/// stabilization smoothness (`0..=1`) above.
+pub const MIN_WARP_PERCENT: f32 = 0.0;
+/// Maximum warp percent (see [`MIN_WARP_PERCENT`]).
+pub const MAX_WARP_PERCENT: f32 = 100.0;
+/// Default warp percent: `DEFAULT_WARP_SETTINGS.smoothness` and
+/// `.cropLessSmoothMore` are both `50` (web `types.ts`), also the
+/// non-finite sanitize fallback (web `clampPercent` fallback
+/// argument).
+pub const DEFAULT_WARP_PERCENT: f32 = 50.0;
+/// Warp analysis format version (T2689): web
+/// `WARP_ANALYSIS_VERSION = 4`; `isWarpAnalysis` rejects any
+/// other version.
+pub const WARP_ANALYSIS_VERSION: u64 = 4;
+/// Motion values stored per analysed frame (T2689): web
+/// `FRAME_STRIDE = 8` (dx, dy, rotation, logScale, perspective
+/// x/y, shear x/y per frame). A valid analysis therefore holds
+/// `frameCount * WARP_FRAME_STRIDE` motion values.
+pub const WARP_FRAME_STRIDE: usize = 8;
+/// Honest scope note shown in the Warp Stabilizer section
+/// (T2689): the warp settings and analysis are stored opaquely
+/// inside the clip's stabilization value, and no native
+/// analysis, preview or export path consumes them (export's
+/// vidstab pass is driven by the legacy stabilization subset
+/// only), so this readout edits and saves nothing.
+pub const WARP_APPLY_NOTE: &str =
+    "Warp settings + analysis are stored inside this clip's stabilization value and no native analysis, preview or export path consumes them yet (export stabilization runs vidstab from the legacy settings above) — this readout is view-only and edits save nowhere";
+/// Honest empty-state label shown in the Warp Stabilizer section
+/// when the clip carries no stored `warpAnalysis` (T2689).
+pub const WARP_NO_ANALYSIS_LABEL: &str = "No warp analysis stored";
+/// Honest warning label shown in the Warp Stabilizer section
+/// when a stored `warpAnalysis` fails the web `isWarpAnalysis`
+/// shape check (T2689) — the raw counts are still read out.
+pub const WARP_ANALYSIS_INVALID_LABEL: &str =
+    "Stored warp analysis is not a valid v4 analysis";
+/// Empty-state heading shown when no clip is selected (T2694): the
+/// web inspector's `EmptyState` heading verbatim
+/// (`InspectorPanel.tsx`: "Nothing selected").
+pub const EMPTY_STATE_HEADING: &str = "Nothing selected";
+/// Empty-state no-selection label (T2694): the legacy line the
+/// empty state always showed; retained as the first line of the
+/// rich empty state (the shortcuts-help tour and onboarding
+/// coach marks quote it — see `crate::shortcuts_help` /
+/// `crate::onboarding`).
+pub const EMPTY_STATE_NO_SELECTION_LABEL: &str = "No clip selected.";
+/// Empty-state guidance (T2694): tells the user how to populate
+/// the inspector. Web's wording ("Select a clip, title or
+/// transition to edit it here.", `InspectorPanel.tsx` `EmptyState`)
+/// is adapted to the native selection model, which is a clip only
+/// (`render_inspector` takes `&mut Option<ClipProps>` — there is no
+/// title/transition selection to offer).
+pub const EMPTY_STATE_GUIDANCE: &str =
+    "Select a clip on the timeline to edit its properties here.";
+/// Empty-state import step (T2694): for an empty timeline, names
+/// the Media Pool's real buttons ("Import media" / "Add to
+/// timeline", `crate::media_pool`) as text — `render_inspector`
+/// has no app handle, so it cannot offer a working import button
+/// and none is faked.
+pub const EMPTY_STATE_IMPORT_STEP: &str = "No clips yet? Use \"Import media\" in the Media Pool panel, then \"Add to timeline\" on an item to place it on the Timeline, then select the clip.";
+/// Empty-state shortcuts heading (T2694): web's `EmptyState` lists
+/// a "KEYBOARD SHORTCUTS" block; the native label keeps the
+/// file's title-case section style.
+pub const EMPTY_STATE_SHORTCUTS_HEADING: &str = "Keyboard shortcuts";
+/// Empty-state shortcut hints (T2694), as `(key, action)` rows in
+/// the `crate::shortcuts_help::SHORTCUTS` convention: the subset
+/// of web's `EmptyState` shortcut list that native handlers
+/// actually implement (Space play/pause, J/K/L shuttle, B blade
+/// toggle, Ctrl/Cmd+Z undo — see `crate::shortcuts_help` module
+/// docs), plus `[`/`]` selection cycling, the native way to select
+/// a clip without clicking. Web rows with no native handler are
+/// not copied.
+pub const EMPTY_STATE_SHORTCUT_HINTS: &[(&str, &str)] = &[
+    ("Space", "Play / pause"),
+    ("J K L", "Shuttle reverse / stop / forward"),
+    ("[ / ]", "Select previous / next clip"),
+    ("B", "Toggle Blade tool"),
+    ("Ctrl/Cmd+Z", "Undo"),
+];
 
 /// One loudness target preset of the Loudness section's target
 /// combo box (T2582): the web clip inspector's three presets
@@ -2418,6 +2570,61 @@ pub struct ClipPropsView {
     /// via [`sanitize_anchor_props`] (fractions `0..=1`,
     /// non-finite -> `0.5`).
     pub anchor: Option<AnchorProps>,
+    /// Warp Stabilizer snapshot for the Warp Stabilizer section
+    /// (T2689, migration 3.5.5 PARTIAL): this clip's web warp
+    /// settings (result / smoothness / method / framing /
+    /// rolling shutter / crop-less-smooth-more) plus an analysis
+    /// readout (validity, frame count, motion-value count, fps,
+    /// confidence — see [`WarpProps`] / [`WarpAnalysisProps`]);
+    /// `None` only on unseeded views ([`ClipPropsView::new`] — no
+    /// clip to read). Only shown for video kinds when `Some`
+    /// (see [`render_inspector`], after Stabilization),
+    /// mirroring the web "Warp Stabilizer" heading
+    /// (`StabilizationSection.tsx`).
+    ///
+    /// Seeding verdict (read-first, T2689): `model::Clip` has NO
+    /// typed warp carrier — `clip.stabilization` is an opaque
+    /// `Option<Value>` (`model.rs` "not yet ported") and web
+    /// stores `warp`/`warpAnalysis` as nested keys inside it
+    /// (`types/timeline.ts:437-448`;
+    /// `packages/core/src/video/stabilization/warp/types.ts`),
+    /// never as top-level `Clip` keys or `Clip::extra` entries.
+    /// Unlike masking (project-level, T2599) the warp data is
+    /// clip-local inside that opaque value, so `from_model_clip*`
+    /// seeds it *resolved* via [`warp_props_from_model_clip`]:
+    /// a present `warp` object normalizes per web
+    /// `normalizeWarpSettings` (unknown enum -> web default,
+    /// percents clamped `0..=100`, missing -> defaults, with
+    /// [`settings_present`](WarpProps::settings_present) marking
+    /// whether an object was stored at all); a present
+    /// `warpAnalysis` object reads out leniently with its web
+    /// `isWarpAnalysis` verdict attached; absent/non-object
+    /// values read as the resolved defaults with no analysis.
+    ///
+    /// Read-only seam (like [`masks`](Self::masks), unlike the
+    /// editable [`blend`](Self::blend) snapshot): the section
+    /// renders labels only. `apply_to_model_clip` deliberately
+    /// does not write the snapshot anywhere — its stabilization
+    /// merge preserves the stored `warp`/`warpAnalysis` keys
+    /// (and every other unknown stabilization key) untouched —
+    /// and neither `changed_fields` list reports it, so a seeded
+    /// snapshot never dirties the view; `refreshed_from_model`
+    /// likewise preserves it untouched. There is no native
+    /// consumer to honour an edit yet: `preview.rs` never reads
+    /// stabilization, `export.rs` derives its vidstab spec from
+    /// the legacy [`StabilizationState`] only (no warp setting
+    /// or analysis is read, and there is no warp/remap/displace
+    /// filter builder), and no analysis worker exists natively.
+    /// Editing is STOP-reported (see the module docs): a typed
+    /// model carrier design for `WarpSettings`/`WarpAnalysis`,
+    /// then an analysis worker, a preview apply and an export
+    /// builder. The pure seams for that future slice are
+    /// [`warp_props_differ_from_model`] and
+    /// [`WarpProps::to_model_warp_value`]. Sanitized by
+    /// [`sanitize`](Self::sanitize) via [`sanitize_warp_props`]
+    /// (percents `0..=100` with the web `50` fallback, analysis
+    /// scalars finite-or-zeroed as documented there).
+    pub warp: Option<WarpProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -2575,6 +2782,7 @@ impl ClipPropsView {
             greenscreen: None,
             blend: None,
             anchor: None,
+            warp: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -2684,6 +2892,13 @@ impl ClipPropsView {
         // centred default is a meaningful resolved state).
         if let Some(anchor) = self.anchor.as_mut() {
             sanitize_anchor_props(anchor);
+        }
+        // Warp snapshot (T2689): percents clamped to `0..=100`
+        // via `sanitize_warp_props`. `Some` stays `Some` (a
+        // resolved readout — stored settings or the web defaults
+        // with no analysis — is a meaningful honest state).
+        if let Some(warp) = self.warp.as_mut() {
+            sanitize_warp_props(warp);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -3082,6 +3297,12 @@ impl ClipPropsView {
             // the clip's own `transform.anchor` (clamped
             // fractions, non-finite -> 0.5 — see `anchor`).
             anchor: anchor_props_from_model_clip(clip),
+            // Warp snapshot (T2689): seeded *resolved* from the
+            // clip's opaque stabilization value (`warp` /
+            // `warpAnalysis` nested keys — see `warp`) — the
+            // data is clip-local, so no app-host resolution is
+            // needed.
+            warp: warp_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -8639,18 +8860,48 @@ fn show_font_family_picker(
         });
 }
 
+/// Render the inspector's no-selection empty state (T2694):
+/// heading, guidance, import step, and shortcut hints — text
+/// only. No buttons: this render fn has no app handle, so an
+/// "Import media" button here could not fire anything (web's
+/// `EmptyState` is likewise guidance/shortcuts only). The section
+/// tab bar is not rendered either (see [`render_inspector`]).
+fn render_inspector_empty_state(ui: &mut egui::Ui) {
+    ui.heading(EMPTY_STATE_HEADING);
+    ui.add_space(4.0);
+    ui.label(EMPTY_STATE_NO_SELECTION_LABEL);
+    ui.add_space(8.0);
+    ui.label(EMPTY_STATE_GUIDANCE);
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(EMPTY_STATE_IMPORT_STEP).weak());
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(EMPTY_STATE_SHORTCUTS_HEADING).small().weak());
+    ui.add_space(4.0);
+    for (key, action) in EMPTY_STATE_SHORTCUT_HINTS {
+        ui.horizontal(|ui| {
+            ui.label(*action);
+            ui.label(egui::RichText::new(*key).weak());
+        });
+    }
+}
+
 /// Render the inspector contents into an existing `ui`.
 ///
 /// Intended to be called from a right-hand side panel, e.g.
 /// `egui::SidePanel::right("inspector_panel").show(ctx, |ui| render_inspector(ui, selected))`.
 /// Mutates `selected` in place (state only, no side effects); when `selected`
-/// is `None`, only a placeholder label is shown.
+/// is `None`, the rich empty state ([`render_inspector_empty_state`]) is
+/// shown instead of the tab bar and sections.
 pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
     ui.heading("Inspector");
     ui.separator();
 
     let Some(clip) = selected.as_mut() else {
-        ui.label("No clip selected.");
+        // Empty state (T2694): guidance only, and the early return
+        // keeps the section tab bar below unrendered — web parity:
+        // `InspectorPanel.tsx` renders its `WorkspaceTabs` only
+        // while a clip is selected.
+        render_inspector_empty_state(ui);
         return;
     };
     clip.sanitize();
@@ -11545,7 +11796,9 @@ mod tests {
         assert_eq!(view.duration_sec, 4.0);
         assert!(view.preserve_end);
 
-        // The no-selection placeholder renders without panic too.
+        // The no-selection empty state renders without panic too
+        // (its guidance content is pinned by
+        // `inspector_empty_state_guidance_consts` below).
         let mut none: Option<ClipProps> = None;
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -11554,6 +11807,114 @@ mod tests {
             });
         });
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn inspector_empty_state_guidance_consts() {
+        // T2694: the no-selection empty state is guidance, not the
+        // old bare "No clip selected." line alone. Pin the consts
+        // the headless render below paints.
+        assert_eq!(EMPTY_STATE_HEADING, "Nothing selected");
+        // Legacy first line retained verbatim (quoted by the
+        // shortcuts-help tour / onboarding coach marks).
+        assert_eq!(EMPTY_STATE_NO_SELECTION_LABEL, "No clip selected.");
+        assert!(
+            EMPTY_STATE_GUIDANCE.contains("Select a clip on the timeline"),
+            "guidance names the selection action: {EMPTY_STATE_GUIDANCE:?}"
+        );
+        // Import step names the Media Pool's real buttons as text.
+        assert!(
+            EMPTY_STATE_IMPORT_STEP.contains("\"Import media\""),
+            "import step names the real button: {EMPTY_STATE_IMPORT_STEP:?}"
+        );
+        assert!(
+            EMPTY_STATE_IMPORT_STEP.contains("\"Add to timeline\""),
+            "import step names the real button: {EMPTY_STATE_IMPORT_STEP:?}"
+        );
+        assert!(EMPTY_STATE_IMPORT_STEP.contains("Media Pool"));
+        // Shortcut hints: exactly the verified-native subset, no
+        // blank rows.
+        assert!(!EMPTY_STATE_SHORTCUT_HINTS.is_empty());
+        for (key, action) in EMPTY_STATE_SHORTCUT_HINTS {
+            assert!(!key.trim().is_empty(), "blank key in {key:?}");
+            assert!(!action.trim().is_empty(), "blank action for {key:?}");
+        }
+        assert!(EMPTY_STATE_SHORTCUT_HINTS.contains(&("Space", "Play / pause")));
+        assert!(EMPTY_STATE_SHORTCUT_HINTS.contains(&("Ctrl/Cmd+Z", "Undo")));
+        assert!(
+            EMPTY_STATE_SHORTCUT_HINTS.contains(&("[ / ]", "Select previous / next clip"))
+        );
+
+        // Headless smoke: the empty view (via `render_inspector`
+        // with no selection) renders without panic, creates no
+        // selection, and is a pure function of the consts above.
+        let mut none: Option<ClipProps> = None;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut none);
+            });
+        });
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn inspector_empty_state_has_no_dead_buttons_or_tabs() {
+        // T2694 source pin (the `include_str!` pattern of
+        // `inspector_section_titles_pinned_to_render_inspector_headings`):
+        // the empty-state helper paints the guidance consts, offers
+        // no button (the fn has no app handle, so a button would be
+        // dead), and `render_inspector`'s empty branch returns
+        // before the section tab bar (web hides its tabs with no
+        // selection).
+        let source = include_str!("inspector.rs");
+        let helper_start = source
+            .find("fn render_inspector_empty_state(ui:")
+            .expect("empty-state helper present");
+        let helper_end = source[helper_start..]
+            .find("pub fn render_inspector(ui:")
+            .expect("render_inspector follows the helper")
+            + helper_start;
+        let helper = &source[helper_start..helper_end];
+        for const_name in [
+            "EMPTY_STATE_HEADING",
+            "EMPTY_STATE_NO_SELECTION_LABEL",
+            "EMPTY_STATE_GUIDANCE",
+            "EMPTY_STATE_IMPORT_STEP",
+            "EMPTY_STATE_SHORTCUTS_HEADING",
+            "EMPTY_STATE_SHORTCUT_HINTS",
+        ] {
+            assert!(
+                helper.contains(const_name),
+                "empty state paints {const_name}"
+            );
+        }
+        assert!(
+            !helper.contains(".button("),
+            "empty state must not fake an app action with a dead button"
+        );
+        assert!(
+            !helper.contains("SelectableLabel"),
+            "empty state renders no tab labels"
+        );
+
+        // The empty branch calls the helper and returns before the
+        // tab-bar loop, so no INSPECTOR_SECTION_TITLES tab renders
+        // with no selection.
+        let render_start = source
+            .find("pub fn render_inspector(ui:")
+            .expect("render_inspector definition present");
+        let empty_branch = &source[render_start..];
+        let call_at = empty_branch
+            .find("render_inspector_empty_state(ui);")
+            .expect("empty branch renders the empty state");
+        let tab_bar_at = empty_branch
+            .find("INSPECTOR_SECTION_TITLES.iter()")
+            .expect("tab bar loop present");
+        assert!(
+            call_at < tab_bar_at,
+            "empty state returns before the tab bar renders"
+        );
     }
 
     #[test]

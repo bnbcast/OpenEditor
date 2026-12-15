@@ -49,7 +49,10 @@
 //! [`TimelineTool`]/[`blade_split_time_at`]/
 //! [`blade_split_time_at_with_epsilon`]/[`blade_edge_epsilon_sec`]/
 //! [`blade_toggle_requested`]/[`tool_after_blade_key`]/
-//! [`tool_after_escape_key`] (blade tool, MIGRATION 3.4.3),
+//! [`tool_after_escape_key`] (blade tool, MIGRATION 3.4.3) and
+//! [`header_button_style`]/[`HeaderButtonKind`]/
+//! [`tool_header_button_style`]/[`toggle_header_button_style`]
+//! (T2695 header tool-radio vs toggle style descriptors),
 //! [`find_clips`]/[`FindState`],
 //! [`format_timecode`], [`choose_tick_step_sec`],
 //! [`ruler_label_step_sec`], [`visible_time_range`],
@@ -366,6 +369,16 @@
 //!   Drags/trims and the delete/duplicate keys still act on the single
 //!   primary selected clip; callers wanting multi-clip edits apply
 //!   [`TimelineState::linked_indices`] themselves.
+//! - Header tool/toggle distinction (T2695, T2632 N6): the app-owned
+//!   panel header paints Select/Blade as a radio group and
+//!   Snap/Linked as independent toggles; [`header_button_style`]
+//!   gives each state a distinct descriptor — the active tool keeps
+//!   the filled accent, an on toggle gets accent text plus an
+//!   underline indicator with no rest fill (soft fill only on
+//!   hover) — so tools and toggles never paint as identical blue
+//!   states. This widget paints no header buttons itself (see
+//!   [`TimelineTool`]); hit areas and click behaviour are the
+//!   caller's and are unchanged by the descriptor.
 //! - Range selection (T1900) and multi-select state (T1979,
 //!   wired into the widget T2047): the pure
 //!   [`selection_range_indices`] /
@@ -1689,7 +1702,14 @@ struct AutomationPointDrag {
 /// `ui.selectable_label(state.tool == TimelineTool::Select, "Select")`
 /// / `ui.selectable_label(state.tool.is_blade(), "Blade")` clicked
 /// handlers assigning `state.tool = TimelineTool::Select` /
-/// `state.tool.toggled()` respectively.
+/// `state.tool.toggled()` respectively. The tools keep that
+/// `selectable_label` filled-accent paint (the
+/// [`HeaderButtonKind::ToolRadio`] pressed row of
+/// [`header_button_style`]); the Snap/Linked toggles beside them
+/// must NOT reuse `selectable_label(on, ..)` — paint them from the
+/// [`HeaderButtonKind::Toggle`] rows (accent text + underline when
+/// on, no rest fill, soft fill on hover) so a selected tool and an
+/// on toggle are visually distinct (T2695, T2632 N6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimelineTool {
     /// Selection/move/trim tool (default).
@@ -1720,6 +1740,165 @@ impl TimelineTool {
             TimelineTool::Blade => "Blade",
         }
     }
+}
+
+/// Kind of a timeline panel-header button (T2695, T2632 N6).
+///
+/// The header conflated two different control kinds behind one
+/// accent-filled paint: the Select/Blade tool radio group (exactly
+/// one pressed) and the independent Snap/Linked toggles (each
+/// pressed on its own). The kinds now resolve to different
+/// [`HeaderButtonStyle`] rows via [`header_button_style`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderButtonKind {
+    /// Tool radio button (Select/Blade): exactly one of the group is
+    /// pressed at a time. Pressed paints the filled accent (the
+    /// current `selectable_label` look).
+    ToolRadio,
+    /// Independent toggle button (Snap/Linked): pressed stands
+    /// alone. On paints accent text plus an underline indicator and
+    /// no rest fill — never the tool's solid accent fill.
+    Toggle,
+}
+
+/// Resting fill treatment of a header button in
+/// [`HeaderButtonStyle`]. Pure descriptor; the caller maps each
+/// variant to its theme colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderButtonFill {
+    /// No fill at rest (transparent / panel background).
+    None,
+    /// Soft accent tint (the web active-button background token):
+    /// used only as the hover fill for inactive tools and for
+    /// toggles in either state.
+    SoftAccent,
+    /// Solid accent fill, reserved for the pressed tool radio.
+    Accent,
+}
+
+/// Text colour treatment of a header button in
+/// [`HeaderButtonStyle`]. Pure descriptor; the caller maps each
+/// variant to its theme colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderButtonText {
+    /// The caller's default (unpressed) text colour.
+    Default,
+    /// Accent-coloured text: the on-toggle treatment, mirroring the
+    /// web `TLTool` active `text-accent` class.
+    Accent,
+    /// Text readable on the solid accent fill (pressed tool radio).
+    OnAccent,
+}
+
+/// Extra indicator painted inside a header button's rect in
+/// [`HeaderButtonStyle`]. Pure descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderButtonIndicator {
+    /// No extra indicator.
+    None,
+    /// A line along the inside bottom of the button rect (see
+    /// [`HEADER_TOGGLE_INDICATOR_THICKNESS_PX`]), inset from the
+    /// bottom edge by its own thickness. Painted only in accent.
+    Underline,
+}
+
+/// Thickness of the on-toggle underline indicator
+/// ([`HeaderButtonIndicator::Underline`]), in points (T2695).
+pub const HEADER_TOGGLE_INDICATOR_THICKNESS_PX: f32 = 2.0;
+
+/// Visual treatment of one timeline panel-header button (T2695,
+/// T2632 N6): the pure result of [`header_button_style`]. Semantic
+/// only — no theme colours — so the app-owned header (see
+/// [`TimelineTool`]) maps `fill`/`hover_fill`/`text`/`indicator`
+/// onto its live visuals while keeping its existing widget, hit
+/// rect, hover text and click assignment unchanged.
+///
+/// Web evidence: web `TLTool` (`Timeline.tsx`) is a ghost button
+/// whose `active` state is accent text (`text-accent`,
+/// `aria-pressed`) over a soft accent background
+/// (`--accent-soft`, `reference-workspace.css`), with divider spans
+/// separating the tool radio group from the Snap/Linked toggles.
+/// Natively the solid accent fill stays reserved for the pressed
+/// tool (the existing `selectable_label` paint); an on toggle takes
+/// the web's accent text plus an underline instead, and the web's
+/// soft tint is demoted to the toggle's hover fill — so at rest a
+/// selected tool and an on toggle can never read as the same blue
+/// state. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderButtonStyle {
+    /// Which control kind this treatment belongs to.
+    pub kind: HeaderButtonKind,
+    /// Whether the button is pressed (tool selected / toggle on).
+    pub pressed: bool,
+    /// Fill painted at rest.
+    pub fill: HeaderButtonFill,
+    /// Text colour treatment.
+    pub text: HeaderButtonText,
+    /// Extra indicator painted inside the button rect.
+    pub indicator: HeaderButtonIndicator,
+    /// Fill painted while hovered (the pressed tool keeps its solid
+    /// accent; every other state takes the soft accent tint).
+    pub hover_fill: HeaderButtonFill,
+}
+
+/// Style descriptor for one timeline panel-header button (T2695,
+/// T2632 N6): tool radio vs toggle, pressed vs not. Pure — see
+/// [`HeaderButtonStyle`] for the treatment table and web evidence.
+///
+/// | kind | pressed | fill | text | indicator | hover fill |
+/// |---|---|---|---|---|---|
+/// | tool radio | yes | accent | on-accent | none | accent |
+/// | tool radio | no | none | default | none | soft accent |
+/// | toggle | yes (on) | none | accent | underline | soft accent |
+/// | toggle | no (off) | none | default | none | soft accent |
+pub fn header_button_style(kind: HeaderButtonKind, pressed: bool) -> HeaderButtonStyle {
+    match (kind, pressed) {
+        (HeaderButtonKind::ToolRadio, true) => HeaderButtonStyle {
+            kind,
+            pressed,
+            fill: HeaderButtonFill::Accent,
+            text: HeaderButtonText::OnAccent,
+            indicator: HeaderButtonIndicator::None,
+            hover_fill: HeaderButtonFill::Accent,
+        },
+        (HeaderButtonKind::ToolRadio, false) => HeaderButtonStyle {
+            kind,
+            pressed,
+            fill: HeaderButtonFill::None,
+            text: HeaderButtonText::Default,
+            indicator: HeaderButtonIndicator::None,
+            hover_fill: HeaderButtonFill::SoftAccent,
+        },
+        (HeaderButtonKind::Toggle, true) => HeaderButtonStyle {
+            kind,
+            pressed,
+            fill: HeaderButtonFill::None,
+            text: HeaderButtonText::Accent,
+            indicator: HeaderButtonIndicator::Underline,
+            hover_fill: HeaderButtonFill::SoftAccent,
+        },
+        (HeaderButtonKind::Toggle, false) => HeaderButtonStyle {
+            kind,
+            pressed,
+            fill: HeaderButtonFill::None,
+            text: HeaderButtonText::Default,
+            indicator: HeaderButtonIndicator::None,
+            hover_fill: HeaderButtonFill::SoftAccent,
+        },
+    }
+}
+
+/// Style for one Select/Blade header button given the current tool
+/// (T2695): the [`HeaderButtonKind::ToolRadio`] row, pressed exactly
+/// when `button` is `tool`. Pure.
+pub fn tool_header_button_style(tool: TimelineTool, button: TimelineTool) -> HeaderButtonStyle {
+    header_button_style(HeaderButtonKind::ToolRadio, tool == button)
+}
+
+/// Style for a Snap/Linked-style header toggle (T2695): the
+/// [`HeaderButtonKind::Toggle`] row for `on`. Pure.
+pub fn toggle_header_button_style(on: bool) -> HeaderButtonStyle {
+    header_button_style(HeaderButtonKind::Toggle, on)
 }
 
 /// View-local timeline state, owned by the caller and passed to every
@@ -18981,6 +19160,124 @@ mod tests {
         assert_ne!(TimelineTool::Select.label(), TimelineTool::Blade.label());
         // A fresh outcome asks for no blade cut.
         assert_eq!(TimelineOutcome::default().blade_split_requested, None);
+    }
+
+    #[test]
+    fn header_button_style_distinguishes_tools_from_toggles() {
+        // T2695/T2632 N6 style table: tool radio pressed keeps the
+        // filled accent; an on toggle never does (accent text +
+        // underline, soft fill only on hover).
+        let cases = [
+            (
+                HeaderButtonKind::ToolRadio,
+                true,
+                HeaderButtonStyle {
+                    kind: HeaderButtonKind::ToolRadio,
+                    pressed: true,
+                    fill: HeaderButtonFill::Accent,
+                    text: HeaderButtonText::OnAccent,
+                    indicator: HeaderButtonIndicator::None,
+                    hover_fill: HeaderButtonFill::Accent,
+                },
+            ),
+            (
+                HeaderButtonKind::ToolRadio,
+                false,
+                HeaderButtonStyle {
+                    kind: HeaderButtonKind::ToolRadio,
+                    pressed: false,
+                    fill: HeaderButtonFill::None,
+                    text: HeaderButtonText::Default,
+                    indicator: HeaderButtonIndicator::None,
+                    hover_fill: HeaderButtonFill::SoftAccent,
+                },
+            ),
+            (
+                HeaderButtonKind::Toggle,
+                true,
+                HeaderButtonStyle {
+                    kind: HeaderButtonKind::Toggle,
+                    pressed: true,
+                    fill: HeaderButtonFill::None,
+                    text: HeaderButtonText::Accent,
+                    indicator: HeaderButtonIndicator::Underline,
+                    hover_fill: HeaderButtonFill::SoftAccent,
+                },
+            ),
+            (
+                HeaderButtonKind::Toggle,
+                false,
+                HeaderButtonStyle {
+                    kind: HeaderButtonKind::Toggle,
+                    pressed: false,
+                    fill: HeaderButtonFill::None,
+                    text: HeaderButtonText::Default,
+                    indicator: HeaderButtonIndicator::None,
+                    hover_fill: HeaderButtonFill::SoftAccent,
+                },
+            ),
+        ];
+        for (kind, pressed, expected) in cases {
+            assert_eq!(
+                header_button_style(kind, pressed),
+                expected,
+                "{kind:?} pressed={pressed}"
+            );
+            assert_eq!(expected.kind, kind);
+            assert_eq!(expected.pressed, pressed);
+        }
+
+        // The gui-30 failure mode: pressed tool and on toggles must
+        // not share a descriptor (no three identical blue states).
+        let tool_on = header_button_style(HeaderButtonKind::ToolRadio, true);
+        let toggle_on = header_button_style(HeaderButtonKind::Toggle, true);
+        assert_ne!(tool_on, toggle_on);
+        assert_ne!(tool_on.fill, toggle_on.fill);
+        assert_eq!(toggle_on.fill, HeaderButtonFill::None);
+        assert_eq!(toggle_on.text, HeaderButtonText::Accent);
+        assert_eq!(toggle_on.indicator, HeaderButtonIndicator::Underline);
+        assert_eq!(toggle_on.hover_fill, HeaderButtonFill::SoftAccent);
+        assert!(HEADER_TOGGLE_INDICATOR_THICKNESS_PX > 0.0);
+
+        // Tool wrapper: exactly one radio pressed per current tool.
+        for tool in [TimelineTool::Select, TimelineTool::Blade] {
+            let select = tool_header_button_style(tool, TimelineTool::Select);
+            let blade = tool_header_button_style(tool, TimelineTool::Blade);
+            assert_ne!(select.pressed, blade.pressed, "{tool:?}");
+            assert_eq!(select.kind, HeaderButtonKind::ToolRadio);
+            assert_eq!(
+                select,
+                header_button_style(HeaderButtonKind::ToolRadio, select.pressed)
+            );
+            assert_eq!(
+                blade,
+                header_button_style(HeaderButtonKind::ToolRadio, blade.pressed)
+            );
+        }
+        assert_eq!(
+            tool_header_button_style(TimelineTool::Blade, TimelineTool::Blade),
+            tool_on
+        );
+
+        // Toggle wrapper maps straight onto the toggle rows.
+        assert_eq!(toggle_header_button_style(true), toggle_on);
+        assert_eq!(
+            toggle_header_button_style(false),
+            header_button_style(HeaderButtonKind::Toggle, false)
+        );
+
+        // Default state (the gui-30 shot: Select + Snap + Linked):
+        // the tool is accent-filled, both toggles are underline-only.
+        let state = TimelineState::default();
+        assert_eq!(
+            tool_header_button_style(state.tool, TimelineTool::Select),
+            tool_on
+        );
+        for on in [state.snap_enabled, state.linked_selection] {
+            let style = toggle_header_button_style(on);
+            assert_eq!(style, toggle_on, "default toggles are on");
+            assert_ne!(style.fill, HeaderButtonFill::Accent);
+        }
     }
 
     #[test]

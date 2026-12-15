@@ -32,9 +32,10 @@
 //!   `serde_json::Value` so they round-trip verbatim until they earn a
 //!   real struct. Colour grading earned its typed carrier at T2550
 //!   ([`ClipColorGrading`]); only its LUT tables stay `Value` inside it.
-//!   Likewise `Project.linkedCompositions` (T2598) is an explicit
-//!   field with a verbatim `Value` payload (`GraphicTemplate` is not
-//!   ported), matching `graphicInstances`/`compoundClips`.
+//!   Likewise `Project.linkedCompositions` earned its typed master
+//!   carrier at T2688 ([`LinkedComposition`]); only the nested
+//!   `GraphicTemplate` payload (and `graphicInstances`/
+//!   `compoundClips` themselves) stay verbatim `Value` until ported.
 //! - Open-ended TS string unions (effect/transition/easing/blend types,
 //!   labels, roles) are `String`; closed two-to-five-member unions that
 //!   select behaviour (`MediaType`, `TrackType`) are enums.
@@ -52,10 +53,13 @@
 //!   `ensureSequences` (`timeline/sequences.ts:162-172`): malformed
 //!   `sequences` entries drop at load (see
 //!   `deserialize_lenient_sequences`), but creating `seq_main`,
-//!   lifting legacy compound clips into sequences, first-wins id
-//!   dedupe, active/open-id repair, the active-mirror flush
-//!   (`syncActiveSequence`) and the `compoundClips` nest projection
-//!   are NOT ported — app/editor wiring, STOP-report at T2598. The evidenced text
+//!   first-wins id dedupe, active/open-id repair, the active-mirror
+//!   flush (`syncActiveSequence`) and the `compoundClips` nest
+//!   projection are NOT ported in this module — app/editor wiring,
+//!   STOP-report at T2598. Legacy compound lifting (web step 2) IS
+//!   ported as the pure [`lift_legacy_compound_clips`] helper
+//!   (T2687), not yet wired into the load path (STOP-report beside
+//!   `ensure_sequences_lite_on_load` in `app.rs`). The evidenced text
 //!   repairs ARE ported at serde level: a missing `TextClip.style`/
 //!   `transform` and missing `TextStyle` fields (incl. `fontWeight`)
 //!   default to `DEFAULT_TEXT_STYLE`/`DEFAULT_TEXT_TRANSFORM`
@@ -239,6 +243,50 @@ where
 /// pre-feature shape and is not re-invented on save).
 fn sequences_none_or_empty(sequences: &Option<Vec<Sequence>>) -> bool {
     match sequences {
+        None => true,
+        Some(entries) => entries.is_empty(),
+    }
+}
+
+/// Lenient `Project.linked_compositions` deserializer (T2688):
+/// absent is handled by `#[serde(default)]`; `null`/non-array yields
+/// `None`, and malformed entries drop per-entry instead of failing
+/// the whole load. This mirrors
+/// [`deserialize_lenient_sequences`] and the multicam/masks posture
+/// above (per-entry drop instead of load failure). An entry is
+/// malformed here when [`LinkedComposition`] validation fails
+/// (missing/wrong-typed `id`/`name`/`template`/`createdAt`/
+/// `modifiedAt`/`revision` — web writers emit all six, and no web
+/// load repair/normalisation for this field is evidenced); a
+/// present-but-empty (or all-dropped) array yields `Some(vec![])`,
+/// which the field's skip predicate omits on serialize. Duplicate
+/// ids stay verbatim, like duplicate clip/sequence ids elsewhere.
+fn deserialize_lenient_linked_compositions<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<LinkedComposition>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => Some(
+            entries
+                .into_iter()
+                .filter_map(|entry| serde_json::from_value::<LinkedComposition>(entry).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// `Project.linked_compositions` skip predicate: absent and empty
+/// both omit the `linkedCompositions` key (the sequences precedent:
+/// empty reads as the pre-feature shape and is not re-invented on
+/// save).
+fn linked_compositions_none_or_empty(
+    linked_compositions: &Option<Vec<LinkedComposition>>,
+) -> bool {
+    match linked_compositions {
         None => true,
         Some(entries) => entries.is_empty(),
     }
@@ -632,15 +680,31 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic_instances: Option<Vec<Value>>,
     // Live linked compositions (`linkedCompositions`,
-    // `types/project.ts:171`, `linked-comps/types.ts:16-25`): master
-    // graphic templates whose edits mirror into `graphic_instances`.
-    // The `GraphicTemplate` payload is not yet ported to a struct, so
-    // kept verbatim like `graphic_instances` (T2598). This is a
+    // `types/project.ts:171`; web master record in
+    // `linked-comps/types.ts:16-25` — see [`LinkedComposition`]):
+    // master graphic templates whose edits mirror into
+    // `graphic_instances`. Lenient deserializer (T2688):
+    // `null`/non-array -> `None`, malformed entries drop per-entry,
+    // and empty is omitted on serialize. Option-ness is preserved
+    // from the former `Option<Vec<Value>>` carrier (T2598) so absent
+    // reads exactly as before and every `linked_compositions: None`
+    // literal stays valid; the one byte change is a
+    // present-but-empty (or fully-dropped) array collapsing to the
+    // absent key on save (the sequences precedent above; web
+    // `deleteLinkedComposition` likewise writes `undefined` when the
+    // list empties, `linked-comps.ts:337`). This is a
     // graphic-template link, NOT a sequence nest: linked instances
     // expand to ordinary text/shape/svg clips and carry no
-    // `compound:` media id (see `Clip::nested_sequence_id`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_compositions: Option<Vec<Value>>,
+    // `compound:` media id (see `Clip::nested_sequence_id`). The
+    // `template` payload inside each entry and `graphic_instances`
+    // above stay verbatim `Value` — GraphicTemplate typing is
+    // STOP-reported at T2688 (see [`LinkedComposition`]).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_linked_compositions",
+        skip_serializing_if = "linked_compositions_none_or_empty"
+    )]
+    pub linked_compositions: Option<Vec<LinkedComposition>>,
     #[serde(
         default,
         deserialize_with = "deserialize_lenient_media_bins",
@@ -772,6 +836,31 @@ impl Project {
             .filter(|mask| mask.clip_id == clip_id)
             .collect()
     }
+
+    /// Stored linked composition with `composition_id`, in stored
+    /// order, or `None` when `linked_compositions` is
+    /// absent/empty or has no such id (web `getLinkedComposition`,
+    /// `linked-comps.ts:68-70`: exact `id` match, no trimming).
+    /// Read-only carrier getter: mirroring a master edit into
+    /// linked `graphic_instances` (web `editLinkedComposition` /
+    /// `syncInstance`, `linked-comps.ts:274-322`) is app wiring,
+    /// STOP-report at T2688 — not done here. Pure.
+    pub fn get_linked_composition(
+        &self,
+        composition_id: &str,
+    ) -> Option<&LinkedComposition> {
+        self.linked_compositions
+            .as_ref()?
+            .iter()
+            .find(|composition| composition.id == composition_id)
+    }
+
+    /// All stored linked compositions in stored order (web
+    /// `listLinkedCompositions`, `linked-comps.ts:64-66`): an empty
+    /// slice when `linked_compositions` is absent. Pure.
+    pub fn list_linked_compositions(&self) -> &[LinkedComposition] {
+        self.linked_compositions.as_deref().unwrap_or(&[])
+    }
 }
 
 /// Masks stored for `clip_id` (T2599 STOP A): the free-function
@@ -779,6 +868,159 @@ impl Project {
 /// (web `MaskSection.tsx:98`), in stored order. Pure.
 pub fn masks_for_clip<'a>(project: &'a Project, clip_id: &str) -> Vec<&'a ProjectMask> {
     project.masks_for_clip(clip_id)
+}
+
+/// Linked composition with `composition_id` (T2688): the
+/// free-function spelling of [`Project::get_linked_composition`],
+/// mirroring web `getLinkedComposition(project, compositionId)`
+/// (`linked-comps.ts:68-70`) — exact `id` match, `None` when absent
+/// or unknown. Pure.
+pub fn get_linked_composition<'a>(
+    project: &'a Project,
+    composition_id: &str,
+) -> Option<&'a LinkedComposition> {
+    project.get_linked_composition(composition_id)
+}
+
+/// Lift legacy `compoundClips` entries into stored sequences
+/// (T2687): web `ensureSequences` step 2
+/// (`timeline/sequences.ts:187-197`). Returns the number lifted.
+/// Pure in place, no I/O. Callers wire this at load beside
+/// `ensure_sequences_lite_on_load` (`app.rs`, STOP-report — not
+/// wired from this module).
+///
+/// Per entry (`Value` carrier [`Project::compound_clips`], web
+/// `CompoundClip` in `timeline/nested-sequence-engine.ts:14-23`
+/// with `content.tracks: Track[]` at `:4-12`):
+///
+/// - `id` is preserved verbatim and required (non-empty string,
+///   else skip): web keeps `compound.id` (`sequences.ts:191`, see
+///   header `:21-23`) so existing nest clips (`mediaId:
+///   "compound:<id>"`) resolve against the new sequence with NO
+///   instance remap — `nested_instances` is untouched. No fresh
+///   id is invented (web's `newId` scheme, `sequences.ts:57-59`,
+///   is for brand-new sequences only).
+/// - `name` is required to be a string (else skip, mirroring
+///   `isSequence`'s string check, `sequences.ts:162-166`); `color`
+///   is taken when a string, else `None`; `createdAt`/`modifiedAt`
+///   are taken when integers, else `now_ms`.
+/// - `settings` is `project.settings` cloned (web
+///   `sequences.ts:192`): a compound's own optional `settings`
+///   (`nested-sequence-engine.ts:21-22`, absent on legacy
+///   compounds) is ignored, exactly as web step 2 ignores it.
+/// - `timeline.tracks` is `content.tracks` parsed as
+///   `Vec<Track>` via `serde_json::from_value`; a missing/non-array
+///   `content.tracks`, or any track/clip failing [`Track`]
+///   validation, skips the whole entry (native `Value` carrier
+///   has no typed `content` to trust). `subtitles`/`markers` start
+///   empty and every other [`Timeline`] field is empty/`None`
+///   (web's literal timeline, `sequences.ts:193`; `Timeline` has
+///   no `Default` impl, so fields are set explicitly). Duration
+///   is computed as the max clip end ([`Timeline::max_clip_end`])
+///   instead of copying `content.duration` (web
+///   `sequences.ts:193`) — documented divergence: the opaque
+///   carrier may omit/mangle `duration`, and every well-formed
+///   web compound already has `duration == max clip end`
+///   (`toCompound`, `sequences.ts:127` via
+///   `sequenceContentDuration`, `:68-72`; engine creation,
+///   `nested-sequence-engine.ts:78-80,109`).
+///
+/// Dedupe is first-wins against existing stored sequence ids and
+/// ids lifted earlier in this pass (web `seen`,
+/// `sequences.ts:171-172,189-190`); a malformed entry does not
+/// claim its id, so a later well-formed entry with the same id
+/// still lifts.
+///
+/// Deliberately untouched: the `compound_clips` entries
+/// themselves (kept verbatim — web step 2 also keeps them and
+/// step 4 recomputes the derived projection via
+/// `withNestProjection`, `sequences.ts:141-155,211-212`, legacy
+/// entries surviving when no sequence id matches at `:149-151`;
+/// the native projection is not ported, so v1 is lift-only),
+/// `active_sequence_id`/`open_sequence_ids`, and the live
+/// `timeline`/`settings` mirror. Idempotent: a second call lifts
+/// `0` (every lifted id now exists as a sequence).
+pub fn lift_legacy_compound_clips(project: &mut Project, now_ms: i64) -> usize {
+    let entries = project.compound_clips.clone().unwrap_or_default();
+    if entries.is_empty() {
+        return 0;
+    }
+    let mut seen: Vec<String> = project
+        .list_sequences()
+        .iter()
+        .map(|sequence| sequence.id.clone())
+        .collect();
+    let mut lifted = 0usize;
+    for entry in &entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if seen.iter().any(|seen_id| seen_id == id) {
+            continue;
+        }
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tracks_value) = entry
+            .get("content")
+            .and_then(|content| content.get("tracks"))
+        else {
+            continue;
+        };
+        let Ok(tracks) = serde_json::from_value::<Vec<Track>>(tracks_value.clone()) else {
+            continue;
+        };
+        let mut timeline = Timeline {
+            tracks,
+            subtitles: Vec::new(),
+            duration: 0.0,
+            markers: Vec::new(),
+            beat_markers: None,
+            beat_analysis: None,
+            background_fill_mode: None,
+            layout_background_color: None,
+            master_audio_rack: None,
+            master_plugin_rack: None,
+            audio_buses: None,
+            mixer_snapshots: None,
+            extra: BTreeMap::new(),
+        };
+        timeline.duration = timeline.max_clip_end();
+        let timestamp = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Value::as_i64)
+                .unwrap_or(now_ms)
+        };
+        let sequence = Sequence {
+            id: id.to_string(),
+            name: name.to_string(),
+            settings: project.settings.clone(),
+            timeline,
+            in_point: None,
+            out_point: None,
+            color: entry
+                .get("color")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            bin_id: None,
+            source_track_ids: None,
+            created_at: timestamp("createdAt"),
+            modified_at: timestamp("modifiedAt"),
+            extra: BTreeMap::new(),
+        };
+        seen.push(sequence.id.clone());
+        project
+            .sequences
+            .get_or_insert_with(Vec::new)
+            .push(sequence);
+        lifted += 1;
+    }
+    lifted
 }
 
 /// `ProjectMask`: one web `Mask` (`mask-engine.ts:83-125`), stored
@@ -970,6 +1212,64 @@ pub struct MaskKeyframe {
     /// (kept as its TS string spelling).
     pub easing: String,
     /// Unknown keyframe keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `LinkedComposition` from `linked-comps/types.ts:16-25`: the
+/// MASTER record of a live linked composition (web Dynamic Link),
+/// stored project-level on [`Project::linked_compositions`]
+/// (`types/project.ts:171`). It is a distinct master record, not a
+/// `{id, templateId, version}` reference: `template` carries the
+/// full master `GraphicTemplate`, and linked `GraphicInstance`s
+/// (web `graphic-templates/types.ts:253-270`, native
+/// `graphic_instances` still untyped) carry an equal copy kept in
+/// step by web `editLinkedComposition` (`linked-comps.ts:295-322`).
+/// Unknown keys (and unknown keys inside the `template` payload)
+/// round-trip — the former in `extra`, the latter inside the
+/// verbatim payload.
+///
+/// `template` stays verbatim `Value` (T2688 STOP-report):
+/// `GraphicTemplate` (`graphic-templates/types.ts:210-225`) is not a
+/// small shape — its `GraphicLayer`s carry partial `TextStyle`/
+/// `ShapeStyle` contents, svg/image payloads, pins, motion and
+/// keyframes, and its `GraphicParameter`s carry union defaults
+/// (`graphic-templates/types.ts:45-208`) — and no native code yet
+/// interacts with the payload (the `graphic_instances` carrier is
+/// still `Option<Vec<Value>>` with no reader of
+/// `linkedCompositionId`). Typing the template here alone would be
+/// a half-model; porting `GraphicTemplate` + `GraphicInstance`
+/// together is the follow-up. Until then the payload round-trips
+/// verbatim, exactly as it did under the former `Vec<Value>`
+/// carrier (T2598).
+///
+/// All six web fields are required (no defaults invented: every web
+/// writer emits all six — `makeComposition`,
+/// `linked-comps.ts:102-112` sets `revision: 1` and both timestamps
+/// to `Date.now()` — and no web load repair for this field is
+/// evidenced), so an entry missing or mistyping any of them drops
+/// per-entry at load (see
+/// [`deserialize_lenient_linked_compositions`]).
+/// `created_at`/`modified_at` are epoch milliseconds; `revision`
+/// starts at `1` and is bumped by every master edit
+/// (`linked-comps.ts:312-317`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedComposition {
+    pub id: String,
+    pub name: String,
+    /// The master `GraphicTemplate` payload, verbatim `Value`
+    /// (an object on web; see the struct docs for why it is not yet
+    /// a typed struct).
+    pub template: Value,
+    /// Epoch milliseconds (`LinkedComposition.createdAt`).
+    pub created_at: i64,
+    /// Epoch milliseconds (`LinkedComposition.modifiedAt`).
+    pub modified_at: i64,
+    /// Master-edit counter (`LinkedComposition.revision`): `1` at
+    /// creation, bumped by every template edit.
+    pub revision: i64,
+    /// Unknown master keys (newer web writers) are preserved here.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -4613,6 +4913,41 @@ mod tests {
         .expect("minimal sequence JSON must parse")
     }
 
+    /// Web-shaped legacy `CompoundClip` (`nested-sequence-engine.ts:
+    /// 14-23`, content `:4-12`): one video track with one clip
+    /// spanning `1..3`, so `content.duration` (3) equals the max
+    /// clip end, as web writers emit it.
+    fn legacy_compound_value(id: &str, name: &str) -> Value {
+        serde_json::json!({
+            "id": id, "name": name, "color": "#8b5cf6",
+            "createdAt": 111, "modifiedAt": 222,
+            "content": {
+                "clips": [{
+                    "id": "c-inner", "mediaId": "media-1", "trackId": "t-inner",
+                    "startTime": 1, "duration": 2, "inPoint": 0, "outPoint": 2,
+                    "effects": [], "audioEffects": [],
+                    "transform": {"position": {"x": 0.5, "y": 0.5},
+                                  "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                  "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                    "volume": 1, "keyframes": []
+                }],
+                "tracks": [{
+                    "id": "t-inner", "type": "video", "name": "Inner",
+                    "clips": [{
+                        "id": "c-inner", "mediaId": "media-1", "trackId": "t-inner",
+                        "startTime": 1, "duration": 2, "inPoint": 0, "outPoint": 2,
+                        "effects": [], "audioEffects": [],
+                        "transform": {"position": {"x": 0.5, "y": 0.5},
+                                      "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                      "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                        "volume": 1, "keyframes": []
+                    }]
+                }],
+                "duration": 3
+            }
+        })
+    }
+
     #[test]
     fn project_sequences_web_shape_round_trip() {
         let project: Project = serde_json::from_str(
@@ -4696,15 +5031,22 @@ mod tests {
             project.open_sequence_ids.as_deref(),
             Some(["seq_main".to_string(), "seq-2".to_string()].as_slice())
         );
-        // Verbatim carriers: compound projection, nest instances and
-        // the linked-composition master (template payload unported).
+        // Verbatim carriers: compound projection and nest instances.
+        // The linked-composition master is typed since T2688 except
+        // its `template` payload, which stays verbatim `Value` (the
+        // minimal `{"id": ..., "futureTemplateKey": ...}` object here
+        // is kept as-is — no GraphicTemplate validation at this layer).
         assert_eq!(project.compound_clips.as_ref().expect("compoundClips").len(), 1);
         assert_eq!(project.nested_instances.as_ref().expect("nestedInstances").len(), 1);
         let linked = project.linked_compositions.as_ref().expect("linkedCompositions");
         assert_eq!(linked.len(), 1);
-        assert_eq!(linked[0]["id"], serde_json::json!("link-1"));
-        assert_eq!(linked[0]["revision"], serde_json::json!(3));
-        assert_eq!(linked[0]["template"]["futureTemplateKey"], serde_json::json!(1));
+        assert_eq!(linked[0].id, "link-1");
+        assert_eq!(linked[0].name, "Lower third");
+        assert_eq!(linked[0].created_at, 1);
+        assert_eq!(linked[0].modified_at, 2);
+        assert_eq!(linked[0].revision, 3);
+        assert_eq!(linked[0].template["id"], serde_json::json!("tpl-1"));
+        assert_eq!(linked[0].template["futureTemplateKey"], serde_json::json!(1));
 
         // Named fields win over the flattened `extra` (no duplicate
         // keys on re-serialize), and the whole project round-trips.
@@ -4889,6 +5231,145 @@ mod tests {
     }
 
     #[test]
+    fn lift_legacy_compound_clips_lifts_web_shape_and_leaves_active_and_carrier_untouched() {
+        // Web step 2 (`sequences.ts:187-197`) + its test
+        // (`sequences.test.ts:80-98`): the legacy compound keeps
+        // its id, so the existing nest clip resolves unchanged.
+        let mut project = test_project();
+        project.sequences = Some(vec![test_sequence("seq_main", "Sequence 1")]);
+        project.active_sequence_id = Some("seq_main".to_string());
+        project.open_sequence_ids = Some(vec!["seq_main".to_string()]);
+        project.compound_clips = Some(vec![legacy_compound_value("compound_legacy", "Legacy")]);
+        let timeline_before = project.timeline.clone();
+        let compounds_before = project.compound_clips.clone();
+
+        assert_eq!(lift_legacy_compound_clips(&mut project, 9999), 1);
+
+        let lifted = project
+            .get_sequence("compound_legacy")
+            .expect("lifted sequence present");
+        assert_eq!(lifted.name, "Legacy");
+        assert_eq!(lifted.color.as_deref(), Some("#8b5cf6"));
+        // Entry timestamps win over `now_ms` (web `:194`).
+        assert_eq!((lifted.created_at, lifted.modified_at), (111, 222));
+        // Settings are the project's, not the compound's (web `:192`).
+        assert_eq!(lifted.settings, project.settings);
+        // Tracks parse typed; duration is the max clip end (1 + 2).
+        assert_eq!(lifted.timeline.tracks.len(), 1);
+        assert_eq!(lifted.timeline.tracks[0].id, "t-inner");
+        assert_eq!(lifted.timeline.tracks[0].track_type, TrackType::Video);
+        assert_eq!(lifted.timeline.tracks[0].clips.len(), 1);
+        assert_eq!(lifted.timeline.tracks[0].clips[0].media_id, "media-1");
+        assert_eq!(lifted.timeline.tracks[0].clips[0].start_time, 1.0);
+        assert_eq!(lifted.timeline.tracks[0].clips[0].duration, 2.0);
+        assert_eq!(lifted.timeline.duration, 3.0);
+        assert!(lifted.timeline.subtitles.is_empty());
+        assert!(lifted.timeline.markers.is_empty());
+        // No instance remap needed: a nest clip naming the kept id
+        // resolves against the lifted sequence immediately.
+        let mut nest = test_clip(0.0, 2.0);
+        nest.media_id = format!("{}compound_legacy", COMPOUND_MEDIA_ID_PREFIX);
+        assert_eq!(
+            project.sequence_for_nest_clip(&nest).map(|s| s.id.as_str()),
+            Some("compound_legacy")
+        );
+
+        // Active/open ids, the live mirror and the opaque carrier
+        // are all untouched; the original entry stays verbatim
+        // (web keeps it pending the step-4 projection).
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq_main"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(["seq_main".to_string()].as_slice())
+        );
+        assert_eq!(project.timeline, timeline_before);
+        assert_eq!(project.compound_clips, compounds_before);
+        assert_eq!(
+            project
+                .list_sequences()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["seq_main", "compound_legacy"]
+        );
+
+        // Idempotent: the lifted id now dedupes against itself.
+        assert_eq!(lift_legacy_compound_clips(&mut project, 10000), 0);
+        assert_eq!(project.list_sequences().len(), 2);
+    }
+
+    #[test]
+    fn lift_legacy_compound_clips_skips_malformed_and_dedupes_by_id() {
+        let mut project = test_project();
+        project.sequences = Some(vec![
+            test_sequence("seq_main", "Sequence 1"),
+            test_sequence("compound_legacy", "Existing"),
+        ]);
+        project.compound_clips = Some(vec![
+            // Already a stored sequence: dedupe, never overwritten.
+            legacy_compound_value("compound_legacy", "Legacy"),
+            // The one well-formed lift in this batch.
+            legacy_compound_value("compound_a", "A"),
+            // Duplicate within the same pass: first lift wins.
+            legacy_compound_value("compound_a", "A again"),
+            serde_json::json!({"id": "no-content", "name": "No content"}),
+            serde_json::json!({"name": "No id", "content": {"tracks": []}}),
+            serde_json::json!({"id": "bad-track", "name": "Bad track",
+                               "content": {"tracks": [{"id": 7, "type": "video", "name": "X"}]}}),
+            serde_json::json!({"id": "tracks-not-array", "name": "Bad tracks",
+                               "content": {"tracks": "no"}}),
+            serde_json::json!("plain"),
+            serde_json::json!({"id": "no-name", "content": {"tracks": []}}),
+            // Empty-but-parseable tracks still lift; missing
+            // timestamps/color fall back (now_ms / None).
+            serde_json::json!({"id": "compound_empty", "name": "Empty",
+                               "content": {"tracks": []}}),
+        ]);
+        let compounds_len = project.compound_clips.as_ref().expect("carrier").len();
+
+        assert_eq!(lift_legacy_compound_clips(&mut project, 5555), 2);
+        assert_eq!(
+            project
+                .list_sequences()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["seq_main", "compound_legacy", "compound_a", "compound_empty"]
+        );
+        // Dedupe kept the pre-existing entry, not the compound's name.
+        assert_eq!(
+            project.get_sequence("compound_legacy").map(|s| s.name.as_str()),
+            Some("Existing")
+        );
+        let empty = project
+            .get_sequence("compound_empty")
+            .expect("empty-tracks compound lifts");
+        assert_eq!((empty.created_at, empty.modified_at), (5555, 5555));
+        assert_eq!(empty.color, None);
+        assert_eq!(empty.timeline.duration, 0.0);
+        // Malformed entries stay in the carrier, count unchanged.
+        assert_eq!(
+            project.compound_clips.as_ref().expect("carrier").len(),
+            compounds_len
+        );
+
+        // Absent `sequences`: the lift creates the vec; active id
+        // stays absent (step-3 repair is not this helper's job).
+        let mut fresh = test_project();
+        fresh.compound_clips = Some(vec![legacy_compound_value("compound_legacy", "Legacy")]);
+        assert_eq!(lift_legacy_compound_clips(&mut fresh, 7777), 1);
+        assert_eq!(fresh.list_sequences().len(), 1);
+        assert_eq!(fresh.active_sequence_id, None);
+
+        // Malformed-only carrier: nothing lifts, `sequences` stays
+        // absent (no empty key is invented).
+        let mut bad_only = test_project();
+        bad_only.compound_clips = Some(vec![serde_json::json!({"id": "x"})]);
+        assert_eq!(lift_legacy_compound_clips(&mut bad_only, 7777), 0);
+        assert_eq!(bad_only.sequences, None);
+    }
+
+    #[test]
     fn clip_nested_sequence_id_precedence() {
         // Ordinary clip: not a nest.
         let mut clip = test_clip(0.0, 2.0);
@@ -4935,6 +5416,284 @@ mod tests {
         assert_eq!(clip.nested_sequence_id(), None);
         clip.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
         assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
+    }
+
+    // T2688 linked-composition carrier tests. Web shape:
+    // `LinkedComposition` (`linked-comps/types.ts:16-25`), stored
+    // project-level (`types/project.ts:171`); its `template` is a
+    // full `GraphicTemplate` (`graphic-templates/types.ts:210-225`)
+    // kept verbatim `Value` here (STOP-report in the struct docs).
+    fn project_json_with_linked_compositions(linked: Value) -> Value {
+        let mut document = serde_json::to_value(test_project()).expect("serialize base");
+        document
+            .as_object_mut()
+            .expect("project object")
+            .insert("linkedCompositions".to_string(), linked);
+        document
+    }
+
+    fn project_with_linked_compositions(linked: Value) -> Project {
+        serde_json::from_value(project_json_with_linked_compositions(linked))
+            .expect("project with linkedCompositions must parse")
+    }
+
+    /// Web-fixture linked compositions: a full master whose
+    /// `template` is a complete web `GraphicTemplate` (shape + text
+    /// layers, exposed parameters), plus a second master carrying an
+    /// unknown key and a minimal template object (kept verbatim —
+    /// the payload is not validated at this layer, T2688 STOP).
+    fn web_fixture_linked_compositions() -> Value {
+        serde_json::json!([
+            {
+                "id": "lcomp_1",
+                "name": "Lower third",
+                "template": {
+                    "schemaVersion": 1,
+                    "id": "linked-template_1",
+                    "name": "Lower third",
+                    "category": "lower-third",
+                    "description": "Brand lower third",
+                    "tags": ["brand", "title"],
+                    "duration": 4,
+                    "layers": [
+                        {
+                            "id": "bar", "name": "bar", "kind": "shape",
+                            "visible": true, "x": 960, "y": 700,
+                            "width": 600, "height": 20, "rotation": 0,
+                            "opacity": 1,
+                            "shape": {
+                                "shapeType": "rectangle",
+                                "style": { "fill": { "type": "solid", "color": "#14b8a6", "opacity": 1 } }
+                            }
+                        },
+                        {
+                            "id": "title", "name": "title", "kind": "text",
+                            "visible": true, "x": 800, "y": 540,
+                            "width": 400, "height": 100, "rotation": 0,
+                            "opacity": 1,
+                            "text": {
+                                "text": "Hello",
+                                "style": { "fontFamily": "Inter", "fontSize": 80, "fontWeight": 700, "color": "#ffffff", "textAlign": "center" }
+                            }
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "id": "headline", "label": "Headline", "type": "text",
+                            "defaultValue": "Hello",
+                            "targets": [{ "layerId": "title", "property": "text" }]
+                        },
+                        {
+                            "id": "barOpacity", "label": "Bar opacity", "type": "slider",
+                            "defaultValue": 1, "min": 0, "max": 1, "step": 0.01,
+                            "targets": [{ "layerId": "bar", "property": "opacity" }]
+                        }
+                    ],
+                    "futureTemplateField": { "x": 1 }
+                },
+                "createdAt": 1700000000000,
+                "modifiedAt": 1700000001000,
+                "revision": 3
+            },
+            {
+                "id": "lcomp_2",
+                "name": "End card",
+                "template": {"id": "tpl-2"},
+                "createdAt": 1700000002000,
+                "modifiedAt": 1700000002000,
+                "revision": 1,
+                "futureLinkedField": true
+            }
+        ])
+    }
+
+    #[test]
+    fn project_linked_compositions_web_fixture_round_trips_typed() {
+        let project = project_with_linked_compositions(web_fixture_linked_compositions());
+
+        let linked = project.linked_compositions.as_ref().expect("linkedCompositions");
+        assert_eq!(linked.len(), 2);
+        let first = &linked[0];
+        assert_eq!(first.id, "lcomp_1");
+        assert_eq!(first.name, "Lower third");
+        assert_eq!(first.created_at, 1700000000000);
+        assert_eq!(first.modified_at, 1700000001000);
+        assert_eq!(first.revision, 3);
+        assert!(first.extra.is_empty());
+        // The GraphicTemplate payload travels verbatim `Value`
+        // (T2688 STOP): every web key survives untouched.
+        assert_eq!(first.template["schemaVersion"], serde_json::json!(1));
+        assert_eq!(first.template["id"], serde_json::json!("linked-template_1"));
+        assert_eq!(first.template["category"], serde_json::json!("lower-third"));
+        assert_eq!(first.template["duration"], serde_json::json!(4));
+        assert_eq!(first.template["layers"].as_array().expect("layers").len(), 2);
+        assert_eq!(first.template["layers"][0]["kind"], serde_json::json!("shape"));
+        assert_eq!(
+            first.template["layers"][0]["shape"]["style"]["fill"]["color"],
+            serde_json::json!("#14b8a6")
+        );
+        assert_eq!(first.template["layers"][1]["text"]["text"], serde_json::json!("Hello"));
+        assert_eq!(
+            first.template["layers"][1]["text"]["style"]["fontWeight"],
+            serde_json::json!(700)
+        );
+        assert_eq!(first.template["parameters"].as_array().expect("parameters").len(), 2);
+        assert_eq!(
+            first.template["parameters"][0]["defaultValue"],
+            serde_json::json!("Hello")
+        );
+        assert_eq!(
+            first.template["parameters"][1]["targets"][0]["property"],
+            serde_json::json!("opacity")
+        );
+        assert_eq!(first.template["futureTemplateField"], serde_json::json!({"x": 1}));
+
+        let second = &linked[1];
+        assert_eq!(second.id, "lcomp_2");
+        assert_eq!(second.revision, 1);
+        assert_eq!(second.template, serde_json::json!({"id": "tpl-2"}));
+        assert_eq!(
+            second.extra.get("futureLinkedField"),
+            Some(&serde_json::json!(true))
+        );
+
+        // Helpers: method and free-function spellings agree (web
+        // `getLinkedComposition`/`listLinkedCompositions`).
+        assert_eq!(
+            project.get_linked_composition("lcomp_1").map(|c| c.name.as_str()),
+            Some("Lower third")
+        );
+        assert_eq!(
+            get_linked_composition(&project, "lcomp_2").map(|c| c.id.as_str()),
+            Some("lcomp_2")
+        );
+        assert_eq!(project.get_linked_composition("missing"), None);
+        assert_eq!(get_linked_composition(&project, "missing"), None);
+        assert_eq!(project.list_linked_compositions().len(), 2);
+        assert_eq!(project.list_linked_compositions()[1].id, "lcomp_2");
+
+        // Named field wins over the flattened `extra` (no duplicate
+        // key on re-serialize), and the whole project round-trips.
+        assert!(!project.extra.contains_key("linkedCompositions"));
+        let json = serde_json::to_string(&project).expect("serialize project");
+        assert_eq!(
+            json.matches("\"linkedCompositions\"").count(),
+            1,
+            "linkedCompositions must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        assert_eq!(value["linkedCompositions"][0]["revision"], serde_json::json!(3));
+        assert_eq!(value["linkedCompositions"][0]["createdAt"], serde_json::json!(1700000000000));
+        assert_eq!(
+            value["linkedCompositions"][1]["futureLinkedField"],
+            serde_json::json!(true)
+        );
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_linked_compositions_absent_and_lenient_bad_shapes() {
+        // Pre-linked-composition projects (`test_project()` has no
+        // key): the field reads absent (`None`, as under the former
+        // `Vec<Value>` carrier) and re-serialize omits the key, so
+        // existing fixture bytes are unchanged.
+        let project = test_project();
+        assert_eq!(project.linked_compositions, None);
+        assert!(project.list_linked_compositions().is_empty());
+        assert_eq!(project.get_linked_composition("lcomp_1"), None);
+        assert_eq!(get_linked_composition(&project, "lcomp_1"), None);
+        let value = serde_json::to_value(&project).expect("serialize project");
+        assert!(
+            value
+                .as_object()
+                .expect("project object")
+                .get("linkedCompositions")
+                .is_none(),
+            "absent linkedCompositions must be omitted: {value}"
+        );
+
+        // Lenient load (T2688), mirroring the sequences posture:
+        // null / non-array / empty / malformed-only all read as no
+        // compositions, never fail the load, never land in `extra`,
+        // and never re-invent the key (a present-but-empty array
+        // collapses to absent on save — the one byte change from the
+        // former carrier, documented on the field).
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{ "bogus": true }]),
+        ] {
+            let parsed = project_with_linked_compositions(bad.clone());
+            assert!(
+                parsed.list_linked_compositions().is_empty(),
+                "bad value {bad} must read empty"
+            );
+            assert!(!parsed.extra.contains_key("linkedCompositions"), "bad value {bad}");
+            let out = serde_json::to_value(&parsed).expect("serialize parsed");
+            assert!(
+                out.as_object()
+                    .expect("project object")
+                    .get("linkedCompositions")
+                    .is_none(),
+                "bad value {bad} must not re-invent the key: {out}"
+            );
+        }
+
+        // Mixed array: entries failing `LinkedComposition`
+        // validation drop per-entry (non-object, missing/wrong-typed
+        // `id`/`name`/`template`, missing/wrong-typed timestamps or
+        // `revision`); the two well-formed entries keep their place
+        // and order.
+        let good = |id: &str| {
+            serde_json::json!({
+                "id": id, "name": "Lower third",
+                "template": {"id": "tpl-1"},
+                "createdAt": 10, "modifiedAt": 20, "revision": 2
+            })
+        };
+        let parsed = project_with_linked_compositions(serde_json::json!([
+            good("lcomp-1"),
+            42,
+            serde_json::json!({"name": "No id", "template": {},
+                                "createdAt": 1, "modifiedAt": 1, "revision": 1}),
+            serde_json::json!({"id": 7, "name": "Bad id", "template": {},
+                                "createdAt": 1, "modifiedAt": 1, "revision": 1}),
+            serde_json::json!({"id": "lcomp-no-name", "template": {},
+                                "createdAt": 1, "modifiedAt": 1, "revision": 1}),
+            serde_json::json!({"id": "lcomp-no-template", "name": "No template",
+                                "createdAt": 1, "modifiedAt": 1, "revision": 1}),
+            serde_json::json!({"id": "lcomp-no-revision", "name": "No revision",
+                                "template": {},
+                                "createdAt": 1, "modifiedAt": 1}),
+            serde_json::json!({"id": "lcomp-bad-revision", "name": "Bad revision",
+                                "template": {},
+                                "createdAt": 1, "modifiedAt": 1, "revision": "3"}),
+            serde_json::json!({"id": "lcomp-bad-created", "name": "Bad createdAt",
+                                "template": {},
+                                "createdAt": "now", "modifiedAt": 1, "revision": 1}),
+            good("lcomp-2"),
+        ]));
+        let kept = parsed.linked_compositions.as_ref().expect("kept entries present");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].id, "lcomp-1");
+        assert_eq!(kept[0].revision, 2);
+        assert_eq!(kept[1].id, "lcomp-2");
+        assert_eq!(
+            parsed.get_linked_composition("lcomp-2").map(|c| c.id.as_str()),
+            Some("lcomp-2")
+        );
+        assert_eq!(parsed.get_linked_composition("lcomp-no-template"), None);
+
+        // Dropped entries stay dropped on re-serialize/re-parse.
+        let json = serde_json::to_string(&parsed).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, parsed);
     }
 
     // T2599 STOP A mask carrier tests. Web shape: `Mask`
