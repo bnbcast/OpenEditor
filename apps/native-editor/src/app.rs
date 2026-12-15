@@ -1013,6 +1013,52 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Display name for a stored named version (T2580, MIGRATION 3.4.15):
+/// the trimmed stored name, or `"Untitled version"` when blank —
+/// the manual-kind arm of web `versionLabel`
+/// (`packages/core/src/storage/project-versions.ts:110-111`; native
+/// `HistoryVersion` has no kind field and `take_version` rejects
+/// blank names, so the fallback only covers hand-constructed
+/// versions). Pure.
+fn version_display_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Untitled version"
+    } else {
+        trimmed
+    }
+}
+
+/// Default name for a version saved with a blank name input (T2580):
+/// web parity is `Version {Mon D} {HH:MM}` locale-formatted
+/// (`apps/web/src/services/version-commands.ts:67-68`,
+/// `defaultVersionName`); the native form is deterministic UTC —
+/// `Version YYYY-MM-DD HH:MM` via `share::format_unix_date` plus the
+/// Euclidean seconds-of-day, so tests can pin it exactly. Pure.
+fn default_version_name(now_unix: i64) -> String {
+    let secs_of_day = now_unix.rem_euclid(86_400);
+    format!(
+        "Version {} {:02}:{:02}",
+        crate::share::format_unix_date(now_unix),
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60
+    )
+}
+
+/// One-line summary under a version row's name (T2580): the UTC
+/// creation date (`share::format_unix_date`) and the stored clip
+/// count — the native subset of the web row's
+/// `{createdAt date} · {bytes}` (`VersionsPanel.tsx:149-151`;
+/// `HistoryVersion` carries no byte size or summary, so none is
+/// shown). Pure.
+fn version_row_summary(created_unix_secs: i64, clip_count: usize) -> String {
+    format!(
+        "{} · {} clips",
+        crate::share::format_unix_date(created_unix_secs),
+        clip_count
+    )
+}
+
 /// One stable `c-…` clientId per app run (T1263 §A3; web parity
 /// `c-${uuid}`). Not a secret; time^pid entropy, std-only.
 fn collab_client_id() -> String {
@@ -3908,6 +3954,25 @@ pub struct NativeEditorApp {
     /// T1727); its rows are derived per frame from `undo_stack`
     /// (`history_window`), so no extra panel state is held.
     history_open: bool,
+    /// Named project versions (T2580, MIGRATION 3.4.15): the
+    /// app-side `undo::NamedVersions` store sketched in `undo.rs`
+    /// (the stack itself retains no versions — `HistoryVersion`
+    /// docs). Versions are whole-timeline `TimelineClip` snapshots,
+    /// NOT per-clip data: `model::Clip` has no versions field and
+    /// the web `VersionsPanel`/`version-commands.ts` restore is
+    /// project-level, so the section hosts in `history_window`,
+    /// not the inspector. Session-only: `TimelineClip` derives no
+    /// `Serialize`, so `NamedVersions::to_json` persistence is
+    /// unavailable for this clip type (`undo.rs` persistence docs).
+    named_versions: undo::NamedVersions<timeline::TimelineClip>,
+    /// Draft text of the Versions section's name input (blank =
+    /// `default_version_name` on save, mirroring web
+    /// `saveNamedVersion`); cleared after a successful save.
+    version_name_input: String,
+    /// Armed two-step delete confirm index (web `VersionsPanel`
+    /// Delete -> "Delete for good"/"Keep"); `None` = no confirm
+    /// armed. Cleared on delete/restore-adjacent mutations.
+    version_delete_confirm: Option<usize>,
     waveform_peaks: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
     waveform_for: Option<PathBuf>,
@@ -4558,6 +4623,11 @@ impl NativeEditorApp {
             undo_stack: undo::CommandStack::new(),
             undo_clips: Rc::new(RefCell::new(Vec::new())),
             history_open: false,
+            // T2580: no named versions, blank name draft, and no
+            // delete confirm armed at construction.
+            named_versions: undo::NamedVersions::new(),
+            version_name_input: String::new(),
+            version_delete_confirm: None,
             waveform_peaks: Vec::new(),
             waveform_rx: None,
             waveform_for: None,
@@ -7234,20 +7304,117 @@ impl NativeEditorApp {
     /// copies the shared mirror back into `timeline_clips` exactly
     /// as `do_undo`/`do_redo` do, and marks dirty only when the
     /// jump actually landed.
+    ///
+    /// T2580: the same window hosts the Versions section below the
+    /// history list (web `VersionsPanel` parity, narrowed to what
+    /// `HistoryVersion` carries): a name input + "Save version"
+    /// button, rows newest-first showing name + creation date/clip
+    /// count with Restore and a two-step Delete, applied after the
+    /// render through `save_named_version` /
+    /// `restore_named_version` / `delete_named_version` exactly
+    /// like the jump request. Web-only extras with no native
+    /// carrier — kind badge, byte size, summary detail grid,
+    /// "Restore as copy", automatic versions — are NOT shown.
     fn history_window(&mut self, ctx: &egui::Context) {
         if !self.history_open {
             return;
         }
         let entries = self.undo_stack.history_entries();
+        // T2580: version rows snapshotted (newest first, with the
+        // storage index each row acts on) before the closure, so
+        // the render itself never borrows the store; actions are
+        // collected as locals and applied after the window, like
+        // `jump_request`.
+        let version_rows: Vec<(usize, String, String)> = (0..self.named_versions.len())
+            .rev()
+            .filter_map(|index| {
+                let version = self.named_versions.get(index)?;
+                Some((
+                    index,
+                    version_display_name(&version.name).to_string(),
+                    version_row_summary(version.created_unix_secs, version.clips.len()),
+                ))
+            })
+            .collect();
+        let version_count = self.named_versions.len();
+        let delete_confirm = self.version_delete_confirm;
         let mut open = self.history_open;
         let mut jump_request: Option<usize> = None;
+        let mut save_requested = false;
+        let mut restore_request: Option<usize> = None;
+        let mut delete_request: Option<usize> = None;
+        let mut confirm_next = delete_confirm;
+        let name_input = &mut self.version_name_input;
         egui::Window::new(self.i18n.t("History", &[]))
             .id(egui::Id::new("openeditor.history"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::timeline_ops::render_history_panel(ui, &entries, &mut jump_request);
+                ui.separator();
+                ui.label(egui::RichText::new(format!("Versions ({version_count})")).strong());
+                ui.horizontal(|ui| {
+                    let response = egui::TextEdit::singleline(name_input)
+                        .hint_text("Version name")
+                        .desired_width(160.0)
+                        .show(ui);
+                    if response.response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        save_requested = true;
+                    }
+                    if ui.button("Save version").clicked() {
+                        save_requested = true;
+                    }
+                });
+                if version_rows.is_empty() {
+                    ui.label("No versions yet. Save one before a risky edit.");
+                }
+                for (index, name, summary) in &version_rows {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(name.as_str());
+                            ui.label(egui::RichText::new(summary.as_str()).weak());
+                        });
+                        if ui
+                            .button("Restore")
+                            .on_hover_text(
+                                "Replace the current edit with this version. \
+                                 Undo brings it back.",
+                            )
+                            .clicked()
+                        {
+                            restore_request = Some(*index);
+                        }
+                        if delete_confirm == Some(*index) {
+                            if ui.button("Delete for good").clicked() {
+                                delete_request = Some(*index);
+                                confirm_next = None;
+                            }
+                            if ui.button("Keep").clicked() {
+                                confirm_next = None;
+                            }
+                        } else if ui.button("Delete").clicked() {
+                            confirm_next = Some(*index);
+                        }
+                    });
+                }
             });
         self.history_open = open;
+        self.version_delete_confirm = confirm_next;
+        if save_requested {
+            let name = self.version_name_input.clone();
+            if self.save_named_version(&name, now_unix_secs()).is_ok() {
+                self.version_name_input.clear();
+            }
+        }
+        if let Some(index) = restore_request {
+            self.version_delete_confirm = None;
+            self.restore_named_version(index, now_unix_secs());
+        }
+        if let Some(index) = delete_request {
+            self.version_delete_confirm = None;
+            self.delete_named_version(index);
+        }
         if let Some(index) = jump_request {
             if self.undo_stack.jump_to_history_index(index) {
                 self.timeline_clips = self.undo_clips.borrow().clone();
@@ -7262,6 +7429,124 @@ impl NativeEditorApp {
                 self.mark_dirty();
             }
         }
+    }
+
+    /// Save the live timeline as a named version (T2580, MIGRATION
+    /// 3.4.15): web `saveNamedVersion` parity — a blank name falls
+    /// back to `default_version_name(now_unix)`, the snapshot is
+    /// taken from the live `timeline_clips` via the lib's
+    /// `NamedVersions::take` (which trims + rejects blank and
+    /// clones the whole list), and the returned storage index is
+    /// the row identity the Versions section acts on. Taking a
+    /// version records no history and does not dirty the project
+    /// (it is side data, as on web). Only the status line changes.
+    fn save_named_version(
+        &mut self,
+        name: &str,
+        now_unix: i64,
+    ) -> Result<usize, String> {
+        let trimmed = name.trim();
+        let fallback;
+        let effective = if trimmed.is_empty() {
+            fallback = default_version_name(now_unix);
+            fallback.as_str()
+        } else {
+            trimmed
+        };
+        let index = self
+            .named_versions
+            .take(&self.undo_stack, effective, &self.timeline_clips, now_unix)?;
+        let stored = self
+            .named_versions
+            .get(index)
+            .map(|version| version.name.clone())
+            .unwrap_or_else(|| effective.to_string());
+        self.status_line = format!("Version saved: {stored}");
+        Ok(index)
+    }
+
+    /// Restore the named version at `index` into the timeline
+    /// (T2580): web `restoreVersion` parity narrowed to the native
+    /// mirror seam — first a safety version of the current edit is
+    /// stored (`Before restoring "{label}"`, as web does before
+    /// replacing), then `NamedVersions::restore` executes the
+    /// restore as one `Restore version {name}` `SnapshotCommand`
+    /// on the undo stack through the shared mirror, so Undo
+    /// returns to the exact pre-restore list. The mirror is synced
+    /// from the live list first (so the command's `before` is the
+    /// live edit even if the mirror lagged), then copied back with
+    /// the same follow-through as `do_undo`/the history jump:
+    /// text-clip re-sync, Fixed multicam-audio reconcile, dirty,
+    /// and an out-of-range primary selection clamped (inspector
+    /// seed dropped) when the restored list is shorter.
+    ///
+    /// Restore replaces the WHOLE timeline clip list — it does not
+    /// copy version parameters onto the selected clip (there is no
+    /// clip-local versions carrier; see the field docs). Returns
+    /// `false` — storing no safety copy and touching neither the
+    /// stack nor the clips — when `index` is out of range.
+    fn restore_named_version(&mut self, index: usize, now_unix: i64) -> bool {
+        let Some(version) = self.named_versions.get(index) else {
+            return false;
+        };
+        let label = version_display_name(&version.name).to_string();
+        self.sync_undo_clips_from_timeline();
+        let safety_name = format!("Before restoring \"{label}\"");
+        // Append-only: the safety take cannot shift `index`.
+        let _ = self.named_versions.take(
+            &self.undo_stack,
+            &safety_name,
+            &self.timeline_clips,
+            now_unix,
+        );
+        if !self
+            .named_versions
+            .restore(&mut self.undo_stack, index, &self.undo_clips)
+        {
+            return false;
+        }
+        self.timeline_clips = self.undo_clips.borrow().clone();
+        for idx in 0..self.timeline_clips.len() {
+            self.sync_and_apply_text_clip_at(idx);
+        }
+        self.reconcile_multicam_audio_after_edit(&[]);
+        if self
+            .selected_clip
+            .is_some_and(|selected| selected >= self.timeline_clips.len())
+        {
+            let clamped = if self.timeline_clips.is_empty() {
+                None
+            } else {
+                Some(self.timeline_clips.len() - 1)
+            };
+            self.selected_clip = clamped;
+            self.timeline.selected = clamped;
+            self.inspector_props = None;
+            self.inspector_synced_to = None;
+            self.inspector_seeded_for = None;
+        }
+        self.mark_dirty();
+        self.status_line = format!("Version restored: {label}. Use Undo to go back.");
+        true
+    }
+
+    /// Delete the named version at `index` (T2580): storage only —
+    /// the undo stack, its history, and the live clips are
+    /// untouched. Later versions shift down by one (plain `Vec`
+    /// removal in `NamedVersions::remove`), so any armed delete
+    /// confirm is dropped rather than re-pointed. Returns `false`
+    /// (status untouched) when `index` is out of range.
+    fn delete_named_version(&mut self, index: usize) -> bool {
+        let Some(version) = self.named_versions.get(index) else {
+            return false;
+        };
+        let label = version_display_name(&version.name).to_string();
+        if !self.named_versions.remove(index) {
+            return false;
+        }
+        self.version_delete_confirm = None;
+        self.status_line = format!("Version deleted: {label}");
+        true
     }
 
     /// Display label for a caption export format in the file-row
@@ -18684,6 +18969,26 @@ impl NativeEditorApp {
             if let Some(cr) = crop_seed {
                 props.crop = Some(cr);
             }
+            // T2582: seed loudness readouts from the pool
+            // measurement when present. These are whole-source-file
+            // stats (media_pool attach_loudness), not the trimmed
+            // clip as it sounds — the section's note says so.
+            if let Some(loud) = props.loudness.as_mut() {
+                let target = loud.target_lufs;
+                let pool_path = self.clip_media.get(idx).and_then(|m| m.path.clone());
+                let stats = pool_path
+                    .and_then(|p| {
+                        self.media_pool
+                            .items()
+                            .find(|it| it.path == p)
+                            .map(|it| it.loudness.clone())
+                    })
+                    .flatten();
+                if let Some(stats) = stats {
+                    *loud =
+                        inspector::LoudnessProps::from_loudnorm_stats(&stats, target);
+                }
+            }
             // T2540: in multi-clip mode the merged seed replaces the
             // primary seed wholesale (the merge clears the Transition /
             // Multicam snapshots and the speed ramp — those sections
@@ -21227,7 +21532,29 @@ impl NativeEditorApp {
                 // into the widget so each peer paints a coloured
                 // line + ruler triangle (see
                 // `timeline::TimelineState::peer_playheads`).
-                self.timeline.peer_playheads = self.peer_playheads.clone();
+                // T2581: feed via the struct API, enriched with
+                // presence colors when names join (misses fall back
+                // to the timeline's label-hash color).
+                let peers: Vec<crate::timeline::PeerPlayhead> = self
+                    .peer_playheads
+                    .iter()
+                    .map(|(name, sec)| {
+                        match self
+                            .collab_session
+                            .state
+                            .participants
+                            .iter()
+                            .find(|p| !p.is_self && &p.name == name)
+                            .map(|p| p.color32())
+                        {
+                            Some(color) => {
+                                crate::timeline::PeerPlayhead::with_color(*sec, color, name.clone())
+                            }
+                            None => crate::timeline::PeerPlayhead::new(*sec, name.clone()),
+                        }
+                    })
+                    .collect();
+                self.timeline.feed_peer_playheads(peers);
                 // T2329 (MIGRATION 3.6.4): pass the seeded track's
                 // transition zones into the widget so they paint on
                 // the timeline instead of being invisible between
@@ -36376,6 +36703,192 @@ mod tests {
         );
         assert!(app.history_open, "headless render must not close the window");
         assert!(!app.dirty, "rendering history alone must not dirty");
+    }
+
+    #[test]
+    fn named_version_save_restore_roundtrip_with_safety_copy_and_undo() {
+        // T2580: save snapshots the live timeline; restore replaces
+        // it wholesale as one undoable step (a safety version is
+        // stored first, web parity), and Undo returns to the
+        // pre-restore edit.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            2.0,
+            3.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.sync_undo_clips_from_timeline();
+        let index = app
+            .save_named_version("  Rough cut  ", 1_700_000_000)
+            .expect("named save succeeds");
+        assert_eq!(index, 0);
+        assert_eq!(app.named_versions.list_names(), ["Rough cut"]);
+        let stored = app.named_versions.get(0).expect("version 0 stored");
+        assert_eq!(stored.created_unix_secs, 1_700_000_000);
+        assert_eq!(stored.clips.len(), 1);
+        assert_eq!(stored.clips[0].start_sec, 2.0);
+        assert_eq!(
+            app.status_line, "Version saved: Rough cut",
+            "save names itself on the status line"
+        );
+        assert!(!app.dirty, "taking a version is side data, not an edit");
+
+        // Later edits must not leak into the stored version, and
+        // the restore must not be editable through it afterwards.
+        app.timeline_clips[0].start_sec = 9.0;
+        app.sync_undo_clips_from_timeline();
+        assert!(app.restore_named_version(0, 1_700_000_060));
+        assert_eq!(
+            app.timeline_clips[0].start_sec, 2.0,
+            "restore replaces the whole live list with the version's clips"
+        );
+        assert_eq!(
+            app.named_versions.list_names(),
+            ["Rough cut", "Before restoring \"Rough cut\""],
+            "a safety copy of the pre-restore edit is stored first (web parity)"
+        );
+        assert_eq!(
+            app.named_versions.get(1).unwrap().clips[0].start_sec,
+            9.0,
+            "the safety copy holds the pre-restore live list"
+        );
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Restore version Rough cut"),
+            "the restore is one labelled undo entry"
+        );
+        assert!(app.dirty, "a landed restore marks dirty");
+        assert_eq!(
+            app.status_line,
+            "Version restored: Rough cut. Use Undo to go back."
+        );
+
+        app.do_undo();
+        assert_eq!(
+            app.timeline_clips[0].start_sec, 9.0,
+            "Undo returns to the exact pre-restore list"
+        );
+    }
+
+    #[test]
+    fn named_version_blank_name_defaults_and_display_helpers() {
+        // T2580 pure helpers: blank save names itself
+        // `Version YYYY-MM-DD HH:MM` (UTC); display falls back to
+        // "Untitled version" for hand-built blank names; the row
+        // summary is the UTC date + clip count.
+        assert_eq!(default_version_name(1_700_000_000), "Version 2023-11-14 22:13");
+        assert_eq!(default_version_name(0), "Version 1970-01-01 00:00");
+        assert_eq!(version_display_name("  Rough cut "), "Rough cut");
+        assert_eq!(version_display_name("   "), "Untitled version");
+        assert_eq!(version_row_summary(1_700_000_000, 3), "2023-11-14 · 3 clips");
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            0.0,
+            1.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        let index = app
+            .save_named_version("   ", 1_700_000_000)
+            .expect("blank name falls back instead of erroring");
+        assert_eq!(
+            app.named_versions.get(index).unwrap().name,
+            "Version 2023-11-14 22:13"
+        );
+    }
+
+    #[test]
+    fn named_version_out_of_range_restore_and_delete_are_noops() {
+        // T2580: OOB restore stores no safety copy and records no
+        // history; OOB delete removes nothing and leaves the
+        // status line alone.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            1.0,
+            2.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.sync_undo_clips_from_timeline();
+        app.save_named_version("Kept", 42).unwrap();
+        let status_before = app.status_line.clone();
+
+        assert!(!app.restore_named_version(1, 100), "index == len is OOB");
+        assert!(!app.restore_named_version(usize::MAX, 100));
+        assert_eq!(app.named_versions.len(), 1, "no safety copy on a refused restore");
+        assert_eq!(app.undo_stack.undo_len(), 0, "no history recorded");
+        assert_eq!(app.timeline_clips[0].start_sec, 1.0);
+        assert!(!app.dirty);
+
+        assert!(!app.delete_named_version(1));
+        assert!(!app.delete_named_version(usize::MAX));
+        assert_eq!(app.named_versions.list_names(), ["Kept"]);
+        assert_eq!(app.status_line, status_before);
+    }
+
+    #[test]
+    fn named_version_delete_shifts_indices() {
+        // T2580: deleting storage shifts later versions down and
+        // clears any armed confirm (indices are positional).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            0.0,
+            1.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.save_named_version("A", 1).unwrap();
+        app.timeline_clips[0].start_sec = 5.0;
+        app.save_named_version("B", 2).unwrap();
+        app.version_delete_confirm = Some(1);
+
+        assert!(app.delete_named_version(0));
+        assert_eq!(app.named_versions.list_names(), ["B"]);
+        assert_eq!(app.named_versions.get(0).unwrap().clips[0].start_sec, 5.0);
+        assert_eq!(app.version_delete_confirm, None);
+        assert_eq!(app.status_line, "Version deleted: A");
+        assert!(!app.dirty, "deleting a version is not a project edit");
+    }
+
+    #[test]
+    fn history_window_renders_named_version_without_mutating_headless() {
+        // T2580 smoke, mirroring
+        // `history_window_renders_empty_history_headless`: with a
+        // stored version the window (history list + Versions
+        // section) renders headless; no click fires, so nothing
+        // is saved/restored/deleted and rendering does not dirty.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            0.0,
+            1.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.save_named_version("Rough cut", 1_700_000_000).unwrap();
+        app.history_open = true;
+        app.dirty = false;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.history_window(ctx),
+        );
+        assert!(app.history_open, "headless render must not close the window");
+        assert!(!app.dirty, "rendering versions alone must not dirty");
+        assert_eq!(app.named_versions.list_names(), ["Rough cut"]);
+        assert_eq!(app.undo_stack.undo_len(), 0, "a no-click render records no history");
     }
 
     #[test]

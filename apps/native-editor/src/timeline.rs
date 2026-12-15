@@ -157,15 +157,21 @@
 //!   [`TimelineOutcome::transition_duration_changed`] (the caller
 //!   applies it — this widget owns no transition cuts), clamped by
 //!   [`transition_duration_at_handle`].
-//! - Peer playheads (T2383): `(name, sec)` entries in
-//!   [`TimelineState::peer_playheads`] paint as a 1.5px coloured line
-//!   down the track rows (below the ruler) plus a playhead-sized
-//!   triangle on the ruler, after the clips/transition spans and
-//!   before the overview/headers and the local playhead (which still
-//!   paints last); colour is a deterministic name hash into
-//!   [`PEER_PLAYHEAD_COLORS`] (see [`peer_color_index`]). The caller
-//!   mirrors its smoothed collab snapshot (`f64` seconds) in each
-//!   frame; empty (the default) paints nothing.
+//! - Peer playheads (T2383, struct form T2581): [`PeerPlayhead`]
+//!   entries in [`TimelineState::peer_playheads`] paint as a 1.5px
+//!   coloured line down the track rows (below the ruler) plus a
+//!   playhead-sized triangle on the ruler, after the
+//!   clips/transition spans and before the overview/headers and the
+//!   local playhead (which still paints last). A peer's explicit
+//!   `color_rgb` wins; otherwise colour is a deterministic label
+//!   hash into [`PEER_PLAYHEAD_COLORS`] (see [`peer_color_index`]).
+//!   A non-empty label paints as a small name flag at the top of
+//!   its line, truncated to [`PEER_PLAYHEAD_FLAG_MAX_CHARS`] chars
+//!   and to the canvas edge (see [`peer_playhead_flag_text`] /
+//!   [`peer_playhead_flag_rect`]). The caller feeds the whole vec
+//!   each frame (see [`TimelineState::feed_peer_playheads`] /
+//!   [`TimelineState::feed_peer_playhead_snapshot`]); empty (the
+//!   default) paints nothing.
 //! - Viewport culling (painting since PERF-AUDIT-T742 §1, clip
 //!   interaction since T1210/INTERACTION-CULL-DESIGN Option A):
 //!   ticks, markers and clips outside the visible time range
@@ -1448,24 +1454,31 @@ pub struct TimelineState {
     /// [`TimelineOutcome::preview_transition_duration`] /
     /// [`TimelineOutcome::transition_duration_changed`].
     pub transition_spans: Vec<(f32, f32, usize)>,
-    /// Remote peers' playheads to paint on the timeline (T2383):
-    /// `(name, current_sec)` pairs (the collab convention: `f64`
-    /// seconds, e.g. the smoothed snapshot `app.rs` ticks into its
-    /// own `peer_playheads` field every frame). Each entry paints as
-    /// a 1.5px line in that peer's deterministic palette colour
-    /// ([`peer_playhead_color`]) down the track rows below the ruler
+    /// Remote peers' playheads to paint on the timeline (T2383,
+    /// struct form T2581): one [`PeerPlayhead`] per remote
+    /// collaborator (the collab convention: `f64` seconds, e.g. the
+    /// smoothed snapshot `app.rs` ticks into its own
+    /// `peer_playheads` field every frame). Each entry paints as a
+    /// 1.5px line in that peer's paint colour
+    /// ([`PeerPlayhead::paint_color`]: its explicit `color_rgb`
+    /// when set, else the deterministic label hash
+    /// [`peer_playhead_color`]) down the track rows below the ruler
     /// plus a [`PLAYHEAD_TRIANGLE_HALF_WIDTH_PX`] ×
     /// [`PLAYHEAD_TRIANGLE_HEIGHT_PX`] triangle at the top of the
     /// ruler, after the clips and before the local playhead (see
-    /// [`peer_playhead_x`]); the peer's name paints in 9px at
-    /// `x + 3.0` next to the triangle when that x is inside the
-    /// canvas. Empty by default (nothing painted, exactly the
-    /// pre-T2383 behaviour); the caller owns the list and may
-    /// set/replace it between frames. Entries are sanitized when
-    /// painted: a non-finite/negative second, or a second whose x
-    /// lands left of the frozen header gutter or outside the canvas,
-    /// is skipped — so no invariant is required of the caller.
-    pub peer_playheads: Vec<(String, f64)>,
+    /// [`peer_playhead_x`]); a non-empty label paints as a small
+    /// name flag at the top of the line (see
+    /// [`peer_playhead_flag_rect`]). Empty by default (nothing
+    /// painted, exactly the pre-T2383 behaviour); the caller owns
+    /// the list and replaces it wholesale each frame via
+    /// [`Self::feed_peer_playheads`] (or
+    /// [`Self::feed_peer_playhead_snapshot`] for the collab
+    /// `(name, f64)` snapshot shape) — stale peers therefore prune
+    /// themselves. Entries are sanitized when painted: a
+    /// non-finite/negative second, or a second whose x lands left
+    /// of the frozen header gutter or outside the canvas, is
+    /// skipped — so no invariant is required of the caller.
+    pub peer_playheads: Vec<PeerPlayhead>,
     /// Selected clip as an index into the clips slice, if any.
     /// This remains the primary/anchor selection: the widget's
     /// drags, trims, delete/duplicate/split keys, context menu and
@@ -1608,6 +1621,41 @@ impl TimelineState {
             target = target.min(self.duration_sec);
         }
         self.playhead_sec = target;
+    }
+
+    /// Feed this frame's remote peer playheads (T2581): replaces
+    /// [`Self::peer_playheads`] wholesale, so a peer absent from
+    /// `peers` (left / disconnected / presence pruned upstream)
+    /// stops painting immediately — the caller owns identity and
+    /// pruning and feeds the full current set every frame (app.rs
+    /// mirrors its smoothed collab snapshot here before the widget
+    /// call). Entries are stored verbatim; painting sanitizes
+    /// (non-finite/negative/off-canvas seconds skip).
+    pub(crate) fn feed_peer_playheads(
+        &mut self,
+        peers: impl IntoIterator<Item = PeerPlayhead>,
+    ) {
+        self.peer_playheads = peers.into_iter().collect();
+    }
+
+    /// Feed peer playheads from the collab smoothed snapshot shape
+    /// (`(name, current_sec)` pairs, e.g.
+    /// `CollabSession::peer_playheads_snapshot` mirrored by app.rs)
+    /// (T2581): the snapshot bridge for [`Self::feed_peer_playheads`]
+    /// — each pair becomes a [`PeerPlayhead`] with `color_rgb: None`
+    /// (paint colour falls back to the deterministic label hash, see
+    /// [`peer_color_index`]), in snapshot order. Like the canonical
+    /// feed this replaces the whole vec, pruning stale peers; feed
+    /// an empty snapshot to clear. Callers holding presence colours
+    /// should build [`PeerPlayhead`]s directly (see
+    /// [`PeerPlayhead::with_color_rgb`]) and use
+    /// [`Self::feed_peer_playheads`] instead.
+    pub(crate) fn feed_peer_playhead_snapshot(&mut self, snapshot: &[(String, f64)]) {
+        self.feed_peer_playheads(
+            snapshot
+                .iter()
+                .map(|(name, sec)| PeerPlayhead::new(*sec, name.clone())),
+        );
     }
 
     /// Request a horizontal scroll to `x` px (T944): records a
@@ -6697,8 +6745,113 @@ fn transition_duration_changed_from_drag(
 }
 
 // ---------------------------------------------------------------------------
-// Peer playheads on the timeline (T2383; pure helpers, unit-tested below)
+// Peer playheads on the timeline (T2383; struct/flag form T2581; pure
+// helpers, unit-tested below)
 // ---------------------------------------------------------------------------
+
+/// One remote collaborator's playhead as fed to
+/// [`TimelineState::peer_playheads`] (T2581, struct form of the T2383
+/// `(name, sec)` pairs): the peer's timeline position, their paint
+/// colour when the caller knows one, and their display label.
+///
+/// Shape mirrors what collab presence actually carries today:
+/// presence identity is a sanitized *name* (there is no per-peer id
+/// — `collab::Participant` is `{ name, color: #rrggbb hex, is_self }`
+/// and the smoothed playhead map is keyed by that name), so `label`
+/// is the peer name and doubles as the colour-hash input, while
+/// `color_rgb` is the presence hex colour widened to RGB when the
+/// caller joined it, or `None` (the [`PeerPlayhead::new`] default)
+/// for the deterministic hash fallback. Times are `f64` seconds
+/// (the collab convention at this boundary, converted by
+/// [`peer_playhead_x`]); stored verbatim, sanitized at paint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerPlayhead {
+    /// Peer playhead position on the timeline, in seconds.
+    pub time_sec: f64,
+    /// Explicit paint colour as `[r, g, b]`, or `None` to fall back
+    /// to the deterministic label hash ([`peer_playhead_color`],
+    /// see [`PeerPlayhead::paint_color`]).
+    pub color_rgb: Option<[u8; 3]>,
+    /// Peer display name (the collab/presence name). Painted as a
+    /// truncated flag at the top of the line when non-empty (see
+    /// [`peer_playhead_flag_text`]); an empty label paints only the
+    /// line + triangle, coloured by the empty-name hash.
+    pub label: String,
+}
+
+impl PeerPlayhead {
+    /// A peer playhead with no explicit colour (hash fallback at
+    /// paint, see [`Self::paint_color`]): `PeerPlayhead::new(sec,
+    /// name)`.
+    pub fn new(time_sec: f64, label: impl Into<String>) -> Self {
+        Self {
+            time_sec,
+            color_rgb: None,
+            label: label.into(),
+        }
+    }
+
+    /// A peer playhead with an explicit RGB paint colour (e.g. a
+    /// presence `#rrggbb` colour widened to channels): wins over
+    /// the label hash at paint (see [`Self::paint_color`]).
+    pub fn with_color_rgb(
+        time_sec: f64,
+        color_rgb: [u8; 3],
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            time_sec,
+            color_rgb: Some(color_rgb),
+            label: label.into(),
+        }
+    }
+
+    /// A peer playhead with an explicit egui paint colour, stored
+    /// as its `[r, g, b]` channels (alpha dropped — peer lines
+    /// paint opaque, like the local playhead).
+    pub fn with_color(time_sec: f64, color: Color32, label: impl Into<String>) -> Self {
+        Self::with_color_rgb(time_sec, [color.r(), color.g(), color.b()], label)
+    }
+
+    /// Paint colour for this peer's line/triangle/flag (T2581): the
+    /// explicit [`Self::color_rgb`] when set, else the
+    /// deterministic label hash ([`peer_playhead_color`] over
+    /// [`Self::label`]). Both branches stay distinct from the
+    /// local playhead red unless the caller explicitly feeds that
+    /// red. Pure.
+    pub fn paint_color(&self) -> Color32 {
+        match self.color_rgb {
+            Some([r, g, b]) => Color32::from_rgb(r, g, b),
+            None => peer_playhead_color(&self.label),
+        }
+    }
+
+    /// Flag text painted at the top of this peer's line (T2581):
+    /// [`peer_playhead_flag_text`] over [`Self::label`] with
+    /// `avail_width_px` px of canvas left from the flag's x.
+    /// Empty when the label is empty or nothing fits. Pure.
+    pub fn flag_text(&self, avail_width_px: f32) -> String {
+        peer_playhead_flag_text(&self.label, avail_width_px)
+    }
+}
+
+/// Collab snapshot pair `(name, current_sec)` -> [`PeerPlayhead`]
+/// with the hash-fallback colour (T2581): the conversion behind
+/// [`TimelineState::feed_peer_playhead_snapshot`], so a caller can
+/// also map a `Vec<(String, f64)>` snapshot by hand.
+impl From<(String, f64)> for PeerPlayhead {
+    fn from((label, time_sec): (String, f64)) -> Self {
+        Self::new(time_sec, label)
+    }
+}
+
+/// Borrowed-name variant of `From<(String, f64)> for PeerPlayhead`
+/// (T2581).
+impl From<(&str, f64)> for PeerPlayhead {
+    fn from((label, time_sec): (&str, f64)) -> Self {
+        Self::new(time_sec, label)
+    }
+}
 
 /// Deterministic paint palette for remote peers' playheads (T2383):
 /// six hues chosen to read on the dark canvas/ruler and to stay
@@ -6803,6 +6956,101 @@ pub fn peer_playhead_label_x(x: f32, canvas: Rect) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Maximum characters (Unicode scalar values) painted in a peer
+/// playhead name flag (T2581): a longer label truncates to the
+/// first `MAX - 1` chars plus `…` (see
+/// [`truncate_peer_playhead_label`]), so flags stay a glanceable
+/// tag rather than a ruler takeover.
+pub const PEER_PLAYHEAD_FLAG_MAX_CHARS: usize = 12;
+/// Font size (points) of the peer playhead name flag text (T2581):
+/// the paint site uses `FontId::proportional(PEER_PLAYHEAD_FLAG_FONT_SIZE)`
+/// (9.0, the size the T2383 name label has always painted at).
+pub const PEER_PLAYHEAD_FLAG_FONT_SIZE: f32 = 9.0;
+/// Painted height of a peer playhead name flag, in points (T2581):
+/// a 9px glyph line plus padding, spanning the top of the ruler.
+const PEER_PLAYHEAD_FLAG_HEIGHT_PX: f32 = 12.0;
+/// Horizontal padding at each side of the flag text, in points
+/// (T2581).
+const PEER_PLAYHEAD_FLAG_PAD_PX: f32 = 3.0;
+
+/// Truncate a peer playhead flag label to at most `max_chars`
+/// characters (T2581): pure, char-based (never byte-sliced, so
+/// multi-byte names cannot split). Rules:
+/// - an empty `label`, or `max_chars == 0`, returns `""`;
+/// - a label of at most `max_chars` chars returns unchanged;
+/// - `max_chars == 1` returns `"…"` (ellipsis only);
+/// - otherwise the first `max_chars - 1` chars plus `"…"`, so the
+///   result is exactly `max_chars` chars.
+pub fn truncate_peer_playhead_label(label: &str, max_chars: usize) -> String {
+    if label.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut truncated: String = label.chars().take(max_chars - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// Flag text for a peer playhead label given `avail_width_px` px of
+/// canvas from the flag's x to the canvas right edge (T2581): the
+/// [`PEER_PLAYHEAD_FLAG_MAX_CHARS`] char cap
+/// ([`truncate_peer_playhead_label`]) followed by the same
+/// width truncation clip labels use ([`truncate_clip_label`]) at
+/// the flag font's fallback per-char width
+/// (`CLIP_LABEL_CHAR_WIDTH_FACTOR *` [`PEER_PLAYHEAD_FLAG_FONT_SIZE`],
+/// 5.4px). Empty when the label is empty or no width fits. Pure.
+pub fn peer_playhead_flag_text(label: &str, avail_width_px: f32) -> String {
+    let capped = truncate_peer_playhead_label(label, PEER_PLAYHEAD_FLAG_MAX_CHARS);
+    truncate_clip_label(
+        &capped,
+        avail_width_px,
+        CLIP_LABEL_CHAR_WIDTH_FACTOR * PEER_PLAYHEAD_FLAG_FONT_SIZE,
+    )
+}
+
+/// Paint rect for a peer playhead name flag (T2581): from
+/// (`label_x`, `top_y`) — the paint site passes the
+/// [`peer_playhead_label_x`] (`peer_x + 3.0`) and the ruler top —
+/// spanning the flag text's estimated width (chars × 5.4px, the
+/// same fallback per-char width as [`peer_playhead_flag_text`],
+/// plus [`PEER_PLAYHEAD_FLAG_PAD_PX`] at each side) by
+/// [`PEER_PLAYHEAD_FLAG_HEIGHT_PX`] down, right-clamped to
+/// `canvas.max.x`. `None` — no flag paints — for empty text, a
+/// non-finite `label_x`/`top_y`/canvas corner, or a label x at/past
+/// the canvas right edge (nothing left to clamp into). Pure.
+pub fn peer_playhead_flag_rect(
+    label_x: f32,
+    top_y: f32,
+    text: &str,
+    canvas: Rect,
+) -> Option<Rect> {
+    if text.is_empty()
+        || !label_x.is_finite()
+        || !top_y.is_finite()
+        || !canvas.min.x.is_finite()
+        || !canvas.min.y.is_finite()
+        || !canvas.max.x.is_finite()
+        || !canvas.max.y.is_finite()
+    {
+        return None;
+    }
+    let char_px = CLIP_LABEL_CHAR_WIDTH_FACTOR * PEER_PLAYHEAD_FLAG_FONT_SIZE;
+    let width = text.chars().count() as f32 * char_px + 2.0 * PEER_PLAYHEAD_FLAG_PAD_PX;
+    let right = (label_x + width).min(canvas.max.x);
+    if right <= label_x {
+        return None;
+    }
+    Some(Rect::from_min_max(
+        Pos2::new(label_x, top_y),
+        Pos2::new(right, top_y + PEER_PLAYHEAD_FLAG_HEIGHT_PX),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -8913,31 +9161,37 @@ pub fn timeline_ui_readonly(
                 }
             }
 
-            // Peer playheads (T2383): one 1.5px line per
-            // `state.peer_playheads` entry down the track rows (from
-            // the ruler baseline to the canvas bottom) in the peer's
-            // deterministic palette colour ([`peer_playhead_color`]),
-            // plus a triangle on the ruler reusing the local
-            // playhead's dimensions
+            // Peer playheads (T2383, struct/flag form T2581): one
+            // 1.5px line per `state.peer_playheads` entry down the
+            // track rows (from the ruler baseline to the canvas
+            // bottom) in the peer's paint colour
+            // ([`PeerPlayhead::paint_color`]: explicit `color_rgb`
+            // else the deterministic label hash), plus a triangle
+            // on the ruler reusing the local playhead's dimensions
             // ([`PLAYHEAD_TRIANGLE_HALF_WIDTH_PX`] /
             // [`PLAYHEAD_TRIANGLE_HEIGHT_PX`], apex down from the
             // ruler's top edge exactly like the local marker below)
-            // and the peer's name in 9px just right of the triangle
-            // (`x + 3.0`, see [`peer_playhead_label_x`]) when it fits
-            // inside the canvas. Painted here — after the clips and
-            // transition spans above, before the overview strip and
-            // track headers (disjoint areas: the line is below the
-            // ruler, the triangle/name in it, and under-gutter x is
-            // skipped), and before the local playhead below, which
-            // still paints last on top. Entries whose second is
+            // and — for a non-empty label — a name flag just right
+            // of the triangle (`x + 3.0`, see
+            // [`peer_playhead_label_x`]): text truncated to the
+            // remaining canvas width and the flag char cap (see
+            // [`peer_playhead_flag_text`]) on a filled flag rect in
+            // the peer colour (see [`peer_playhead_flag_rect`]),
+            // inked with [`text_color_for`] for contrast. Painted
+            // here — after the clips and transition spans above,
+            // before the overview strip and track headers
+            // (disjoint areas: the line is below the ruler, the
+            // triangle/flag in it, and under-gutter x is skipped),
+            // and before the local playhead below, which still
+            // paints last on top. Entries whose second is
             // non-finite/negative or whose x lands left of the frozen
             // header gutter or outside the canvas are skipped by
             // `peer_playhead_x`; an empty `peer_playheads` (the
             // default) iterates zero times and paints exactly as
             // before T2383.
-            for (peer_name, peer_sec) in &state.peer_playheads {
+            for peer in &state.peer_playheads {
                 let Some(peer_x) = peer_playhead_x(
-                    *peer_sec,
+                    peer.time_sec,
                     origin_x,
                     px_per_sec,
                     canvas,
@@ -8945,7 +9199,7 @@ pub fn timeline_ui_readonly(
                 ) else {
                     continue;
                 };
-                let peer_color = peer_playhead_color(peer_name);
+                let peer_color = peer.paint_color();
                 painter.line_segment(
                     [
                         Pos2::new(peer_x, ruler_rect.max.y),
@@ -8968,15 +9222,33 @@ pub fn timeline_ui_readonly(
                     peer_color,
                     Stroke::NONE,
                 ));
-                if !peer_name.is_empty() {
+                if !peer.label.is_empty() {
                     if let Some(label_x) = peer_playhead_label_x(peer_x, canvas) {
-                        painter.text(
-                            Pos2::new(label_x, ruler_rect.min.y + 1.0),
-                            Align2::LEFT_TOP,
-                            peer_name.as_str(),
-                            FontId::proportional(9.0),
-                            peer_color,
-                        );
+                        let flag_text = peer.flag_text(canvas.max.x - label_x);
+                        if !flag_text.is_empty() {
+                            if let Some(flag_rect) = peer_playhead_flag_rect(
+                                label_x,
+                                ruler_rect.min.y + 1.0,
+                                &flag_text,
+                                canvas,
+                            ) {
+                                painter.rect_filled(
+                                    flag_rect,
+                                    Rounding::same(2.0),
+                                    peer_color,
+                                );
+                                painter.text(
+                                    Pos2::new(
+                                        flag_rect.min.x + PEER_PLAYHEAD_FLAG_PAD_PX,
+                                        flag_rect.min.y + 1.0,
+                                    ),
+                                    Align2::LEFT_TOP,
+                                    flag_text,
+                                    FontId::proportional(PEER_PLAYHEAD_FLAG_FONT_SIZE),
+                                    text_color_for(peer_color),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -10720,18 +10992,21 @@ mod tests {
 
         let ctx = Context::default();
         // Two adjacent clips plus peer entries covering an in-range
-        // peer (sharing the local playhead second), a peer past the
-        // timeline end, a NaN-second peer and a negative-second peer
-        // — the out-of-range entries must be skipped, not panic.
+        // peer (sharing the local playhead second, explicit colour),
+        // a peer past the timeline end, a NaN-second peer, a
+        // negative-second peer, an empty-label peer and a
+        // long-label peer (flag truncation path) — the
+        // out-of-range entries must be skipped, not panic.
         let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
         let mut state = TimelineState::default();
         state.playhead_sec = 2.0;
         state.peer_playheads = vec![
-            ("Ada Lovelace".to_string(), 2.0),
-            ("Far Away".to_string(), 9_999.0),
-            ("No Time".to_string(), f64::NAN),
-            ("Backwards".to_string(), -3.0),
-            (String::new(), 1.0),
+            PeerPlayhead::with_color_rgb(2.0, [56, 189, 248], "Ada Lovelace"),
+            PeerPlayhead::new(9_999.0, "Far Away"),
+            PeerPlayhead::new(f64::NAN, "No Time"),
+            PeerPlayhead::new(-3.0, "Backwards"),
+            PeerPlayhead::new(1.0, ""),
+            PeerPlayhead::new(1.5, "A Very Long Peer Name Indeed"),
         ];
         let _ = ctx.run(
             RawInput {
@@ -10750,8 +11025,155 @@ mod tests {
         // The widget ran its paint pass (one row sized the headers)
         // and left the caller's peer list untouched.
         assert_eq!(state.track_mixer.len(), 1);
-        assert_eq!(state.peer_playheads.len(), 5);
-        assert_eq!(state.peer_playheads[0], ("Ada Lovelace".to_string(), 2.0));
+        assert_eq!(state.peer_playheads.len(), 6);
+        assert_eq!(
+            state.peer_playheads[0],
+            PeerPlayhead::with_color_rgb(2.0, [56, 189, 248], "Ada Lovelace")
+        );
+    }
+
+    #[test]
+    fn peer_playhead_paint_color_prefers_explicit_rgb_then_hashes_label() {
+        // T2581: an explicit colour wins even when the label hash
+        // would pick a different palette entry ("Bob" hashes to
+        // palette[4]); no explicit colour falls back to the hash.
+        let explicit = PeerPlayhead::with_color_rgb(1.0, [10, 20, 30], "Bob");
+        assert_eq!(explicit.paint_color(), Color32::from_rgb(10, 20, 30));
+        assert_ne!(explicit.paint_color(), peer_playhead_color("Bob"));
+        for label in ["Ada Lovelace", "Bob", "Grace Hopper", ""] {
+            let peer = PeerPlayhead::new(2.5, label);
+            assert_eq!(peer.color_rgb, None, "label {label:?}");
+            assert_eq!(
+                peer.paint_color(),
+                peer_playhead_color(label),
+                "label {label:?} falls back to the name hash"
+            );
+        }
+        // `with_color` stores the egui colour's channels (the
+        // palette sky, PEER_PLAYHEAD_COLORS[0], for "Ada Lovelace").
+        let via_color = PeerPlayhead::with_color(3.0, PEER_PLAYHEAD_COLORS[0], "Ada Lovelace");
+        assert_eq!(via_color.color_rgb, Some([56, 189, 248]));
+        assert_eq!(via_color.paint_color(), PEER_PLAYHEAD_COLORS[0]);
+        // Snapshot-tuple conversions keep (name, sec) order.
+        assert_eq!(
+            PeerPlayhead::from(("Ada Lovelace".to_string(), 2.0)),
+            PeerPlayhead::new(2.0, "Ada Lovelace")
+        );
+        assert_eq!(
+            PeerPlayhead::from(("Bob", 1.5)),
+            PeerPlayhead::new(1.5, "Bob")
+        );
+    }
+
+    #[test]
+    fn peer_playhead_flag_label_truncates_by_chars_then_width() {
+        // T2581 char cap: at/under the cap unchanged, over it the
+        // first cap-1 chars plus `…` (exactly cap chars out).
+        assert_eq!(PEER_PLAYHEAD_FLAG_MAX_CHARS, 12);
+        let char_cases: [(&str, usize, &str); 8] = [
+            ("Ada", 12, "Ada"),
+            ("Ada Lovelace", 12, "Ada Lovelace"), // exactly at the cap
+            ("Bartholomew X", 12, "Bartholomew…"), // 13 chars -> 11 + …
+            ("Ada Lovelace", 5, "Ada …"),
+            ("Ada Lovelace", 1, "…"),
+            ("Ada Lovelace", 0, ""),
+            ("", 12, ""),
+            ("héllo wörld!!", 5, "héll…"), // char-based, never byte-sliced
+        ];
+        for (label, max_chars, expected) in char_cases {
+            assert_eq!(
+                truncate_peer_playhead_label(label, max_chars),
+                expected,
+                "label {label:?} max {max_chars}"
+            );
+        }
+        // Width pass (flag char width = 0.6 * 9.0 = 5.4px): a short
+        // label in a wide canvas is untouched, a narrow canvas
+        // ellipsizes by whole slots, and no-width cases are empty.
+        // (Widths chosen off exact 5.4px multiples so float slot
+        // floors are unambiguous.)
+        assert_eq!(peer_playhead_flag_text("Ada", 500.0), "Ada");
+        assert_eq!(peer_playhead_flag_text("Ada Lovelace", 500.0), "Ada Lovelace");
+        assert_eq!(peer_playhead_flag_text("Ada Lovelace", 30.0), "Ada …");
+        assert_eq!(peer_playhead_flag_text("Ada Lovelace", 10.0), "…");
+        assert_eq!(peer_playhead_flag_text("Ada Lovelace", 5.0), "");
+        assert_eq!(peer_playhead_flag_text("", 500.0), "");
+        assert_eq!(peer_playhead_flag_text("Ada", f32::NAN), "");
+        assert_eq!(peer_playhead_flag_text("Ada", -10.0), "");
+        // The struct method delegates over its own label.
+        assert_eq!(
+            PeerPlayhead::new(0.0, "Bartholomew X").flag_text(500.0),
+            "Bartholomew…"
+        );
+    }
+
+    #[test]
+    fn peer_playhead_flag_rect_sizes_text_and_clamps_to_canvas() {
+        // T2581: "Ada" at 5.4px/char + 3px padding each side is
+        // 3 * 5.4 + 6 = 22.2px wide, 12px tall, from (label_x, top).
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 200.0));
+        let rect = peer_playhead_flag_rect(113.0, 10.0, "Ada", canvas)
+            .expect("in-canvas flag rect");
+        approx(rect.min.x, 113.0);
+        approx(rect.min.y, 10.0);
+        approx(rect.max.x, 135.2);
+        approx(rect.max.y, 22.0);
+        // Right-edge clamping: the rect stops at the canvas edge
+        // instead of running past it.
+        let clamped = peer_playhead_flag_rect(496.0, 10.0, "Ada", canvas)
+            .expect("edge flag rect clamps, not vanishes");
+        approx(clamped.min.x, 496.0);
+        approx(clamped.max.x, 500.0);
+        // Nothing paints for empty text, a flag x at/past the right
+        // edge, or non-finite geometry.
+        assert_eq!(peer_playhead_flag_rect(113.0, 10.0, "", canvas), None);
+        assert_eq!(peer_playhead_flag_rect(500.0, 10.0, "Ada", canvas), None);
+        assert_eq!(peer_playhead_flag_rect(f32::NAN, 10.0, "Ada", canvas), None);
+        assert_eq!(peer_playhead_flag_rect(113.0, f32::NAN, "Ada", canvas), None);
+    }
+
+    #[test]
+    fn feed_peer_playheads_replaces_the_whole_vec_and_prunes_stale_peers() {
+        // T2581: app-owned identity — each feed replaces, never
+        // appends, so a peer missing from the latest feed (left,
+        // disconnected) is pruned rather than painting forever.
+        let mut state = TimelineState::default();
+        assert!(state.peer_playheads.is_empty());
+        state.feed_peer_playheads([
+            PeerPlayhead::new(1.0, "Ada Lovelace"),
+            PeerPlayhead::with_color_rgb(2.0, [52, 211, 153], "Bob"),
+        ]);
+        assert_eq!(
+            state.peer_playheads,
+            vec![
+                PeerPlayhead::new(1.0, "Ada Lovelace"),
+                PeerPlayhead::with_color_rgb(2.0, [52, 211, 153], "Bob"),
+            ]
+        );
+        state.feed_peer_playheads([PeerPlayhead::new(3.0, "Grace Hopper")]);
+        assert_eq!(
+            state.peer_playheads,
+            vec![PeerPlayhead::new(3.0, "Grace Hopper")],
+            "second feed prunes both stale peers"
+        );
+        // The snapshot bridge maps (name, sec) pairs in order with
+        // hash-fallback colours, and an empty snapshot clears.
+        state.feed_peer_playhead_snapshot(&[
+            ("Ada Lovelace".to_string(), 4.0),
+            ("Bob".to_string(), 5.5),
+        ]);
+        assert_eq!(
+            state.peer_playheads,
+            vec![
+                PeerPlayhead::new(4.0, "Ada Lovelace"),
+                PeerPlayhead::new(5.5, "Bob"),
+            ]
+        );
+        state.feed_peer_playhead_snapshot(&[]);
+        assert!(state.peer_playheads.is_empty());
+        state.feed_peer_playheads([PeerPlayhead::new(0.5, "Ada Lovelace")]);
+        state.feed_peer_playheads([]);
+        assert!(state.peer_playheads.is_empty());
     }
 
     #[test]

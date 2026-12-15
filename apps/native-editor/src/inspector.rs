@@ -157,6 +157,41 @@
 //! `PreviewPane::crop` UV sub-rect, but no app caller reads the model
 //! crop yet.
 //!
+//! Loudness section (T2582, migration 3.5.11):
+//! [`render_loudness_section`] mounts in [`render_inspector`] after
+//! Audio (before Audio effects) for audio-carrying kinds whenever the
+//! view carries a [`ClipPropsView::loudness`] snapshot, mirroring the
+//! web clip inspector's loudness row
+//! (`PrimaryAudioProperties.tsx`: `-14`/`-16`/`-23` LUFS presets plus
+//! a custom `-40..=-5` target, and a measure/normalize action over
+//! ITU-R BS.1770-4 integrated loudness). Read-only verdict (T2582):
+//! `model::Clip` carries no loudness target and no measured value
+//! (its `metadata`/`extra` are opaque and no writer stores loudness
+//! there), and the web target is likewise transient UI state, so
+//! `from_model_clip*` seeds an *unmeasured* snapshot with the default
+//! `-14` LUFS target via [`loudness_props_from_model_clip`]
+//! ([`ClipPropsView::new`] has no clip and stays `None`). Measured
+//! readouts (integrated LUFS / true peak / loudness range — the
+//! `editor_core::audio_probe::LoudnormStats` fields `input_i` /
+//! `input_tp` / `input_lra`) live on the source media item
+//! (`crate::media_pool::MediaItem::loudness`, filled by
+//! `attach_loudness` via `measure_loudnorm_timed`), which
+//! `from_model_clip*` never receives, so the app host seeds them
+//! with [`LoudnessProps::from_loudnorm_stats`] in
+//! `reconcile_inspector` (STOP-reported hunk). Momentary/short-term
+//! are live-meter-only on web (`LoudnessPanel.tsx`) and have no
+//! loudnorm-summary counterpart, so no such readout is invented
+//! here. The section's Measure button only sets
+//! [`LoudnessProps::measure_requested`]; decoding the clip's audio
+//! and running `editor_core::audio_probe::measure_loudnorm` /
+//! `measure_loudnorm_timed` (the export two-pass path in
+//! `crate::export::run_loudnorm_two_pass_stage`) is app-owned
+//! (STOP-reported hunk — see [`ClipPropsView::loudness`]).
+//! [`ClipPropsView::apply_to_model_clip`] never writes the snapshot
+//! back and neither `changed_fields` list reports it (there is no
+//! model counterpart to write or diff); see
+//! [`LOUDNESS_APPLY_NOTE`].
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -420,6 +455,62 @@ pub const MULTICAM_APPLY_NOTE: &str =
 /// [`ClipPropsView::crop`]); `apply_to_model_clip` never writes it.
 pub const CROP_APPLY_NOTE: &str =
     "Crop lives on this clip's transform — edits save via the app's inspector apply (the model adapter preserves the stored crop untouched)";
+/// Minimum loudness target, in LUFS (web `MIN_LOUDNESS_TARGET_LUFS`
+/// in `loudness-normalizer.ts`; the custom target slider/field range
+/// in `PrimaryAudioProperties.tsx`).
+pub const MIN_TARGET_LUFS: f64 = -40.0;
+/// Maximum loudness target, in LUFS (web `MAX_LOUDNESS_TARGET_LUFS`).
+pub const MAX_TARGET_LUFS: f64 = -5.0;
+/// Default loudness target, in LUFS: the web clip inspector's
+/// initial target (`-14`, streaming) and `DEFAULT_LOUDNESS_TARGET`.
+pub const DEFAULT_TARGET_LUFS: f64 = -14.0;
+/// Honest empty-state label shown in the Loudness section when no
+/// measurement has been seeded into the snapshot.
+pub const LOUDNESS_NOT_MEASURED_LABEL: &str = "Not measured";
+/// Honest scope note shown in the Loudness section (T2582): the
+/// target and readouts are view state only (`model::Clip` has no
+/// loudness field); measuring decodes the clip's audio at the app
+/// boundary (the existing loudnorm measure path) and seeds the
+/// readout back into this snapshot — the section itself measures,
+/// applies no gain, and saves nothing.
+pub const LOUDNESS_APPLY_NOTE: &str =
+    "Loudness target + readouts are view-only — not saved to the clip model; measuring decodes the clip's audio in the app (loudnorm) and seeds the readout here";
+
+/// One loudness target preset of the Loudness section's target
+/// combo box (T2582): the web clip inspector's three presets
+/// (`PrimaryAudioProperties.tsx` select items `-14` streaming /
+/// `-16` podcast / `-23` broadcast; ids mirror the first three
+/// `LOUDNESS_PRESETS` in `loudness-normalizer.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnessTargetPreset {
+    /// Stable preset id (`"streaming"` / `"podcast"` / `"broadcast"`).
+    pub id: &'static str,
+    /// Combo-box label, e.g. `"-14 LUFS · streaming"`.
+    pub label: &'static str,
+    /// Integrated-loudness target in LUFS.
+    pub target_lufs: f64,
+}
+
+/// Loudness target presets offered by the Loudness section (T2582),
+/// in web order: `-14` streaming, `-16` podcast, `-23` broadcast.
+pub const LOUDNESS_TARGET_PRESETS: &[LoudnessTargetPreset] = &[
+    LoudnessTargetPreset {
+        id: "streaming",
+        label: "-14 LUFS · streaming",
+        target_lufs: -14.0,
+    },
+    LoudnessTargetPreset {
+        id: "podcast",
+        label: "-16 LUFS · podcast",
+        target_lufs: -16.0,
+    },
+    LoudnessTargetPreset {
+        id: "broadcast",
+        label: "-23 LUFS · broadcast",
+        target_lufs: -23.0,
+    },
+];
+
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
 /// clip whose `media_id` is `compound:<sequenceId>` nests that
 /// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
@@ -1732,6 +1823,58 @@ pub struct ClipPropsView {
     /// [`sanitize_crop_props`] (`CropRect` invariants: edges
     /// `0.0..=0.9`, opposite pairs `<= 0.99`).
     pub crop: Option<CropProps>,
+    /// Loudness snapshot for the Loudness section (T2582, migration
+    /// 3.5.11): measured integrated loudness / true peak / loudness
+    /// range (when seeded), the target-LUFS selector value, and the
+    /// measure-request flag; `None` only on unseeded views
+    /// ([`ClipPropsView::new`] — no clip to read). Only shown for
+    /// audio-carrying kinds when `Some` (see [`render_inspector`],
+    /// after Audio).
+    ///
+    /// Seeding verdict (read-first, T2582): `model::Clip` carries
+    /// neither a loudness target nor a measured value — there is no
+    /// typed field, and its opaque `metadata`/`extra` maps have no
+    /// loudness writer on either platform (the web target in
+    /// `PrimaryAudioProperties.tsx` is transient local state,
+    /// defaulting to `-14`). So `from_model_clip*` seeds an
+    /// *unmeasured* snapshot via [`loudness_props_from_model_clip`]
+    /// (default target [`DEFAULT_TARGET_LUFS`], all readouts `None`
+    /// — the section honestly shows `"Not measured"`), exactly the
+    /// view-only snapshot pattern of `audio_fx`. Measured values
+    /// live one level up, on the source media item
+    /// (`crate::media_pool::MediaItem::loudness:
+    /// Option<editor_core::audio_probe::LoudnormStats>`, filled by
+    /// the import probe's `attach_loudness`); callers holding the
+    /// pool (the app host, in `reconcile_inspector`) seed them with
+    /// [`LoudnessProps::from_loudnorm_stats`] (STOP-reported hunk —
+    /// until it lands, readouts stay `"Not measured"` and only the
+    /// target selector is live). Note a source-file measurement is
+    /// the whole source's loudness, not the trimmed clip range's as
+    /// it sounds (web `measureClipLoudness` renders the clip);
+    /// treating it as clip loudness is the app hunk's call to make
+    /// explicitly.
+    ///
+    /// App-boundary seam (like [`crop`](Self::crop)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere (there is
+    /// no model storage) and neither `changed_fields` list reports
+    /// it, so target edits never dirty the view; `refreshed_from_model`
+    /// likewise preserves it untouched. The Measure button sets
+    /// [`LoudnessProps::measure_requested`]; the app host clears the
+    /// flag after handling it by decoding the clip's audio and
+    /// running the existing loudnorm measure path
+    /// (`editor_core::audio_probe::measure_loudnorm` /
+    /// `measure_loudnorm_timed`, as in
+    /// `crate::export::run_loudnorm_two_pass_stage` and
+    /// `crate::media_pool::attach_loudness`) on a worker, then
+    /// re-seeding readouts via
+    /// [`LoudnessProps::from_loudnorm_stats`] (STOP-reported hunk —
+    /// applying a normalization *gain* like web
+    /// `normalizeClipLoudness` is likewise app-owned and out of
+    /// scope here). Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_loudness_props`] (target clamped `-40..=-5` LUFS,
+    /// non-finite readouts dropped to `None`).
+    pub loudness: Option<LoudnessProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -1882,6 +2025,7 @@ impl ClipPropsView {
             transition_cut_index: None,
             multicam: None,
             crop: None,
+            loudness: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1945,6 +2089,14 @@ impl ClipPropsView {
         // `Some` stays `Some`.
         if let Some(crop) = self.crop.as_mut() {
             sanitize_crop_props(crop);
+        }
+        // Loudness snapshot (T2582): target clamped to the web
+        // `-40..=-5` LUFS range, non-finite readouts dropped (see
+        // `sanitize_loudness_props`). `measure_requested` is
+        // deliberately preserved: the app host clears it after
+        // handling a measure click (see `loudness`).
+        if let Some(loudness) = self.loudness.as_mut() {
+            sanitize_loudness_props(loudness);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -2311,6 +2463,11 @@ impl ClipPropsView {
             // no app-host resolution is needed (the host re-seeds
             // the same helper anyway; see `crop`).
             crop: crop_props_from_model_clip(clip),
+            // Loudness snapshot (T2582): seeded unmeasured here —
+            // `model::Clip` carries no loudness target or readout
+            // (see `loudness`); the app host replaces the readouts
+            // from the source media item's measured `LoudnormStats`.
+            loudness: loudness_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2804,7 +2961,10 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// as a change (one entry per differing stabilization field). The
 /// `crop` snapshot (T2549) is likewise never reported here — it is
 /// diffed against the model clip by the app host via
-/// [`crop_props_differ_from_model`], not view-vs-view.
+/// [`crop_props_differ_from_model`], not view-vs-view. The
+/// `loudness` snapshot (T2582) is likewise never reported by either
+/// list — it has no model counterpart to diff against at all (see
+/// [`ClipPropsView::loudness`]).
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -4129,6 +4289,299 @@ fn show_crop_controls(ui: &mut egui::Ui, crop: &mut CropProps) {
     ui.label(egui::RichText::new(CROP_APPLY_NOTE).small().weak());
 }
 
+/// Clamp a loudness target into `-40..=-5` LUFS (T2582): finite input
+/// saturates at the web custom-target bounds
+/// (`MIN_LOUDNESS_TARGET_LUFS` / `MAX_LOUDNESS_TARGET_LUFS` in
+/// `loudness-normalizer.ts`, also the min/max of the web custom
+/// slider in `PrimaryAudioProperties.tsx`); non-finite input falls
+/// back to [`DEFAULT_TARGET_LUFS`] (`-14`).
+pub fn clamp_target_lufs(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_TARGET_LUFS, MAX_TARGET_LUFS)
+    } else {
+        DEFAULT_TARGET_LUFS
+    }
+}
+
+/// Sanitize one measured loudness readout (T2582): a finite value is
+/// kept verbatim except `-0.0`, which normalises to `0.0`; a
+/// non-finite value drops the readout to `None` (the section then
+/// shows `"Not measured"` for that row rather than a `NaN`/`∞`
+/// number — seeded stats from `editor_core`'s loudnorm parser are
+/// already finite-only, so this only repairs hand-built snapshots).
+fn sanitize_loudness_readout(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+}
+
+/// Loudness snapshot for the Loudness section (T2582, migration
+/// 3.5.11): the measured readouts seeded for this clip (integrated
+/// loudness, true peak, loudness range — the
+/// `editor_core::audio_probe::LoudnormStats` summary fields), the
+/// target-LUFS selector value, and the measure-request flag.
+/// Stored on [`ClipPropsView::loudness`]; see that field for the
+/// seeding split and the app-boundary measure seam — this struct
+/// measures, applies no gain, and writes nothing to the model.
+///
+/// Web mapping (`PrimaryAudioProperties.tsx` clip loudness row +
+/// `LoudnessPanel.tsx` offline analysis): `integrated_lufs` /
+/// `true_peak_dbtp` / `loudness_range_lu` are the analysis readouts
+/// (LUFS / dBTP / LU); momentary and short-term are live-meter-only
+/// on web and have no loudnorm-summary field, so they are not
+/// invented here. `target_lufs` + `custom_target` mirror the web
+/// select state (`loudnessTarget` preset string + `customLufs`
+/// value, custom range `-40..=-5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoudnessProps {
+    /// Measured integrated loudness in LUFS
+    /// (`LoudnormStats::input_i`), or `None` when unmeasured (the
+    /// section shows [`LOUDNESS_NOT_MEASURED_LABEL`]).
+    pub integrated_lufs: Option<f64>,
+    /// Measured true peak in dBTP (`LoudnormStats::input_tp`), or
+    /// `None` when unmeasured.
+    pub true_peak_dbtp: Option<f64>,
+    /// Measured loudness range in LU (`LoudnormStats::input_lra`),
+    /// or `None` when unmeasured.
+    pub loudness_range_lu: Option<f64>,
+    /// Integrated-loudness target in LUFS, clamped to
+    /// `-40..=-5` by [`sanitize_loudness_props`] (see
+    /// [`clamp_target_lufs`]); the value the web normalize action
+    /// would aim at.
+    pub target_lufs: f64,
+    /// Whether the target combo box is on its `"Custom…"` entry
+    /// (web `loudnessTarget === "custom"`): the custom `DragValue`
+    /// row is shown only while set, and a preset-scale target value
+    /// (e.g. `-14`) still reads as custom while set.
+    pub custom_target: bool,
+    /// One-shot measure request set by the section's Measure button:
+    /// the app host clears it after handling the click (decode the
+    /// clip's audio, run the loudnorm measure path, re-seed the
+    /// readouts — STOP-reported hunk, see
+    /// [`ClipPropsView::loudness`]). Never set by the section
+    /// itself beyond the button click, and preserved by
+    /// [`sanitize_loudness_props`] / [`ClipPropsView::sanitize`].
+    pub measure_requested: bool,
+}
+
+impl Default for LoudnessProps {
+    /// Unmeasured snapshot at the default target: all readouts
+    /// `None`, `target_lufs` [`DEFAULT_TARGET_LUFS`] (`-14`),
+    /// preset (not custom) selection, no measure request. This is
+    /// the `from_model_clip*` seed (see
+    /// [`loudness_props_from_model_clip`]).
+    fn default() -> Self {
+        Self {
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            loudness_range_lu: None,
+            target_lufs: DEFAULT_TARGET_LUFS,
+            custom_target: false,
+            measure_requested: false,
+        }
+    }
+}
+
+impl LoudnessProps {
+    /// Sanitize in place (see [`sanitize_loudness_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_loudness_props(self);
+    }
+
+    /// Snapshot seeded from a measured loudnorm summary (T2582):
+    /// the readout fields map field-for-field from
+    /// `editor_core::audio_probe::LoudnormStats`
+    /// (`input_i` -> integrated LUFS, `input_tp` -> true peak dBTP,
+    /// `input_lra` -> loudness range LU; `input_thresh` /
+    /// `target_offset` are two-pass internals with no readout
+    /// counterpart and are dropped), `target_lufs` is the caller's
+    /// selector value clamped via [`clamp_target_lufs`] (through
+    /// the sanitize below), and the custom/measure flags start
+    /// `false`. This is the app host's seeding entry point from a
+    /// media item's `MediaItem::loudness` (see
+    /// [`ClipPropsView::loudness`]). Pure: reads `stats` only.
+    pub fn from_loudnorm_stats(
+        stats: &editor_core::audio_probe::LoudnormStats,
+        target_lufs: f64,
+    ) -> Self {
+        let mut props = Self {
+            integrated_lufs: Some(stats.input_i),
+            true_peak_dbtp: Some(stats.input_tp),
+            loudness_range_lu: Some(stats.input_lra),
+            target_lufs,
+            custom_target: false,
+            measure_requested: false,
+        };
+        props.sanitize();
+        props
+    }
+
+    /// Measured-vs-target delta in LU (T2582): `integrated -
+    /// target` when a finite integrated readout is seeded (the web
+    /// `LoudnessPanel` delta line), else `None`. The target is
+    /// clamped via [`clamp_target_lufs`] for the comparison, as in
+    /// [`sanitize_loudness_props`].
+    pub fn delta_vs_target(&self) -> Option<f64> {
+        let integrated = sanitize_loudness_readout(self.integrated_lufs)?;
+        Some(integrated - clamp_target_lufs(self.target_lufs))
+    }
+}
+
+/// Sanitize a [`LoudnessProps`] snapshot in place (T2582):
+/// `target_lufs` clamps via [`clamp_target_lufs`] (finite ->
+/// `-40..=-5` LUFS, non-finite -> [`DEFAULT_TARGET_LUFS`]), and
+/// every measured readout drops to `None` when non-finite (see
+/// [`sanitize_loudness_readout`]; `-0.0` readouts normalise to
+/// `0.0`). `custom_target` and `measure_requested` are left
+/// untouched (a pending measure request must survive sanitizes
+/// until the app host handles it).
+pub fn sanitize_loudness_props(props: &mut LoudnessProps) {
+    props.target_lufs = clamp_target_lufs(props.target_lufs);
+    props.integrated_lufs = sanitize_loudness_readout(props.integrated_lufs);
+    props.true_peak_dbtp = sanitize_loudness_readout(props.true_peak_dbtp);
+    props.loudness_range_lu = sanitize_loudness_readout(props.loudness_range_lu);
+}
+
+/// Unmeasured loudness snapshot from a model clip (T2582) — the
+/// seeding entry point for `from_model_clip*`: always `Some` with
+/// the [`Default`] snapshot (no readouts, default `-14` LUFS target,
+/// preset selection), because there is nothing loudness-shaped to
+/// read off the clip: `model::Clip` has no loudness target/measured
+/// field and no writer stores loudness in its opaque
+/// `metadata`/`extra` (read-first verdict — see
+/// [`ClipPropsView::loudness`]). The default target keeps the
+/// section's selector live on a freshly seeded view; measured
+/// readouts arrive only when the app host re-seeds via
+/// [`LoudnessProps::from_loudnorm_stats`]. Pure: reads nothing
+/// (the clip is accepted for symmetry with
+/// [`crop_props_from_model_clip`] and future model fields).
+pub fn loudness_props_from_model_clip(_clip: &model::Clip) -> Option<LoudnessProps> {
+    Some(LoudnessProps::default())
+}
+
+/// Combo-box label for a snapshot's target selection (T2582): the
+/// matching preset's label ([`LOUDNESS_TARGET_PRESETS`]) while a
+/// preset is selected, `"Custom…"` while
+/// [`custom_target`](LoudnessProps::custom_target) is set (even at
+/// a preset value, as on web), and a formatted `"{target:.1} LUFS
+/// (custom)"` fallback for a hand-seeded preset-scale mismatch.
+/// Matching is exact `==` on the (sanitized) target values.
+pub fn loudness_target_label(props: &LoudnessProps) -> String {
+    if !props.custom_target {
+        if let Some(preset) = LOUDNESS_TARGET_PRESETS
+            .iter()
+            .find(|preset| preset.target_lufs == props.target_lufs)
+        {
+            return preset.label.to_string();
+        }
+        format!("{:.1} LUFS (custom)", props.target_lufs)
+    } else {
+        "Custom…".to_string()
+    }
+}
+
+/// Render the Loudness section (T2582, migration 3.5.11): a
+/// "Loudness" collapsing section over a [`LoudnessProps`] snapshot,
+/// sanitized first. Shows the measured readouts (integrated LUFS,
+/// true peak dBTP, loudness range LU, and the measured-vs-target
+/// delta) or the honest [`LOUDNESS_NOT_MEASURED_LABEL`] empty
+/// state, a target combo box (the `-14`/`-16`/`-23` presets plus
+/// `"Custom…"`, mirroring the web clip inspector's loudness
+/// select; the custom `DragValue` appears only on the custom
+/// entry), a Measure button, and [`LOUDNESS_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — it runs no
+/// measurement and applies no normalization gain (web's one-shot
+/// gain application in `normalizeClipLoudness` is app-owned). The
+/// Measure button merely sets
+/// [`LoudnessProps::measure_requested`] for the app host to handle
+/// (decode clip audio, loudnorm measure, re-seed — STOP-reported
+/// hunk, see [`ClipPropsView::loudness`]); the target selection
+/// likewise saves nowhere (no model field). [`render_inspector`]
+/// calls this for audio-carrying kinds carrying a snapshot, after
+/// Audio; also callable standalone.
+pub fn render_loudness_section(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
+    sanitize_loudness_props(loudness);
+    let _ = egui::CollapsingHeader::new("Loudness")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_loudness_controls(ui, loudness);
+        });
+}
+
+/// Loudness controls without the section heading (factored out of
+/// [`render_loudness_section`] like the crop/multicam controls):
+/// readouts (or the not-measured label), the target combo box with
+/// its custom drag row, the Measure button, and the apply note.
+/// Sanitizes first (idempotent).
+fn show_loudness_controls(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
+    sanitize_loudness_props(loudness);
+    match loudness.integrated_lufs {
+        Some(integrated) => {
+            ui.label(format!("Integrated {integrated:.1} LUFS"));
+            if let Some(true_peak) = loudness.true_peak_dbtp {
+                ui.label(format!("True peak {true_peak:.1} dBTP"));
+            }
+            if let Some(loudness_range) = loudness.loudness_range_lu {
+                ui.label(format!("Loudness range {loudness_range:.1} LU"));
+            }
+            if let Some(delta) = loudness.delta_vs_target() {
+                let target = clamp_target_lufs(loudness.target_lufs);
+                ui.label(format!("{delta:+.1} LU vs {target:.1} LUFS target"));
+            }
+        }
+        None => {
+            ui.label(
+                egui::RichText::new(LOUDNESS_NOT_MEASURED_LABEL)
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    // Target combo box (web `PrimaryAudioProperties` loudness
+    // select): presets stage through locals so the popup closes on
+    // selection (`selectable_value`); a staged target change wins
+    // over a staged custom flag (picking a preset while custom
+    // leaves custom mode, as on web).
+    let mut staged_target = loudness.target_lufs;
+    let mut staged_custom = loudness.custom_target;
+    egui::ComboBox::from_label("Target")
+        .selected_text(loudness_target_label(loudness))
+        .show_ui(ui, |ui| {
+            for preset in LOUDNESS_TARGET_PRESETS {
+                ui.selectable_value(&mut staged_target, preset.target_lufs, preset.label);
+            }
+            ui.selectable_value(&mut staged_custom, true, "Custom…");
+        });
+    if staged_custom != loudness.custom_target {
+        loudness.custom_target = staged_custom;
+    }
+    if staged_target != loudness.target_lufs {
+        loudness.target_lufs = staged_target;
+        loudness.custom_target = false;
+    }
+    sanitize_loudness_props(loudness);
+
+    if loudness.custom_target {
+        ui.horizontal(|ui| {
+            ui.label("Custom target");
+            ui.add(
+                DragValue::new(&mut loudness.target_lufs)
+                    .range(MIN_TARGET_LUFS..=MAX_TARGET_LUFS)
+                    .speed(0.5)
+                    .suffix(" LUFS"),
+            );
+        });
+        sanitize_loudness_props(loudness);
+    }
+
+    if ui.button("Measure loudness").clicked() {
+        loudness.measure_requested = true;
+    }
+    ui.label(egui::RichText::new(LOUDNESS_APPLY_NOTE).small().weak());
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -4450,14 +4903,17 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
 /// 10. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 11. `"Audio effects"` — audio-carrying kinds, via
+/// 11. `"Loudness"` — audio-carrying kinds carrying a loudness
+///     snapshot, via [`render_loudness_section`] (mounted T2582;
+///     see [`ClipPropsView::loudness`]).
+/// 12. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 12. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 13. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–12 that its kind/snapshots
+/// clip renders only the subset in rows 1–13 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -4475,6 +4931,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Nested sequence",
     "Stabilization",
     "Audio",
+    "Loudness",
     "Audio effects",
     "Text",
 ];
@@ -4533,7 +4990,8 @@ pub fn inspector_section_count() -> usize {
 /// visual kinds, Crop for visual kinds carrying a crop snapshot,
 /// Linked / Nested sequence when the view carries
 /// those snapshots,
-/// Stabilization for video, Audio and Audio effects for
+/// Stabilization for video, Audio, Loudness (when the view carries
+/// a loudness snapshot) and Audio effects for
 /// audio-carrying kinds, Text for text clips). A
 /// tab's title may therefore name a section the current clip does not
 /// render; the tab UI in [`render_inspector`] reconciles that by
@@ -4555,7 +5013,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `12` — one tab per section title, so tab index == section index (see
+/// `13` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -4571,7 +5029,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `11`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `12`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -5052,8 +5510,10 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 6 => clip.group_id.is_some(),
                 7 => clip.nested_sequence_id.is_some(),
                 8 => clip.kind.is_video(),
-                9 | 10 => clip.kind.has_audio(),
-                11 => clip.kind.is_text(),
+                9 => clip.kind.has_audio(),
+                10 => clip.kind.has_audio() && clip.loudness.is_some(),
+                11 => clip.kind.has_audio(),
+                12 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -5445,6 +5905,27 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
                 ui.add_space(8.0);
+            }
+
+            // Loudness (T2582, migration 3.5.11): placed after
+            // Audio (its level neighbour), before Audio effects,
+            // and shown for audio-carrying kinds when the view
+            // carries a loudness snapshot (seeded unmeasured by
+            // `from_model_clip*`; readouts are the app host's to
+            // seed — see `ClipPropsView::loudness`). The section
+            // edits target + the measure-request flag only; its
+            // own `LOUDNESS_APPLY_NOTE` says as much in-panel.
+            if clip.kind.has_audio() {
+                let loudness_is_some = clip.loudness.is_some();
+                if loudness_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Loudness") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(loudness) = clip.loudness.as_mut() {
+                        render_loudness_section(ui, loudness);
+                    }
+                    ui.add_space(8.0);
+                }
             }
 
             // Audio effects (T1766, migration 3.5.12 partial: the
@@ -9710,7 +10191,7 @@ mod tests {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
         // Crop / Linked / Nested sequence / Stabilization / Audio /
-        // Audio effects / Text).
+        // Loudness / Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -9724,12 +10205,13 @@ mod tests {
                 "Nested sequence",
                 "Stabilization",
                 "Audio",
+                "Loudness",
                 "Audio effects",
                 "Text",
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 12);
+        assert_eq!(inspector_section_count(), 13);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -9748,8 +10230,9 @@ mod tests {
         assert_eq!(inspector_section_tab("Nested sequence"), 7);
         assert_eq!(inspector_section_tab("Stabilization"), 8);
         assert_eq!(inspector_section_tab("Audio"), 9);
-        assert_eq!(inspector_section_tab("Audio effects"), 10);
-        assert_eq!(inspector_section_tab("Text"), 11);
+        assert_eq!(inspector_section_tab("Loudness"), 10);
+        assert_eq!(inspector_section_tab("Audio effects"), 11);
+        assert_eq!(inspector_section_tab("Text"), 12);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -9762,7 +10245,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 12);
+        assert_eq!(inspector_tab_count(), 13);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -9780,6 +10263,7 @@ mod tests {
             "Nested sequence",
             "Stabilization",
             "Audio",
+            "Loudness",
             "Audio effects",
             "Text",
         ];
@@ -9805,7 +10289,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [12, 13, 100, usize::MAX] {
+        for tab in [13, 14, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -9815,18 +10299,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (11, "Text").
-        assert_eq!(inspector_tab_count(), 12);
+        // out-of-bounds clamps to the last tab (12, "Text").
+        assert_eq!(inspector_tab_count(), 13);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [12, 13, 100, usize::MAX] {
+        for tab in [13, 14, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 11, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 12, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -9846,10 +10330,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [12, usize::MAX] {
+        for forged in [13, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 11, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 12, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -9868,9 +10352,10 @@ mod tests {
         assert!(pending_inspector_tab_scroll(Some(0), "Timing"));
         assert!(pending_inspector_tab_scroll(Some(3), "Multicam"));
         assert!(pending_inspector_tab_scroll(Some(5), "Crop"));
-        assert!(pending_inspector_tab_scroll(Some(11), "Text"));
-        assert!(!pending_inspector_tab_scroll(Some(11), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(10), "Loudness"));
+        assert!(pending_inspector_tab_scroll(Some(12), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(12), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(13), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -9907,6 +10392,7 @@ mod tests {
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
             "CollapsingHeader::new(\"Audio\")",
+            "render_loudness_section(ui, loudness)",
             "render_audio_effects_section(ui, &mut clip.audio_fx)",
             "CollapsingHeader::new(\"Text\")",
         ];
@@ -9932,6 +10418,7 @@ mod tests {
             "CollapsingHeader::new(\"Crop\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
+            "CollapsingHeader::new(\"Loudness\")",
             "CollapsingHeader::new(\"Audio effects\")",
         ] {
             assert!(
@@ -10893,5 +11380,214 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.crop, None);
+    }
+
+    // --- loudness snapshot (T2582, migration 3.5.11) ---
+
+    /// Measured loudnorm summary used by the loudness tests
+    /// (`input_thresh` / `target_offset` are two-pass internals the
+    /// snapshot drops).
+    fn sample_loudnorm_stats() -> editor_core::audio_probe::LoudnormStats {
+        editor_core::audio_probe::LoudnormStats {
+            input_i: -20.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -30.75,
+            target_offset: 0.25,
+        }
+    }
+
+    #[test]
+    fn loudness_props_from_model_seeding_and_sanitize() {
+        // Model seed: `model::Clip` carries no loudness field, so the
+        // snapshot is unmeasured at the default `-14` LUFS target,
+        // in the free helper and in `from_model_clip*`; `new()` (no
+        // clip) and `Default` stay `None`.
+        let plain = sample_model_clip();
+        let seeded = loudness_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(seeded, LoudnessProps::default());
+        assert_eq!(seeded.integrated_lufs, None);
+        assert_eq!(seeded.true_peak_dbtp, None);
+        assert_eq!(seeded.loudness_range_lu, None);
+        assert_eq!(seeded.target_lufs, DEFAULT_TARGET_LUFS);
+        assert_eq!(seeded.target_lufs, -14.0);
+        assert!(!seeded.custom_target);
+        assert!(!seeded.measure_requested);
+        assert_eq!(seeded.delta_vs_target(), None);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).loudness,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").loudness, None);
+        assert_eq!(ClipPropsView::default().loudness, None);
+
+        // Target presets: web order/values, exact-match labels.
+        let preset_values: Vec<f64> = LOUDNESS_TARGET_PRESETS
+            .iter()
+            .map(|preset| preset.target_lufs)
+            .collect();
+        assert_eq!(preset_values, [-14.0, -16.0, -23.0]);
+        assert_eq!(LOUDNESS_TARGET_PRESETS[0].id, "streaming");
+        assert_eq!(loudness_target_label(&seeded), "-14 LUFS · streaming");
+        let mut custom = LoudnessProps {
+            target_lufs: -18.5,
+            custom_target: true,
+            ..LoudnessProps::default()
+        };
+        assert_eq!(loudness_target_label(&custom), "Custom…");
+        custom.custom_target = false;
+        assert_eq!(loudness_target_label(&custom), "-18.5 LUFS (custom)");
+
+        // Measured seed: readouts map input_i/input_tp/input_lra,
+        // two-pass internals drop, flags start cleared.
+        let measured =
+            LoudnessProps::from_loudnorm_stats(&sample_loudnorm_stats(), -16.0);
+        assert_eq!(measured.integrated_lufs, Some(-20.5));
+        assert_eq!(measured.true_peak_dbtp, Some(-3.25));
+        assert_eq!(measured.loudness_range_lu, Some(7.5));
+        assert_eq!(measured.target_lufs, -16.0);
+        assert!(!measured.custom_target);
+        assert!(!measured.measure_requested);
+        // Delta vs target: -20.5 - (-16) = -4.5 LU.
+        assert_eq!(measured.delta_vs_target(), Some(-4.5));
+        assert_eq!(loudness_target_label(&measured), "-16 LUFS · podcast");
+
+        // Sanitize: target clamps to -40..=-5, non-finite -> default;
+        // non-finite readouts drop to None (finite ones kept);
+        // -0.0 readouts normalise; flags preserved.
+        assert_eq!(clamp_target_lufs(0.0), MAX_TARGET_LUFS);
+        assert_eq!(clamp_target_lufs(-100.0), MIN_TARGET_LUFS);
+        assert_eq!(clamp_target_lufs(f64::NAN), DEFAULT_TARGET_LUFS);
+        assert_eq!(clamp_target_lufs(f64::INFINITY), DEFAULT_TARGET_LUFS);
+        assert_eq!(clamp_target_lufs(-23.0), -23.0);
+
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.loudness = Some(LoudnessProps {
+            integrated_lufs: Some(f64::NAN),
+            true_peak_dbtp: Some(f64::INFINITY),
+            loudness_range_lu: Some(-0.0),
+            target_lufs: 42.0,
+            custom_target: true,
+            measure_requested: true,
+        });
+        view.sanitize();
+        let props = view.loudness.expect("snapshot stays Some");
+        assert_eq!(props.integrated_lufs, None);
+        assert_eq!(props.true_peak_dbtp, None);
+        assert_eq!(props.loudness_range_lu, Some(0.0));
+        assert!(props
+            .loudness_range_lu
+            .expect("finite readout")
+            .is_sign_positive());
+        assert_eq!(props.target_lufs, MAX_TARGET_LUFS);
+        assert!(props.custom_target);
+        assert!(props.measure_requested);
+
+        // In-range measured snapshot is idempotent under sanitize.
+        let mut props = measured.clone();
+        sanitize_loudness_props(&mut props);
+        assert_eq!(props, measured);
+    }
+
+    #[test]
+    fn loudness_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2582): no model storage exists, so
+        // `apply_to_model_clip` leaves the clip untouched and
+        // neither changed-fields list reports the snapshot — a
+        // target/readout-only edit never dirties the view.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.loudness = Some(LoudnessProps {
+            integrated_lufs: Some(-20.5),
+            true_peak_dbtp: Some(-3.25),
+            loudness_range_lu: Some(7.5),
+            target_lufs: -23.0,
+            custom_target: false,
+            measure_requested: true,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        view.apply_to_model_clip(&mut clip);
+
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn loudness_section_and_inspector_render_headless() {
+        // Standalone section over a measured, sanitized snapshot:
+        // rendering alone mutates nothing (no click is simulated,
+        // so the measure flag stays cleared).
+        let expected = LoudnessProps::from_loudnorm_stats(&sample_loudnorm_stats(), -14.0);
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_loudness_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+        assert!(!props.measure_requested);
+
+        // Unmeasured snapshot also renders headlessly (the honest
+        // "Not measured" empty state) and stays unmeasured.
+        let mut props = LoudnessProps::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_loudness_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props, LoudnessProps::default());
+
+        // Full inspector from_model_clip* (unmeasured seed):
+        // selection + snapshot survive the render untouched.
+        let clip = sample_model_clip();
+        let seeded = loudness_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.loudness, seeded);
+
+        // Full inspector, measured snapshot seeded by hand on an
+        // audio `new` view (the app-host seeding shape): survives.
+        let mut view = ClipPropsView::new(ClipKind::Audio, "clip");
+        view.loudness = Some(expected.clone());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.loudness, Some(expected));
+
+        // None case: an unseeded `new` view renders the inspector
+        // without a Loudness section and keeps `loudness == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Audio, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.loudness, None);
     }
 }
