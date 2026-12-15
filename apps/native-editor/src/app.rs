@@ -4882,6 +4882,80 @@ pub(crate) fn apply_beat_detection_result(
     }
 }
 
+/// Beat-snap transform for one typed clip (T2789, audit T2785
+/// §2.2): `Some((start_time, in_point))` — the
+/// `crate::markers::beat_target_times` transform that maps the
+/// analysis source clip's file-relative beats to timeline times —
+/// when the clip can serve as a beat source, else `None` (the
+/// caller then feeds no snap targets). Refusals, mirroring the
+/// web live flow's "reset speed/freeze before detecting beats"
+/// guard (audit §1A.1) and the `nested_preview_speed` retime set:
+/// reversed, non-empty `speed_keyframes`, non-empty
+/// `freeze_frames`, a `speed` other than exactly `1.0` (`None`
+/// counts as `1.0`; a non-finite value compares `!= 1.0` and
+/// refuses), or a `start_time`/`in_point` that is non-finite or
+/// negative. Empty keyframe/freeze lists and explicit
+/// `reversed: false` pass. Pure.
+pub(crate) fn beat_snap_transform_for_clip(clip: &model::Clip) -> Option<(f64, f64)> {
+    if clip.reversed.unwrap_or(false)
+        || clip
+            .speed_keyframes
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+        || clip
+            .freeze_frames
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+    {
+        return None;
+    }
+    if clip.speed.unwrap_or(1.0) != 1.0 {
+        return None;
+    }
+    if !clip.start_time.is_finite()
+        || clip.start_time < 0.0
+        || !clip.in_point.is_finite()
+        || clip.in_point < 0.0
+    {
+        return None;
+    }
+    Some((clip.start_time, clip.in_point))
+}
+
+/// Timeline-domain beat-snap targets for a typed timeline (T2789):
+/// the stored beats transformed by the analysis source clip (see
+/// [`beat_snap_transform_for_clip`]), via
+/// `crate::markers::beat_target_times`. Empty — i.e. the caller
+/// clears the timeline's targets — when there is no
+/// `beat_analysis`, no `source_clip_id` on it (manual grids),
+/// no stored `beat_markers`, the named source clip is absent from
+/// every track, or the source clip refuses the transform
+/// (missing/retimed/freeze/keyframed above). Pure; feeding the
+/// result (and the `snap_to_beats` toggle) is the caller's.
+pub(crate) fn beat_snap_targets_for_timeline(timeline: &model::Timeline) -> Vec<f64> {
+    let Some(analysis) = timeline.beat_analysis.as_ref() else {
+        return Vec::new();
+    };
+    let Some(source_clip_id) = analysis.source_clip_id.as_deref() else {
+        return Vec::new();
+    };
+    let Some(beats) = timeline.beat_markers.as_deref() else {
+        return Vec::new();
+    };
+    let Some(source_clip) = timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| clip.id == source_clip_id)
+    else {
+        return Vec::new();
+    };
+    let Some(transform) = beat_snap_transform_for_clip(source_clip) else {
+        return Vec::new();
+    };
+    crate::markers::beat_target_times(beats, transform)
+}
+
 /// One beat-detection job, run entirely off the UI thread
 /// (T2732): spawn the mono 8 kHz decode
 /// ([`crate::waveform::spawn_mono_decode`], the
@@ -31123,6 +31197,13 @@ impl NativeEditorApp {
                     // `timeline::toggle_header_button_style` — an on
                     // toggle is accent text + underline with no fill,
                     // never the pressed tool's solid accent.
+                    // T2789: the "Snap beats" toggle beside Snap
+                    // binds `timeline.snap_to_beats` (default off):
+                    // beat snapping additionally requires the master
+                    // Snap toggle above. View-local state only — it
+                    // is NOT persisted to the project in this slice
+                    // (no model write, no dirty), so it resets with
+                    // fresh window state.
                     if timeline_header_button(
                         ui,
                         timeline::toggle_header_button_style(self.timeline.snap_enabled),
@@ -31132,6 +31213,18 @@ impl NativeEditorApp {
                     .clicked()
                     {
                         self.timeline.snap_enabled = !self.timeline.snap_enabled;
+                    }
+                    if timeline_header_button(
+                        ui,
+                        timeline::toggle_header_button_style(self.timeline.snap_to_beats),
+                        "Snap beats",
+                    )
+                    .on_hover_text(
+                        "Snap clips to beats (also needs Snap above; not saved with the project)",
+                    )
+                    .clicked()
+                    {
+                        self.timeline.snap_to_beats = !self.timeline.snap_to_beats;
                     }
                     if timeline_header_button(
                         ui,
@@ -31210,6 +31303,21 @@ impl NativeEditorApp {
                         .as_ref()
                         .and_then(|f| f.project.timeline.beat_markers.as_deref()),
                 );
+                // T2789: timeline-domain beat-snap targets beside
+                // the paint feed above: transform the stored beats
+                // by the analysis source clip (`start_time` /
+                // `in_point`, refused when the clip is missing or
+                // retimed/freeze/keyframed — see
+                // `beat_snap_targets_for_timeline`). No typed
+                // project / no analysis clears the targets; the
+                // `snap_to_beats` toggle itself is view-local and
+                // untouched here.
+                let beat_snap_targets = self
+                    .project_file
+                    .as_ref()
+                    .map(|f| beat_snap_targets_for_timeline(&f.project.timeline))
+                    .unwrap_or_default();
+                self.timeline.set_beat_snap_targets(&beat_snap_targets);
                 // T2640: automation lanes paint from the typed
                 // carrier (empty slice with no typed project), beside
                 // the peer/beat feeds above.
@@ -54733,6 +54841,194 @@ mod tests {
         assert_eq!(next_beat_detection_token(0), 1);
         assert_eq!(next_beat_detection_token(41), 42);
         assert_eq!(next_beat_detection_token(u64::MAX), 1);
+    }
+
+    #[test]
+    fn beat_snap_transform_for_clip_table() {
+        // T2789 pure transform: (start_time, in_point) passes only
+        // for an unretimed, unfrozen, unkeyframed source clip.
+        fn base_clip() -> model::Clip {
+            let mut clip = model_clip_for_pool(
+                "music-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "Music".to_string(),
+                5.0,
+                10.0,
+            );
+            clip.in_point = 2.0;
+            clip
+        }
+        // Passes: speed None (= 1.0) and explicit 1.0; reversed
+        // Some(false); empty keyframe/freeze lists.
+        assert_eq!(
+            beat_snap_transform_for_clip(&base_clip()),
+            Some((5.0, 2.0))
+        );
+        let mut explicit_1x = base_clip();
+        explicit_1x.speed = Some(1.0);
+        assert_eq!(beat_snap_transform_for_clip(&explicit_1x), Some((5.0, 2.0)));
+        let mut not_reversed = base_clip();
+        not_reversed.reversed = Some(false);
+        assert_eq!(
+            beat_snap_transform_for_clip(&not_reversed),
+            Some((5.0, 2.0))
+        );
+        let mut empty_lists = base_clip();
+        empty_lists.speed_keyframes = Some(Vec::new());
+        empty_lists.freeze_frames = Some(Vec::new());
+        assert_eq!(
+            beat_snap_transform_for_clip(&empty_lists),
+            Some((5.0, 2.0))
+        );
+        // Refusals: any speed != 1.0 (incl. non-finite), reversed,
+        // speed keyframes, freeze frames, bad transform fields.
+        let refusals: Vec<(&str, model::Clip)> = {
+            let mut speed2 = base_clip();
+            speed2.speed = Some(2.0);
+            let mut speed_half = base_clip();
+            speed_half.speed = Some(0.5);
+            let mut speed_nan = base_clip();
+            speed_nan.speed = Some(f64::NAN);
+            let mut speed_inf = base_clip();
+            speed_inf.speed = Some(f64::INFINITY);
+            let mut reversed = base_clip();
+            reversed.reversed = Some(true);
+            let mut keyframed = base_clip();
+            keyframed.speed_keyframes = Some(vec![model::SpeedKeyframe {
+                id: "sk1".to_string(),
+                time: 0.0,
+                speed: 2.0,
+                easing: "linear".to_string(),
+                extra: BTreeMap::new(),
+            }]);
+            let mut frozen = base_clip();
+            frozen.freeze_frames = Some(vec![model::FreezeFrame {
+                id: "ff1".to_string(),
+                clip_id: "music-1".to_string(),
+                source_time: 1.0,
+                start_time: 0.0,
+                duration: 1.0,
+                extra: BTreeMap::new(),
+            }]);
+            let mut bad_start = base_clip();
+            bad_start.start_time = f64::NAN;
+            let mut neg_start = base_clip();
+            neg_start.start_time = -1.0;
+            let mut bad_in = base_clip();
+            bad_in.in_point = f64::INFINITY;
+            let mut neg_in = base_clip();
+            neg_in.in_point = -0.5;
+            vec![
+                ("speed 2x", speed2),
+                ("speed 0.5x", speed_half),
+                ("speed NaN", speed_nan),
+                ("speed inf", speed_inf),
+                ("reversed", reversed),
+                ("speed keyframes", keyframed),
+                ("freeze frames", frozen),
+                ("NaN start_time", bad_start),
+                ("negative start_time", neg_start),
+                ("infinite in_point", bad_in),
+                ("negative in_point", neg_in),
+            ]
+        };
+        for (label, clip) in &refusals {
+            assert_eq!(
+                beat_snap_transform_for_clip(clip),
+                None,
+                "{label} must refuse the transform"
+            );
+        }
+    }
+
+    #[test]
+    fn beat_snap_targets_for_timeline_feed_and_clearing() {
+        // T2789 integration-ish feed: project timeline -> targets
+        // -> `TimelineState` setter, incl. every clearing shape.
+        fn music_clip(id: &str, start_time: f64, in_point: f64) -> model::Clip {
+            let mut clip = model_clip_for_pool(
+                id.to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "Music".to_string(),
+                start_time,
+                10.0,
+            );
+            clip.in_point = in_point;
+            clip.out_point = in_point + 10.0;
+            clip
+        }
+        fn analysis(source_clip_id: Option<&str>) -> model::BeatAnalysis {
+            model::BeatAnalysis {
+                bpm: 120.0,
+                confidence: 0.9,
+                source_clip_id: source_clip_id.map(str::to_string),
+                analyzed_at: 7,
+                extra: Default::default(),
+            }
+        }
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        // Source clip on a second track (the search spans tracks);
+        // beats are file-relative [1.0, 2.0, 3.5] with in_point 2.0,
+        // so 1.0 drops out and the rest map to 5.0 / 6.5.
+        let mut music_track = file.project.timeline.tracks[0].clone();
+        music_track.clips = vec![music_clip("music-1", 5.0, 2.0)];
+        file.project.timeline.tracks.push(music_track);
+        file.project.timeline.beat_markers =
+            Some(crate::markers::beats_from_times(&[1.0, 2.0, 3.5]));
+        file.project.timeline.beat_analysis = Some(analysis(Some("music-1")));
+
+        let targets = beat_snap_targets_for_timeline(&file.project.timeline);
+        assert_eq!(targets, vec![5.0, 6.5]);
+        // The feed lands sanitized in timeline state; feeding
+        // targets does not flip the (default-off) toggle.
+        let mut timeline_state = timeline::TimelineState::default();
+        timeline_state.set_beat_snap_targets(&targets);
+        assert_eq!(timeline_state.beat_snap_targets, vec![5.0, 6.5]);
+        assert!(!timeline_state.snap_to_beats);
+
+        // Clearing shapes: each empties the targets.
+        let mut no_analysis = file.project.timeline.clone();
+        no_analysis.beat_analysis = None;
+        assert!(
+            beat_snap_targets_for_timeline(&no_analysis).is_empty(),
+            "no analysis clears"
+        );
+        let mut no_source_id = file.project.timeline.clone();
+        no_source_id.beat_analysis = Some(analysis(None));
+        assert!(
+            beat_snap_targets_for_timeline(&no_source_id).is_empty(),
+            "manual grid (no source id) clears"
+        );
+        let mut no_beats = file.project.timeline.clone();
+        no_beats.beat_markers = None;
+        assert!(
+            beat_snap_targets_for_timeline(&no_beats).is_empty(),
+            "no stored beats clears"
+        );
+        let mut missing_clip = file.project.timeline.clone();
+        missing_clip.beat_analysis = Some(analysis(Some("gone")));
+        assert!(
+            beat_snap_targets_for_timeline(&missing_clip).is_empty(),
+            "missing source clip clears"
+        );
+        let mut retimed = file.project.timeline.clone();
+        for track in &mut retimed.tracks {
+            for clip in &mut track.clips {
+                if clip.id == "music-1" {
+                    clip.speed = Some(2.0);
+                }
+            }
+        }
+        assert!(
+            beat_snap_targets_for_timeline(&retimed).is_empty(),
+            "retimed source clip clears"
+        );
+        // Clearing through the setter empties the state list.
+        timeline_state.set_beat_snap_targets(&beat_snap_targets_for_timeline(&no_analysis));
+        assert!(timeline_state.beat_snap_targets.is_empty());
     }
 
     #[test]

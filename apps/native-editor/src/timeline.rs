@@ -17,6 +17,8 @@
 //! [`apply_zoom_to_fit`] (T2156 stateful apply: stores the fit zoom
 //! and resets the scroll to the start),
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
+//! [`snap_start_sec_with_beats`]/[`nearest_beat_snap_target`] (T2789
+//! beat-snap candidates over timeline-domain targets),
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
 //! [`drag_preview_track`] (T2019 drag-preview track resolution),
 //! [`move_clip_to_track`] (T1740 vertical/cross-track move helpers;
@@ -262,15 +264,14 @@
 //!   plus a dot at its apex, on the stronger step of the web
 //!   `BeatMarkerOverlay` orange ramp ([`beat_marker_paint_color`]).
 //!   The carrier is typed and populated today — by manual beats (the
-//!   markers panel's beat section, T2100), by loaded projects, and by
-//!   [`crate::markers::beats_from_times`] grids — but there is NO
-//!   native beat-detection engine yet (`Timeline::beat_analysis` is
-//!   still an unported `Option<Value>`; cf. web
-//!   `BeatDetectionEngine`/`beat-sync-bridge`), and the app.rs feed
-//!   of `project.timeline.beat_markers` into this state is NOT wired
-//!   yet (the one-line site is documented on
-//!   [`TimelineState::beat_markers`]). Empty (the default) paints
-//!   nothing. Divergence from web: the web overlay paints full-height
+//!   markers panel's beat section, T2100), by loaded projects, by
+//!   [`crate::markers::beats_from_times`] grids, and by the native
+//!   detection worker (`crate::markers::detect_beats` via app.rs,
+//!   T2732) — and app.rs feeds it into this state every frame beside
+//!   its peer-playhead feed. Stored times are file-relative (see
+//!   [`TimelineState::beat_snap_targets`] for the separate
+//!   timeline-domain list the T2789 beat snapping consumes). Empty
+//!   (the default) paints nothing. Divergence from web: the web overlay paints full-height
 //!   lines down the timeline; this slice paints ruler ticks only
 //!   (strength/index are carried but not painted — web's overlay
 //!   likewise keys only on time/downbeat).
@@ -504,7 +505,11 @@
 //!   timeline, and its end edge snaps to the playhead, within
 //!   [`SNAP_THRESHOLD_PX`] worth of seconds ([`snap_start_sec`]). With
 //!   snapping disabled the drag passes a zero threshold, so only
-//!   clamping applies.
+//!   clamping applies. T2789: when the separate view-local
+//!   [`TimelineState::snap_to_beats`] toggle is also on, beat targets
+//!   ([`TimelineState::beat_snap_targets`]) join the move candidates
+//!   (both edges) and pre-snap trim/blade edges — see
+//!   [`snap_start_sec_with_beats`].
 //! - Scrolling is a both-axis [`egui::ScrollArea`] (T2246): ruler
 //!   and track lanes scroll horizontally *and* vertically together,
 //!   so rows beyond the panel height are reachable (the ruler
@@ -2090,6 +2095,35 @@ pub struct TimelineState {
     /// [`snap_toggle_requested`]); a caller may also set it directly
     /// in its own panel chrome, like the zoom slider described above.
     pub snap_enabled: bool,
+    /// Whether beat snapping is on (T2789, audit T2785 slice A1):
+    /// defaults to `false` (opt-in — the web legacy default `true`
+    /// was dead code, audit §1B). This flag alone does nothing: every
+    /// beat-snap consumer also requires
+    /// [`snap_enabled`](Self::snap_enabled), the existing master
+    /// toggle (`N` / the header Snap button). When both are on, the
+    /// timeline-domain [`Self::beat_snap_targets`] join move-drag
+    /// candidates (start edge at each beat and end edge at each
+    /// `beat - duration`, via [`snap_start_sec_with_beats`]) and
+    /// pre-snap trim edges and blade clicks (via
+    /// [`Self::snap_time_to_beat_target`]). View-local state only:
+    /// app.rs binds it to its "Snap beats" header toggle and does
+    /// NOT persist it to the project in this slice (the toggle
+    /// resets to `false` with fresh window state).
+    pub snap_to_beats: bool,
+    /// Timeline-domain beat-snap targets in seconds (T2789): the
+    /// transformed counterpart of [`Self::beat_markers`]. Stored
+    /// beats are file-relative, so app.rs derives these with
+    /// `start_time + (beat.time - in_point)` of the analysis source
+    /// clip (`crate::markers::beat_target_times`: beats before the
+    /// clip's `in_point` drop out; retimed/freeze/keyframed or
+    /// missing sources yield an empty list — the transform guard
+    /// lives app-side, so no transform fields are kept here).
+    /// Feed via [`Self::set_beat_snap_targets`] (sanitizes to finite
+    /// `>= 0.0`, sorts, dedupes; direct assignment bypasses that —
+    /// the consumers re-validate per use). Empty by default, and
+    /// inert while [`Self::snap_to_beats`] or
+    /// [`Self::snap_enabled`](Self::snap_enabled) is off.
+    pub beat_snap_targets: Vec<f64>,
     /// Timeline markers painted on the ruler as diamonds at their
     /// [`crate::markers::MarkerView::time_sec`] (see [`marker_x`]),
     /// with the label shown on hover. Empty by default (nothing
@@ -2172,21 +2206,18 @@ pub struct TimelineState {
     /// the canvas is skipped — so no invariant is required of the
     /// caller; `strength`/`index` are carried but not painted.
     ///
-    /// Wiring status (honest, T2626): the carrier is real — manual
-    /// beats from the markers panel (T2100), loaded projects and
-    /// [`crate::markers::beats_from_times`] all land in
-    /// `Timeline.beat_markers` — but there is NO native
-    /// beat-detection engine (no `BeatDetectionEngine` port;
-    /// `Timeline.beat_analysis` remains an unported `Option<Value>`),
-    /// and app.rs does not feed this field yet. The integrator site
-    /// is one line beside its `feed_peer_playheads` call:
-    /// `self.timeline.feed_beat_markers_from_model(
-    /// project.timeline.beat_markers.as_deref())` (empty when there
-    /// is no typed project); detection, if wanted, would run as an
-    /// audio-analysis worker mirroring app.rs's
-    /// `spawn_multicam_audio_analysis` / `spawn_waveform` patterns
-    /// and write results into `Timeline.beat_markers` — all app.rs
-    /// work, deliberately not done in this module.
+    /// Wiring status (T2626, updated T2789): the carrier is real —
+    /// manual beats from the markers panel (T2100), loaded projects,
+    /// [`crate::markers::beats_from_times`] grids and the native
+    /// detection worker (T2732) all land in `Timeline.beat_markers`,
+    /// and app.rs feeds this field every frame beside its
+    /// `feed_peer_playheads` call (`feed_beat_markers_from_model`,
+    /// empty when there is no typed project). Stored times are
+    /// file-relative (whole-file decode); painting here is verbatim
+    /// (the pre-existing behaviour), while beat *snapping* consumes
+    /// the separate timeline-domain
+    /// [`Self::beat_snap_targets`], which app.rs transforms from
+    /// these beats at the same feed site.
     pub beat_markers: Vec<crate::markers::BeatMarker>,
     /// Track automation lanes to paint/edit (T2635, MIGRATION 3.4.12
     /// remainder): [`TimelineAutomationLane`] entries (one per
@@ -2360,6 +2391,8 @@ impl Default for TimelineState {
             playhead_sec: 0.0,
             duration_sec: 0.0,
             snap_enabled: true,
+            snap_to_beats: false,
+            beat_snap_targets: Vec::new(),
             markers: Vec::new(),
             transition_spans: Vec::new(),
             peer_playheads: Vec::new(),
@@ -2465,6 +2498,33 @@ impl TimelineState {
         markers: Option<&[crate::markers::BeatMarker]>,
     ) {
         self.feed_beat_markers(markers.unwrap_or(&[]).iter().cloned());
+    }
+
+    /// Replace the timeline-domain beat-snap targets (T2789, see
+    /// [`Self::beat_snap_targets`]): sanitized to finite `>= 0.0`
+    /// (`-0.0` normalized to `0.0`; invalid entries dropped, never
+    /// coerced), sorted ascending with exact duplicates removed.
+    /// Unlike the verbatim paint feeds above, the sorting/dedupe is
+    /// load-bearing here: the move helper's tie order and the trim
+    /// wrapper's nearest-wins scan both read this list in order.
+    /// Feed an empty slice to clear (no analysis / refused source
+    /// clip). Does not touch [`Self::snap_to_beats`]: feeding
+    /// targets never enables beat snapping.
+    pub fn set_beat_snap_targets(&mut self, targets: &[f64]) {
+        let mut cleaned: Vec<f64> = targets
+            .iter()
+            .copied()
+            .filter_map(|target| {
+                if target.is_finite() && target >= 0.0 {
+                    Some(if target == 0.0 { 0.0 } else { target })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cleaned.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        cleaned.dedup();
+        self.beat_snap_targets = cleaned;
     }
 
     /// Feed this frame's track automation lanes (T2635): replaces
@@ -2698,6 +2758,49 @@ impl TimelineState {
         } else {
             SNAP_THRESHOLD_PX / px_per_sec
         }
+    }
+
+    /// Effective beat-snap window in seconds at zoom `px_per_sec`
+    /// (T2789): `min(snap_threshold_sec, MAX_BEAT_SNAP_SEC)` while
+    /// both [`Self::snap_enabled`] and [`Self::snap_to_beats`] are
+    /// on, else `0.0`. The px threshold keeps beat snapping
+    /// consistent with every other native snap distance at the
+    /// current zoom; the `crate::markers::MAX_BEAT_SNAP_SEC` cap
+    /// (the markers config ceiling) stops a deep zoom-out from
+    /// turning it into a whole-timeline magnet. `0.0` means no
+    /// beat snapping this frame (either gate off, or an invalid
+    /// zoom zeroing the px threshold) — callers must still treat
+    /// gate-off as identity rather than forwarding a `0.0` window
+    /// to the markers scan, which would match an exactly-on-beat
+    /// time (see [`Self::snap_time_to_beat_target`]).
+    pub fn beat_snap_window_sec(&self, px_per_sec: f32) -> f64 {
+        if !self.snap_enabled || !self.snap_to_beats {
+            0.0
+        } else {
+            (self.snap_threshold_sec(px_per_sec) as f64)
+                .min(crate::markers::MAX_BEAT_SNAP_SEC)
+        }
+    }
+
+    /// `desired_sec` pre-snapped to the nearest timeline-domain
+    /// beat target within `window_sec` (T2789) — the trim/blade
+    /// entry point: while either gate is off
+    /// ([`Self::snap_enabled`] / [`Self::snap_to_beats`]) the
+    /// desired time returns verbatim (disabled is a byte-identical
+    /// no-op, exact-beat times included); otherwise the nearest
+    /// target from [`nearest_beat_snap_target`] wins, or the
+    /// desired time when none is in window. `window_sec` is the
+    /// caller's choice ([`Self::beat_snap_window_sec`] for trims,
+    /// [`blade_edge_epsilon_sec`] for the blade); it is forwarded
+    /// to `crate::markers::snap_time_to_nearest_beat`, whose
+    /// sanitizer clamps finite windows to `MAX_BEAT_SNAP_SEC` and
+    /// rejects non-finite/negative ones (→ identity). Pure.
+    pub fn snap_time_to_beat_target(&self, desired_sec: f64, window_sec: f64) -> f64 {
+        if !self.snap_enabled || !self.snap_to_beats {
+            return desired_sec;
+        }
+        nearest_beat_snap_target(desired_sec, &self.beat_snap_targets, window_sec)
+            .unwrap_or(desired_sec)
     }
 
     // -- track headers (T616) -------------------------------------------
@@ -4310,25 +4413,140 @@ pub fn snap_start_sec(
     timeline_duration_sec: f32,
     threshold_sec: f32,
 ) -> f32 {
+    snap_start_sec_with_beat_targets(
+        desired_start,
+        clip_duration_sec,
+        playhead_sec,
+        timeline_duration_sec,
+        threshold_sec,
+        &[],
+    )
+}
+
+/// [`snap_start_sec`] with additional timeline-domain beat targets
+/// (T2789, audit T2785 slice A1 both-edges): each beat in
+/// `beat_targets` (seconds, timeline domain — see
+/// [`TimelineState::beat_snap_targets`]) contributes two start
+/// candidates, pushed after the existing targets: the beat itself
+/// (start edge lands on the beat) and `beat - clip_duration` (end
+/// edge lands on the beat). Existing targets keep the plain
+/// `threshold_sec` window; beat candidates use
+/// `min(threshold_sec, crate::markers::MAX_BEAT_SNAP_SEC)` so a
+/// zoomed-out px threshold cannot widen beat snapping past the
+/// markers config ceiling. Nearest candidate wins with the same
+/// strict-`<` scan, so a tie keeps the earlier-pushed candidate —
+/// existing targets beat beat candidates on an exact tie. Invalid
+/// beat entries (non-finite, negative, or beyond `f32` range) are
+/// skipped. Gating is the caller's: pass `&[]` (what
+/// [`snap_start_sec`] does) unless both
+/// [`TimelineState::snap_enabled`] and
+/// [`TimelineState::snap_to_beats`] are on; a zero threshold (the
+/// disabled master toggle, via
+/// [`TimelineState::snap_threshold_sec`]) disables every candidate,
+/// beats included. Pure.
+pub fn snap_start_sec_with_beats(
+    desired_start: f32,
+    clip_duration_sec: f32,
+    playhead_sec: f32,
+    timeline_duration_sec: f32,
+    threshold_sec: f32,
+    beat_targets: &[f64],
+) -> f32 {
+    snap_start_sec_with_beat_targets(
+        desired_start,
+        clip_duration_sec,
+        playhead_sec,
+        timeline_duration_sec,
+        threshold_sec,
+        beat_targets,
+    )
+}
+
+/// Shared core of [`snap_start_sec`] / [`snap_start_sec_with_beats`]:
+/// `(candidate, window)` pairs scanned in push order under the
+/// strict-`<` nearest-wins rule (see both docs).
+fn snap_start_sec_with_beat_targets(
+    desired_start: f32,
+    clip_duration_sec: f32,
+    playhead_sec: f32,
+    timeline_duration_sec: f32,
+    threshold_sec: f32,
+    beat_targets: &[f64],
+) -> f32 {
     let clip_duration = sanitize_non_negative(clip_duration_sec);
     let start = clamp_start_sec(desired_start, clip_duration, timeline_duration_sec);
     if !threshold_sec.is_finite() || threshold_sec <= 0.0 {
         return start;
     }
     let playhead = sanitize_non_negative(playhead_sec);
-    let mut targets = vec![0.0, playhead, playhead - clip_duration];
+    let mut targets: Vec<(f32, f32)> = vec![
+        (0.0, threshold_sec),
+        (playhead, threshold_sec),
+        (playhead - clip_duration, threshold_sec),
+    ];
     if timeline_duration_sec.is_finite() && timeline_duration_sec > 0.0 {
-        targets.push(timeline_duration_sec - clip_duration);
+        targets.push((timeline_duration_sec - clip_duration, threshold_sec));
+    }
+    let beat_window = threshold_sec.min(crate::markers::MAX_BEAT_SNAP_SEC as f32);
+    for beat in beat_targets {
+        // Same sanitize family as `sanitize_non_negative`, in f64:
+        // finite, >= 0; entries beyond f32 range are skipped rather
+        // than narrowing to +/- infinity (which `clamp_start_sec`
+        // would silently read as 0.0).
+        if !beat.is_finite() || *beat < 0.0 || *beat > f32::MAX as f64 {
+            continue;
+        }
+        let beat_sec = *beat as f32;
+        targets.push((beat_sec, beat_window));
+        targets.push((beat_sec - clip_duration, beat_window));
     }
     let mut best: Option<f32> = None;
-    for target in targets {
+    for (target, window_sec) in targets {
         let candidate = clamp_start_sec(target, clip_duration, timeline_duration_sec);
         let distance = (candidate - start).abs();
-        if distance <= threshold_sec && best.is_none_or(|current| distance < (current - start).abs()) {
+        if distance <= window_sec && best.is_none_or(|current| distance < (current - start).abs()) {
             best = Some(candidate);
         }
     }
     best.unwrap_or(start)
+}
+
+/// Nearest timeline-domain beat target to `time_sec` within
+/// `window_sec` (T2789): a thin times-based wrapper over
+/// `crate::markers::snap_time_to_nearest_beat` for callers holding
+/// bare timeline times (`TimelineState::beat_snap_targets`) instead
+/// of `BeatMarker`s. Each target rides as a synthetic beat marker
+/// (default strength, slice-order index, not a downbeat — only
+/// `time` is read back), so the markers semantics apply verbatim:
+/// invalid/non-finite/negative targets are skipped, the window is
+/// sanitized (clamped to `crate::markers::MAX_BEAT_SNAP_SEC`;
+/// non-finite/negative → `None`), the window edge is inclusive,
+/// nearest wins, and ties go to the earlier slice entry. `None`
+/// when there is no candidate (the caller then keeps its desired
+/// time). Pure.
+pub fn nearest_beat_snap_target(
+    time_sec: f64,
+    targets: &[f64],
+    window_sec: f64,
+) -> Option<f64> {
+    let beats: Vec<crate::markers::BeatMarker> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| crate::markers::BeatMarker {
+            time: *target,
+            strength: crate::markers::DEFAULT_BEAT_STRENGTH,
+            index: i64::try_from(index).unwrap_or(i64::MAX),
+            is_downbeat: false,
+            extra: BTreeMap::new(),
+        })
+        .collect();
+    crate::markers::snap_time_to_nearest_beat(time_sec, &beats, window_sec).map(|beat| {
+        if beat.time == 0.0 {
+            0.0
+        } else {
+            beat.time
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -10480,8 +10698,21 @@ pub fn timeline_ui_readonly(
                     // it via `split_clip_at_time`.
                     if let Some(click_sec) = pointer_sec(ui) {
                         let epsilon_sec = blade_edge_epsilon_sec(px_per_sec);
-                        if let Some(at_sec) = blade_split_time_at_with_epsilon(
+                        // T2789: pre-snap the click to a nearby beat
+                        // within the same px epsilon window (the
+                        // markers sanitizer caps it at
+                        // `MAX_BEAT_SNAP_SEC`), before the edge
+                        // epsilon check — so a click snapped onto an
+                        // interior beat cuts exactly there, and one
+                        // snapped onto a beat within epsilon of an
+                        // edge correctly no-ops. Gate-off (either
+                        // snap toggle) returns the click verbatim.
+                        let click_sec = state.snap_time_to_beat_target(
                             click_sec as f64,
+                            epsilon_sec,
+                        );
+                        if let Some(at_sec) = blade_split_time_at_with_epsilon(
+                            click_sec,
                             clip,
                             epsilon_sec,
                         ) {
@@ -10574,12 +10805,29 @@ pub fn timeline_ui_readonly(
                     match drag.mode {
                         DragMode::Move => {
                             let desired = drag.original_start_sec + delta_sec;
-                            let preview = snap_start_sec(
+                            // T2789: beat candidates (both edges, via
+                            // `snap_start_sec_with_beats`) only while
+                            // the master Snap toggle AND the Snap
+                            // beats toggle are both on; gated off,
+                            // this is exactly the pre-T2789
+                            // `snap_start_sec` call. (`snap_threshold_sec`
+                            // is already 0.0 when the master toggle is
+                            // off, which would no-op every candidate
+                            // anyway — the explicit gate also skips
+                            // the beat scan.)
+                            let beat_targets: &[f64] =
+                                if state.snap_enabled && state.snap_to_beats {
+                                    &state.beat_snap_targets
+                                } else {
+                                    &[]
+                                };
+                            let preview = snap_start_sec_with_beats(
                                 desired,
                                 clip.duration_sec,
                                 state.playhead_sec,
                                 content_duration,
                                 snap_threshold_sec,
+                                beat_targets,
                             );
                             // Cross-track preview (T2188): resolve the
                             // row under the pointer, holding the
@@ -10611,6 +10859,20 @@ pub fn timeline_ui_readonly(
                         }
                         DragMode::TrimLeft => {
                             let desired_start = drag.original_start_sec + delta_sec;
+                            // T2789: pre-snap the desired start to a
+                            // nearby beat (window: the px snap
+                            // threshold capped at `MAX_BEAT_SNAP_SEC`),
+                            // then clamp — snap-then-clamp, so the
+                            // neighbour/min-duration clamps inside
+                            // `trim_left_start_sec` may still pull the
+                            // result off the beat at the bounds (never
+                            // an overlap). Gate-off returns the
+                            // desired start verbatim.
+                            let desired_start = state
+                                .snap_time_to_beat_target(
+                                    desired_start as f64,
+                                    state.beat_snap_window_sec(px_per_sec),
+                                ) as f32;
                             let new_start =
                                 trim_left_start_sec(clips, index, desired_start)
                                     .unwrap_or(drag.original_start_sec);
@@ -10629,6 +10891,15 @@ pub fn timeline_ui_readonly(
                         }
                         DragMode::TrimRight => {
                             let desired_end = original_end_sec + delta_sec;
+                            // T2789: pre-snap the desired end exactly
+                            // as in TrimLeft above (px window capped
+                            // at `MAX_BEAT_SNAP_SEC`, then clamp —
+                            // bounds may still pull off the beat).
+                            let desired_end = state
+                                .snap_time_to_beat_target(
+                                    desired_end as f64,
+                                    state.beat_snap_window_sec(px_per_sec),
+                                ) as f32;
                             let new_end = trim_right_end_sec(
                                 clips,
                                 index,
@@ -13128,6 +13399,198 @@ mod tests {
             SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC,
         );
         assert!(TimelineState::new().snap_enabled);
+    }
+
+    // -- beat snapping (T2789, audit T2785 slice A) -------------------------
+
+    #[test]
+    fn snap_start_sec_with_beats_snaps_start_and_end_edges() {
+        // Playhead/timeline targets kept far away (duration 30,
+        // playhead 25: candidates 0/25/22/27) so only beat
+        // candidates can win; threshold 0.1s.
+        let beats = [5.0, 10.0];
+        // Start edge lands on a beat.
+        approx(snap_start_sec_with_beats(5.05, 3.0, 25.0, 30.0, 0.1, &beats), 5.0);
+        approx(snap_start_sec_with_beats(9.95, 3.0, 25.0, 30.0, 0.1, &beats), 10.0);
+        // End edge lands on a beat (desired start 7 + 3s duration).
+        approx(snap_start_sec_with_beats(7.05, 3.0, 25.0, 30.0, 0.1, &beats), 7.0);
+        // Outside the window: unchanged (but still clamped).
+        approx(snap_start_sec_with_beats(5.25, 3.0, 25.0, 30.0, 0.1, &beats), 5.25);
+        approx(snap_start_sec_with_beats(7.25, 3.0, 25.0, 30.0, 0.1, &beats), 7.25);
+        // Zero threshold disables beat candidates too.
+        approx(snap_start_sec_with_beats(5.05, 3.0, 25.0, 30.0, 0.0, &beats), 5.05);
+        // Invalid beat entries are skipped: with only junk beats
+        // the result is the plain `snap_start_sec` outcome.
+        let junk = [f64::NAN, f64::INFINITY, -1.0];
+        approx(
+            snap_start_sec_with_beats(5.05, 3.0, 25.0, 30.0, 0.1, &junk),
+            snap_start_sec(5.05, 3.0, 25.0, 30.0, 0.1),
+        );
+        // Empty beat list is exactly `snap_start_sec` (the gated-off
+        // arm shape).
+        approx(
+            snap_start_sec_with_beats(10.05, 3.0, 10.0, 20.0, 0.1, &[]),
+            snap_start_sec(10.05, 3.0, 10.0, 20.0, 0.1),
+        );
+    }
+
+    #[test]
+    fn snap_start_sec_with_beats_nearest_wins_and_existing_wins_ties() {
+        // A nearer beat beats the playhead target.
+        approx(
+            snap_start_sec_with_beats(10.07, 3.0, 10.0, 30.0, 0.1, &[10.08]),
+            10.08,
+        );
+        // Exact tie (binary-exact values, threshold 0.25, desired
+        // equidistant): the earlier-pushed existing playhead target
+        // wins via the strict `<` scan, pinning the push order.
+        approx(
+            snap_start_sec_with_beats(10.25, 3.0, 10.0, 30.0, 0.25, &[10.5]),
+            10.0,
+        );
+        // Beat window is capped at MAX_BEAT_SNAP_SEC (1.0s): a wide
+        // 2s px threshold still snaps to the playhead 1.5s away via
+        // the existing target, but a beat 1.5s away does not snap.
+        approx(
+            snap_start_sec_with_beats(11.5, 3.0, 10.0, 30.0, 2.0, &[13.0]),
+            10.0,
+        );
+        approx(
+            snap_start_sec_with_beats(14.5, 3.0, 25.0, 30.0, 2.0, &[13.0]),
+            14.5,
+        );
+    }
+
+    #[test]
+    fn beat_snap_state_defaults_setter_sanitize_and_window() {
+        let mut state = TimelineState::default();
+        // Defaults: beat snapping off (opt-in), no targets.
+        assert!(!state.snap_to_beats);
+        assert!(state.beat_snap_targets.is_empty());
+        assert_eq!(state.beat_snap_window_sec(DEFAULT_PX_PER_SEC), 0.0);
+        // Setter: finite >= 0 only (-0.0 normalized), sorted, deduped.
+        state.set_beat_snap_targets(&[10.0, f64::NAN, 5.0, 10.0, -1.0, f64::INFINITY, -0.0, 0.0]);
+        assert_eq!(state.beat_snap_targets, vec![0.0, 5.0, 10.0]);
+        // Feeding targets does not enable the toggle.
+        assert!(!state.snap_to_beats);
+        assert_eq!(state.beat_snap_window_sec(DEFAULT_PX_PER_SEC), 0.0);
+        // On: window is the px threshold at default zoom (0.1s)…
+        state.snap_to_beats = true;
+        approx(state.beat_snap_window_sec(DEFAULT_PX_PER_SEC) as f32, 0.1);
+        // …capped at MAX_BEAT_SNAP_SEC on a deep zoom-out (px
+        // threshold would be 8s at 1px/s).
+        assert_eq!(
+            state.beat_snap_window_sec(1.0),
+            crate::markers::MAX_BEAT_SNAP_SEC
+        );
+        // Master toggle off zeroes the window regardless.
+        state.snap_enabled = false;
+        assert_eq!(state.beat_snap_window_sec(DEFAULT_PX_PER_SEC), 0.0);
+    }
+
+    #[test]
+    fn nearest_beat_snap_target_wraps_markers_semantics() {
+        // Nearest within window; beyond window -> None.
+        assert_eq!(nearest_beat_snap_target(5.05, &[5.0, 10.0], 0.1), Some(5.0));
+        assert_eq!(nearest_beat_snap_target(5.25, &[5.0, 10.0], 0.1), None);
+        // Inclusive window edge.
+        assert_eq!(nearest_beat_snap_target(5.25, &[5.0], 0.25), Some(5.0));
+        // Tie -> earlier slice entry (markers slice-order rule).
+        assert_eq!(nearest_beat_snap_target(5.25, &[5.0, 5.5], 0.5), Some(5.0));
+        // Invalid targets skipped; invalid query/window -> None.
+        assert_eq!(
+            nearest_beat_snap_target(0.05, &[f64::NAN, -1.0, f64::INFINITY], 0.1),
+            None
+        );
+        assert_eq!(nearest_beat_snap_target(f64::NAN, &[5.0], 0.1), None);
+        assert_eq!(nearest_beat_snap_target(5.0, &[5.0], f64::NAN), None);
+        assert_eq!(nearest_beat_snap_target(5.0, &[5.0], -1.0), None);
+        // Window sanitizer caps at MAX_BEAT_SNAP_SEC: a 5s window
+        // behaves as 1s (distance 1.0 snaps, 1.5 does not).
+        assert_eq!(nearest_beat_snap_target(2.0, &[1.0], 5.0), Some(1.0));
+        assert_eq!(nearest_beat_snap_target(2.5, &[1.0], 5.0), None);
+        // Empty targets -> None.
+        assert_eq!(nearest_beat_snap_target(5.0, &[], 0.1), None);
+    }
+
+    #[test]
+    fn beat_snap_trim_presnap_then_clamp_and_disabled_noop() {
+        // Subject clip spans 4..8, previous ends at 2, next at 9.
+        let clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 4.0), clip(0, 9.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.snap_to_beats = true;
+        state.set_beat_snap_targets(&[1.0, 3.0, 5.0, 7.5, 10.0]);
+        let window = state.beat_snap_window_sec(DEFAULT_PX_PER_SEC);
+        fn presnap(state: &TimelineState, desired: f32, window: f64) -> f32 {
+            state.snap_time_to_beat_target(desired as f64, window) as f32
+        }
+        // TrimLeft: desired 5.05 pre-snaps to the beat at 5.0, and
+        // the trim helper then keeps it.
+        approx(presnap(&state, 5.05, window), 5.0);
+        approx(trim_left_start_sec(&clips, 1, presnap(&state, 5.05, window)).unwrap(), 5.0);
+        approx(trim_left_start_sec(&clips, 1, presnap(&state, 2.95, window)).unwrap(), 3.0);
+        // Snap-then-clamp: a beat beyond the neighbour pre-snaps,
+        // but the neighbour bound still wins (no overlap).
+        approx(presnap(&state, 1.05, window), 1.0);
+        approx(trim_left_start_sec(&clips, 1, presnap(&state, 1.05, window)).unwrap(), 2.0);
+        // TrimRight: desired 7.45 pre-snaps to 7.5; a beat past the
+        // next clip clamps back to the neighbour start.
+        approx(presnap(&state, 7.45, window), 7.5);
+        approx(
+            trim_right_end_sec(&clips, 1, presnap(&state, 7.45, window), 20.0).unwrap(),
+            7.5,
+        );
+        approx(
+            trim_right_end_sec(&clips, 1, presnap(&state, 9.95, window), 20.0).unwrap(),
+            9.0,
+        );
+        // Gate off (either toggle): desired returns verbatim and
+        // the trim lands exactly where the unsnapped drag aimed.
+        state.snap_to_beats = false;
+        approx(presnap(&state, 5.05, window), 5.05);
+        approx(trim_left_start_sec(&clips, 1, presnap(&state, 5.05, window)).unwrap(), 5.05);
+        state.snap_to_beats = true;
+        state.snap_enabled = false;
+        approx(presnap(&state, 5.05, window), 5.05);
+        approx(
+            trim_right_end_sec(&clips, 1, presnap(&state, 7.45, window), 20.0).unwrap(),
+            7.45,
+        );
+    }
+
+    #[test]
+    fn beat_snap_blade_presnap_epsilon_and_disabled_noop() {
+        // Clip spans [2, 6); epsilon at default zoom is 0.1s.
+        let subject = clip(0, 2.0, 4.0);
+        let epsilon = blade_edge_epsilon_sec(DEFAULT_PX_PER_SEC);
+        let mut state = TimelineState::default();
+        state.snap_to_beats = true;
+        // Interior beat at 4.0 and an edge beat at 2.05 (within
+        // epsilon of the 2.0 start edge).
+        state.set_beat_snap_targets(&[2.05, 4.0]);
+        fn blade(
+            state: &TimelineState,
+            subject: &TimelineClip,
+            click: f64,
+            epsilon: f64,
+        ) -> Option<f64> {
+            let snapped = state.snap_time_to_beat_target(click, epsilon);
+            blade_split_time_at_with_epsilon(snapped, subject, epsilon)
+        }
+        // Click near the interior beat splits exactly at the beat;
+        // a click outside the beat window cuts at the click.
+        assert_eq!(blade(&state, &subject, 4.05, epsilon), Some(4.0));
+        assert_eq!(blade(&state, &subject, 4.25, epsilon), Some(4.25));
+        // Click just outside the edge epsilon would cut unsnapped,
+        // but it snaps onto the edge beat and correctly no-ops.
+        assert_eq!(blade(&state, &subject, 2.12, epsilon), None);
+        // Gate off: no pre-snap — the click cuts at itself.
+        state.snap_to_beats = false;
+        assert_eq!(blade(&state, &subject, 4.05, epsilon), Some(4.05));
+        assert_eq!(blade(&state, &subject, 2.12, epsilon), Some(2.12));
+        state.snap_to_beats = true;
+        state.snap_enabled = false;
+        assert_eq!(blade(&state, &subject, 4.05, epsilon), Some(4.05));
     }
 
     // -- horizontal scroll plumbing (T944) --------------------------------
