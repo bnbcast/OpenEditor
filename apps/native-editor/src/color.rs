@@ -4177,23 +4177,23 @@ pub fn apply_color_grade_rgba(
                     color_grade_rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
                 let hue = (hue + hue_shift_deg / 360.0).rem_euclid(1.0);
                 rgb = color_grade_hsl_to_rgb(hue, saturation, lightness);
-                for channel in 0..3 {
-                    rgb[channel] = color_grade_clamp01(rgb[channel]);
+                for channel in rgb.iter_mut() {
+                    *channel = color_grade_clamp01(*channel);
                 }
             }
             if saturation_factor != 1.0 {
                 let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                for channel in 0..3 {
-                    rgb[channel] = luma + (rgb[channel] - luma) * saturation_factor;
+                for channel in rgb.iter_mut() {
+                    *channel = luma + (*channel - luma) * saturation_factor;
                 }
             }
             if lightness_offset != 0.0 {
-                for channel in 0..3 {
-                    rgb[channel] += lightness_offset;
+                for channel in rgb.iter_mut() {
+                    *channel += lightness_offset;
                 }
             }
-            for channel in 0..3 {
-                rgb[channel] = color_grade_clamp01(rgb[channel]);
+            for channel in rgb.iter_mut() {
+                *channel = color_grade_clamp01(*channel);
             }
         }
 
