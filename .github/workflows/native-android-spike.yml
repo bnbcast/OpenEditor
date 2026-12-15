@@ -420,8 +420,10 @@ jobs:
       # Script-file pattern (android-emulator.yml: the runner executes
       # script: line-by-line in separate shells, so state lives in one
       # bash process). Deliberately NO dump_tool.py/uiautomator asserts:
-      # egui has no view hierarchy - pid + screencap + logcat are the
-      # evidence (plan section 3). Post-launch section 7.2 probes
+      # egui has no view hierarchy - pid + app-created logcat line + ANR
+      # grep + screencap + logcat are the evidence (plan section 3; the
+      # app-created/ANR gate is T2477 - pid alone masked a splash hang
+      # at T2467). Post-launch section 7.2 probes
       # (tap/resume/IME, in-script comments) append tap.png/resume.png/
       # ime.png, covered by the evidence upload's *.png wildcard.
       # Alpha id: disposable emulator only, uninstall first, never
@@ -461,6 +463,51 @@ jobs:
           adb shell dumpsys window windows | grep -i -m 2 -E "mCurrentFocus|mFocusedApp" || true
           adb exec-out screencap -p > launch.png; test -s launch.png
           test -n "$PID"
+          # --- T2477 hardened app-created gate (T2467 lesson, 1fcc6fc9) ---
+          # Pid-alive alone passed a splash-hung app (pid alive, stock
+          # splash up, app never created its event loop/presented). The
+          # primary signal is therefore NOT a launch.png size/content
+          # heuristic (splash ~75KB vs real UI ~60KB - fragile): it is the
+          # RustStdoutStderr/main-buffer app-created line. logcat.txt was
+          # dumped above BEFORE the pid assert (T1973/T2097), from the
+          # buffer cleared pre-launch, so grep the dumped file here at
+          # +20s, before any probe can mask the verdict. The ANR signature
+          # in the same dump is the secondary hang signal (ANR dialog =
+          # hang). On either failure: diagnostics + best-effort ANR traces
+          # first, then exit 1 - probes below never run on a hung splash,
+          # and upload-verification-evidence (if: always()) still collects
+          # launch.png/logcat.txt/dumpsys-activities.txt/anr-trace.txt.
+          collect_anr_traces() {
+            # Best-effort evidence only: every adb call ends || true so
+            # trace collection can never mask or replace the verdict.
+            {
+              echo "=== /data/anr listing ==="
+              adb shell ls -l /data/anr/ 2>&1 || true
+              echo "=== /data/anr/*.trace (adb exec-out cat) ==="
+              for trace in $(adb shell 'ls /data/anr/*.trace 2>/dev/null' 2>/dev/null | tr -d '\r' || true); do
+                echo "--- $trace ---"
+                adb exec-out cat "$trace" 2>&1 || true
+                echo ""
+              done
+              echo "=== /data/anr/traces.txt fallback ==="
+              adb exec-out cat /data/anr/traces.txt 2>&1 || true
+            } > anr-trace.txt 2>&1 || true
+            ls -lh anr-trace.txt 2>/dev/null || true
+          }
+          if ! grep -q "app created, entering event loop" logcat.txt; then
+            echo "::error::app-created evidence missing: 'app created, entering event loop' not in logcat.txt (pid ${PID:-none} alive at +20s but app never created its event loop - splash hang per T2467)"
+            echo "--- RustStdoutStderr/app context from logcat.txt ---"
+            grep -E -C 3 "RustStdoutStderr|with_android_app|run_native_android|eframe|wgpu|glow|openeditor|FATAL|AndroidRuntime|panic|UnsatisfiedLink|dlopen|Fatal signal|ANR in|isn't responding" logcat.txt || true
+            collect_anr_traces || true
+            exit 1
+          fi
+          if grep -Eq "isn't responding|ANR in video.openeditor" logcat.txt; then
+            echo "::error::ANR detected in logcat.txt (isn't responding / ANR in video.openeditor) - ANR dialog present = hang, not a presented app (T2467)"
+            grep -E -C 3 "isn't responding|ANR in video.openeditor" logcat.txt || true
+            collect_anr_traces || true
+            exit 1
+          fi
+          echo "app-created gate passed: 'app created, entering event loop' present in logcat.txt and no ANR signature at +20s"
           # Section 7.2 follow-up probes (ci-logs/ANDROID-SPIKE-RUNBOOK.md
           # section 7.2 items 1-3): probe actions are non-fatal (|| true /
           # warning) mirroring the dumpsys/grep style above; the pid
@@ -539,3 +586,4 @@ jobs:
             *.png
             logcat.txt
             dumpsys-activities.txt
+            anr-trace.txt

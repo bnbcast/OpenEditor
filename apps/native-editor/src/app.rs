@@ -3293,7 +3293,9 @@ pub struct NativeEditorApp {
     surface_heal_mask: u8,
     /// `update()` calls seen so far (T2443): incremented once per
     /// frame at the top of the heal block in `update`, so the first
-    /// frame is `1`. `0` in `blank`.
+    /// frame is `1`. `0` in `blank`. T2475 reuses this counter for
+    /// the startup wgpu->glow escalation window (see
+    /// `should_escalate_surface`).
     surface_frame_count: u64,
     /// Live inner size (points) captured when the frame-30 grow shot
     /// was sent (T2443), for the frame-31 restore; `None` in `blank`
@@ -3303,6 +3305,26 @@ pub struct NativeEditorApp {
     /// detecting a maximized -> restored transition; `false` in
     /// `blank`.
     surface_was_maximized: bool,
+    /// T2475 per-attempt wgpu surface-escalation state, shared with
+    /// this attempt's surface-error handler (the handler increments
+    /// `recreations`; `update` reads it and sets `escalated` when it
+    /// closes the wgpu attempt). Injected by the launch creator
+    /// closures in `launch_native` / `launch_native_android` after
+    /// construction; `None` in `blank` (tests, preview path) — the
+    /// preview builder (`run_native_with_app`) installs the handler
+    /// with a standalone, unlinked state and never escalates.
+    surface_escalation: Option<Arc<SurfaceEscalationState>>,
+    /// T2475: only the wgpu launch attempt may escalate to glow.
+    /// Set together with `surface_escalation` by the creator
+    /// closures (wgpu attempt `true`, glow attempt `false`); the
+    /// armed gate is what scopes the shared counter to one attempt
+    /// even though state objects outlive a single frame. `false`
+    /// in `blank`.
+    surface_escalate_armed: bool,
+    /// T2475 one-shot latch: set in `update` the frame the Close
+    /// for the glow retry is sent, so the diagnostic + Close fire
+    /// exactly once per attempt. `false` in `blank`.
+    surface_escalated: bool,
 }
 
 /// One floating-window toggle shared by the View and Window menus
@@ -3570,6 +3592,9 @@ impl NativeEditorApp {
             surface_frame_count: 0,
             surface_nudge_base: None,
             surface_was_maximized: false,
+            surface_escalation: None,
+            surface_escalate_armed: false,
+            surface_escalated: false,
         }
     }
 
@@ -16858,6 +16883,52 @@ impl eframe::App for NativeEditorApp {
         // no scheduled bit.
         {
             self.surface_frame_count = self.surface_frame_count.saturating_add(1);
+            // T2475: startup wgpu -> glow escalation. If this
+            // attempt's surface-error handler has already spent its
+            // recreation budget (shared counter >=
+            // `MAX_SURFACE_RECREATIONS`) while still in the startup
+            // window, the wgpu swapchain is wedged (permanent white
+            // on DX12/WARP): latch `surface_escalated` (on `self` and
+            // in the shared state the launch fn reads after
+            // `run_native` returns), log once, and Close this
+            // attempt so `run_native_with_fallback` retries with
+            // glow (a clean Close returns `Ok`, so the fallback
+            // chain checks the shared `escalated` flag explicitly —
+            // see `launch_native`). Shutdowns + `dirty = false`
+            // mirror the Allow-close precedent in
+            // `apply_close_choice` so an echoed close cannot be
+            // vetoed with `CancelClose` by `handle_close_request`.
+            // Glow/preview instances are unarmed/unlinked and never
+            // reach this (`should_escalate_surface`).
+            let escalate_recreations = self
+                .surface_escalation
+                .as_ref()
+                .map(|state| state.recreations.load(std::sync::atomic::Ordering::SeqCst))
+                .filter(|&recreations| {
+                    should_escalate_surface(
+                        recreations,
+                        self.surface_frame_count,
+                        self.surface_escalate_armed,
+                        self.surface_escalated,
+                    )
+                });
+            if let Some(recreations) = escalate_recreations {
+                self.surface_escalated = true;
+                if let Some(state) = &self.surface_escalation {
+                    state
+                        .escalated
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                eprintln!(
+                    "openeditor-native: wgpu surface failed repeatedly at startup ({} recreations by frame {}); closing wgpu attempt to retry with glow renderer",
+                    recreations, self.surface_frame_count
+                );
+                self.collab_disconnect(false);
+                self.shutdown_autosave_worker();
+                self.dirty = false;
+                self.close_prompt_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             let (now_maximized, current_size) = ctx.input(|i| {
                 let viewport = i.viewport();
                 (
@@ -17083,6 +17154,50 @@ fn window_size_from_settings(settings: &settings::Settings) -> (f32, f32, bool) 
 /// reconfiguring the swapchain on every failed acquire forever.
 const MAX_SURFACE_RECREATIONS: usize = 3;
 
+/// Last startup frame (exclusive) at which the wgpu surface
+/// escalation may fire (T2475): `update` calls are counted by
+/// `surface_frame_count` (first frame is `1`), so escalation is
+/// limited to frames `< 120`. A wedged swapchain that only fails
+/// after an established session (frame >= 120) stays on the T2435
+/// white-but-idle `SkipFrame` path instead of closing a working
+/// session the user may have interacted with.
+const MAX_SURFACE_ESCALATION_FRAME: u64 = 120;
+
+/// Per-launch-attempt wgpu surface-escalation state (T2475),
+/// shared (`Arc`) between that attempt's surface-error handler
+/// (increments `recreations` on every recoverable acquire error,
+/// including the beyond-budget ones the handler answers with
+/// `SkipFrame`) and the app instance created for the attempt
+/// (`NativeEditorApp::surface_escalation`, read in `update`), and
+/// read once more by the launch fn after `run_native` returns
+/// (`escalated`). One fresh state per attempt — never a
+/// process-static — so the glow attempt starts at zero and the
+/// armed gate alone scopes escalation to the wgpu attempt.
+#[derive(Debug, Default)]
+struct SurfaceEscalationState {
+    recreations: std::sync::atomic::AtomicUsize,
+    escalated: std::sync::atomic::AtomicBool,
+}
+
+/// Whether a wgpu attempt in its startup window exhausted its
+/// surface-recreation budget and should escalate to the glow
+/// retry (T2475): armed (wgpu attempt), not already escalated
+/// (one-shot latch), at least [`MAX_SURFACE_RECREATIONS`]
+/// recoverable acquire errors seen by the shared handler counter,
+/// and still before frame [`MAX_SURFACE_ESCALATION_FRAME`]. Pure;
+/// no I/O.
+fn should_escalate_surface(
+    recreations: usize,
+    frame_count: u64,
+    armed: bool,
+    already_escalated: bool,
+) -> bool {
+    armed
+        && !already_escalated
+        && recreations >= MAX_SURFACE_RECREATIONS
+        && frame_count < MAX_SURFACE_ESCALATION_FRAME
+}
+
 /// Whether a wgpu surface-acquire error is recoverable by
 /// reconfiguring the swapchain (T2435): `Timeout` / `Lost` /
 /// `Outdated` yes, `OutOfMemory` no. Vendored `wgpu-22.1.0
@@ -17148,13 +17263,17 @@ pub(crate) fn surface_error_recreates_with_budget(
 /// Bound: the handler fires once per failed acquire (per paint),
 /// so an unbounded `RecreateSurface` on a permanently wedged
 /// adapter would busy-loop configure→timeout→configure every
-/// frame. It therefore counts recoverable attempts in an
-/// `AtomicUsize` and returns `SkipFrame` once the prior count
-/// reaches [`MAX_SURFACE_RECREATIONS`]. The counter is monotonic per
-/// handler instance (= per launch attempt): the handler has no
+/// frame. It therefore counts recoverable attempts in the shared
+/// [`SurfaceEscalationState`] `AtomicUsize` and returns `SkipFrame`
+/// once the prior count reaches [`MAX_SURFACE_RECREATIONS`]. The
+/// counter is monotonic per handler instance (= per launch
+/// attempt; T2475 shares that same state with the app instance so
+/// `update` can escalate to glow once the budget is spent — see
+/// `should_escalate_surface`): the handler has no
 /// success signal (it is only called on error), so there is no
 /// point at which a later successful present could reset it —
-/// after the budget is spent, this attempt stays white-but-idle
+/// after the budget is spent, a startup attempt escalates to glow
+/// (T2475, above) and any later failure stays white-but-idle
 /// rather than thrashing. (A real OS resize still reconfigures
 /// independently via `on_window_resized` -> `configure_surface`,
 /// `winit.rs:342,396`, so minimize/restore healing is unaffected
@@ -17164,15 +17283,18 @@ pub(crate) fn surface_error_recreates_with_budget(
 /// this app does not surface); non-recreatable and exhausted
 /// errors log nothing, so a wedged surface cannot flood stderr
 /// per frame.
-fn surface_error_handler() -> Arc<
+fn surface_error_handler(
+    shared: Arc<SurfaceEscalationState>,
+) -> Arc<
     dyn Fn(eframe::wgpu::SurfaceError) -> eframe::egui_wgpu::SurfaceErrorAction + Send + Sync,
 > {
-    let recreations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Arc::new(move |error: eframe::wgpu::SurfaceError| {
         if !surface_error_recreates(&error) {
             return eframe::egui_wgpu::SurfaceErrorAction::SkipFrame;
         }
-        let prior = recreations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let prior = shared
+            .recreations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !surface_error_recreates_with_budget(&error, prior) {
             return eframe::egui_wgpu::SurfaceErrorAction::SkipFrame;
         }
@@ -17204,7 +17326,17 @@ impl LaunchAttempt {
     /// launch chain's signatures live in `main.rs`), so it loads the
     /// same settings file [`NativeEditorApp::new`] loads — one extra
     /// read per attempt, no signature change.
-    fn options(self) -> eframe::NativeOptions {
+    ///
+    /// T2475: `surface_state` is the per-attempt escalation state
+    /// the launch fn created for this attempt; the wgpu branch
+    /// installs [`surface_error_handler`] sharing it (a `None`
+    /// there gets a fresh, app-unlinked state). The launch fn
+    /// passes its `Some` clone into the app creator closure so the
+    /// app instance and the handler count into the same state.
+    fn options(
+        self,
+        surface_state: Option<Arc<SurfaceEscalationState>>,
+    ) -> eframe::NativeOptions {
         let renderer = match self {
             Self::Wgpu => eframe::Renderer::Wgpu,
             Self::Glow => eframe::Renderer::Glow,
@@ -17248,8 +17380,13 @@ impl LaunchAttempt {
             // recreating it on acquire errors, instead of the
             // vendored default SkipFrame-forever handler (see
             // `surface_error_handler`). Wgpu attempt only; the glow
-            // attempt below never installs it.
-            options.wgpu_options.on_surface_error = surface_error_handler();
+            // attempt below never installs it. T2475: the handler
+            // shares this attempt's escalation state so `update`
+            // can close-and-retry-glow once the budget is spent.
+            options.wgpu_options.on_surface_error = surface_error_handler(
+                surface_state
+                    .unwrap_or_else(|| Arc::new(SurfaceEscalationState::default())),
+            );
         }
         options
     }
@@ -17267,9 +17404,10 @@ impl LaunchAttempt {
     fn options_android(
         self,
         android_app: winit::platform::android::activity::AndroidApp,
+        surface_state: Option<Arc<SurfaceEscalationState>>,
     ) -> eframe::NativeOptions {
         use winit::platform::android::EventLoopBuilderExtAndroid as _;
-        let mut options = self.options();
+        let mut options = self.options(surface_state);
         options.event_loop_builder = Some(Box::new(move |builder| {
             builder.with_android_app(android_app);
         }));
@@ -17287,22 +17425,58 @@ impl LaunchAttempt {
 /// `project_path` into it (T1234 integrator note: a validated CLI
 /// project is opened right after construction; `false` leaves the
 /// welcome screen up with an "Open failed" status).
+///
+/// T2475: returns `(result, escalated)` — `escalated` is this
+/// attempt's shared `SurfaceEscalationState` `escalated` flag
+/// after `run_native` returns. The fresh per-attempt state created
+/// here is passed to the options builder (the wgpu handler counts
+/// into it) and cloned into the app instance in the creator
+/// closure, armed only for the wgpu attempt. A clean
+/// `ViewportCommand::Close` (the escalation exit) makes
+/// `run_native` return `Ok(())`, which the fallback chain would
+/// otherwise read as success and exit the app instead of retrying
+/// glow — hence the explicit flag rather than converting to an
+/// `eframe::Error`.
 fn launch_native(
     attempt: LaunchAttempt,
     project_path: Option<PathBuf>,
-) -> eframe::Result<()> {
-    eframe::run_native(
+) -> (eframe::Result<()>, bool) {
+    let surface_state = Arc::new(SurfaceEscalationState::default());
+    let surface_armed = matches!(attempt, LaunchAttempt::Wgpu);
+    let app_surface_state = surface_state.clone();
+    let result = eframe::run_native(
         "OpenEditor Native",
-        attempt.options(),
+        attempt.options(Some(surface_state.clone())),
         Box::new(move |cc| {
             let mut app = NativeEditorApp::new(cc);
+            app.surface_escalation = Some(app_surface_state.clone());
+            app.surface_escalate_armed = surface_armed;
             if let Some(path) = project_path.clone() {
                 app.open_project_path(path);
             }
             eprintln!("openeditor-native: app created, entering event loop");
             Ok(Box::new(app))
         }),
-    )
+    );
+    let escalated = surface_state
+        .escalated
+        .load(std::sync::atomic::Ordering::SeqCst);
+    (result, escalated)
+}
+
+/// The glow retry shared by both wgpu exits in
+/// [`run_native_with_fallback`] (launch `Err`, and the T2475
+/// surface escalation). Logs the both-attempts-failed line naming
+/// the remaining software-stack route when glow also fails.
+fn launch_glow_fallback(project_path: Option<PathBuf>) -> eframe::Result<()> {
+    eprintln!("openeditor-native: starting eframe (glow renderer)");
+    let (result, _escalated) = launch_native(LaunchAttempt::Glow, project_path);
+    if let Err(glow_err) = &result {
+        eprintln!(
+            "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
+        );
+    }
+    result
 }
 
 /// Run the editor, trying the wgpu renderer first and falling back to
@@ -17318,6 +17492,10 @@ fn launch_native(
 /// change. Stage lines go to stderr so headless logs show how far
 /// launch got. If both attempts fail, the glow attempt's error is
 /// returned (printed by `main`'s `Termination` impl as today).
+/// T2475: a wgpu attempt whose surface recreations repeatedly
+/// fail inside the startup window also reaches the glow retry —
+/// `update` closes it (a clean `Ok` exit the chain must not read
+/// as success) and the shared escalated flag routes it here.
 ///
 /// The wgpu attempt requests PRIMARY|GL backends (incl. DX12) with
 /// `HighPerformance` (see [`LaunchAttempt::options`]): on GPU-less
@@ -17335,20 +17513,25 @@ pub fn run_native_with_fallback(
     eprintln!(
         "openeditor-native: starting eframe (wgpu renderer; PRIMARY|GL incl. dx12/WARP software adapter as last resort)"
     );
-    match launch_native(LaunchAttempt::Wgpu, project_path.clone()) {
-        Ok(()) => Ok(()),
+    // T2475: an escalated wgpu attempt exits via a clean Close, so
+    // `run_native` returns `Ok(())` — without the explicit
+    // `surface_escalated` check that `Ok` would end the app here
+    // instead of reaching the glow retry below.
+    let (wgpu_result, surface_escalated) =
+        launch_native(LaunchAttempt::Wgpu, project_path.clone());
+    match wgpu_result {
+        Ok(()) if !surface_escalated => Ok(()),
+        Ok(()) => {
+            eprintln!(
+                "openeditor-native: wgpu surface repeatedly failed at startup; retrying with glow renderer"
+            );
+            launch_glow_fallback(project_path)
+        }
         Err(e) => {
             eprintln!(
                 "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
             );
-            eprintln!("openeditor-native: starting eframe (glow renderer)");
-            let result = launch_native(LaunchAttempt::Glow, project_path);
-            if let Err(glow_err) = &result {
-                eprintln!(
-                    "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
-                );
-            }
-            result
+            launch_glow_fallback(project_path)
         }
     }
 }
@@ -17365,21 +17548,49 @@ pub fn run_native() -> eframe::Result<()> {
 /// Android-only single launch attempt (PR-A): like [`launch_native`]
 /// but the options carry this attempt's `AndroidApp` clone in the
 /// `event_loop_builder` hook (see [`LaunchAttempt::options_android`]).
-/// No CLI project path exists on Android.
+/// No CLI project path exists on Android. T2475: mirrors
+/// [`launch_native`]'s `(result, escalated)` return and per-attempt
+/// shared surface state (armed on the wgpu attempt only).
 #[cfg(target_os = "android")]
 fn launch_native_android(
     attempt: LaunchAttempt,
     android_app: winit::platform::android::activity::AndroidApp,
-) -> eframe::Result<()> {
-    eframe::run_native(
+) -> (eframe::Result<()>, bool) {
+    let surface_state = Arc::new(SurfaceEscalationState::default());
+    let surface_armed = matches!(attempt, LaunchAttempt::Wgpu);
+    let app_surface_state = surface_state.clone();
+    let result = eframe::run_native(
         "OpenEditor Native",
-        attempt.options_android(android_app),
+        attempt.options_android(android_app, Some(surface_state.clone())),
         Box::new(move |cc| {
-            let app = NativeEditorApp::new(cc);
+            let mut app = NativeEditorApp::new(cc);
+            app.surface_escalation = Some(app_surface_state.clone());
+            app.surface_escalate_armed = surface_armed;
             eprintln!("openeditor-native: app created, entering event loop");
             Ok(Box::new(app))
         }),
-    )
+    );
+    let escalated = surface_state
+        .escalated
+        .load(std::sync::atomic::Ordering::SeqCst);
+    (result, escalated)
+}
+
+/// Android glow retry shared by both wgpu exits in
+/// [`run_native_android`] (T2475 mirror of [`launch_glow_fallback`]).
+#[cfg(target_os = "android")]
+fn launch_glow_fallback_android(
+    android_app: winit::platform::android::activity::AndroidApp,
+) -> eframe::Result<()> {
+    eprintln!("openeditor-native: starting eframe (glow renderer)");
+    let (result, _escalated) =
+        launch_native_android(LaunchAttempt::Glow, android_app);
+    if let Err(glow_err) = &result {
+        eprintln!(
+            "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
+        );
+    }
+    result
 }
 
 /// Android entry (PR-A): called from `android_main` (lib.rs /
@@ -17399,20 +17610,23 @@ pub fn run_native_android(
     eprintln!(
         "openeditor-native: starting eframe (wgpu renderer; PRIMARY|GL incl. dx12/WARP software adapter as last resort)"
     );
-    match launch_native_android(LaunchAttempt::Wgpu, android_app.clone()) {
-        Ok(()) => Ok(()),
+    // T2475: same clean-Close caveat as desktop — an escalated
+    // wgpu attempt returns `Ok(())`, routed to glow via the flag.
+    let (wgpu_result, surface_escalated) =
+        launch_native_android(LaunchAttempt::Wgpu, android_app.clone());
+    match wgpu_result {
+        Ok(()) if !surface_escalated => Ok(()),
+        Ok(()) => {
+            eprintln!(
+                "openeditor-native: wgpu surface repeatedly failed at startup; retrying with glow renderer"
+            );
+            launch_glow_fallback_android(android_app)
+        }
         Err(e) => {
             eprintln!(
                 "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
             );
-            eprintln!("openeditor-native: starting eframe (glow renderer)");
-            let result = launch_native_android(LaunchAttempt::Glow, android_app);
-            if let Err(glow_err) = &result {
-                eprintln!(
-                    "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
-                );
-            }
-            result
+            launch_glow_fallback_android(android_app)
         }
     }
 }
@@ -17437,8 +17651,12 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
     };
     // T2435: same bounded surface-recreate handler as the wgpu
     // launch attempt (this builder's default renderer is wgpu;
-    // see `surface_error_handler`).
-    options.wgpu_options.on_surface_error = surface_error_handler();
+    // see `surface_error_handler`). T2475: this preview path has
+    // no glow retry chain, so the handler gets a standalone,
+    // app-unlinked state and the app stays unarmed — a wedged
+    // preview surface degrades to SkipFrame instead of closing.
+    options.wgpu_options.on_surface_error =
+        surface_error_handler(Arc::new(SurfaceEscalationState::default()));
     eframe::run_native(
         "OpenEditor Native",
         options,
@@ -17577,6 +17795,92 @@ mod tests {
                 "budget(MAX+100) must skip for {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn should_escalate_surface_table_and_handler_shares_counter() {
+        // T2475: escalation fires exactly once, only on the armed
+        // (wgpu) attempt, only after the shared handler counter
+        // reaches the recreation budget, and only inside the
+        // startup window (frame < 120). Glow (unarmed) never
+        // escalates no matter the counter — its state is fresh,
+        // but the armed gate is the scoped guarantee.
+        assert_eq!(MAX_SURFACE_ESCALATION_FRAME, 120);
+        let cases: [(usize, u64, bool, bool, bool); 11] = [
+            // (recreations, frame, armed, already, expected)
+            (MAX_SURFACE_RECREATIONS, 1, true, false, true),
+            (MAX_SURFACE_RECREATIONS, 119, true, false, true),
+            (MAX_SURFACE_RECREATIONS + 100, 119, true, false, true),
+            (MAX_SURFACE_RECREATIONS, 120, true, false, false),
+            (MAX_SURFACE_RECREATIONS, 10_000, true, false, false),
+            (MAX_SURFACE_RECREATIONS - 1, 1, true, false, false),
+            (0, 1, true, false, false),
+            (0, 0, true, false, false),
+            (MAX_SURFACE_RECREATIONS, 1, true, true, false),
+            (usize::MAX, 1, false, false, false),
+            (MAX_SURFACE_RECREATIONS, 1, false, false, false),
+        ];
+        for (recreations, frame, armed, already, expected) in cases {
+            assert_eq!(
+                should_escalate_surface(recreations, frame, armed, already),
+                expected,
+                "recreations={recreations} frame={frame} armed={armed} already={already}"
+            );
+        }
+        // Plumbing pin: the handler built from a shared state
+        // counts recoverable errors into THAT state (the one the
+        // app instance reads in `update`), approves recreations
+        // 1..=MAX, then skips — while still counting — and an
+        // `OutOfMemory` spends no budget.
+        let state = Arc::new(SurfaceEscalationState::default());
+        let handler = surface_error_handler(state.clone());
+        use eframe::egui_wgpu::SurfaceErrorAction;
+        use eframe::wgpu::SurfaceError;
+        for prior in 0..MAX_SURFACE_RECREATIONS {
+            assert!(
+                matches!(
+                    handler(SurfaceError::Timeout),
+                    SurfaceErrorAction::RecreateSurface
+                ),
+                "error #{prior} must recreate"
+            );
+        }
+        assert_eq!(
+            state.recreations.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_SURFACE_RECREATIONS
+        );
+        assert!(
+            should_escalate_surface(
+                state.recreations.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                true,
+                false
+            ),
+            "exhausted shared counter must satisfy the escalation gate"
+        );
+        assert!(matches!(
+            handler(SurfaceError::Lost),
+            SurfaceErrorAction::SkipFrame
+        ));
+        assert!(matches!(
+            handler(SurfaceError::OutOfMemory),
+            SurfaceErrorAction::SkipFrame
+        ));
+        assert_eq!(
+            state.recreations.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_SURFACE_RECREATIONS + 1,
+            "beyond-budget recoverable errors count, OutOfMemory does not"
+        );
+        assert!(
+            !state.escalated.load(std::sync::atomic::Ordering::SeqCst),
+            "the handler never sets escalated; only `update` does"
+        );
+        // Blank defaults: unlinked + unarmed + unlatched, so
+        // headless/preview apps can never escalate.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.surface_escalation.is_none());
+        assert!(!app.surface_escalate_armed);
+        assert!(!app.surface_escalated);
     }
 
     #[test]
