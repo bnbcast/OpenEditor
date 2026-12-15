@@ -8918,7 +8918,7 @@ impl NativeEditorApp {
         for track in &mut file.project.timeline.tracks {
             for clip in &mut track.clips {
                 if clip.id == clip_id {
-                    clip.color_grading = Some(next);
+                    clip.color_grading = Some(next.clone());
                     written = true;
                     break;
                 }
