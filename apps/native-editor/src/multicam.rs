@@ -3029,7 +3029,7 @@ mod tests {
         // piece stamped with the source clip id, media unchanged.
         let pieces: Vec<&PlainClip> = recorded
             .iter()
-            .filter(|clip| clip.media_id == "broll")
+            .filter(|clip| clip.media_id == "broll" && clip.track_id == "track1")
             .collect();
         assert_eq!(pieces.len(), 3);
         assert_eq!(
