@@ -3202,7 +3202,73 @@ impl ExportRunner {
             Some(burn_in) => Some(burn_in.write_ass_in(&temp)?),
             None => None,
         };
-        if crate::export::xfade_joins_active(&plan.xfade_joins) {
+        // T2646: masked specs select the masked observed runners
+        // (outermost precedence; matte files written first).
+        let has_masks = video_clips.iter().any(|clip| !clip.masks.is_empty());
+        if has_masks {
+            crate::export::write_clip_mask_raw_files(&video_clips, &temp)
+                .map_err(stage_error_or_cancelled)?;
+        }
+        if has_masks && crate::export::xfade_joins_active(&plan.xfade_joins) {
+            if lut_segment.is_some() || burn_in_ass_path.is_some() {
+                crate::export::run_xfade_stage_observed_with_masks_lut_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    temp.path(),
+                    lut_segment.as_deref(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            } else {
+                crate::export::run_xfade_stage_observed_with_masks(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    temp.path(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+        } else if has_masks && lut_segment.is_some() {
+            crate::export::run_concat_stage_observed_with_masks_lut_burnin(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                temp.path(),
+                lut_segment.as_deref(),
+                burn_in_ass_path.as_deref(),
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else if has_masks && burn_in_ass_path.is_some() {
+            crate::export::run_concat_stage_observed_with_masks_burnin(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                temp.path(),
+                burn_in_ass_path.as_deref(),
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else if has_masks {
+            crate::export::run_concat_stage_observed_with_masks(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                temp.path(),
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else if crate::export::xfade_joins_active(&plan.xfade_joins) {
             if lut_segment.is_some() || burn_in_ass_path.is_some() {
                 crate::export::run_xfade_stage_observed_with_lut_burnin(
                     &ffmpeg,

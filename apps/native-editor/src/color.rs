@@ -277,10 +277,12 @@
 //! helpers [`curves_editor_normalize_points`],
 //! [`curves_editor_hit_test`], [`curves_editor_drag_clamp`],
 //! [`curves_editor_move_point`], [`curves_editor_add_point`] and
-//! [`curves_editor_delete_point`] behind it. It is not yet hosted
-//! in [`render_color_grade_section`] (still summary + reset) — see
-//! [`render_curves_editor`] for the hosting note and for its
-//! endpoint-y divergence from [`sanitize_curve_points`].
+//! [`curves_editor_delete_point`] behind it. It is hosted in
+//! [`render_color_grade_section`]; since T2645 both the editor
+//! normalize and [`sanitize_curve_points`] preserve a supplied
+//! endpoint `y` (web `CurvesEditor` parity — only a missing
+//! endpoint is inserted, at the identity `y`), so the section's
+//! trailing sanitize no longer snaps endpoint-`y` edits back.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -3740,16 +3742,49 @@ fn sanitize_curve_coordinate(value: f64) -> f64 {
 
 /// Sanitize a curves point list (see [`curves_filter_chain`] for the
 /// full contract): coordinates clamp to `0.0..=1.0` (non-finite
-/// become `0.0`), points sort by `x` then `y`, duplicate `x` values
-/// keep only the lowest `y`, and — for lists of at least two points
-/// — the endpoints are forced to `(0, 0)` and `(1, 1)` (supplied
-/// endpoint points are replaced, missing endpoints inserted,
-/// interior points kept). Lists of fewer than two points are
-/// returned clamped and sorted without forced endpoints.
+/// become `0.0`, except a supplied right endpoint's `y` — see
+/// below), points sort by `x` then `y`, and duplicate `x` values
+/// keep only the lowest `y`.
+///
+/// Endpoint contract (T2645, web parity): for lists of at least two
+/// points the result always spans `x = 0..=1`, but a *supplied*
+/// endpoint's `y` is preserved (clamped to `0.0..=1.0`; non-finite
+/// falls back to that side's identity default — `0.0` at the start,
+/// `1.0` at the end), matching the web `CurvesEditor.tsx`, whose
+/// endpoints move only vertically, and `buildCurveLut8` in
+/// `color-grading-engine.ts`, which inserts `(0, 0)` / `(1, 1)`
+/// only when no endpoint at that `x` is supplied and otherwise
+/// applies the points as-is. Only a *missing* endpoint is
+/// inserted, at `(0, 0)` / `(1, 1)`; interior points are kept
+/// unchanged (coordinates sanitized as above). Lists of fewer
+/// than two points are returned clamped and sorted without
+/// inserted endpoints.
+///
+/// Behaviour change (T2645): before this change supplied endpoint
+/// `y` values were forced to `0` / `1` here, so endpoint-`y` edits
+/// snapped back at apply/host time. Sanitizing only maps points
+/// at apply time — it never rewrites stored points — so clips
+/// graded before this change with snapped endpoints stay snapped
+/// (their persisted points on disk are unchanged), while stored
+/// non-standard endpoints (e.g. from web projects) are now
+/// honored instead of being discarded.
 pub fn sanitize_curve_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut cleaned: Vec<(f64, f64)> = points
         .iter()
-        .map(|&(x, y)| (sanitize_curve_coordinate(x), sanitize_curve_coordinate(y)))
+        .map(|&(x, y)| {
+            let x = sanitize_curve_coordinate(x);
+            // A right endpoint (after clamping) with a non-finite
+            // `y` falls back to its identity default `1.0`, not the
+            // generic `0.0` — mirroring the missing-endpoint insert
+            // below. The left side's generic fallback `0.0` already
+            // is its identity default.
+            let y = if x == 1.0 && !y.is_finite() {
+                1.0
+            } else {
+                sanitize_curve_coordinate(y)
+            };
+            (x, y)
+        })
         .collect();
     cleaned.sort_by(|left, right| {
         left.0
@@ -3764,18 +3799,33 @@ pub fn sanitize_curve_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     if cleaned.len() < 2 {
         return cleaned;
     }
-    let mut result: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+    // Preserve a supplied endpoint's `y` per side; insert the
+    // identity endpoint only when none was supplied at that `x`.
+    // Sorting by `x` then `y` plus skipping subsequent duplicates
+    // keeps the lowest `y` per `x`, endpoints included — the same
+    // rule [`curves_editor_normalize_points`] applies.
+    let mut start_y = 0.0;
+    let mut end_y = 1.0;
+    let mut result: Vec<(f64, f64)> = Vec::new();
+    let mut last_x: Option<f64> = None;
     for &(x, y) in &cleaned {
-        if x > 0.0 && x < 1.0 {
-            if let Some(last) = result.last() {
-                if x > last.0 {
-                    result.push((x, y));
-                }
-            }
+        if last_x == Some(x) {
+            continue;
+        }
+        last_x = Some(x);
+        if x == 0.0 {
+            start_y = y;
+        } else if x == 1.0 {
+            end_y = y;
+        } else {
+            result.push((x, y));
         }
     }
-    result.push((1.0, 1.0));
-    result
+    let mut sanitized = Vec::with_capacity(result.len() + 2);
+    sanitized.push((0.0, start_y));
+    sanitized.extend(result);
+    sanitized.push((1.0, end_y));
+    sanitized
 }
 
 /// Build the ffmpeg `curves` fragment for one shared point list,
@@ -3794,6 +3844,11 @@ pub fn sanitize_curve_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// all-diagonal list, sorted or not). Numbers are formatted with
 /// the grade builders' shared 4-decimal trimming, as in the other
 /// builders.
+///
+/// Endpoint `y` values are emitted verbatim from the sanitized
+/// points (T2645): ffmpeg `curves` accepts endpoint `y != 0` / `1`
+/// (e.g. `"curves=r='0/0.2 1/0.8'"`), so a supplied non-standard
+/// endpoint makes the chain active rather than identity.
 pub fn curves_filter_chain(points: &[(f64, f64)]) -> Option<String> {
     if points.len() < 2 {
         return None;
@@ -3952,12 +4007,15 @@ fn sample_curve_points(points: &[(f64, f64)], x: f64) -> f64 {
 
 /// Build the 256-entry curve LUT for [`apply_color_grade_rgba`] from
 /// `points`: the list is sanitized first ([`sanitize_curve_points`]
-/// — coordinates clamped, sorted by `x`, duplicate `x` dropped,
-/// endpoints forced to `(0, 0)` / `(1, 1)` for lists of at least two
-/// points), then each byte `i` maps through piecewise-linear
+/// — coordinates clamped, sorted by `x`, duplicate `x` dropped, a
+/// supplied endpoint's `y` preserved and a missing endpoint
+/// inserted at `(0, 0)` / `(1, 1)` for lists of at least two
+/// points; T2645), then each byte `i` maps through piecewise-linear
 /// interpolation between successive control points at `x = i / 255`
-/// (outside the point range the nearest endpoint value holds; a
-/// list of fewer than two points yields the identity LUT).
+/// (outside the point range the nearest endpoint value holds — so
+/// entry `0` is the start endpoint's `y` and entry `255` the end
+/// endpoint's `y`, now honored as supplied; a list of fewer than
+/// two points yields the identity LUT).
 ///
 /// Piecewise-linear is the monotonic interpolation the preview
 /// specifies: it passes exactly through every control point and
@@ -4561,7 +4619,10 @@ fn web_hsl_from_native(
 
 /// Web curves -> native points: the master `rgb` curve verbatim
 /// (no endpoint forcing here — the native filter sanitizes at apply
-/// time, see `sanitize_curve_points`). LOSS in panel state only:
+/// time, see `sanitize_curve_points`, which since T2645 preserves
+/// a supplied endpoint `y`, so web-authored endpoint-`y` edits are
+/// now honored at apply time rather than snapped to `0` / `1`).
+/// LOSS in panel state only:
 /// the per-channel `red`/`green`/`blue` curves have no native
 /// counterpart; the carrier retains them.
 fn curves_points_from_web(curves: &CurvesValues) -> Vec<(f64, f64)> {
@@ -4825,13 +4886,16 @@ const CURVES_EDITOR_DRAG_TEMP_ID: &str = "openeditor.color.curves_editor.drag";
 /// endpoints inserted at the identity `y` values `0` / `1`, so an
 /// empty list becomes [`CURVE_IDENTITY_POINTS`]).
 ///
-/// Deliberate divergence from [`sanitize_curve_points`]: a
-/// supplied endpoint's `y` is *preserved* here (the web
-/// `CurvesEditor.tsx` endpoints move vertically), whereas
-/// `sanitize_curve_points` forces endpoint `y` values to `0` / `1`
-/// for lists of at least two points. Callers that sanitize after
-/// editing (e.g. [`ColorGradeState::sanitize`]) therefore discard
-/// endpoint-`y` edits — see [`render_curves_editor`]. Pure.
+/// A supplied endpoint's `y` is *preserved* here (the web
+/// `CurvesEditor.tsx` endpoints move vertically) — aligned with
+/// [`sanitize_curve_points`] since T2645, which preserves it too
+/// for lists of at least two points, so callers that sanitize
+/// after editing (e.g. [`ColorGradeState::sanitize`]) no longer
+/// discard endpoint-`y` edits. The one remaining difference is
+/// list length: this normalize always returns the two endpoints
+/// (an empty list becomes [`CURVE_IDENTITY_POINTS`]), whereas
+/// `sanitize_curve_points` returns lists of fewer than two points
+/// clamped/sorted without inserted endpoints. Pure.
 pub fn curves_editor_normalize_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut cleaned: Vec<(f64, f64)> = points
         .iter()
@@ -5052,23 +5116,18 @@ pub fn curves_editor_delete_point(points: &mut Vec<(f64, f64)>, index: usize) ->
 /// - right-click or Alt-click a point:
 ///   [`curves_editor_delete_point`] (endpoints refuse).
 ///
-/// Endpoint-`y` divergence (hosting caveat): this editor
-/// preserves endpoint `y` ([`curves_editor_normalize_points`]),
-/// but [`sanitize_curve_points`] — run by
+/// Endpoint `y` (T2645): this editor preserves endpoint `y`
+/// ([`curves_editor_normalize_points`]), and
+/// [`sanitize_curve_points`] — run by
 /// [`ColorGradeState::sanitize`], [`curves_filter_chain`] and the
-/// preview LUT builder — forces endpoints to `(0, 0)` / `(1, 1)`.
-/// Interior edits survive that sanitize; endpoint-`y` edits do
-/// not until the sanitize contract changes. Do not sanitize the
-/// list immediately after this editor if endpoint `y` must stick.
+/// preview LUT builder — now preserves it too, so endpoint-`y`
+/// drags survive the sanitize that follows this editor when it
+/// is hosted.
 ///
-/// Not yet hosted: [`render_color_grade_section`] still renders
-/// the summary + reset (its `CURVE_POINT_EDITING_LABEL`); hosting
-/// is the integrator's follow-up — replace those summary labels
-/// there with:
-///
-/// ```ignore
-/// render_curves_editor(ui, &mut grade.curves_points);
-/// ```
+/// Hosted in [`render_color_grade_section`] as
+/// `render_curves_editor(ui, &mut grade.curves_points)`, followed
+/// by that section's `grade.sanitize()` (which now keeps
+/// endpoint `y`).
 pub fn render_curves_editor(ui: &mut Ui, points: &mut Vec<(f64, f64)>) {
     *points = curves_editor_normalize_points(points);
 
@@ -5265,8 +5324,8 @@ fn render_color_wheel_row(
 /// (T1668): wheels rows (9 `DragValue`s — Lift `-1..=1`, Gamma
 /// `0.25..=4`, Gain `0..=2`; see [`COLOR_WHEEL_GAIN_MIN`] for why
 /// gain is not `-1..=1`), HSL sliders (hue `-180..=180` degrees,
-/// saturation and lightness `-1..=1`), and the curves summary (point
-/// count, [`CURVE_POINT_EDITING_LABEL`], and a "Reset curves"
+/// saturation and lightness `-1..=1`), and the curves point
+/// editor ([`render_curves_editor`], plus a "Reset curves"
 /// button), plus a "Reset color grade" button restoring the whole
 /// [`ColorGradeState`] to identity. Call it inside the same panel as
 /// [`render_color_panel`]; the existing panel signatures are
@@ -5394,7 +5453,8 @@ impl ColorGradePreset {
     /// Sanitise in place: trim `name` (blank ->
     /// [`UNTITLED_COLOR_GRADE_PRESET_NAME`]) and sanitize the grade
     /// via [`ColorGradeState::sanitize`] (wheels/HSL clamped,
-    /// non-finite to neutral, curves sorted with forced endpoints).
+    /// non-finite to neutral, curves sorted with a supplied
+    /// endpoint `y` preserved and missing endpoints inserted).
     /// After sanitising, the preset always applies cleanly.
     pub fn sanitize(&mut self) {
         let trimmed = self.name.trim();
@@ -8395,13 +8455,14 @@ LUT_3D_SIZE 2
             curves_filter_chain(&[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)]),
             None
         );
-        // Unsorted diagonal with forced endpoints is still identity.
+        // Unsorted diagonal (standard endpoints supplied) is still
+        // identity.
         assert_eq!(
             curves_filter_chain(&[(1.0, 1.0), (0.25, 0.25), (0.0, 0.0)]),
             None
         );
-        // Two identical diagonal interior points: endpoints forced,
-        // still the identity line.
+        // Two diagonal interior points: missing endpoints inserted
+        // at (0, 0) / (1, 1), still the identity line.
         assert_eq!(curves_filter_chain(&[(0.2, 0.2), (0.8, 0.8)]), None);
     }
 
@@ -8419,40 +8480,117 @@ LUT_3D_SIZE 2
     }
 
     #[test]
-    fn curves_sanitize_sorts_clamps_forces_endpoints_and_dedupes() {
-        // Unsorted, out-of-range coordinates clamp; supplied
-        // endpoints (0, 0.9) / (1, 0.1) are replaced by (0, 0) /
-        // (1, 1).
+    fn curves_sanitize_sorts_clamps_preserves_endpoint_y_and_dedupes() {
+        // Unsorted, out-of-range interior coordinates clamp;
+        // supplied endpoints (0, 0.9) / (1, 0.1) are preserved
+        // (T2645; previously forced to (0, 0) / (1, 1)).
         let points = [(0.75, 1.5), (0.25, -0.5), (0.0, 0.9), (1.0, 0.1)];
         assert_eq!(
             sanitize_curve_points(&points),
-            vec![(0.0, 0.0), (0.25, 0.0), (0.75, 1.0), (1.0, 1.0)]
+            vec![(0.0, 0.9), (0.25, 0.0), (0.75, 1.0), (1.0, 0.1)]
         );
         assert_eq!(
             curves_filter_chain(&points).as_deref(),
-            Some("curves=r='0/0 0.25/0 0.75/1 1/1'")
+            Some("curves=r='0/0.9 0.25/0 0.75/1 1/0.1'")
         );
-        // Missing endpoints are inserted.
+        // Missing endpoints are inserted at (0, 0) / (1, 1), exactly
+        // as before.
         assert_eq!(
             sanitize_curve_points(&[(0.5, 0.25), (0.25, 0.5)]),
             vec![(0.0, 0.0), (0.25, 0.5), (0.5, 0.25), (1.0, 1.0)]
         );
-        // Duplicate x keeps the lowest y (sort by x then y).
+        // One supplied endpoint is preserved, the other inserted.
+        assert_eq!(
+            sanitize_curve_points(&[(0.0, 0.3), (0.5, 0.4)]),
+            vec![(0.0, 0.3), (0.5, 0.4), (1.0, 1.0)]
+        );
+        assert_eq!(
+            sanitize_curve_points(&[(0.5, 0.4), (1.0, 0.7)]),
+            vec![(0.0, 0.0), (0.5, 0.4), (1.0, 0.7)]
+        );
+        // Supplied endpoint y clamps (rather than resetting to the
+        // identity default) when finite but out of range.
+        assert_eq!(
+            sanitize_curve_points(&[(0.0, 2.0), (0.5, 0.5), (1.0, -1.0)]),
+            vec![(0.0, 1.0), (0.5, 0.5), (1.0, 0.0)]
+        );
+        // Duplicate x keeps the lowest y (sort by x then y),
+        // endpoints included.
         assert_eq!(
             curves_filter_chain(&[(0.0, 0.0), (0.5, 0.75), (0.5, 0.25), (1.0, 1.0)])
                 .as_deref(),
             Some("curves=r='0/0 0.5/0.25 1/1'")
         );
-        // Non-finite coordinates fall back to 0.
+        assert_eq!(
+            sanitize_curve_points(&[
+                (0.0, 0.9),
+                (0.0, 0.2),
+                (0.5, 0.5),
+                (1.0, 0.8),
+                (1.0, 0.3)
+            ]),
+            vec![(0.0, 0.2), (0.5, 0.5), (1.0, 0.3)]
+        );
+        // Non-finite coordinates fall back to 0 — except a supplied
+        // right endpoint's y, which falls back to 1. A NaN x becomes
+        // x = 0, so its finite y is a preserved start endpoint.
         assert_eq!(
             sanitize_curve_points(&[(f64::NAN, 0.5), (0.5, f64::INFINITY)]),
-            vec![(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)]
+            vec![(0.0, 0.5), (0.5, 0.0), (1.0, 1.0)]
         );
-        // Fewer than two points: clamped/sorted, no forced endpoints.
+        assert_eq!(
+            sanitize_curve_points(&[(0.0, f64::NAN), (0.5, 0.25), (1.0, f64::INFINITY)]),
+            vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]
+        );
+        // Fewer than two points: clamped/sorted, no inserted endpoints.
         assert_eq!(sanitize_curve_points(&[(2.0, -1.0)]), vec![(1.0, 0.0)]);
         assert_eq!(sanitize_curve_points(&[]), Vec::<(f64, f64)>::new());
         // The builder does not mutate its input slice.
         assert_eq!(points, [(0.75, 1.5), (0.25, -0.5), (0.0, 0.9), (1.0, 0.1)]);
+    }
+
+    #[test]
+    fn curves_endpoint_y_preserved_through_sanitize_lut_sample_and_filter_chain() {
+        // T2645 web parity: supplied endpoint y survives sanitize,
+        // is sampled at x = 0 / 1 by the preview LUT builder, and
+        // is emitted verbatim by the ffmpeg curves chain.
+        let points = [(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)];
+        let cleaned = sanitize_curve_points(&points);
+        assert_eq!(cleaned, vec![(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)]);
+        assert_eq!(sample_curve_points(&cleaned, 0.0), 0.2);
+        assert_eq!(sample_curve_points(&cleaned, 1.0), 0.8);
+        let lut = build_color_grade_curve_lut(&points);
+        assert_eq!(lut[0], 51);
+        assert_eq!(lut[255], 204);
+        assert_eq!(
+            curves_filter_chain(&points).as_deref(),
+            Some("curves=r='0/0.2 0.5/0.25 1/0.8'")
+        );
+        // Endpoint-only departure from the diagonal is active, not
+        // identity (it sanitized to identity before T2645).
+        assert_eq!(
+            curves_filter_chain(&[(0.0, 0.2), (1.0, 0.8)]).as_deref(),
+            Some("curves=r='0/0.2 1/0.8'")
+        );
+        // Missing endpoints still insert the identity defaults in
+        // the LUT (entry 0 -> 0, entry 255 -> 255).
+        let inserted = build_color_grade_curve_lut(&[(0.5, 0.25), (0.25, 0.5)]);
+        assert_eq!(inserted[0], 0);
+        assert_eq!(inserted[255], 255);
+        // ColorGradeState::sanitize preserves endpoint y too (the
+        // hosted-panel path), and such a grade is not identity.
+        let mut grade = ColorGradeState {
+            curves_points: points.to_vec(),
+            ..ColorGradeState::default()
+        };
+        grade.sanitize();
+        assert_eq!(grade.curves_points, vec![(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)]);
+        assert!(!grade.is_identity());
+        // Preview apply honors both endpoints on the red channel
+        // only; green/blue/alpha untouched by the curves stage.
+        let mut frame = [0_u8, 10, 20, 255, 255, 30, 40, 128];
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &grade));
+        assert_eq!(frame, [51, 10, 20, 255, 204, 30, 40, 128]);
     }
 
     #[test]
@@ -8738,11 +8876,13 @@ LUT_3D_SIZE 2
 
         // In-range custom state: rendering alone (no input events)
         // leaves the wheels/HSL untouched and only sanitizes the
-        // curves list into canonical (sorted, forced-endpoint) form.
+        // curves list into canonical (sorted) form — with supplied
+        // endpoint y preserved (T2645), so the section's trailing
+        // sanitize does not snap editor endpoint-y edits back.
         let mut custom = ColorGradeState {
             wheels: ColorWheels { lift: [0.1, 0.0, 0.0], ..ColorWheels::default() },
             hsl: HslAdjustment { hue_shift_deg: 10.0, ..HslAdjustment::default() },
-            curves_points: vec![(1.0, 1.0), (0.5, 0.25), (0.0, 0.0)],
+            curves_points: vec![(1.0, 0.8), (0.5, 0.25), (0.0, 0.2)],
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -8751,7 +8891,7 @@ LUT_3D_SIZE 2
         });
         assert_eq!(custom.wheels.lift, [0.1, 0.0, 0.0]);
         assert_eq!(custom.hsl.hue_shift_deg, 10.0);
-        assert_eq!(custom.curves_points, vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]);
+        assert_eq!(custom.curves_points, vec![(0.0, 0.2), (0.5, 0.25), (1.0, 0.8)]);
         assert_eq!(CURVE_POINT_EDITING_LABEL, "Curve point editing coming soon");
     }
 
@@ -8991,7 +9131,8 @@ LUT_3D_SIZE 2
         let ctx = egui::Context::default();
         // No input events: rendering alone leaves every canonical
         // (already normalized) list unchanged, endpoints included
-        // (the editor preserves endpoint y; sanitize would not).
+        // (the editor preserves endpoint y, and sanitize_curve_points
+        // does too since T2645).
         for canonical in [
             vec![(0.0, 0.0), (1.0, 1.0)],
             vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)],

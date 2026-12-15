@@ -187,7 +187,16 @@
 //! present the same composition splices onto the overlay graph's
 //! terminal `[vout]` instead, producing `[vfinal]` (T2587; see
 //! the multi-track overlay paragraph below), while all-base argv
-//! stays byte-identical.
+//! stays byte-identical. Masked LUT/burn-in composition (T2646):
+//! the `*_with_masks_lut_burnin` builders/runners thread
+//! `mask_dir` through the masked per-input builders (the
+//! `alphamerge` matte splice stays per-clip, BEFORE the joins)
+//! and then splice the same terminal `lut3d` -> `subtitles`
+//! segments onto `[v]`/`[vout]` -> `[vfinal]`; the plain
+//! `build_*_with_lut_burnin` builders keep rejecting masked specs
+//! (they carry no `mask_dir` to name the matte files), so
+//! masked+LUT goes through the twins, while unmasked argv through
+//! a twin is byte-identical to the legacy LUT builder.
 //!
 //! Per-clip colour grading (T2565, MIGRATION 3.5.4 remainder): the
 //! project extractor carries each clip's persisted
@@ -260,14 +269,19 @@
 //! input per masked clip (one gray8 frame, `-stream_loop -1`, in
 //! `mask-{spec_index}.raw` under the export temp dir; see
 //! [`write_clip_mask_raw_files`] / [`TempExportDir::mask_raw_path`]),
-//! trimmed/`setpts`ed to the clip window, then merged: on the
-//! base/xfade (single-stream) path with `premultiply`, which
-//! composites the matte over black exactly like the preview pane
-//! (`alphamerge` alone would be a silent no-op there -- the
-//! `yuv420p` encode discards alpha but keeps the RGB outside the
-//! matte); on overlay specs with `alphamerge`, whose alpha
-//! survives the chain's trailing `format=yuva420p` into the
-//! `overlay` composite. Invert/combine/feather/expansion/opacity
+//! trimmed/`setpts`ed to the clip window, then merged with
+//! `alphamerge` (the gray luma becomes the picture's alpha,
+//! colour-safe): on the base/xfade (single-stream) path the
+//! merged stream is `premultiply=inplace=1`ed and pinned to
+//! `format=yuv420p`, compositing the matte over black exactly
+//! like the preview pane (bare `alphamerge` alone would be a
+//! silent no-op there -- the `yuv420p` encode discards alpha but
+//! keeps the RGB outside the matte -- and a two-input
+//! `premultiply` against the gray matte negotiates the main
+//! stream down to gray; both verified against the bundled
+//! ffmpeg); on overlay specs the merged alpha survives the
+//! chain's trailing `format=yuva420p` into the `overlay`
+//! composite. Invert/combine/feather/expansion/opacity
 //! are all handled by the shared preview rasterizer
 //! (`crate::preview::rasterize_mask_alpha`). Unsupported mask
 //! shapes reject by name at extract and in the builders -- see
@@ -276,7 +290,13 @@
 //! masked specs by name: the matte carrier needs a temp directory,
 //! so masked argv comes from the `*_with_masks` builders/runners
 //! (the orchestrator threads [`TempExportDir`] into them when any
-//! spec carries masks).
+//! spec carries masks). The observed masked runners (T2646:
+//! `run_*_stage_observed_with_masks[_burnin]` and the combined
+//! `run_*_stage_observed_with_masks_lut_burnin`) add the queue's
+//! progress/cancellation shape on the same builders, taking
+//! `mask_dir` (`temp.path()` in both orchestrators) with the
+//! matte files already written by the caller via
+//! [`write_clip_mask_raw_files`].
 //!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
@@ -2679,8 +2699,9 @@ pub struct ExportClipSpec {
     /// unmasked majority and the legacy shape. The concat/xfade and
     /// overlay builders render the combined matte per input AFTER
     /// `scale=` (see [`write_clip_mask_raw_files`] and the
-    /// `*_with_masks` builders) -- `premultiply` on the
-    /// single-stream path, `alphamerge` on overlay specs -- at
+    /// `*_with_masks` builders) -- `alphamerge` plus inplace
+    /// `premultiply` on the single-stream path, plain
+    /// `alphamerge` on overlay specs -- at
     /// canvas resolution via `crate::preview::rasterize_mask_alpha`.
     /// Unsupported shapes (effects masks, track mattes, unknown
     /// types, keyframed masks) reject by name at extract and in
@@ -3808,10 +3829,11 @@ fn validate_concat_export_clips(
 /// input, the clip chain terminates at `[<label>src]` instead of
 /// `[<label>]`, the matte input is trimmed/`setpts`ed through the
 /// same speed segment to the clip window (`[<label>mask]`), and
-/// `[<label>src][<label>mask]premultiply[<label>]` composites the
-/// matte over black -- the single-stream spelling of the preview's
-/// destination-in over its black pane (an `alphamerge` here would
-/// be discarded by the `yuv420p` encode, RGB and all). `None`
+/// `[<label>src][<label>mask]alphamerge,premultiply=inplace=1,
+/// format=yuv420p[<label>]` composites the matte over black --
+/// the single-stream spelling of the preview's destination-in
+/// over its black pane (bare `alphamerge` here would be
+/// discarded by the `yuv420p` encode, RGB and all). `None`
 /// (unmasked) emits the legacy single segment byte-identically.
 /// Assumes the clip already passed [`validate_concat_export_clips`]
 /// and that a `Some` mask index has its `-i` emitted by
@@ -3885,14 +3907,22 @@ fn concat_export_clip_chain(
             // post-scale `[<label>src]`; the gray matte input runs
             // the same trim/setpts/speed prefix (its window is the
             // clip's source span rebased to 0) into `[<label>mask]`;
-            // `premultiply` then multiplies the picture by the
-            // matte (`premultiply` reads the first plane of its
-            // second input -- the gray luma -- as alpha). The
-            // matte file holds one frame looped by the input's
-            // `-stream_loop -1`, so the trim window is what bounds
-            // it; every output frame sees the same static plane.
+            // `alphamerge` copies the matte luma into the picture's
+            // alpha (colour-safe), `premultiply=inplace=1` then
+            // multiplies the picture by its OWN alpha -- compositing
+            // the matte over black, the preview pane's semantics --
+            // and `format=yuv420p` pins the segment format for the
+            // concat/xfade folds. (Bare `alphamerge` would be a
+            // silent no-op here: the yuv420p encode discards alpha
+            // but keeps the RGB outside the matte; a two-input
+            // `premultiply` against the gray matte negotiates the
+            // main stream down to gray -- both verified against the
+            // bundled ffmpeg, T2641.) The matte file holds one
+            // frame looped by the input's `-stream_loop -1`, so the
+            // trim window is what bounds it; every output frame
+            // sees the same static plane.
             format!(
-                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]premultiply[{label}]",
+                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
                 format_concat_sec(clip.in_sec),
                 format_concat_sec(clip.out_sec),
                 format_concat_sec(clip.out_sec - clip.in_sec),
@@ -3949,7 +3979,8 @@ fn black_gap_chain(
 ///
 /// A masked spec (`mask_input_index` `Some`, T2641) splices
 /// the same post-scale matte as [`concat_export_clip_chain`] but
-/// merges with `alphamerge` instead of `premultiply`: the chain
+/// merges with `alphamerge` instead of the single-stream
+/// inplace-premultiply composite: the chain
 /// already ends in `format=yuva420p`, so the merged alpha
 /// survives into the `overlay` composite (outside the matte the
 /// overlay is transparent and the stream below shows through)
@@ -4324,7 +4355,8 @@ fn build_overlay_concat_export_args(
 ///   enabled keys and keys on black gap segments are named `Err`s.
 /// - Per-clip static masks (T2641): a spec's `masks` renders AFTER
 ///   its `scale=` (see [`build_concat_export_args_with_masks`]) as
-///   a `premultiply`/`alphamerge` splice against a per-clip gray
+///   an `alphamerge` splice (plus inplace `premultiply` on
+///   single-stream specs) against a per-clip gray
 ///   rawvideo matte input; this plain builder rejects any masked
 ///   spec by name (the matte needs a temp directory) instead of
 ///   silently exporting unmatted. Unsupported mask shapes and
@@ -5094,7 +5126,8 @@ pub fn build_xfade_export_args_with_lut_burnin(
 /// AFTER `scale=` (after any xfade normalisation and colour
 /// grade): `[i:v]...[v{i}src];[m:v]trim=start=0:end=<span>,
 /// setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][v{i}mask];
-/// [v{i}src][v{i}mask]premultiply[v{i}]` on base specs (matte over
+/// [v{i}src][v{i}mask]alphamerge,premultiply=inplace=1,
+/// format=yuv420p[v{i}]` on base specs (matte over
 /// black, the preview semantics) and
 /// `...[ov{j}src];[m:v]...[ov{j}mask];[ov{j}src][ov{j}mask]
 /// alphamerge[ov{j}]` on overlay specs (alpha survives into the
@@ -5153,7 +5186,8 @@ pub fn build_concat_export_args_with_masks_burnin(
 /// Masked inputs render through the same shared
 /// `concat_export_clip_chain` splice (after `scale=`, after the
 /// `fps=`/`format=yuv420p` xfade normalisation and any grade, as
-/// `premultiply` into `[v{i}]`), so masked labels feed the join
+/// `alphamerge,premultiply=inplace=1,format=yuv420p` into
+/// `[v{i}]`), so masked labels feed the join
 /// fold exactly like unmasked ones and the `yuv420p` format
 /// agreement `xfade` requires is preserved. An inactive `joins`
 /// slice delegates to the masked concat builder byte-identically.
@@ -5190,6 +5224,118 @@ pub fn build_xfade_export_args_with_masks_burnin(
     let (terminal_label, final_label) = terminal_segment_labels(clips);
     let mut args = build_xfade_export_args_with_masks(clips, joins, output, mask_dir)?;
     apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
+/// Masked LUT+burn-in variant of
+/// [`build_concat_export_args_with_masks_burnin`] (T2646): the
+/// [`build_concat_export_args_with_lut_burnin`] compositions over
+/// the masked builder. The per-clip matte splices
+/// (`alphamerge,...` after `scale=`) stay inside
+/// [`build_concat_export_args_with_masks`] exactly as there, and
+/// the terminal surgery ([`apply_lut_burnin_segments`]) then
+/// splices `lut_segment` (verbatim; `None` the identity case)
+/// BEFORE the burn-in `subtitles` segment on the masked graph's
+/// terminal label -- `[v]` -> `[vout]` all-base, `[vout]` ->
+/// `[vfinal]` with overlay specs (see
+/// [`terminal_segment_labels`]). Compositions, exactly:
+///
+/// - both `None`: delegates byte-identically to
+///   [`build_concat_export_args_with_masks`];
+/// - LUT only: `;[v]<lut_segment>[vout]` appended LAST;
+/// - burn-in only: exactly
+///   [`build_concat_export_args_with_masks_burnin`]'s argv;
+/// - both: `;[v]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vout]`
+///   -- LUT BEFORE burn-in, subtitles LAST.
+///
+/// With no masked spec every composition is byte-identical to
+/// the legacy [`build_concat_export_args_with_lut_burnin`] argv
+/// (`mask_dir` is then unused); the legacy builder itself keeps
+/// rejecting masked specs because it carries no `mask_dir` to
+/// name the matte files -- masked+LUT goes through this twin.
+/// The verbatim-segment contract and escape-first `Err`
+/// precedence (winning over clip validation and the empty
+/// `mask_dir` check) are
+/// [`build_concat_export_args_with_lut_burnin`]'s; otherwise
+/// clip/output validation errors are exactly
+/// [`build_concat_export_args_with_masks`]'s.
+pub fn build_concat_export_args_with_masks_lut_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    // Escape before building any argv, as in the legacy LUT
+    // builder: an unrepresentable path is a named Err here, never
+    // a corrupt filtergraph at spawn time (and it wins over the
+    // masked builder's empty-`mask_dir` check, which runs only
+    // once a base argv is actually built).
+    let escaped_burn_in = burn_in_ass.map(escape_subtitles_filter_path).transpose()?;
+    if lut_segment.is_none() && escaped_burn_in.is_none() {
+        return build_concat_export_args_with_masks(clips, output, mask_dir);
+    }
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_concat_export_args_with_masks(clips, output, mask_dir)?;
+    apply_lut_burnin_segments(
+        &mut args,
+        lut_segment,
+        escaped_burn_in.as_deref(),
+        terminal_label,
+        final_label,
+    )?;
+    Ok(args)
+}
+
+/// Masked LUT+burn-in variant of
+/// [`build_xfade_export_args_with_masks_burnin`] (T2646): the
+/// [`build_xfade_export_args_with_lut_burnin`] compositions over
+/// the masked xfade builder. The per-clip matte splices stay
+/// inside [`build_xfade_export_args_with_masks`] (post-`scale=`,
+/// post-xfade-normalisation, before the join fold), and the
+/// terminal surgery then splices `lut_segment` (verbatim; `None`
+/// the identity case) BEFORE the burn-in `subtitles` segment on
+/// the fold's terminal `[v]` (`[vout]` -> `[vfinal]` when
+/// inactive joins delegate to the overlay concat graph; see
+/// [`terminal_segment_labels`]). Compositions: both `None`
+/// delegates byte-identically to
+/// [`build_xfade_export_args_with_masks`] (an inactive `joins`
+/// slice keeps that delegation, so the argv is exactly
+/// [`build_concat_export_args_with_masks_lut_burnin`]'s); LUT
+/// only appends `;[v]<lut_segment>[vout]`; burn-in only is
+/// exactly [`build_xfade_export_args_with_masks_burnin`]'s argv;
+/// both appends
+/// `;[v]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vout]`
+/// (LUT before subtitles, subtitles LAST). With no masked spec
+/// every composition is byte-identical to the legacy
+/// [`build_xfade_export_args_with_lut_burnin`] argv; the legacy
+/// builder itself keeps rejecting masked specs (no `mask_dir`
+/// carrier) -- masked+LUT goes through this twin. Segment
+/// contract, escape-first precedence, and validation errors are
+/// the concat twin's ([`build_concat_export_args_with_masks_lut_burnin`]).
+pub fn build_xfade_export_args_with_masks_lut_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    // Escape before building any argv, as in the legacy LUT
+    // builder (see the concat twin).
+    let escaped_burn_in = burn_in_ass.map(escape_subtitles_filter_path).transpose()?;
+    if lut_segment.is_none() && escaped_burn_in.is_none() {
+        return build_xfade_export_args_with_masks(clips, joins, output, mask_dir);
+    }
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_xfade_export_args_with_masks(clips, joins, output, mask_dir)?;
+    apply_lut_burnin_segments(
+        &mut args,
+        lut_segment,
+        escaped_burn_in.as_deref(),
+        terminal_label,
+        final_label,
+    )?;
     Ok(args)
 }
 
@@ -5594,6 +5740,84 @@ pub fn run_xfade_stage_with_masks_burnin(
     let args =
         build_xfade_export_args_with_masks_burnin(clips, joins, output, mask_dir, burn_in_ass)
             .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked LUT+burn-in variant of [`run_concat_stage_with_masks_burnin`]
+/// (stage `'video'`, T2646): same exists-check-first order and
+/// `stage 'video': ` errors, but the argv is built by
+/// [`build_concat_export_args_with_masks_lut_burnin`] with
+/// `mask_dir`, `lut_segment` (verbatim; `None` the identity
+/// case) and `burn_in_ass` threaded through -- both `None`/`None`
+/// spawns exactly [`run_concat_stage_with_masks`]'s argv,
+/// burn-in-only is [`run_concat_stage_with_masks_burnin`]'s argv,
+/// and a LUT segment grades the masked graph's terminal stream
+/// before any burn-in draws captions. The caller owns writing
+/// the matte files first ([`write_clip_mask_raw_files`]); like
+/// [`run_concat_stage_with_lut_burnin`] it probes for neither
+/// filter (the caller's validation gates own those). The queue's
+/// observed form is [`run_concat_stage_observed_with_masks_lut_burnin`].
+pub fn run_concat_stage_with_masks_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_lut_burnin(
+        clips,
+        output,
+        mask_dir,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked LUT+burn-in variant of [`run_xfade_stage_with_masks_burnin`]
+/// (stage `'video'`, T2646): the argv is built by
+/// [`build_xfade_export_args_with_masks_lut_burnin`] for `clips` +
+/// `joins` with `mask_dir`, `lut_segment` (verbatim; `None` the
+/// identity case) and `burn_in_ass` threaded through -- both
+/// `None` spawns exactly [`run_xfade_stage_with_masks`]'s argv,
+/// burn-in-only is [`run_xfade_stage_with_masks_burnin`]'s argv,
+/// and a LUT segment grades the xfade fold's terminal stream
+/// before any burn-in. Same exists-check-first order and errors;
+/// probes for neither filter. The caller writes the matte files
+/// first ([`write_clip_mask_raw_files`]); the queue's observed
+/// form is [`run_xfade_stage_observed_with_masks_lut_burnin`].
+pub fn run_xfade_stage_with_masks_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks_lut_burnin(
+        clips,
+        joins,
+        output,
+        mask_dir,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
     run_video_filter_stage_args(ffmpeg, &args, output)
 }
 
@@ -6674,6 +6898,245 @@ pub fn run_xfade_stage_observed_with_lut_burnin(
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
+/// Observed static-mask variant of [`run_concat_stage_observed`]
+/// (stage `'video'`, T2646): same cancellation-first,
+/// exists-check-next order and stage-named errors as the observed
+/// plain runner, but the argv is built by
+/// [`build_concat_export_args_with_masks`], so each masked spec's
+/// matte is read from `mask_dir/mask-<spec index>.raw`. The
+/// caller owns writing those files first
+/// ([`write_clip_mask_raw_files`] into a [`TempExportDir`],
+/// passing `temp.path()` as `mask_dir`, is the orchestrated
+/// shape -- exactly what the sync orchestrator does before
+/// [`run_concat_stage_with_masks`]); this runner only spawns,
+/// through [`spawn_with_progress`] under stage name `"video"`.
+/// With no masked spec it spawns exactly
+/// [`run_concat_stage_observed`]'s argv. A pre-set cancel flag
+/// yields the bare [`STAGE_CANCELLED_ERROR`] before the
+/// exists-check, the builder, and any spawn.
+pub fn run_concat_stage_observed_with_masks(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks(clips, output, mask_dir)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked caption-burn-in variant of
+/// [`run_concat_stage_observed_with_masks`] (stage `'video'`,
+/// T2646): same cancellation-first, exists-check-next order and
+/// stage-named errors, but the argv is built by
+/// [`build_concat_export_args_with_masks_burnin`] with `mask_dir`
+/// and `burn_in_ass` threaded through (`None` burn-in spawns
+/// exactly [`run_concat_stage_observed_with_masks`]'s argv;
+/// `Some` appends the post-concat `subtitles` segment LAST, after
+/// the per-clip matte splices). Matte files are the caller's to
+/// write first ([`write_clip_mask_raw_files`]); like its plain
+/// sibling [`run_concat_stage_observed_with_burnin`] it probes
+/// for no filter.
+pub fn run_concat_stage_observed_with_masks_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_burnin(clips, output, mask_dir, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked LUT+burn-in variant of
+/// [`run_concat_stage_observed_with_masks_burnin`] (stage
+/// `'video'`, T2646): same cancellation-first, exists-check-next
+/// order and stage-named errors, but the argv is built by
+/// [`build_concat_export_args_with_masks_lut_burnin`] with
+/// `mask_dir`, `lut_segment` (verbatim; `None` the identity
+/// case) and `burn_in_ass` threaded through -- `None`/`None`
+/// spawns exactly [`run_concat_stage_observed_with_masks`]'s
+/// argv, burn-in-only is
+/// [`run_concat_stage_observed_with_masks_burnin`]'s argv, and
+/// both grade the masked graph's terminal stream (`lut3d` on
+/// `[v]`/`[vout]`) before drawing captions (subtitles LAST).
+/// Matte files are the caller's to write first
+/// ([`write_clip_mask_raw_files`]); like its LUT sibling
+/// [`run_concat_stage_observed_with_lut_burnin`] it resolves and
+/// probe-gates nothing itself (LUT-segment resolution and the
+/// `lut3d`/`subtitles` probes are the export queue's pre-stage
+/// validation). This is the runner the queue selects for
+/// masked+LUT (with or without burn-in) concat exports.
+pub fn run_concat_stage_observed_with_masks_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_lut_burnin(
+        clips,
+        output,
+        mask_dir,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Observed static-mask variant of [`run_xfade_stage_observed`]
+/// (stage `'video'`, T2646): same cancellation-first,
+/// exists-check-next order and stage-named errors, but the argv
+/// is built by [`build_xfade_export_args_with_masks`] for
+/// `clips` + `joins` with matte files under `mask_dir` (written
+/// beforehand by the caller, see [`write_clip_mask_raw_files`]);
+/// an all-`None` `joins` spawns exactly
+/// [`run_concat_stage_observed_with_masks`]'s argv by delegation.
+/// The queue selects this runner for masked xfade exports with
+/// neither a LUT segment nor a burn-in sidecar.
+pub fn run_xfade_stage_observed_with_masks(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks(clips, joins, output, mask_dir)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked caption-burn-in variant of
+/// [`run_xfade_stage_observed_with_masks`] (stage `'video'`,
+/// T2646): the argv is built by
+/// [`build_xfade_export_args_with_masks_burnin`] (`None` burn-in
+/// spawns exactly [`run_xfade_stage_observed_with_masks`]'s argv;
+/// `Some` appends the post-fold `subtitles` segment). Same
+/// cancellation-first, exists-check-next order and errors;
+/// probes for no filter. Matte files are the caller's to write
+/// first ([`write_clip_mask_raw_files`]).
+pub fn run_xfade_stage_observed_with_masks_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_xfade_export_args_with_masks_burnin(clips, joins, output, mask_dir, burn_in_ass)
+            .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked LUT+burn-in variant of
+/// [`run_xfade_stage_observed_with_masks_burnin`] (stage
+/// `'video'`, T2646; combined observed twin of
+/// [`run_xfade_stage_observed_with_lut_burnin`]): same
+/// cancellation-first, exists-check-next order and stage-named
+/// errors, but the argv is built by
+/// [`build_xfade_export_args_with_masks_lut_burnin`] for `clips`
+/// + `joins` with `mask_dir`, `lut_segment` (verbatim; `None`
+/// the identity case) and `burn_in_ass` threaded through --
+/// `None`/`None` spawns exactly
+/// [`run_xfade_stage_observed_with_masks`]'s argv (an all-`None`
+/// `joins` keeps the masked concat argv by delegation), and a
+/// LUT segment grades the xfade fold's terminal stream before
+/// any burn-in. Matte files are the caller's to write first
+/// ([`write_clip_mask_raw_files`]); like its LUT sibling it
+/// resolves and probe-gates nothing itself. This is the runner
+/// the queue selects for masked+LUT (with or without burn-in)
+/// xfade exports.
+pub fn run_xfade_stage_observed_with_masks_lut_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    lut_segment: Option<&str>,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks_lut_burnin(
+        clips,
+        joins,
+        output,
+        mask_dir,
+        lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
 /// Observed variant of [`run_final_mux_stage`] (stage `'mux'`,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
 /// and stage-named errors as the plain runner, but spawned through
@@ -7030,7 +7493,12 @@ impl TempExportDir {
 /// runs. Unmasked specs write nothing; with no masked spec this
 /// is an `Ok` no-op (no file, no spawn -- the rasterizer is pure
 /// CPU work over the spec vec). Files die with `temp`'s `Drop`
-/// like every other scratch file in the tree.
+/// like every other scratch file in the tree. Queue-facing
+/// (T2646): this writer is `pub` for the export-queue path, which
+/// calls it with its own [`TempExportDir`] just before stage
+/// `'video'` and passes `temp.path()` as the `mask_dir` argument
+/// of the observed masked runners -- the same spelling the sync
+/// orchestrator uses.
 ///
 /// Every `Err` is `stage 'video': `-prefixed exactly once:
 /// a masked black gap segment (no source to matte), an
@@ -19613,11 +20081,12 @@ mod tests {
     }
 
     #[test]
-    fn build_concat_export_args_with_masks_two_clip_golden_premultiply() {
+    fn build_concat_export_args_with_masks_two_clip_golden_alphamerge() {
         // T2641 golden: the masked first clip's matte input is
         // interleaved right after its own `-i` (clip b renumbers to
         // input 2), and the post-scale splice is
-        // `[v0src][v0mask]premultiply[v0]` between the scale chain
+        // `[v0src][v0mask]alphamerge,premultiply=...[v0]` between
+        // the scale chain
         // and the concat fold.
         let mut masked = concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080);
         masked.masks = vec![export_test_mask("clip-a", "mask-a")];
@@ -19633,7 +20102,7 @@ mod tests {
             pair(
                 &a,
                 "-filter_complex",
-                "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0src];[1:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]premultiply[v0];[2:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+                "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0src];[1:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]alphamerge,premultiply=inplace=1,format=yuv420p[v0];[2:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
             ),
             "{}",
             a.join(" ")
@@ -19681,7 +20150,7 @@ mod tests {
             pair(
                 &a,
                 "-filter_complex",
-                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[vsrc];[1:v]trim=start=0:end=2,setpts=PTS-STARTPTS[vmask];[vsrc][vmask]premultiply[v]"
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[vsrc];[1:v]trim=start=0:end=2,setpts=PTS-STARTPTS[vmask];[vsrc][vmask]alphamerge,premultiply=inplace=1,format=yuv420p[v]"
             ),
             "{}",
             a.join(" ")
@@ -19714,7 +20183,7 @@ mod tests {
     #[test]
     fn build_concat_export_args_with_masks_splice_after_crop_chroma_scale() {
         // The matte splice is POST-scale (after crop/chroma, which
-        // stay pre-scale): crop < colorkey < scale < premultiply.
+        // stay pre-scale): crop < colorkey < scale < alphamerge.
         let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
         clip.crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
         clip.chroma_key = Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5));
@@ -19726,7 +20195,12 @@ mod tests {
         )
         .expect("crop+chroma+mask builds");
         let graph = str_args(&args).join(" ");
-        let order = ["crop=iw", "colorkey=", "scale=1280:720", "premultiply[v]"]
+        let order = [
+            "crop=iw",
+            "colorkey=",
+            "scale=1280:720",
+            "alphamerge,premultiply=inplace=1,format=yuv420p[v]",
+        ]
             .map(|needle| graph.find(needle).expect("segment present"));
         assert!(
             order.windows(2).all(|w| w[0] < w[1]),
@@ -19735,11 +20209,12 @@ mod tests {
     }
 
     #[test]
-    fn build_xfade_export_args_with_masks_golden_premultiply_before_join() {
+    fn build_xfade_export_args_with_masks_golden_alphamerge_before_join() {
         use crate::transitions::TransitionAlignment;
         // T2641: the shared concat chain carries the matte splice
         // on the xfade path too -- after `scale=`/fps/format
-        // normalisation, `premultiply` into `[v0]`, then the join
+        // normalisation, `alphamerge,premultiply=...` into `[v0]`,
+        // then the join
         // fold consumes the matted label unchanged; clip b is
         // input 2. An inactive join delegates to the masked concat.
         let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
@@ -19763,7 +20238,7 @@ mod tests {
             pair(
                 &a,
                 "-filter_complex",
-                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0src];[1:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]premultiply[v0];[2:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v]"
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0src];[1:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]alphamerge,premultiply=inplace=1,format=yuv420p[v0];[2:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v]"
             ),
             "{}",
             a.join(" ")
@@ -20008,7 +20483,8 @@ mod tests {
         let a = str_args(&args);
         let graph = a.join(" ");
         assert!(
-            graph.contains("premultiply[v0]"), "{graph}"
+            graph.contains("alphamerge,premultiply=inplace=1,format=yuv420p[v0]"),
+            "{graph}"
         );
         assert!(
             graph.contains("concat=n=2:v=1:a=0[v];[v]subtitles='/tmp/captions.ass'[vout]"),
@@ -20040,10 +20516,608 @@ mod tests {
         .expect("masked xfade burn-in builds");
         let graph = str_args(&args).join(" ");
         assert!(
-            graph.contains("premultiply[v0];[2:v]")
+            graph.contains("alphamerge,premultiply=inplace=1,format=yuv420p[v0];[2:v]")
                 && graph.contains("xfade=transition=fade:duration=1:offset=4.5[v];[v]subtitles='/tmp/captions.ass'[vout]"),
             "{graph}"
         );
+    }
+
+    #[test]
+    fn build_with_masks_lut_burnin_golden_alphamerge_lut_subtitles_order() {
+        // T2646 golden (concat): the masked graph (per-clip
+        // `alphamerge` splice, matte input interleaved after the
+        // masked clip's `-i`) plus the terminal LUT -> subtitles
+        // composition on `[v]` -> `[vout]`, subtitles LAST.
+        let mut masked = concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked.clone(), concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720)];
+        let lut_segment = "lut3d='/tmp/look.cube'";
+        let args = build_concat_export_args_with_masks_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("masked concat with LUT and burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0src];[1:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]alphamerge,premultiply=inplace=1,format=yuv420p[v0];[2:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v];[v]lut3d='/tmp/look.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(a.join(" ").contains("mask-0.raw"), "{}", a.join(" "));
+        // Order: per-clip matte splice < terminal LUT < subtitles.
+        let graph = a.join(" ");
+        let matte = graph.find("alphamerge").expect("matte splice");
+        let lut = graph.find("lut3d=").expect("LUT segment");
+        let subtitles = graph.find("subtitles=").expect("subtitles segment");
+        assert!(
+            matte < lut && lut < subtitles,
+            "order matte < lut < subtitles: {graph}"
+        );
+        // LUT only: the single terminal splice, no subtitles.
+        let args = build_concat_export_args_with_masks_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            None,
+        )
+        .expect("masked concat with LUT only builds");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains("concat=n=2:v=1:a=0[v];[v]lut3d='/tmp/look.cube'[vout]"),
+            "{graph}"
+        );
+        assert!(!graph.contains("subtitles="), "{graph}");
+        // Burn-in only is exactly the masked burn-in builder; neither
+        // is exactly the masked builder.
+        assert_eq!(
+            build_concat_export_args_with_masks_lut_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None,
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("burn-in only delegates"),
+            build_concat_export_args_with_masks_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("masked burn-in builds")
+        );
+        assert_eq!(
+            build_concat_export_args_with_masks_lut_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None,
+                None,
+            )
+            .expect("neither delegates"),
+            build_concat_export_args_with_masks(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+            )
+            .expect("masked concat builds")
+        );
+        // Unmasked argv through the twin is byte-identical to the
+        // legacy LUT builder (and to the plain builder when neither
+        // terminal segment is present).
+        let plain = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        assert_eq!(
+            build_concat_export_args_with_masks_lut_burnin(
+                &plain,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("unmasked twin builds"),
+            build_concat_export_args_with_lut_burnin(
+                &plain,
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("legacy LUT builder builds")
+        );
+        assert_eq!(
+            build_concat_export_args_with_masks_lut_burnin(
+                &plain,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None,
+                None,
+            )
+            .expect("unmasked neither builds"),
+            build_concat_export_args(&plain, Path::new("joined.mp4"))
+                .expect("plain concat builds")
+        );
+        // Escape-first still wins (over the empty mask_dir check):
+        // an unrepresentable sidecar rejects by name before any
+        // argv is built.
+        let err = build_concat_export_args_with_masks_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new(""),
+            Some(lut_segment),
+            Some(Path::new(r"C:\Users\O'Brien\captions.ass")),
+        )
+        .expect_err("apostrophe burn-in path must fail before any argv is built");
+        assert!(err.contains("single quote"), "{err}");
+        // An empty mask_dir still rejects by name when a LUT is
+        // present (the masked builder runs before the splice).
+        let err = build_concat_export_args_with_masks_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new(""),
+            Some(lut_segment),
+            None,
+        )
+        .expect_err("empty mask_dir must fail");
+        assert!(err.contains("mask_dir must not be empty"), "{err}");
+        // Overlay terminal: the composition splices onto the overlay
+        // fold's `[vout]` producing `[vfinal]`, after the masked
+        // overlay's `alphamerge`.
+        let base = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        overlay.masks = vec![export_test_mask("clip-ov", "mask-ov")];
+        let args = build_concat_export_args_with_masks_lut_burnin(
+            &[base, overlay],
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("masked overlay with LUT and burn-in builds");
+        let a = str_args(&args);
+        let graph = a.join(" ");
+        assert!(
+            graph.contains("alphamerge[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout];[vout]lut3d='/tmp/look.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vfinal]"),
+            "{graph}"
+        );
+        assert!(pair(&a, "-map", "[vfinal]"), "{graph}");
+    }
+
+    #[test]
+    fn build_xfade_with_masks_lut_burnin_golden_and_delegations() {
+        use crate::transitions::TransitionAlignment;
+        // T2646 golden (xfade): matte splice before the join fold,
+        // terminal LUT -> subtitles on the fold's `[v]` last.
+        let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked.clone(), concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080)];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let lut_segment = "lut3d='/tmp/look.cube'";
+        let args = build_xfade_export_args_with_masks_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("masked xfade with LUT and burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0src];[1:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]alphamerge,premultiply=inplace=1,format=yuv420p[v0];[2:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v];[v]lut3d='/tmp/look.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        let graph = a.join(" ");
+        let matte = graph.find("alphamerge").expect("matte splice");
+        let fold = graph.find("xfade=").expect("join fold");
+        let lut = graph.find("lut3d=").expect("LUT segment");
+        let subtitles = graph.find("subtitles=").expect("subtitles segment");
+        assert!(
+            matte < fold && fold < lut && lut < subtitles,
+            "order matte < fold < lut < subtitles: {graph}"
+        );
+        // Neither delegates to the masked xfade builder; burn-in
+        // only is exactly the masked burn-in builder.
+        assert_eq!(
+            build_xfade_export_args_with_masks_lut_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None,
+                None,
+            )
+            .expect("neither delegates"),
+            build_xfade_export_args_with_masks(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+            )
+            .expect("masked xfade builds")
+        );
+        assert_eq!(
+            build_xfade_export_args_with_masks_lut_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None,
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("burn-in only delegates"),
+            build_xfade_export_args_with_masks_burnin(
+                &clips,
+                &joins,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("masked xfade burn-in builds")
+        );
+        // Inactive joins delegate through the masked concat graph,
+        // so the composition matches the concat twin exactly.
+        assert_eq!(
+            build_xfade_export_args_with_masks_lut_burnin(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("inactive joins with LUT build"),
+            build_concat_export_args_with_masks_lut_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("masked concat twin builds")
+        );
+        // Unmasked argv through the twin is byte-identical to the
+        // legacy LUT xfade builder.
+        let plain = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        assert_eq!(
+            build_xfade_export_args_with_masks_lut_burnin(
+                &plain,
+                &joins,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("unmasked twin builds"),
+            build_xfade_export_args_with_lut_burnin(
+                &plain,
+                &joins,
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("legacy LUT xfade builder builds")
+        );
+        // Empty mask_dir rejects by name.
+        let err = build_xfade_export_args_with_masks_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new(""),
+            Some(lut_segment),
+            None,
+        )
+        .expect_err("empty mask_dir must fail");
+        assert!(err.contains("mask_dir must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn run_concat_stage_observed_with_masks_missing_ffmpeg_and_cancel_first() {
+        // T2646: the observed masked concat runners mirror the
+        // observed LUT/burn-in runners -- cancellation first, then
+        // the exists-check, both before the builder and any spawn.
+        // The matte files need not exist here: every case fails
+        // before ffmpeg would read them.
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let mut masked = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked];
+        let err = run_concat_stage_observed_with_masks(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Exists-check before the builder: even an empty clip list
+        // (which the builder would reject) reports the binary.
+        let err = run_concat_stage_observed_with_masks(
+            &ffmpeg,
+            &[],
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // The burn-in twin keeps the same order.
+        let err = run_concat_stage_observed_with_masks_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the burn-in twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation wins over everything (bare, no prefix, no
+        // output) -- including the missing binary.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2646-cancelled-concat-masks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_concat_stage_observed_with_masks(
+            Path::new("."),
+            &clips,
+            &output,
+            Path::new("maskdir"),
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+        let err = run_concat_stage_observed_with_masks_burnin(
+            &ffmpeg,
+            &clips,
+            &output,
+            Path::new("maskdir"),
+            Some(Path::new("/tmp/captions.ass")),
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("cancellation must win over the missing binary too");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_xfade_stage_observed_with_masks_missing_ffmpeg_and_cancel_first() {
+        use crate::transitions::TransitionAlignment;
+        // T2646 xfade twins: same cancellation-first,
+        // exists-check-next order as the concat twins.
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked, concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080)];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let err = run_xfade_stage_observed_with_masks(
+            &ffmpeg,
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        let err = run_xfade_stage_observed_with_masks_burnin(
+            &ffmpeg,
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the burn-in twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation first, exactly as in the concat observed
+        // runners: bare string, no spawn, no output.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2646-cancelled-xfade-masks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_xfade_stage_observed_with_masks(
+            Path::new("."),
+            &clips,
+            &joins,
+            &output,
+            Path::new("maskdir"),
+            &cancelled_stage_observer(),
+            5.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+        let err = run_xfade_stage_observed_with_masks_burnin(
+            &ffmpeg,
+            &clips,
+            &joins,
+            &output,
+            Path::new("maskdir"),
+            None,
+            &cancelled_stage_observer(),
+            5.0,
+        )
+        .expect_err("cancellation must win over the missing binary too");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_masks_lut_burnin_observed_runners_missing_ffmpeg_and_cancel_first() {
+        use crate::transitions::TransitionAlignment;
+        // T2646 combined masked+LUT runners (observed + sync
+        // twins): cancellation / exists-check order identical to
+        // the plain masked and LUT runners.
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked, concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080)];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let lut_segment = "lut3d='/tmp/look.cube'";
+        let err = run_concat_stage_observed_with_masks_lut_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        let err = run_xfade_stage_observed_with_masks_lut_burnin(
+            &ffmpeg,
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            None,
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the xfade twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Sync twins: exists-check first, before the builder.
+        let err = run_concat_stage_with_masks_lut_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect_err("missing ffmpeg must be rejected by the sync twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        let err = run_xfade_stage_with_masks_lut_burnin(
+            &ffmpeg,
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(lut_segment),
+            None,
+        )
+        .expect_err("missing ffmpeg must be rejected by the sync xfade twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation first on both observed twins: bare string,
+        // no spawn, no output.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2646-cancelled-concat-masks-lut-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_concat_stage_observed_with_masks_lut_burnin(
+            Path::new("."),
+            &clips,
+            &output,
+            Path::new("maskdir"),
+            Some(lut_segment),
+            Some(Path::new("/tmp/captions.ass")),
+            &cancelled_stage_observer(),
+            5.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2646-cancelled-xfade-masks-lut-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_xfade_stage_observed_with_masks_lut_burnin(
+            Path::new("."),
+            &clips,
+            &joins,
+            &output,
+            Path::new("maskdir"),
+            Some(lut_segment),
+            None,
+            &cancelled_stage_observer(),
+            5.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
     }
 
     #[test]

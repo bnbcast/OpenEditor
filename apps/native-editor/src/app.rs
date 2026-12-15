@@ -5442,6 +5442,20 @@ pub struct NativeEditorApp {
     /// the state machine drops the plan when Countdown flips to
     /// Recording (T1315 §7.4).
     voiceover_take_start_sec: f64,
+    /// Active punch-in take plan (T2643): `Some` between a successful
+    /// `try_begin_punch_in` and the take's terminal flow (save /
+    /// cancel / refusal). Carries `original_playhead_sec` (pause +
+    /// seek restore) and `placement_start_sec` (latency-compensated
+    /// placement in `place_voiceover_take`); its presence also gates
+    /// the muted-while-recording transport pause in
+    /// `reconcile_voiceover` (a punch take needs a rolling transport).
+    voiceover_punch_plan: Option<crate::voiceover::PunchInStartPlan>,
+    /// Scheduled transport play for the punch-in seek
+    /// (`plan.play_after_delay_ms` after the begin click; T2643).
+    /// Polled in `update()` (`poll_voiceover_punch_play`, repaint-
+    /// scheduled); cleared by the play firing, a cancel/restore, or
+    /// any terminal punch flow.
+    voiceover_punch_play_due: Option<Instant>,
     /// Native export dialog state (T709): settings being edited plus
     /// progress/result mirrored from the shared queue each frame.
     export_dialog: crate::export_dialog::ExportDialogState,
@@ -6442,6 +6456,8 @@ impl NativeEditorApp {
             voiceover_open: false,
             voiceover_backend: None,
             voiceover_take_start_sec: 0.0,
+            voiceover_punch_plan: None,
+            voiceover_punch_play_due: None,
             export_dialog: crate::export_dialog::ExportDialogState::default(),
             export_open: false,
             export_queue: Arc::new(Mutex::new(crate::export_queue::ExportQueue::new())),
@@ -8128,6 +8144,9 @@ impl NativeEditorApp {
         } else {
             0.0
         };
+        // T2643 punch source sync: the transport loop marks are the
+        // panel's punch marks (see `sync_voiceover_punch_source`).
+        self.sync_voiceover_punch_source();
         // Step 2 (T1315 §5): Settings -> panel, only when not busy
         // (Countdown/Recording/Saving freeze prefs). While
         // Monitoring the device copy is deferred (the stream is
@@ -8153,6 +8172,10 @@ impl NativeEditorApp {
         // Step 3 (T1315 §8.3): stream-error poll, before the early
         // return so a closed-panel recording still fails honestly.
         self.poll_voiceover_stream_error();
+        // T2643 per-frame punch sync, also before the early return so
+        // a closed-panel punch take still auto-stops/refuses honestly
+        // (AutoStop runs the stop/save/place flow here).
+        self.sync_voiceover_punch_in();
         if !self.voiceover_open {
             // Closed: `backend_wired` keeps its last probed value
             // instead of re-enumerating every frame (T1208).
@@ -8165,6 +8188,13 @@ impl NativeEditorApp {
         // Step 6: lazy backend creation (probe + device refresh once).
         self.ensure_voiceover_backend();
         let mut open = self.voiceover_open;
+        // T2643: the app-side punch-in button's click is collected
+        // here and acted on after the window closes (the handler
+        // needs `&mut self`, which the render closure's disjoint
+        // borrows cannot give it), before the step-8 reconcile so
+        // the Countdown/Recording entry it installs is driven this
+        // same frame.
+        let mut punch_clicked = false;
         egui::Window::new(self.i18n.t("Voiceover", &[]))
             .id(egui::Id::new("openeditor.voiceover"))
             .open(&mut open)
@@ -8183,8 +8213,22 @@ impl NativeEditorApp {
                             .unwrap_or(0.0)
                     },
                 );
+                // T2643: punch-in record, beside the panel's Record
+                // (which stays the direct `start_take` path). Gated
+                // like Record while busy; the handler itself refuses
+                // honestly (not playing / no timeline / bad marks)
+                // via `try_begin_punch_in`.
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Punch-in record"))
+                    .clicked()
+                {
+                    punch_clicked = true;
+                }
             });
         self.voiceover_open = open;
+        if punch_clicked {
+            self.begin_voiceover_punch_in();
+        }
         // Step 8: drive the backend off panel transitions.
         self.reconcile_voiceover(&prev_state, &prev_prefs);
         // Step 9 (T1315 §5): panel -> settings clone-compare + save.
@@ -8213,6 +8257,11 @@ impl NativeEditorApp {
                 S::Countdown { .. } => {
                     self.voiceover_backend_cancel();
                     self.voiceover.cancel();
+                    // T2643: a punch countdown cancelled by closing
+                    // the window restores the transport like the
+                    // reconcile Idle branch (which this frame's
+                    // prev-state snapshot cannot see).
+                    self.restore_voiceover_punch_original();
                 }
                 S::Recording { .. } => {
                     self.status_line =
@@ -8274,6 +8323,191 @@ impl NativeEditorApp {
             let err = crate::voiceover::VoiceoverError::DeviceUnavailable(msg);
             self.voiceover_fail(err);
         }
+    }
+
+    /// T2643 punch source sync: the transport loop marks are the
+    /// panel's punch marks. With looping enabled and an effective
+    /// (duration-clamped) loop range they are copied into
+    /// `punch_in_sec`/`punch_out_sec` and the `PunchSettings` gate is
+    /// enabled over them; otherwise the marks clear and the gate is
+    /// disabled (`PunchSettings` default semantics), which is what
+    /// `PunchInRequest::from_panel` consumes as `punch_enabled=false`
+    /// (an unpunched record-while-playing take, never a refusal).
+    /// Runs beside the per-frame playhead/duration sync, before the
+    /// closed-window early return.
+    fn sync_voiceover_punch_source(&mut self) {
+        let punch_range = if self.transport.loop_enabled {
+            self.transport
+                .effective_loop_range(self.voiceover.timeline_duration_sec)
+        } else {
+            None
+        };
+        match punch_range {
+            Some((in_sec, out_sec)) => {
+                self.voiceover.punch_in_sec = Some(in_sec);
+                self.voiceover.punch_out_sec = Some(out_sec);
+                self.voiceover.punch =
+                    crate::voiceover::PunchSettings::new(true, in_sec, out_sec);
+            }
+            None => {
+                self.voiceover.punch_in_sec = None;
+                self.voiceover.punch_out_sec = None;
+                self.voiceover.punch =
+                    crate::voiceover::PunchSettings::new(false, 0.0, 0.0);
+            }
+        }
+    }
+
+    /// T2643 punch-in begin ("Punch-in record" button): build the
+    /// validated request from the panel + transport facts and let
+    /// `try_begin_punch_in` own the refusal/transition (on `Err` it
+    /// mutates nothing -- the status line below is the only surface,
+    /// deliberately NOT `voiceover_fail`'s `fail_with`, which would
+    /// kill an in-flight take on `AlreadyInProgress` and strand a
+    /// monitoring stream on a paused-transport refusal). On `Ok`:
+    /// pause, seek to `plan.seek_to_sec`, stash the plan, and
+    /// schedule the delayed play (`plan.play_after_delay_ms`, polled
+    /// in `update()`). No latency source exists app-side yet (no
+    /// settings/recording latency field), so the request carries
+    /// `None` = no compensation.
+    fn begin_voiceover_punch_in(&mut self) {
+        self.sync_voiceover_punch_source();
+        let punch_enabled = self.voiceover.punch.enabled;
+        let request = crate::voiceover::PunchInRequest::from_panel(
+            &self.voiceover,
+            self.transport.playing,
+            punch_enabled,
+            None,
+        );
+        match self.voiceover.try_begin_punch_in(&request) {
+            Ok(plan) => {
+                self.transport.pause();
+                self.transport.seek(plan.seek_to_sec);
+                self.voiceover_punch_play_due = Some(
+                    Instant::now() + Duration::from_millis(plan.play_after_delay_ms),
+                );
+                self.voiceover_punch_plan = Some(plan);
+            }
+            Err(e) => {
+                self.set_status_error(format!("Voiceover failed ({}): {e}", e.code()));
+            }
+        }
+    }
+
+    /// T2643 delayed-play poll (called from `update()` beside the
+    /// other polls): repaint-schedule until the punch seek's play
+    /// delay elapses, then fire the play.
+    fn poll_voiceover_punch_play(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.voiceover_punch_play_due else {
+            return;
+        };
+        let now = Instant::now();
+        if due > now {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+            return;
+        }
+        self.fire_voiceover_punch_play();
+    }
+
+    /// Fire a due delayed punch play, if the take is still live
+    /// (plan stashed, panel counting down/recording). Returns whether
+    /// the transport was played. A stale due (cancelled take whose
+    /// clear was missed) is dropped without playing.
+    fn fire_voiceover_punch_play(&mut self) -> bool {
+        if self.voiceover_punch_play_due.take().is_none() {
+            return false;
+        }
+        if self.voiceover_punch_plan.is_none()
+            || !(self.voiceover.state.is_countdown() || self.voiceover.state.is_recording())
+        {
+            return false;
+        }
+        self.transport.play();
+        true
+    }
+
+    /// T2643 restore for a cancelled/refused punch take: drop the
+    /// pending play and the stash, pause, and seek back to the
+    /// plan's original playhead. No-op when no plan is stashed.
+    fn restore_voiceover_punch_original(&mut self) {
+        self.voiceover_punch_play_due = None;
+        if let Some(plan) = self.voiceover_punch_plan.take() {
+            self.transport.pause();
+            self.transport.seek(plan.original_playhead_sec);
+        }
+    }
+
+    /// T2643 per-frame punch sync, beside the stream-error poll and
+    /// before the closed-window early return: feed the transport
+    /// playhead into the panel's punch sync and act on its decision.
+    /// `BeginRecording` needs no app action (the panel `Tick` drives
+    /// Countdown -> Recording and `reconcile_voiceover` starts
+    /// capture at Recording entry); `AutoStop` runs the normal
+    /// stop/save/place flow (the sentinel-trigger condition,
+    /// `backend.is_recording()`, augmented action-side);
+    /// `Refused(r)` cancels the backend, restores the original
+    /// playhead, cancels the panel, and surfaces `r.message()`.
+    /// While the delayed play is still pending the transport is
+    /// intentionally paused, so the sync is skipped instead of
+    /// refusing the take it just started.
+    fn sync_voiceover_punch_in(&mut self) -> crate::voiceover::PunchInPlayheadAction {
+        use crate::voiceover::PunchInPlayheadAction as A;
+        if self.voiceover_punch_plan.is_none() {
+            return A::NoOp;
+        }
+        // A terminal panel state ended the take by another path
+        // (stream-error fail, a completed stop flow): drop the
+        // stash so it cannot leak into the next take's placement.
+        if self.voiceover.state.is_idle()
+            || self.voiceover.state.is_recorded()
+            || self.voiceover.state.is_error()
+        {
+            self.voiceover_punch_plan = None;
+            self.voiceover_punch_play_due = None;
+            return A::NoOp;
+        }
+        if self
+            .voiceover_punch_play_due
+            .is_some_and(|due| due > Instant::now())
+        {
+            return A::WaitForPunchIn;
+        }
+        self.fire_voiceover_punch_play();
+        let action = self.voiceover.sync_punch_in_playhead(
+            self.transport.playhead_sec,
+            self.transport.playing,
+            self.voiceover.timeline_duration_sec,
+        );
+        match action {
+            A::AutoStop => {
+                let backend_recording = self
+                    .voiceover_backend
+                    .as_ref()
+                    .is_some_and(|b| b.is_recording());
+                let panel_recording = self.voiceover.state.is_recording();
+                let backend_present = self.voiceover_backend.is_some();
+                if backend_recording || (panel_recording && backend_present) {
+                    // Stop/save/place; placement reads the stash.
+                    self.voiceover_stop_flow();
+                } else {
+                    // Countdown jumped over the whole punch before
+                    // capture began: mirror the sentinel path's
+                    // monitoring-backend branch.
+                    self.voiceover_backend_cancel();
+                    self.voiceover.fail("Recording stopped before it started");
+                }
+                self.voiceover_punch_plan = None;
+                self.voiceover_punch_play_due = None;
+            }
+            A::Refused(refusal) => {
+                self.voiceover_backend_cancel();
+                self.restore_voiceover_punch_original();
+                self.voiceover.cancel();
+                self.set_status_error(refusal.message().to_string());
+            }
+            A::NoOp | A::WaitForPunchIn | A::BeginRecording | A::KeepRecording => {}
+        }
+        action
     }
 
     /// Start monitoring on the backend (T1315 §4.4 helper,
@@ -8352,6 +8586,12 @@ impl NativeEditorApp {
                     .fail("Recording stopped before it started");
             }
             // Neither: a genuine not-wired error; the panel stands.
+            // T2643: the sentinel stop consumed (or refused) the
+            // take either way, so a stashed punch plan must not leak
+            // into the next placement (placement already read it
+            // inside `voiceover_stop_flow` above).
+            self.voiceover_punch_plan = None;
+            self.voiceover_punch_play_due = None;
             return;
         }
         let prev_idle_like =
@@ -8375,7 +8615,17 @@ impl NativeEditorApp {
             };
             match self.voiceover_start_recording() {
                 Ok(start) => {
-                    if start.muted_while_recording && self.transport.playing {
+                    // T2643 mute conflict: a punch-in take needs the
+                    // rolling transport (it is the cue/timing source
+                    // and pausing here would make the next per-frame
+                    // punch sync refuse the take as PlaybackStopped),
+                    // so the muted-while-recording pause is gated off
+                    // while a punch plan is active. Direct takes keep
+                    // the pause.
+                    if start.muted_while_recording
+                        && self.transport.playing
+                        && self.voiceover_punch_plan.is_none()
+                    {
                         self.transport.pause();
                     }
                 }
@@ -8393,6 +8643,9 @@ impl NativeEditorApp {
             // Cancel/Esc/Stop-check-off: release the device (deletes
             // any partial WAV).
             self.voiceover_backend_cancel();
+            // T2643: a cancelled punch take also restores the
+            // transport to the plan's original playhead (paused).
+            self.restore_voiceover_punch_original();
         }
         // Device change while Monitoring reopens the stream on the
         // new device (T1315 §5).
@@ -8517,12 +8770,31 @@ impl NativeEditorApp {
             .map(|c| c.end_sec() as f64)
             .fold(0.0, f64::max);
         let timeline_len = self.transport.duration_sec.max(content_end);
-        let placement = crate::voiceover::placement_for_take_with_settings(
-            take_duration_sec,
-            &self.voiceover.punch,
-            self.voiceover_take_start_sec,
-            timeline_len,
-        )?;
+        // T2643: a punch-in take was planned against a rolling
+        // transport, so its start source is the stashed
+        // latency-compensated `placement_start_sec` (the punch-out
+        // cap still applies, measured from that shifted start);
+        // direct takes keep the playhead snapshot below.
+        let placement = match &self.voiceover_punch_plan {
+            Some(plan) => {
+                let punch = plan
+                    .record_plan
+                    .record_end_sec
+                    .map(|out_sec| (plan.placement_start_sec, out_sec));
+                crate::voiceover::placement_for_take(
+                    take_duration_sec,
+                    punch,
+                    plan.placement_start_sec,
+                    timeline_len,
+                )
+            }
+            None => crate::voiceover::placement_for_take_with_settings(
+                take_duration_sec,
+                &self.voiceover.punch,
+                self.voiceover_take_start_sec,
+                timeline_len,
+            ),
+        }?;
         let start_sec = placement.start_sec;
         let end_sec = start_sec + placement.duration_sec;
 
@@ -27783,6 +28055,10 @@ impl eframe::App for NativeEditorApp {
         // transcription poll, so they land while the captions
         // window is closed too.
         self.poll_captions_translate(ctx);
+        // T2643: punch-in delayed play poll (repaint-scheduled to
+        // the plan's play delay; fires before this frame's editor
+        // UI so the punch sync below sees a rolling transport).
+        self.poll_voiceover_punch_play(ctx);
         // T2043: thumbnail drain+spawn polls here too, so pool
         // thumbnails land regardless of which panels are open.
         self.poll_thumbnails(ctx);
@@ -36606,6 +36882,214 @@ mod tests {
         let file = app.project_file.as_ref().expect("typed project");
         assert_eq!(file.project.timeline.tracks.len(), 2);
         assert!(file.project.timeline.tracks.iter().all(|t| t.clips.is_empty()));
+    }
+
+    /// T2643 punch fixture: rolling transport at 8s in a 20s
+    /// timeline with an enabled 5..9 loop range, after one
+    /// closed-window frame (which performs the playhead/duration/
+    /// punch-source syncs). Settings default countdown is 3s, so a
+    /// punch begin seeks to 5 - 3 = 2s with no play delay.
+    fn t2643_punch_app() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_duration(20.0);
+        app.transport.loop_enabled = true;
+        app.transport.loop_in_sec = Some(5.0);
+        app.transport.loop_out_sec = Some(9.0);
+        app.transport.seek(8.0);
+        app.transport.play();
+        app.voiceover_window(&egui::Context::default());
+        app
+    }
+
+    #[test]
+    fn voiceover_punch_source_syncs_from_loop_marks_only_when_looping() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_duration(10.0);
+        app.transport.loop_in_sec = Some(2.0);
+        app.transport.loop_out_sec = Some(6.0);
+        app.transport.loop_enabled = true;
+        app.voiceover_window(&egui::Context::default());
+        assert_eq!(app.voiceover.punch_in_sec, Some(2.0));
+        assert_eq!(app.voiceover.punch_out_sec, Some(6.0));
+        assert!(app.voiceover.punch.enabled);
+        assert_eq!(app.voiceover.punch.in_sec, 2.0);
+        assert_eq!(app.voiceover.punch.out_sec, 6.0);
+
+        // Loop off: marks clear and the gate disables, even though
+        // the transport still stores the endpoints.
+        app.transport.loop_enabled = false;
+        app.voiceover_window(&egui::Context::default());
+        assert_eq!(app.voiceover.punch_in_sec, None);
+        assert_eq!(app.voiceover.punch_out_sec, None);
+        assert!(!app.voiceover.punch.enabled);
+
+        // Loop on but no effective range inside the timeline: also
+        // disabled (the request then records unpunched).
+        app.transport.loop_enabled = true;
+        app.transport.loop_in_sec = Some(12.0);
+        app.transport.loop_out_sec = Some(15.0);
+        app.voiceover_window(&egui::Context::default());
+        assert_eq!(app.voiceover.punch_in_sec, None);
+        assert_eq!(app.voiceover.punch_out_sec, None);
+        assert!(!app.voiceover.punch.enabled);
+    }
+
+    #[test]
+    fn voiceover_punch_in_begin_seeks_pauses_stashes_and_schedules_play() {
+        let mut app = t2643_punch_app();
+        app.begin_voiceover_punch_in();
+
+        assert!(!app.transport.playing, "begin pauses before the delayed play");
+        assert_eq!(app.transport.playhead_sec, 2.0, "seek to play_from (5 - 3 pre-roll)");
+        assert!(app.voiceover.state.is_countdown());
+        let plan = app.voiceover_punch_plan.as_ref().expect("plan stashed");
+        assert_eq!(plan.original_playhead_sec, 8.0);
+        assert_eq!(plan.placement_start_sec, 5.0);
+        assert_eq!(plan.seek_to_sec, 2.0);
+        assert!(app.voiceover_punch_play_due.is_some(), "delayed play scheduled");
+
+        // The update()-side poll fires the play once due.
+        app.voiceover_punch_play_due = Some(Instant::now() - Duration::from_millis(1));
+        app.poll_voiceover_punch_play(&egui::Context::default());
+        assert!(app.transport.playing);
+        assert!(app.voiceover_punch_play_due.is_none());
+        assert_eq!(app.transport.playhead_sec, 2.0);
+    }
+
+    #[test]
+    fn voiceover_punch_in_begin_refusal_leaves_panel_and_transport_untouched() {
+        let mut app = t2643_punch_app();
+        app.transport.pause();
+        app.begin_voiceover_punch_in();
+
+        assert_eq!(app.voiceover.state, crate::voiceover::VoiceoverState::Idle);
+        assert_eq!(app.transport.playhead_sec, 8.0);
+        assert!(!app.transport.playing);
+        assert!(app.voiceover_punch_plan.is_none());
+        assert!(app.voiceover_punch_play_due.is_none());
+        assert!(
+            app.status_line.contains("Punch-in recording needs playback to be playing"),
+            "{}",
+            app.status_line
+        );
+        assert!(app.status_line.contains("(invalid-transition)"), "{}", app.status_line);
+    }
+
+    #[test]
+    fn voiceover_punch_sync_refused_restores_original_playhead() {
+        let mut app = t2643_punch_app();
+        app.begin_voiceover_punch_in();
+        app.voiceover_punch_play_due = Some(Instant::now() - Duration::from_millis(1));
+        app.poll_voiceover_punch_play(&egui::Context::default());
+        assert!(app.transport.playing);
+
+        // Playback stops mid-countdown: the per-frame sync refuses.
+        app.transport.pause();
+        app.transport.seek(6.0);
+        let action = app.sync_voiceover_punch_in();
+
+        assert_eq!(
+            action,
+            crate::voiceover::PunchInPlayheadAction::Refused(
+                crate::voiceover::PunchInRefusal::PlaybackStopped
+            )
+        );
+        assert!(!app.transport.playing);
+        assert_eq!(app.transport.playhead_sec, 8.0, "original playhead restored");
+        assert_eq!(app.voiceover.state, crate::voiceover::VoiceoverState::Idle);
+        assert!(app.voiceover_punch_plan.is_none());
+        assert!(app.voiceover_punch_play_due.is_none());
+        assert_eq!(
+            app.status_line,
+            "Punch-in recording stopped because playback is no longer playing"
+        );
+    }
+
+    #[test]
+    fn voiceover_punch_cancel_reconcile_restores_original_playhead() {
+        let mut app = t2643_punch_app();
+        app.begin_voiceover_punch_in();
+        assert_eq!(app.transport.playhead_sec, 2.0);
+
+        let prev_state = app.voiceover.state.clone();
+        let prev_prefs = app.voiceover.prefs.clone();
+        app.voiceover.cancel();
+        app.reconcile_voiceover(&prev_state, &prev_prefs);
+
+        assert_eq!(app.voiceover.state, crate::voiceover::VoiceoverState::Idle);
+        assert!(!app.transport.playing);
+        assert_eq!(app.transport.playhead_sec, 8.0, "original playhead restored");
+        assert!(app.voiceover_punch_plan.is_none());
+        assert!(app.voiceover_punch_play_due.is_none());
+    }
+
+    #[test]
+    fn voiceover_punch_auto_stop_triggers_stop_flow() {
+        let mut app = t2643_punch_app();
+        app.begin_voiceover_punch_in();
+        // Tick-driven Countdown -> Recording (the panel's own clock,
+        // as in production); capture itself is the idle concrete
+        // backend, so the stop flow surfaces its deterministic
+        // not-recording error instead of saving a take.
+        app.voiceover
+            .apply(crate::voiceover::VoiceoverEvent::Tick { dt_sec: 10.0 });
+        assert!(app.voiceover.state.is_recording());
+        app.voiceover_backend = Some(crate::voiceover::CpalCaptureBackend::new());
+        app.transport.play();
+        app.transport.seek(9.0); // punch-Out
+
+        let action = app.sync_voiceover_punch_in();
+
+        assert_eq!(action, crate::voiceover::PunchInPlayheadAction::AutoStop);
+        assert!(
+            app.voiceover.state.is_error(),
+            "AutoStop ran the stop flow out of Recording"
+        );
+        assert!(
+            app.status_line.contains("stop called with no active capture"),
+            "{}",
+            app.status_line
+        );
+        assert!(app.voiceover_punch_plan.is_none());
+        assert!(app.voiceover_punch_play_due.is_none());
+    }
+
+    #[test]
+    fn place_voiceover_take_uses_stashed_punch_placement_start() {
+        // Latency-compensated placement: punch-In 2.0 with 0.25s
+        // reported latency places at 1.75 (the punch-Out cap is
+        // measured from the shifted start), ignoring both the
+        // playhead snapshot and the punch-settings start.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.transport.set_duration(20.0);
+        app.voiceover_take_start_sec = 9.0;
+        app.voiceover.punch = crate::voiceover::PunchSettings::new(true, 2.0, 5.0);
+        let plan = crate::voiceover::plan_punch_in_start(&crate::voiceover::PunchInRequest {
+            playhead_sec: 8.0,
+            timeline_duration_sec: 20.0,
+            playback_playing: true,
+            punch_enabled: true,
+            punch_in_sec: Some(2.0),
+            punch_out_sec: Some(5.0),
+            countdown_sec: 0.0,
+            input_latency_sec: Some(0.25),
+        })
+        .expect("valid punched plan");
+        assert_eq!(plan.placement_start_sec, 1.75);
+        app.voiceover_punch_plan = Some(plan);
+        let id = app
+            .media_pool
+            .add_path(std::path::Path::new("voiceover-take-1.wav"));
+
+        let placed = app
+            .place_voiceover_take(id, 10.0)
+            .expect("punched take places at the latency-shifted start");
+
+        assert_eq!(placed.start_sec, 1.75);
+        assert_eq!(placed.duration_sec, 3.25, "capped at punch-Out from the shifted start");
+        assert_eq!(app.timeline_clips[0].start_sec, 1.75);
     }
 
     #[test]

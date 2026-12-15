@@ -4,6 +4,13 @@
 //!
 //! Each clip becomes one `-filter_complex` segment
 //! `[i:a]atrim=...,asetpts=PTS-STARTPTS[,atempo-chain],volume=G,pan=stereo|...[,afade...],adelay=ms|ms[a{i}]`;
+//! (a clip carrying a track pan-automation lane is instead split at
+//! its lane boundaries via `asplit` into one such segment per
+//! sub-segment, each with its own constant pan — see
+//! [`MixdownClip::automation_pan`]; a clip carrying a track
+//! volume-automation lane swaps the flat `volume=G` for a smooth
+//! `volume='...':eval=frame` piecewise-linear expression — see
+//! [`MixdownClip::automation_volume`]);
 //! the segments are mixed with
 //! `amix=inputs=N:duration=longest:normalize=0` (no automatic level
 //! normalisation), brick-wall limited with `alimiter=limit=0.99`, padded
@@ -39,6 +46,19 @@
 //! file name, and the Broadcast Wave helpers ([`bwf_bext_chunk`] /
 //! [`insert_bext_into_wav`]) build and splice the EBU `bext` chunk
 //! into a finished WAV.
+//!
+//! Track automation (Phase 2): the extractor now reads
+//! `Track.automation` volume/pan lanes (unless `automation_mode`
+//! is `"off"`) onto [`MixdownClip::automation_volume`] /
+//! [`MixdownClip::automation_pan`] and the builder renders them
+//! (smooth volume expression; pan as a documented constant-per-
+//! sub-segment step). Clip-level automation (`Clip.automation`)
+//! is still not read. Callers that rebase a clip's
+//! `timeline_start_sec` (e.g. range trimming) must shift the
+//! lane point times by the same delta — the lanes are in the
+//! clip's current timeline domain — and callers that retime a
+//! clip must map the lane times onto the new timeline; neither
+//! transform lives in this module.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -90,6 +110,49 @@ pub struct MixdownClip {
     /// (see [`atempo_chain`]) and shrinks the effective duration to
     /// `(source_out_sec - source_in_sec) / speed`.
     pub speed: f64,
+    /// Optional track volume-automation lane snapshot (Phase 2):
+    /// `(timeline_sec, absolute_linear_gain)` points in this
+    /// clip's current timeline domain, values nominally
+    /// `0.0..=4.0`. `None` (or `Some` of an empty/all-invalid lane
+    /// after sanitization) renders exactly like a clip with no
+    /// lane: the flat `gain` above, byte-identical. When present,
+    /// `gain` is multiplied by the lane envelope sampled at each
+    /// frame's timeline second (smooth piecewise-linear
+    /// `volume='...':eval=frame`, ends held) instead of standing
+    /// alone — so a caller folding the track fader into `gain`
+    /// must *not* also carry it here, and the extractor (which
+    /// carries the lane) correspondingly excludes the track rack
+    /// fader from `gain`, storing the fader instead as a synthetic
+    /// `(0.0, track_gain)` anchor point when the first real point
+    /// is over 1ms in (the web realtime/offline schedule ramps
+    /// from the rack value at timeline 0 to the first point;
+    /// see the extractor docs). Hand-built lanes get the raw
+    /// ends-held rule: before the first point the first value
+    /// holds (supply your own `(0.0, base)` point for the web
+    /// pre-first-point ramp). The builder sanitizes a copy
+    /// (non-finite/negative times and non-finite values dropped,
+    /// values clamped `0.0..=4.0`, sorted, points within 1ms
+    /// collapsed keeping the last) rather than rejecting dirty
+    /// points. Lane times must be shifted whenever
+    /// `timeline_start_sec` is rebased by a caller.
+    pub automation_volume: Option<Vec<(f64, f64)>>,
+    /// Optional track pan-automation lane snapshot (Phase 2):
+    /// `(timeline_sec, pan)` points, values nominally
+    /// `-1.0..=1.0`, same timeline domain and sanitization as
+    /// [`MixdownClip::automation_volume`] (clamped `-1.0..=1.0`).
+    /// `None`/empty renders the flat `pan` above, byte-identical.
+    /// When present the lane *replaces* `pan` (the builder ignores
+    /// `pan` for the clip): the clip is split at every lane point
+    /// strictly inside its timeline span (`asplit` + per-segment
+    /// `atrim`), and each sub-segment renders a constant stereo
+    /// balance sampled at the sub-segment midpoint — a documented
+    /// step approximation of the web's smooth per-sample pan ramp
+    /// (the ffmpeg `pan` filter's per-frame expression evaluation
+    /// is not relied on). A lane with no interior point still
+    /// replaces `pan` with a single constant (midpoint) segment.
+    /// Fades on a split clip apply only to the first/last
+    /// sub-segment, clamped to its length (see the builder docs).
+    pub automation_pan: Option<Vec<(f64, f64)>>,
 }
 
 impl Default for MixdownClip {
@@ -109,6 +172,8 @@ impl Default for MixdownClip {
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
             speed: 1.0,
+            automation_volume: None,
+            automation_pan: None,
         }
     }
 }
@@ -379,6 +444,219 @@ fn fmt_coeff(value: f32) -> String {
     }
 }
 
+/// `f64` formatting for numbers inside a `volume` automation
+/// expression via `Display` (never scientific notation, `-0`
+/// renders as `0`): unitless multipliers and slopes, like
+/// [`fmt_coeff`] but for the `f64` products the expression builder
+/// derives.
+fn fmt_expr_coeff(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Smallest time gap kept between neighbouring automation lane
+/// points, in seconds (Phase 2): sanitizing collapses points this
+/// close together keeping the last, mirroring the timeline lanes'
+/// `AUTOMATION_POINT_EPS_SEC` and web `LANE_POINT_GAP` (`0.001`).
+const AUTOMATION_LANE_EPS_SEC: f64 = 0.001;
+
+/// Volume/pan lane value ranges (Phase 2, the model semantics):
+/// volume is an absolute linear gain `0.0..=4.0` (rest `1.0`),
+/// pan is `-1.0..=1.0` (rest `0.0`).
+const AUTOMATION_VOLUME_MIN: f64 = 0.0;
+const AUTOMATION_VOLUME_MAX: f64 = 4.0;
+const AUTOMATION_PAN_MIN: f64 = -1.0;
+const AUTOMATION_PAN_MAX: f64 = 1.0;
+
+/// A sanitized copy of one automation lane (Phase 2): points with
+/// a non-finite or negative time or a non-finite value are
+/// dropped, finite values are clamped to `min..=max`, `-0.0`
+/// times/values are normalised to `0.0`, the rest are sorted
+/// ascending by time, and points within
+/// [`AUTOMATION_LANE_EPS_SEC`] of the previous kept point are
+/// collapsed keeping the *last* — the `f64` mirror of the
+/// timeline/mixer lane sanitize rules (and web's
+/// `sanitizeVolumeAutomationPoints` / `sanitizePanAutomationPoints`,
+/// which likewise drop/clamp/sort and keep the last point at
+/// coincident times). `None` and all-invalid lanes sanitize to
+/// empty (= lane absent). Pure and non-mutating.
+fn sanitize_automation_lane(
+    points: Option<&[(f64, f64)]>,
+    min: f64,
+    max: f64,
+) -> Vec<(f64, f64)> {
+    let Some(points) = points else {
+        return Vec::new();
+    };
+    let mut kept: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|(time, value)| time.is_finite() && *time >= 0.0 && value.is_finite())
+        .map(|(time, value)| {
+            let clamped = value.clamp(min, max);
+            (
+                if *time == 0.0 { 0.0 } else { *time },
+                if clamped == 0.0 { 0.0 } else { clamped },
+            )
+        })
+        .collect();
+    kept.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(kept.len());
+    for point in kept {
+        match out.last_mut() {
+            Some(last) if point.0 - last.0 <= AUTOMATION_LANE_EPS_SEC => {
+                *last = point;
+            }
+            _ => out.push(point),
+        }
+    }
+    out
+}
+
+/// Sample a sanitized, non-empty automation lane at timeline
+/// second `time_sec` (Phase 2): linear interpolation between
+/// neighbouring points, the first/last point's value held outside
+/// the lane's time range (the native ends-held rule of the
+/// timeline lane paint and `mixer::sample_automation`). An empty
+/// lane reads `0.0` (never reached from the builder, which checks
+/// emptiness first); a non-finite query reads the last held value
+/// (builder segment times are always finite). Pure.
+fn sample_automation_lane(points: &[(f64, f64)], time_sec: f64) -> f64 {
+    let Some(first) = points.first() else {
+        return 0.0;
+    };
+    let last = points.last().expect("non-empty checked above");
+    if !time_sec.is_finite() {
+        return last.1;
+    }
+    if time_sec <= first.0 {
+        return first.1;
+    }
+    if time_sec >= last.0 {
+        return last.1;
+    }
+    // First point at or after the query; the guards above put it
+    // in `1..points.len()`, so `upper - 1` is the previous point.
+    let upper = points.partition_point(|point| point.0 < time_sec);
+    let after = points[upper];
+    let before = points[upper - 1];
+    if time_sec == after.0 {
+        return after.1;
+    }
+    let span = after.0 - before.0;
+    if span <= 0.0 {
+        // Unreachable for sanitized points (strictly increasing
+        // beyond the collapse epsilon), kept total.
+        return after.1;
+    }
+    before.1 + (after.1 - before.1) * (time_sec - before.0) / span
+}
+
+/// The `volume` filter text for one clip segment (Phase 2): a
+/// flat `volume={gain}` when `lane` is empty (byte-identical to
+/// the pre-automation builder) or when the enveloped gain is
+/// constant across the segment; otherwise a smooth
+/// `volume='{expr}':eval=frame` whose expression is the nested-`if`
+/// piecewise-linear interpolation, over the clip/segment-relative
+/// frame timestamp `t` (post-`atrim`/`asetpts`/`atempo`, so `t=0`
+/// is the segment's first timeline second — the same domain the
+/// `afade` starts use), of `gain * lane(timeline)` through the
+/// breakpoints `(0, gain*lane(seg_start))`, one per lane point
+/// strictly inside the segment, and `(seg_duration,
+/// gain*lane(seg_end))`. Slopes are precomputed per interval in
+/// `f64`; breakpoint times render via [`fmt_sec`] (6dp, the
+/// crate's filter-time convention) and coefficients via
+/// [`fmt_expr_coeff`]. The single-quoted expression protects its
+/// commas from the filtergraph parser (the graph is one argv
+/// element, so no shell quoting is involved). Pure string
+/// building; `lane` is expected sanitized (see
+/// [`sanitize_automation_lane`]) and `gain` finite and `>= 0`
+/// (validated by the caller).
+fn automation_volume_filter(
+    gain: f64,
+    lane: &[(f64, f64)],
+    seg_start_sec: f64,
+    seg_duration_sec: f64,
+) -> String {
+    if lane.is_empty() || !seg_duration_sec.is_finite() || seg_duration_sec <= 0.0 {
+        return format!("volume={}", fmt_expr_coeff(gain));
+    }
+    let seg_end_sec = seg_start_sec + seg_duration_sec;
+    let mut breakpoints: Vec<(f64, f64)> = Vec::with_capacity(lane.len() + 2);
+    breakpoints.push((0.0, gain * sample_automation_lane(lane, seg_start_sec)));
+    for &(time, value) in lane {
+        if time > seg_start_sec && time < seg_end_sec {
+            breakpoints.push((time - seg_start_sec, gain * value));
+        }
+    }
+    breakpoints.push((
+        seg_duration_sec,
+        gain * sample_automation_lane(lane, seg_end_sec),
+    ));
+    let first_gain = breakpoints[0].1;
+    if breakpoints.iter().all(|&(_, value)| value == first_gain) {
+        return format!("volume={}", fmt_expr_coeff(first_gain));
+    }
+    // Nested ifs from the last interval backwards:
+    // `if(lt(t,b1), y0+slope*(t-b0), if(lt(t,b2), ..., yn))`.
+    let mut expr = fmt_expr_coeff(breakpoints[breakpoints.len() - 1].1);
+    for index in (0..breakpoints.len() - 1).rev() {
+        let (t0, y0) = breakpoints[index];
+        let (t1, y1) = breakpoints[index + 1];
+        let slope = (y1 - y0) / (t1 - t0);
+        let term = if slope >= 0.0 {
+            format!(
+                "{}+{}*(t-{})",
+                fmt_expr_coeff(y0),
+                fmt_expr_coeff(slope),
+                fmt_sec(t0)
+            )
+        } else {
+            format!(
+                "{}-{}*(t-{})",
+                fmt_expr_coeff(y0),
+                fmt_expr_coeff(-slope),
+                fmt_sec(t0)
+            )
+        };
+        expr = format!("if(lt(t,{}),{term},{expr})", fmt_sec(t1));
+    }
+    format!("volume='{expr}':eval=frame")
+}
+
+/// Timeline spans of one clip split at its pan-lane boundaries
+/// (Phase 2): `[clip_start, clip_end]` cut at every (sanitized)
+/// lane point time strictly inside the span. An empty lane (or a
+/// lane whose points all lie outside/on the span edges) yields
+/// the single whole-clip span — no split. Pure.
+fn automation_pan_segments(
+    lane: &[(f64, f64)],
+    clip_start_sec: f64,
+    clip_end_sec: f64,
+) -> Vec<(f64, f64)> {
+    let mut bounds: Vec<f64> = vec![clip_start_sec];
+    for &(time, _value) in lane {
+        if time > clip_start_sec && time < clip_end_sec {
+            bounds.push(time);
+        }
+    }
+    bounds.push(clip_end_sec);
+    bounds.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// Stereo `(left, right)` gains for one constant pan value: the
+/// validated clip's linear balance (favoured side at unity, the
+/// other falling to `0` at the hard-pan extreme), in `f64` for
+/// lane samples. Mirrors the `pan` computation in
+/// [`validate_clip`].
+fn pan_segment_gains(pan: f64) -> (f64, f64) {
+    let left = if pan <= 0.0 { 1.0 } else { 1.0 - pan };
+    let right = if pan >= 0.0 { 1.0 } else { 1.0 + pan };
+    (left, right)
+}
+
 /// The per-clip facts the filter graph needs, computed once validation
 /// has passed.
 struct ValidatedClip {
@@ -388,6 +666,10 @@ struct ValidatedClip {
     timeline_end_sec: f64,
     left_gain: f32,
     right_gain: f32,
+    /// Sanitized track volume lane copy (empty = lane absent).
+    volume_lane: Vec<(f64, f64)>,
+    /// Sanitized track pan lane copy (empty = lane absent).
+    pan_lane: Vec<(f64, f64)>,
 }
 
 /// Validate one clip, returning its derived filter facts. `index` is
@@ -474,6 +756,20 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
         timeline_end_sec,
         left_gain,
         right_gain,
+        // Lane copies are sanitized (dropped/clamped/sorted/
+        // collapsed), never rejected: see `sanitize_automation_lane`.
+        // An empty result is the lane-absent fast path, byte-
+        // identical to the pre-automation builder.
+        volume_lane: sanitize_automation_lane(
+            clip.automation_volume.as_deref(),
+            AUTOMATION_VOLUME_MIN,
+            AUTOMATION_VOLUME_MAX,
+        ),
+        pan_lane: sanitize_automation_lane(
+            clip.automation_pan.as_deref(),
+            AUTOMATION_PAN_MIN,
+            AUTOMATION_PAN_MAX,
+        ),
     })
 }
 
@@ -524,6 +820,9 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
 /// Only fields that exist on [`MixdownClip`] are checked: there is
 /// no `sample_rate` field (the mixdown output rate is the fixed
 /// [`OUTPUT_SAMPLE_RATE_HZ`]), hence no `sample_rate == 0` warning.
+/// The automation lanes are likewise unchecked here: the builder
+/// sanitizes them (drop/clamp/sort/collapse), never rejects, so
+/// they produce no warnings.
 /// An empty `clips` slice yields no warnings -- there is no clip to
 /// index -- while [`build_timeline_mixdown_args`] still rejects an
 /// empty plan. Pure: reads the clips, touches no I/O.
@@ -721,6 +1020,29 @@ pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
 /// pads with silence and trims to the furthest timeline end across all
 /// clips (`apad,atrim=end=<max>`), and resamples to 48000 Hz.
 ///
+/// Track automation (Phase 2, only when the sanitized lanes are
+/// non-empty — absent/empty lanes keep the exact shape above,
+/// byte-identical): a volume lane replaces the flat `volume=`
+/// with the smooth `volume='...':eval=frame` piecewise-linear
+/// expression of [`automation_volume_filter`] (`gain` × lane over
+/// the clip's timeline span, ends held; a constant envelope
+/// collapses back to a flat `volume=`). A pan lane replaces `pan`
+/// and splits the clip at its interior lane points: the input is
+/// `asplit` into one branch per sub-segment, each branch
+/// `atrim`s its source sub-span (`source_in + offset × speed`),
+/// renders the constant balance sampled at the sub-segment
+/// midpoint (a documented step approximation of web's smooth pan
+/// ramp), and `adelay`s to the sub-segment's timeline start;
+/// output labels are then sequential over *all* emitted segments
+/// and `amix=inputs=` counts segments, not clips. On a split
+/// clip the fade-in lands only on the first sub-segment and the
+/// fade-out only on the last, each clamped to that sub-segment's
+/// length (a lane point inside a fade therefore truncates that
+/// fade's curve at the split — documented lossy edge). Volume
+/// expressions on split clips are built per sub-segment with
+/// breakpoints shifted into segment-relative `t`, so the heard
+/// volume envelope is unchanged by the pan split.
+///
 /// Notes:
 /// - `-protocol_whitelist file` (T850 pattern, as in
 ///   [`crate::export::build_mixdown_args`]) precedes *every* `-i`:
@@ -740,7 +1062,9 @@ pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
 /// `-1.0..=1.0` (rejected, not clamped — a wild pan is a caller bug,
 /// and clamping would silently move the image); `speed` outside
 /// `0.25..=4.0` (see [`atempo_chain`]); or fades whose sum exceeds the
-/// clip's post-speed effective duration.
+/// clip's post-speed effective duration. Automation lane points
+/// are the exception: they are sanitized (dropped/clamped/sorted/
+/// collapsed, see [`sanitize_automation_lane`]), never rejected.
 pub fn build_timeline_mixdown_args(
     clips: &[MixdownClip],
     output_wav: &Path,
@@ -762,52 +1086,131 @@ pub fn build_timeline_mixdown_args(
         .fold(0.0f64, f64::max);
 
     let mut segments: Vec<String> = Vec::with_capacity(clips.len());
+    // Output labels are sequential over emitted segments; with no
+    // pan splits that is exactly the clip index (byte-identical
+    // legacy graph), and with splits `amix` counts segments.
+    let mut next_label: usize = 0;
     for (index, (clip, v)) in clips.iter().zip(&validated).enumerate() {
-        let mut segment = format!(
-            "[{index}:a]atrim=start={}:end={},asetpts=PTS-STARTPTS",
-            fmt_sec(clip.source_in_sec),
-            fmt_sec(clip.source_out_sec)
-        );
-        if !v.tempo_chain.is_empty() {
-            segment.push(',');
-            segment.push_str(&v.tempo_chain);
-        }
         let gain = if clip.gain == 0.0 { 0.0 } else { clip.gain };
-        segment.push_str(&format!(",volume={}", fmt_coeff(gain)));
-        segment.push_str(&format!(
-            ",pan=stereo|FL={}*FL|FR={}*FR",
-            fmt_coeff(v.left_gain),
-            fmt_coeff(v.right_gain)
-        ));
-        if clip.fade_in_sec > 0.0 {
-            segment.push_str(&format!(
-                ",afade=t=in:st=0:d={}",
-                fmt_sec(clip.fade_in_sec)
-            ));
+        let spans = automation_pan_segments(
+            &v.pan_lane,
+            clip.timeline_start_sec,
+            v.timeline_end_sec,
+        );
+        let split = spans.len() > 1;
+        if split {
+            let mut split_segment = format!("[{index}:a]asplit={}", spans.len());
+            for seg_index in 0..spans.len() {
+                split_segment.push_str(&format!("[sp{index}s{seg_index}]"));
+            }
+            segments.push(split_segment);
         }
-        if clip.fade_out_sec > 0.0 {
-            let fade_out_start = (v.effective_duration_sec - clip.fade_out_sec).max(0.0);
+        let last_seg_index = spans.len() - 1;
+        for (seg_index, &(seg_start, seg_end)) in spans.iter().enumerate() {
+            let seg_duration = seg_end - seg_start;
+            // A single whole-clip segment keeps the verbatim
+            // source span (byte-identical); split segments derive
+            // their source sub-span from the timeline offset
+            // (`source delta = timeline delta * speed`).
+            let (seg_source_in, seg_source_out) = if split {
+                (
+                    clip.source_in_sec
+                        + (seg_start - clip.timeline_start_sec) * clip.speed,
+                    clip.source_in_sec
+                        + (seg_end - clip.timeline_start_sec) * clip.speed,
+                )
+            } else {
+                (clip.source_in_sec, clip.source_out_sec)
+            };
+            let input_label = if split {
+                format!("[sp{index}s{seg_index}]")
+            } else {
+                format!("[{index}:a]")
+            };
+            let mut segment = format!(
+                "{input_label}atrim=start={}:end={},asetpts=PTS-STARTPTS",
+                fmt_sec(seg_source_in),
+                fmt_sec(seg_source_out)
+            );
+            if !v.tempo_chain.is_empty() {
+                segment.push(',');
+                segment.push_str(&v.tempo_chain);
+            }
+            if v.volume_lane.is_empty() {
+                segment.push_str(&format!(",volume={}", fmt_coeff(gain)));
+            } else {
+                segment.push(',');
+                segment.push_str(&automation_volume_filter(
+                    f64::from(gain),
+                    &v.volume_lane,
+                    seg_start,
+                    seg_duration,
+                ));
+            }
+            if v.pan_lane.is_empty() {
+                segment.push_str(&format!(
+                    ",pan=stereo|FL={}*FL|FR={}*FR",
+                    fmt_coeff(v.left_gain),
+                    fmt_coeff(v.right_gain)
+                ));
+            } else {
+                // Constant per sub-segment, sampled at its
+                // midpoint (documented step approximation).
+                let midpoint = seg_start + seg_duration / 2.0;
+                let (left_gain, right_gain) =
+                    pan_segment_gains(sample_automation_lane(&v.pan_lane, midpoint));
+                segment.push_str(&format!(
+                    ",pan=stereo|FL={}*FL|FR={}*FR",
+                    fmt_coeff(left_gain as f32),
+                    fmt_coeff(right_gain as f32)
+                ));
+            }
+            // Fades land on the first/last sub-segment only,
+            // clamped to its length (whole-clip: the legacy
+            // strings verbatim, fade <= effective duration).
+            if clip.fade_in_sec > 0.0 && seg_index == 0 {
+                let fade_duration = clip.fade_in_sec.min(seg_duration);
+                if fade_duration > 0.0 {
+                    segment.push_str(&format!(
+                        ",afade=t=in:st=0:d={}",
+                        fmt_sec(fade_duration)
+                    ));
+                }
+            }
+            if clip.fade_out_sec > 0.0 && seg_index == last_seg_index {
+                let fade_duration = clip.fade_out_sec.min(seg_duration);
+                if fade_duration > 0.0 {
+                    let fade_out_start = (seg_duration - fade_duration).max(0.0);
+                    segment.push_str(&format!(
+                        ",afade=t=out:st={}:d={}",
+                        fmt_sec(fade_out_start),
+                        fmt_sec(fade_duration)
+                    ));
+                }
+            }
+            let delay_ms = if seg_index == 0 {
+                v.delay_ms
+            } else {
+                (seg_start * 1000.0).round() as i64
+            };
+            let label = next_label;
+            next_label += 1;
             segment.push_str(&format!(
-                ",afade=t=out:st={}:d={}",
-                fmt_sec(fade_out_start),
-                fmt_sec(clip.fade_out_sec)
+                ",adelay={}|{}[a{label}]",
+                delay_ms, delay_ms
             ));
+            segments.push(segment);
         }
-        segment.push_str(&format!(
-            ",adelay={}|{}[a{index}]",
-            v.delay_ms, v.delay_ms
-        ));
-        segments.push(segment);
     }
 
     let mut graph = segments.join(";");
     graph.push(';');
-    for index in 0..clips.len() {
-        graph.push_str(&format!("[a{index}]"));
+    for label in 0..next_label {
+        graph.push_str(&format!("[a{label}]"));
     }
     graph.push_str(&format!(
         "amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.99,apad,atrim=end={},aresample={OUTPUT_SAMPLE_RATE_HZ}[aout]",
-        clips.len(),
+        next_label,
         fmt_sec(max_timeline_end)
     ));
 
@@ -1098,6 +1501,120 @@ fn extractor_track_pan(track: &model::Track, clip: &model::Clip) -> f32 {
     extractor_clip_pan(clip)
 }
 
+/// The rack pan alone (no clip-effect fallback), clamped
+/// `-1.0..=1.0`: the base web's track pan schedule anchors its
+/// pre-first-point ramp to (`rackPan(rack)`, default `0.0`).
+/// Non-finite/absent reads as `0.0` (centre).
+fn extractor_rack_pan_base(track: &model::Track) -> f64 {
+    match track.audio_rack.as_ref().and_then(|rack| rack.pan) {
+        Some(pan) if pan.is_finite() => {
+            let clamped = pan.clamp(AUTOMATION_PAN_MIN, AUTOMATION_PAN_MAX);
+            if clamped == 0.0 {
+                0.0
+            } else {
+                clamped
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+/// Prepend the web schedule's `(0, anchor)` base point to a
+/// sanitized lane (Phase 2), unless the first point is already
+/// within [`AUTOMATION_LANE_EPS_SEC`] of `0` (then it wins at
+/// `0`, as the web exact-point hit does). With the anchor, the
+/// builder's ends-held sampling of the stored lane reproduces
+/// the web envelope exactly: `scheduleVolumeAutomationOnGain` /
+/// `schedulePanAutomationOnParam` evaluate the lane with the
+/// rack value as the value at time `0` and linearly interpolate
+/// from there to the first point (`getAutomationValueAtTime` /
+/// `getPanAutomationValueAtTime` seed `previous = {0, base}`),
+/// linear between points, holding the last value after it.
+/// `anchor` is clamped into `min..=max` defensively.
+fn anchor_automation_lane(
+    mut points: Vec<(f64, f64)>,
+    anchor: f64,
+    min: f64,
+    max: f64,
+) -> Vec<(f64, f64)> {
+    let anchor = anchor.clamp(min, max);
+    let anchor = if anchor == 0.0 { 0.0 } else { anchor };
+    if points
+        .first()
+        .is_some_and(|first| first.0 > AUTOMATION_LANE_EPS_SEC)
+    {
+        points.insert(0, (0.0, anchor));
+    }
+    points
+}
+
+/// One track's effective automation lanes for extraction
+/// (Phase 2): `track.automation` volume/pan lanes, sanitized
+/// (`f64` mirror of the timeline/web lane rules), with the web
+/// `(0, rack)` anchor prepended (see [`anchor_automation_lane`]:
+/// `volume_anchor` is the track rack gain, `pan_anchor` the
+/// rack pan). `automation_mode == Some("off")` disables both
+/// lanes entirely (web `effectiveTrackAutomation`: absent mode
+/// defaults to `"read"` and every other stored mode plays the
+/// lanes — the model field is an open `Option<String>` with
+/// values `"off" | "read" | "write" | "touch" | "latch"`, and
+/// only the exact `"off"` stops playback). Absent lanes and
+/// lanes that sanitize to empty yield `None` (lane absent).
+/// Returns `(volume, pan)`.
+fn extractor_track_automation_lanes(
+    track: &model::Track,
+    volume_anchor: f64,
+    pan_anchor: f64,
+) -> (Option<Vec<(f64, f64)>>, Option<Vec<(f64, f64)>>) {
+    if track.automation_mode.as_deref() == Some("off") {
+        return (None, None);
+    }
+    let Some(automation) = &track.automation else {
+        return (None, None);
+    };
+    let lane_tuples = |points: &Option<Vec<model::AutomationPoint>>| {
+        points.as_ref().map(|points| {
+            points
+                .iter()
+                .map(|point| (point.time, point.value))
+                .collect::<Vec<(f64, f64)>>()
+        })
+    };
+    let volume_points = lane_tuples(&automation.volume);
+    let volume_lane = sanitize_automation_lane(
+        volume_points.as_deref(),
+        AUTOMATION_VOLUME_MIN,
+        AUTOMATION_VOLUME_MAX,
+    );
+    let volume = if volume_lane.is_empty() {
+        None
+    } else {
+        Some(anchor_automation_lane(
+            volume_lane,
+            volume_anchor,
+            AUTOMATION_VOLUME_MIN,
+            AUTOMATION_VOLUME_MAX,
+        ))
+    };
+    let pan_points = lane_tuples(&automation.pan);
+    let pan_lane = sanitize_automation_lane(
+        pan_points.as_deref(),
+        AUTOMATION_PAN_MIN,
+        AUTOMATION_PAN_MAX,
+    );
+    let pan = if pan_lane.is_empty() {
+        None
+    } else {
+        Some(anchor_automation_lane(
+            pan_lane,
+            pan_anchor,
+            AUTOMATION_PAN_MIN,
+            AUTOMATION_PAN_MAX,
+        ))
+    };
+    (volume, pan)
+}
+
 /// Whether a media item can contribute audio, porting web
 /// `mediaHasAudio` (`timeline-items.ts:92-100`) over the native
 /// `MediaItem.metadata`: an explicit `has_audio` wins; an `Audio`
@@ -1167,8 +1684,11 @@ fn extractor_clip_is_audio_capable(
 /// Per-field sources, each adapted to the flat [`MixdownClip`]:
 ///
 /// - `gain`: the linear product `clip.volume × track rack volume ×
-///   master rack volume`, cast to `f32`. `Clip.volume` is a linear
-///   `f64` (serde default `1.0`); track gain is
+///   master rack volume`, cast to `f32` — except when a track
+///   volume-automation lane is present (Phase 2, see below), where
+///   the track factor drops out (`clip.volume × master` only) and
+///   the lane envelope carries the track stage. `Clip.volume` is a
+///   linear `f64` (serde default `1.0`); track gain is
 ///   `Track.audio_rack.volume` and master gain is
 ///   `Timeline.master_audio_rack.volume` (both `Option<f64>` linear
 ///   `0..4`, `None`/absent rack = unity). Every factor is clamped to
@@ -1180,7 +1700,23 @@ fn extractor_clip_is_audio_capable(
 ///   and [`mixdown_clips_from_project`] delegate with `None`, i.e.
 ///   the baked master behaviour above, byte-identical.
 /// - `pan`: track rack `pan` when present and finite, else the clip's
-///   `"pan"` effect value, else `0.0` ([`extractor_track_pan`]).
+///   `"pan"` effect value, else `0.0` ([`extractor_track_pan`]) —
+///   still carried verbatim when a pan lane is present, but the
+///   builder then ignores it in favour of the lane (Phase 2).
+/// - `automation_volume` / `automation_pan` (Phase 2):
+///   `Track.automation` lanes (absolute linear volume `0..=4`,
+///   rest `1.0`; pan `-1..=1`, rest `0.0`), sanitized and — per
+///   web's schedule, which ramps from the rack value at timeline
+///   `0` to the first point — anchored with a synthetic
+///   `(0.0, rack)` point when the first point is over 1ms in
+///   (rack volume for volume, rack pan for pan; see
+///   [`extractor_track_automation_lanes`]). `automation_mode`
+///   exactly `"off"` disables both lanes (absent mode = `"read"`,
+///   plays). A present volume lane excludes the track factor
+///   from `gain` above (the lane *replaces* the rack fader);
+///   a present pan lane replaces the rack pan stage in the
+///   builder (constant per sub-segment — the documented step).
+///   Absent/empty lanes yield `None` and the legacy gain/pan.
 /// - `fade_in_sec` / `fade_out_sec`: `Clip.fade.fade_in` /
 ///   `fade_out` (seconds, timeline domain), sanitized to finite
 ///   positive-or-zero via [`extractor_non_negative_time`]; an absent
@@ -1226,11 +1762,12 @@ fn extractor_clip_is_audio_capable(
 /// capability are *not* counted as skipped: they were never
 /// candidates.
 ///
-/// Not read in this Phase-1b shape: clip/track automation lanes
-/// (volume/pan lanes are Phase 2), rack/clip effects other than the
-/// pan effect, buses/sends/routing, reversed playback direction, and
-/// fade origins/transitions (see above). Pure: reads the project and
-/// calls the resolver, mutates nothing, touches no I/O.
+/// Not read: clip automation lanes (`Clip.automation` — track
+/// lanes are read, Phase 2, see above), rack/clip effects other
+/// than the pan effect, buses/sends/routing, reversed playback
+/// direction, and fade origins/transitions (see above). Pure:
+/// reads the project and calls the resolver, mutates nothing,
+/// touches no I/O.
 pub fn mixdown_clips_from_project_with_skipped(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
@@ -1297,6 +1834,11 @@ fn mixdown_clips_from_project_with_skipped_impl(
             continue;
         }
         let track_gain = extractor_rack_gain(track.audio_rack.as_ref());
+        let (automation_volume, automation_pan) = extractor_track_automation_lanes(
+            track,
+            track_gain,
+            extractor_rack_pan_base(track),
+        );
         for clip in &track.clips {
             if !extractor_clip_is_audio_capable(project, track.track_type, clip) {
                 continue;
@@ -1324,8 +1866,20 @@ fn mixdown_clips_from_project_with_skipped_impl(
                 skipped += 1;
                 continue;
             }
-            let gain =
-                (extractor_clamped_gain(clip.volume) * track_gain * master_gain) as f32;
+            // Fader interaction (Phase 2): a present volume lane
+            // *replaces* the track rack fader — the track factor
+            // drops out of the folded `gain` and the lane envelope
+            // (anchored at `(0, track_gain)`, see
+            // `extractor_track_automation_lanes`) carries it.
+            // Clip volume and master still fold in, as they are
+            // separate nodes upstream/downstream in web. Lane
+            // absent is the legacy product, byte-identical.
+            let clip_gain = extractor_clamped_gain(clip.volume);
+            let gain = if automation_volume.is_some() {
+                (clip_gain * master_gain) as f32
+            } else {
+                (clip_gain * track_gain * master_gain) as f32
+            };
             let (fade_in_sec, fade_out_sec) = match &clip.fade {
                 Some(fade) => (
                     extractor_non_negative_time(fade.fade_in),
@@ -1343,6 +1897,8 @@ fn mixdown_clips_from_project_with_skipped_impl(
                 fade_in_sec,
                 fade_out_sec,
                 speed,
+                automation_volume: automation_volume.clone(),
+                automation_pan: automation_pan.clone(),
             });
         }
     }
@@ -1705,8 +2261,17 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
 ///    `source_out_sec.to_bits()`, `timeline_start_sec.to_bits()`
 ///    and `speed.to_bits()` (each `u64` little-endian),
 ///    `gain.to_bits()` and `pan.to_bits()` (each `u32`
-///    little-endian), and `fade_in_sec.to_bits()` /
-///    `fade_out_sec.to_bits()` (each `u64` little-endian).
+///    little-endian), `fade_in_sec.to_bits()` /
+///    `fade_out_sec.to_bits()` (each `u64` little-endian), then
+///    the two automation lanes (Phase 2): for volume then pan,
+///    the lane point count as `u64` little-endian (`0` for
+///    `None`/empty — indistinguishable, as both render absent),
+///    followed per point by `time.to_bits()` and `value.to_bits()`
+///    (each `u64` little-endian, separator-joined like every
+///    other field). Adding the lanes was a deliberate layout
+///    change: it changed every non-empty plan's hash (the pinned
+///    two-clip golden was recomputed), while the empty-plan hash
+///    below is unchanged (the prefix is untouched).
 ///
 /// The empty plan hashes the two prefix fields only, so
 /// `mixdown_plan_hash(&[])` is the defined constant the FNV-1a of
@@ -1746,6 +2311,21 @@ pub fn mixdown_plan_hash(clips: &[MixdownClip]) -> u64 {
         hash = fnv1a64_update(hash, &clip.fade_in_sec.to_bits().to_le_bytes());
         hash = fnv1a64_update(hash, &[SEPARATOR]);
         hash = fnv1a64_update(hash, &clip.fade_out_sec.to_bits().to_le_bytes());
+        // Automation lanes (Phase 2): volume then pan, count then
+        // per-point (time, value) bits, separator-joined like
+        // every other field. `None` and `Some(empty)` both encode
+        // count 0 — they render identically (lane absent).
+        for lane in [&clip.automation_volume, &clip.automation_pan] {
+            let points: &[(f64, f64)] = lane.as_deref().unwrap_or(&[]);
+            hash = fnv1a64_update(hash, &[SEPARATOR]);
+            hash = fnv1a64_update(hash, &(points.len() as u64).to_le_bytes());
+            for &(time, value) in points {
+                hash = fnv1a64_update(hash, &[SEPARATOR]);
+                hash = fnv1a64_update(hash, &time.to_bits().to_le_bytes());
+                hash = fnv1a64_update(hash, &[SEPARATOR]);
+                hash = fnv1a64_update(hash, &value.to_bits().to_le_bytes());
+            }
+        }
     }
     hash
 }
@@ -2007,6 +2587,8 @@ mod tests {
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
             speed: 1.0,
+            automation_volume: None,
+            automation_pan: None,
         }
     }
 
@@ -2099,6 +2681,8 @@ mod tests {
             fade_in_sec: 0.25,
             fade_out_sec: 0.5,
             speed: 1.0,
+            automation_volume: None,
+            automation_pan: None,
         };
         let args = build_ok(&[clip]);
         // Effective duration 3.0s: fade-out starts at 3.0 - 0.5 = 2.5;
@@ -2138,6 +2722,8 @@ mod tests {
             fade_in_sec: 0.5,
             fade_out_sec: 0.5,
             speed: 2.0,
+            automation_volume: None,
+            automation_pan: None,
         };
         let args = build_ok(&[first, second]);
         // Second clip: 4s of source at 2x = 2s effective, so its
@@ -3466,6 +4052,8 @@ mod tests {
             fade_in_sec: 0.5,
             fade_out_sec: 0.25,
             speed: 2.0,
+            automation_volume: None,
+            automation_pan: None,
         }
     }
 
@@ -3491,7 +4079,7 @@ mod tests {
     #[test]
     fn mixdown_plan_hash_flips_on_each_field() {
         // Each mutator changes exactly one hashed field of an
-        // otherwise populated clip; the hash must flip (9 cases).
+        // otherwise populated clip; the hash must flip (11 cases).
         let base_hash = mixdown_plan_hash(&[populated_clip()]);
         let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>)> = vec![
             ("source", Box::new(|c: &mut MixdownClip| c.source = PathBuf::from("other.wav"))),
@@ -3503,6 +4091,18 @@ mod tests {
             ("fade_in_sec", Box::new(|c: &mut MixdownClip| c.fade_in_sec = 0.75)),
             ("fade_out_sec", Box::new(|c: &mut MixdownClip| c.fade_out_sec = 0.75)),
             ("speed", Box::new(|c: &mut MixdownClip| c.speed = 1.5)),
+            (
+                "automation_volume",
+                Box::new(|c: &mut MixdownClip| {
+                    c.automation_volume = Some(vec![(1.0, 0.5)]);
+                }),
+            ),
+            (
+                "automation_pan",
+                Box::new(|c: &mut MixdownClip| {
+                    c.automation_pan = Some(vec![(1.0, -0.5)]);
+                }),
+            ),
         ];
         for (name, mutate) in cases {
             let mut clip = populated_clip();
@@ -3557,8 +4157,11 @@ mod tests {
         // mixdown_plan_hash docs): prefix fields, then for a.wav
         // (base_clip) and b.wav (source 1..5 at timeline 2, gain
         // 0.25, pan 1, 0.5s fades, 2x) the length-prefixed source,
-        // f64 bits, f32 bits and fade bits, 0xFF between fields.
-        // A deliberate layout change must update this consciously.
+        // f64 bits, f32 bits and fade bits, then the Phase-2 lane
+        // point counts (0/0: both lanes absent), 0xFF between
+        // fields. Deliberate layout change: 5925636384577853980
+        // (pre-lane) -> 10553491606981374520. A deliberate layout
+        // change must update this consciously.
         let second = MixdownClip {
             source: PathBuf::from("b.wav"),
             source_in_sec: 1.0,
@@ -3569,10 +4172,289 @@ mod tests {
             fade_in_sec: 0.5,
             fade_out_sec: 0.5,
             speed: 2.0,
+            automation_volume: None,
+            automation_pan: None,
         };
         assert_eq!(
             mixdown_plan_hash(&[base_clip(), second]),
-            5_925_636_384_577_853_980_u64
+            10_553_491_606_981_374_520_u64
+        );
+    }
+
+    // --- track automation (Phase 2) ------------------------------------------
+
+    #[test]
+    fn automation_lane_sanitize_and_sample_ends_held() {
+        // Dirty lane: unsorted, a negative time and a NaN value
+        // (dropped), two points 0.5ms apart (collapsed keeping
+        // the last), an out-of-range value (clamped to 4).
+        let dirty = vec![
+            (2.0, 0.5),
+            (0.0, 1.0),
+            (2.0005, 0.25),
+            (-1.0, 3.0),
+            (1.0, f64::NAN),
+            (3.0, 99.0),
+        ];
+        let clean = sanitize_automation_lane(Some(&dirty), 0.0, 4.0);
+        assert_eq!(clean, vec![(0.0, 1.0), (2.0005, 0.25), (3.0, 4.0)]);
+        // Ends held, linear between points.
+        assert_eq!(sample_automation_lane(&clean, -5.0), 1.0);
+        assert_eq!(sample_automation_lane(&clean, 0.0), 1.0);
+        let mid = sample_automation_lane(&clean, 1.00025);
+        assert!((mid - 0.625).abs() < 1e-12, "mid {mid}");
+        assert_eq!(sample_automation_lane(&clean, 2.0005), 0.25);
+        assert_eq!(sample_automation_lane(&clean, 99.0), 4.0);
+        assert_eq!(sample_automation_lane(&[], 1.0), 0.0);
+        // Pan range clamps to -1..=1; empty/None sanitize to absent.
+        assert_eq!(
+            sanitize_automation_lane(Some(&[(0.0, -2.0), (1.0, 2.0)]), -1.0, 1.0),
+            vec![(0.0, -1.0), (1.0, 1.0)]
+        );
+        assert!(sanitize_automation_lane(None, 0.0, 4.0).is_empty());
+        // Pan split boundaries are the interior lane times only.
+        let lane = vec![(0.0, -1.0), (2.0, 1.0), (4.0, 0.0)];
+        assert_eq!(
+            automation_pan_segments(&lane, 0.0, 4.0),
+            vec![(0.0, 2.0), (2.0, 4.0)]
+        );
+        assert_eq!(automation_pan_segments(&[], 0.0, 4.0), vec![(0.0, 4.0)]);
+    }
+
+    #[test]
+    fn automation_volume_expression_golden() {
+        // Clip 0..4 at timeline 0, unity gain; lane 1.0 -> 0.5 at
+        // 2s -> 1.0 at 4s. Breakpoints (t, gain*lane):
+        // (0,1), (2,0.5), (4,1) — nested-if piecewise linear.
+        let mut clip = base_clip();
+        clip.automation_volume = Some(vec![(0.0, 1.0), (2.0, 0.5), (4.0, 1.0)]);
+        let graph = filter_of(&build_ok(&[clip]));
+        assert_eq!(
+            graph,
+            "[0:a]atrim=start=0.000000:end=4.000000,asetpts=PTS-STARTPTS,volume='if(lt(t,2.000000),1-0.25*(t-0.000000),if(lt(t,4.000000),0.5+0.25*(t-2.000000),1))':eval=frame,pan=stereo|FL=1*FL|FR=1*FR,adelay=0|0[a0];[a0]amix=inputs=1:duration=longest:normalize=0,alimiter=limit=0.99,apad,atrim=end=4.000000,aresample=48000[aout]"
+        );
+    }
+
+    #[test]
+    fn automation_volume_constant_envelope_collapses_to_flat() {
+        // Single-point lane: envelope 0.5 everywhere, gain 2 ->
+        // flat volume=1, no eval=frame expression.
+        let mut clip = base_clip();
+        clip.gain = 2.0;
+        clip.automation_volume = Some(vec![(0.0, 0.5)]);
+        let graph = filter_of(&build_ok(&[clip]));
+        assert!(graph.contains(",volume=1,pan="), "{graph}");
+        assert!(!graph.contains("eval=frame"), "{graph}");
+        // The empty-lane direct form is the legacy flat filter.
+        assert_eq!(automation_volume_filter(0.5, &[], 0.0, 4.0), "volume=0.5");
+    }
+
+    #[test]
+    fn automation_lane_absent_or_empty_is_byte_identical() {
+        let none_graph = filter_of(&build_ok(&[base_clip()]));
+        let mut empty = base_clip();
+        empty.automation_volume = Some(Vec::new());
+        empty.automation_pan = Some(Vec::new());
+        assert_eq!(filter_of(&build_ok(&[empty])), none_graph);
+        // All-invalid points sanitize to absent, same graph.
+        let mut invalid = base_clip();
+        invalid.automation_volume = Some(vec![(f64::NAN, 1.0), (-1.0, 2.0)]);
+        invalid.automation_pan = Some(vec![(1.0, f64::INFINITY)]);
+        assert_eq!(filter_of(&build_ok(&[invalid])), none_graph);
+    }
+
+    #[test]
+    fn automation_volume_lane_at_offset_clip_and_speed() {
+        // Offset clip (timeline 2..6): the lane is sampled in
+        // timeline seconds, breakpoints are clip-relative (`t`).
+        let mut offset = base_clip();
+        offset.timeline_start_sec = 2.0;
+        offset.automation_volume = Some(vec![(0.0, 0.0), (4.0, 1.0)]);
+        let graph = filter_of(&build_ok(&[offset]));
+        assert!(
+            graph.contains(
+                "volume='if(lt(t,2.000000),0.5+0.25*(t-0.000000),if(lt(t,4.000000),1+0*(t-2.000000),1))':eval=frame"
+            ),
+            "{graph}"
+        );
+        assert!(graph.contains("adelay=2000|2000[a0]"), "{graph}");
+
+        // Speed 2x: source 0..4 occupies timeline 0..2; the lane
+        // point at timeline 1s lands at clip-relative t=1 (the
+        // post-atempo domain the afades already use).
+        let mut fast = base_clip();
+        fast.speed = 2.0;
+        fast.automation_volume = Some(vec![(0.0, 1.0), (1.0, 0.0)]);
+        let graph = filter_of(&build_ok(&[fast]));
+        assert!(
+            graph.contains(
+                "atempo=2,volume='if(lt(t,1.000000),1-1*(t-0.000000),if(lt(t,2.000000),0+0*(t-1.000000),0))':eval=frame"
+            ),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn automation_pan_lane_splits_at_interior_points_golden() {
+        // Pan lane (0,-1) -> (2,1): split at t=2; constants are
+        // midpoint samples (t=1 -> 0 centre, t=3 -> 1 hard right).
+        let mut clip = base_clip();
+        clip.automation_pan = Some(vec![(0.0, -1.0), (2.0, 1.0)]);
+        let graph = filter_of(&build_ok(&[clip]));
+        assert_eq!(
+            graph,
+            "[0:a]asplit=2[sp0s0][sp0s1];[sp0s0]atrim=start=0.000000:end=2.000000,asetpts=PTS-STARTPTS,volume=1,pan=stereo|FL=1*FL|FR=1*FR,adelay=0|0[a0];[sp0s1]atrim=start=2.000000:end=4.000000,asetpts=PTS-STARTPTS,volume=1,pan=stereo|FL=0*FL|FR=1*FR,adelay=2000|2000[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.99,apad,atrim=end=4.000000,aresample=48000[aout]"
+        );
+    }
+
+    #[test]
+    fn automation_pan_lane_without_interior_points_still_replaces_pan() {
+        // All points past the clip: no split, one constant pan
+        // (midpoint holds the first value), clip.pan ignored.
+        let mut clip = base_clip();
+        clip.pan = 0.5;
+        clip.automation_pan = Some(vec![(10.0, -1.0)]);
+        let graph = filter_of(&build_ok(&[clip]));
+        assert!(graph.contains("pan=stereo|FL=1*FL|FR=0*FR"), "{graph}");
+        assert!(!graph.contains("asplit"), "{graph}");
+
+        // Points exactly on the span edges do not split either;
+        // the midpoint (t=2) of (0,-1)->(4,1) is centre.
+        let mut edges = base_clip();
+        edges.automation_pan = Some(vec![(0.0, -1.0), (4.0, 1.0)]);
+        let graph = filter_of(&build_ok(&[edges]));
+        assert!(!graph.contains("asplit"), "{graph}");
+        assert!(graph.contains("pan=stereo|FL=1*FL|FR=1*FR"), "{graph}");
+    }
+
+    #[test]
+    fn automation_volume_expression_shifts_per_pan_subsegment() {
+        // Volume lane 1 -> 0 over 0..4, pan split at t=2: each
+        // sub-segment's expression rebases to its own t=0.
+        let mut clip = base_clip();
+        clip.automation_volume = Some(vec![(0.0, 1.0), (4.0, 0.0)]);
+        clip.automation_pan = Some(vec![(2.0, 1.0)]);
+        let graph = filter_of(&build_ok(&[clip]));
+        assert!(graph.contains("asplit=2"), "{graph}");
+        assert!(
+            graph.contains("volume='if(lt(t,2.000000),1-0.25*(t-0.000000),0.5)':eval=frame"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("volume='if(lt(t,2.000000),0.5-0.25*(t-0.000000),0)':eval=frame"),
+            "{graph}"
+        );
+        assert!(graph.contains("amix=inputs=2:"), "{graph}");
+    }
+
+    #[test]
+    fn extractor_automation_lane_replaces_track_fader() {
+        // clip 0.8 * master 0.5 = 0.4 (track rack 0.5 excluded);
+        // the stored lanes carry the web (0, rack) anchor.
+        let mut clip = fx_clip("c1", "m1", "t1");
+        clip["volume"] = serde_json::json!(0.8);
+        let mut track = fx_track("t1", vec![clip]);
+        track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.25});
+        track["automation"] = serde_json::json!({
+            "volume": [{"time": 2.0, "value": 0.25}],
+            "pan": [{"time": 3.0, "value": -0.5}]
+        });
+        let project = fx_project(vec![track], vec![], Some(0.5));
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!((clips.len(), skipped), (1, 0));
+        assert!((clips[0].gain - 0.4).abs() < 1e-6, "gain {}", clips[0].gain);
+        assert_eq!(
+            clips[0].automation_volume,
+            Some(vec![(0.0, 0.5), (2.0, 0.25)])
+        );
+        assert_eq!(
+            clips[0].automation_pan,
+            Some(vec![(0.0, 0.25), (3.0, -0.5)])
+        );
+        assert_eq!(clips[0].pan, 0.25);
+        // Web pre-first-point ramp: anchor -> first point.
+        let volume_lane = clips[0].automation_volume.clone().expect("lane");
+        assert_eq!(sample_automation_lane(&volume_lane, 1.0), 0.375);
+        let pan_lane = clips[0].automation_pan.clone().expect("lane");
+        assert_eq!(sample_automation_lane(&pan_lane, 1.5), -0.125);
+        // The extracted clip builds (expression + split graph).
+        let graph = filter_of(&build_ok(&clips));
+        assert!(graph.contains("eval=frame"), "{graph}");
+        assert!(graph.contains("asplit=2"), "{graph}");
+    }
+
+    #[test]
+    fn extractor_no_lane_and_off_mode_keep_legacy_fader_product() {
+        let build = |with_lane: bool, off: bool| {
+            let mut clip = fx_clip("c1", "m1", "t1");
+            clip["volume"] = serde_json::json!(0.8);
+            let mut track = fx_track("t1", vec![clip]);
+            track["audioRack"] =
+                serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.25});
+            if with_lane {
+                track["automation"] = serde_json::json!({
+                    "volume": [{"time": 2.0, "value": 0.25}],
+                    "pan": [{"time": 3.0, "value": -0.5}]
+                });
+            }
+            if off {
+                track["automationMode"] = serde_json::json!("off");
+            }
+            fx_project(vec![track], vec![], Some(0.5))
+        };
+        // Lane absent: 0.8 * 0.5 track * 0.5 master = 0.2, no lanes.
+        let (clips, _) = fx_extract(&build(false, false));
+        assert!((clips[0].gain - 0.2).abs() < 1e-6, "gain {}", clips[0].gain);
+        assert_eq!(clips[0].automation_volume, None);
+        assert_eq!(clips[0].automation_pan, None);
+        // automation_mode "off": lanes ignored, legacy product.
+        let (clips, _) = fx_extract(&build(true, true));
+        assert!((clips[0].gain - 0.2).abs() < 1e-6, "gain {}", clips[0].gain);
+        assert_eq!(clips[0].automation_volume, None);
+        assert_eq!(clips[0].automation_pan, None);
+        assert_eq!(clips[0].pan, 0.25);
+    }
+
+    #[test]
+    fn extractor_automation_lane_sanitizes_like_the_lanes() {
+        // Unsorted points, a negative time (dropped), a value
+        // above 4 (clamped); no rack -> anchor is unity (1.0).
+        let mut track = fx_track("t1", vec![fx_clip("c1", "m1", "t1")]);
+        track["automation"] = serde_json::json!({
+            "volume": [
+                {"time": 3.0, "value": 99.0},
+                {"time": -1.0, "value": 0.0},
+                {"time": 1.0, "value": 0.5}
+            ]
+        });
+        let project = fx_project(vec![track], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(
+            clips[0].automation_volume,
+            Some(vec![(0.0, 1.0), (1.0, 0.5), (3.0, 4.0)])
+        );
+        // An explicitly empty lane is lane-absent (None), and the
+        // legacy gain product is untouched.
+        let mut track = fx_track("t1", vec![fx_clip("c1", "m1", "t1")]);
+        track["audioRack"] = serde_json::json!({"effects": [], "volume": 0.5, "pan": 0});
+        track["automation"] = serde_json::json!({"volume": []});
+        let project = fx_project(vec![track], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(clips[0].automation_volume, None);
+        assert_eq!(clips[0].gain, 0.5);
+    }
+
+    #[test]
+    fn mixdown_plan_hash_treats_none_and_empty_lanes_alike() {
+        // Both render lane-absent, so both hash identically;
+        // a present lane flips the hash (see also the field flips).
+        let mut empty = base_clip();
+        empty.automation_volume = Some(Vec::new());
+        empty.automation_pan = Some(Vec::new());
+        assert_eq!(
+            mixdown_plan_hash(&[empty]),
+            mixdown_plan_hash(&[base_clip()])
         );
     }
 
