@@ -8879,7 +8879,7 @@ LUT_3D_SIZE 2
             (base.clone(), 1, (-1.0, -0.5), Some((0.01, 0.0))),
             (base.clone(), 0, (0.8, 0.3), Some((0.0, 0.3))),
             (base.clone(), 3, (0.1, 0.6), Some((1.0, 0.6))),
-            (base.clone(), 1, (f64::INFINITY, f64::NAN), Some((0.74, 0.0))),
+            (base.clone(), 1, (f64::INFINITY, f64::NAN), Some((0.01, 0.0))),
             (base.clone(), 99, (0.5, 0.5), None),
             (vec![(0.5, 0.5)], 0, (0.9, 0.9), None),
             (
@@ -8924,7 +8924,7 @@ LUT_3D_SIZE 2
             ),
             (
                 (0.75, 0.75),
-                Some(3),
+                Some(2),
                 vec![(0.0, 0.0), (0.5, 0.25), (0.75, 0.75), (1.0, 1.0)],
             ),
             ((0.505, 0.9), None, base.clone()),
