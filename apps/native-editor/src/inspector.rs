@@ -97,6 +97,33 @@
 //! preset list to mirror `crate::speed::SPEED_PRESETS` — the
 //! inspector invents none and does no file IO in render.
 //!
+//! Multicam section (T2505, migration 3.5.8): [`render_multicam_section`]
+//! mounts in [`render_inspector`] after Transition whenever the view
+//! carries a [`ClipPropsView::multicam`] snapshot (a clip tagged
+//! `metadata.multicam = {sourceId, angleId}`), listing the source's
+//! angles (name, media, sync offset) and its audio mode, with editable
+//! offsets / audio-mode controls that mutate only the view snapshot.
+//! Seam verdict (read-first, T2505): angles, offsets, and audio mode
+//! live on the project-level `model::Project::multicam_sources`
+//! (`crate::multicam::MulticamSource`), while `from_model_clip*` reads
+//! only a `model::Clip` and [`ClipPropsView::apply_to_model_clip`] takes
+//! only `&mut model::Clip` — neither can seed or apply source-level
+//! data, exactly the Transition precedent (T2331/T2465). So, following
+//! that precedent: `from_model_clip*` seeds a tag-only *unresolved*
+//! snapshot from the clip metadata (source id + active angle id, no
+//! angles); the app host seeds the resolved snapshot with
+//! [`multicam_props_from_clip_and_sources`] in `reconcile_inspector`
+//! and applies edits after `apply_inspector_to_model_clip` — audio via
+//! the app's `set_multicam_audio_mode_for_source` (T2499, which rebuilds
+//! the derived audio) and offsets via
+//! `crate::multicam::set_multicam_angle_offsets` (which, like web
+//! `source.ts:276`, refuses while clips still use the source). Until
+//! that host wiring lands, the section honestly shows the tag (and any
+//! caller-seeded angles) and edits stay view-only; see
+//! [`ClipPropsView::multicam`] and [`MULTICAM_APPLY_NOTE`]. Angle
+//! *switching* is not duplicated here — it stays in the app's Multicam
+//! tab/bridge (T2444/T2452).
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -339,6 +366,17 @@ pub const SPEED_RAMP_SUMMARY_NOTE: &str =
 /// are made in the Transitions window.
 pub const TRANSITION_VIEW_ONLY_NOTE: &str =
     "Transitions live on the track — duration edits save to the cut after this clip";
+/// Honest scope note shown in the Multicam section (T2505): angles,
+/// offsets, and audio mode are stored on the project-level multicam
+/// source (`model::Project::multicam_sources`), not on this clip, so
+/// the section's edits are view state until the app host applies them
+/// at its boundary (see [`ClipPropsView::multicam`]) — audio mode via
+/// the app's multicam audio setter (which rebuilds the derived
+/// audio), offsets via `crate::multicam::set_multicam_angle_offsets`,
+/// which refuses while clips still use the source (web parity,
+/// `source.ts:276`).
+pub const MULTICAM_APPLY_NOTE: &str =
+    "Angles + audio mode live on the project multicam source, not this clip — edits save via the app's multicam apply (audio rebuilds the Multicam Audio track; offset changes refuse while clips use the source)";
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
 /// clip whose `media_id` is `compound:<sequenceId>` nests that
 /// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
@@ -1569,6 +1607,49 @@ pub struct ClipPropsView {
     /// applies (any `usize` is a valid label index; the lib section
     /// saturating-adds it).
     pub transition_cut_index: Option<usize>,
+    /// Multicam source snapshot for the Multicam section (T2505,
+    /// migration 3.5.8): the tagged source's angles (name, media id,
+    /// sync offset), the clip's active angle, and the source's audio
+    /// mode as an editable view clone; `None` for ordinary clips (no
+    /// `metadata.multicam` tag). Only shown when `Some` (see
+    /// [`render_inspector`]).
+    ///
+    /// Seeding is split exactly like the Transition snapshot, because
+    /// the data lives at two levels: `from_model_clip*` can read the
+    /// clip's own `metadata.multicam` tag (`{sourceId, angleId}` via
+    /// [`clip_multicam_tag_from_model`]) and seeds a tag-only,
+    /// *unresolved* snapshot ([`multicam_props_from_model_clip`]: no
+    /// angles, [`resolved`](MulticamProps::resolved) `false`), while the
+    /// angles/offsets/audio mode live on
+    /// `model::Project::multicam_sources`, which `from_model_clip*`
+    /// never receives. [`ClipPropsView::new`] has no clip, so it starts
+    /// `None`. Callers holding the project (the app host, in
+    /// `reconcile_inspector`) replace it with the resolved snapshot
+    /// from [`multicam_props_from_clip_and_sources`].
+    ///
+    /// App-boundary seam (like [`transition`](Self::transition), unlike
+    /// clip-level fields such as `speed_rate`): the Multicam section
+    /// edits this snapshot's offsets + audio mode in place, and
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) deliberately
+    /// does not write it back — it takes a `&mut model::Clip`, which has
+    /// no angle/offset/audio-mode storage and cannot reach
+    /// `project.multicam_sources`. Persistence is the app host's job at
+    /// apply time: diff with [`multicam_props_differ_from_source`], then
+    /// audio via its `set_multicam_audio_mode_for_source` (T2499;
+    /// rebuilds derived audio) and offsets via
+    /// `crate::multicam::set_multicam_angle_offsets` over
+    /// [`multicam_offsets`] — which refuses while clips still use the
+    /// source (web `source.ts:276`), so an offset edit on an in-use
+    /// clip's source surfaces that refusal rather than landing.
+    /// Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_multicam_props`] (ids/names trimmed, blank-id angles
+    /// dropped, offsets finite-or-`0.0`, blank source id drops the
+    /// whole snapshot to `None`). It is never reported by either
+    /// `changed_fields` list (those compare against a `model::Clip`,
+    /// which has no source to compare against — the host diff is
+    /// against the `MulticamSource`, see
+    /// [`multicam_props_differ_from_source`]).
+    pub multicam: Option<MulticamProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -1717,6 +1798,7 @@ impl ClipPropsView {
             speed_keyframes: Vec::new(),
             transition: None,
             transition_cut_index: None,
+            multicam: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1767,6 +1849,11 @@ impl ClipPropsView {
         if let Some(cut) = self.transition.as_mut() {
             cut.sanitize_per_kind();
         }
+        // Multicam snapshot (T2505): trimmed ids/names, blank-id
+        // angles dropped, finite offsets (see
+        // `sanitize_multicam_props`); a blank source id drops the
+        // whole snapshot (it can never name a rendered section).
+        sanitize_multicam_view(&mut self.multicam);
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
         // Font family (T2304): trimmed, blank -> model default. The
@@ -2120,6 +2207,12 @@ impl ClipPropsView {
             // (see `transition`).
             transition: None,
             transition_cut_index: None,
+            // Multicam tag snapshot (T2505): seeded tag-only
+            // (unresolved) from `clip.metadata` here — angles/offsets/
+            // audio live on the project source, which this context
+            // never receives; the app host resolves it via
+            // `multicam_props_from_clip_and_sources` (see `multicam`).
+            multicam: multicam_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2269,7 +2362,14 @@ impl ClipPropsView {
     /// (`crate::transitions::apply_transition_cuts_to_track`, T2303;
     /// T2465: the app host does exactly that for a seeded snapshot
     /// pair — this adapter still does not); the model's track
-    /// transitions are untouched by this adapter. All other
+    /// transitions are untouched by this adapter.
+    /// [`multicam`](Self::multicam) is likewise not written (T2505
+    /// seam): angles/offsets/audio mode live on the project-level
+    /// `model::Project::multicam_sources`, which this adapter cannot
+    /// reach (it takes only `&mut model::Clip`), and the clip's own
+    /// `metadata.multicam` tag is preserved untouched — the app host
+    /// applies multicam edits against the source at its boundary
+    /// (see that field). All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -2422,7 +2522,13 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// caller-seeded view-only snapshot, T2331 — not written back by
 /// [`ClipPropsView::apply_to_model_clip`], and `model::Clip` has no
 /// transition field to compare against, so neither has a
-/// model-backed entry here), and
+/// model-backed entry here),
+/// `multicam` (the Multicam section's caller-seeded source snapshot,
+/// T2505 — not written back by
+/// [`ClipPropsView::apply_to_model_clip`], and the source data lives
+/// on `model::Project::multicam_sources`, not on the clip, so it has
+/// no model-backed entry here either; the host diffs against the
+/// source via [`multicam_props_differ_from_source`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -3108,6 +3214,448 @@ pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipProp
     ui.label(egui::RichText::new(TRANSITION_VIEW_ONLY_NOTE).small().weak());
 }
 
+/// One angle row of a multicam source, as shown/edited by the Multicam
+/// section (T2505): the angle's id, display name, and media id, its
+/// sync offset (shared-timeline time at which this media's time 0
+/// plays, seconds — `crate::multicam::MulticamAngle::offset`), and
+/// whether it is the selected clip's active angle. Built from a
+/// `crate::multicam::MulticamSource` by [`multicam_angle_rows`];
+/// sanitized by [`sanitize_multicam_props`] (offset via
+/// [`sanitize_multicam_offset`], `is_active` re-derived from the
+/// snapshot's active angle id).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MulticamAngleRow {
+    /// Angle id (`MulticamAngle::id`, the `multicam::AngleOffset` key).
+    pub angle_id: String,
+    /// Angle display name (`MulticamAngle::name`).
+    pub name: String,
+    /// Angle media id (`MulticamAngle::media_id`).
+    pub media_id: String,
+    /// Sync offset in seconds (sanitized: finite kept, else `0.0`).
+    pub offset_sec: f64,
+    /// Whether this is the selected clip's active angle.
+    pub is_active: bool,
+}
+
+/// Editable multicam source snapshot for the Multicam section (T2505,
+/// migration 3.5.8): a view-local clone of the tagged source's angles
+/// and audio mode, plus the clip's active angle id. Stored on
+/// [`ClipPropsView::multicam`]; see that field for the seeding split
+/// (tag-only here, resolved by the app host) and the app-boundary
+/// apply seam — this struct itself writes nothing to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MulticamProps {
+    /// Tagged source id (`metadata.multicam.sourceId`).
+    pub source_id: String,
+    /// Source display name (`MulticamSource::name`); empty while
+    /// unresolved (the section then shows `source_id`).
+    pub source_name: String,
+    /// The selected clip's active angle id
+    /// (`metadata.multicam.angleId`); may name no angle of the source
+    /// (a stale tag), in which case no row is active.
+    pub active_angle_id: String,
+    /// Source angles in source order (empty while unresolved).
+    pub angles: Vec<MulticamAngleRow>,
+    /// Source audio mode (`MulticamSource::audio`): follow the active
+    /// angle, or fixed to one angle. Meaningful only while
+    /// [`resolved`](Self::resolved); the unresolved placeholder reads
+    /// `Follow` but is never applied (see
+    /// [`multicam_props_differ_from_source`]).
+    pub audio_mode: crate::multicam::MulticamAudioMode,
+    /// Whether `angles`/`audio_mode` were seeded from the actual
+    /// `MulticamSource` (`true`) or only the clip tag was available
+    /// (`false` — source not found, or `from_model_clip*` seeding,
+    /// which has no project). The section shows an honest
+    /// "unavailable" note and no editors while `false`.
+    pub resolved: bool,
+}
+
+impl MulticamProps {
+    /// Sanitize in place (see [`sanitize_multicam_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_multicam_props(self);
+    }
+}
+
+/// Sanitize one sync offset (T2505): finite values are kept verbatim
+/// except `-0.0`, which normalises to `0.0`; non-finite input falls
+/// back to `0.0`. There is deliberately no range clamp — offsets are
+/// shared-timeline times and may be negative (an angle whose media
+/// time 0 plays before the timeline origin) or large; the
+/// synced-overlap validity check is the apply-time pure op's
+/// (`crate::multicam::set_multicam_angle_offsets`), not the view's.
+pub fn sanitize_multicam_offset(value: f64) -> f64 {
+    if value.is_finite() {
+        if value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize a [`MulticamProps`] snapshot in place (T2505):
+/// `source_id` / `source_name` / `active_angle_id` and every angle's
+/// id/name/media id are trimmed; angles with a blank id are dropped;
+/// offsets go through [`sanitize_multicam_offset`]; each row's
+/// `is_active` is re-derived from `active_angle_id` (the single
+/// source of truth — the section never edits the active angle, angle
+/// switching stays in the app's Multicam tab); a `Fixed` audio mode's
+/// angle id is trimmed (a fixed id naming no angle is kept verbatim
+/// for the apply-time setter to refuse, never silently downgraded).
+/// [`resolved`](MulticamProps::resolved) is left untouched. Does not
+/// drop a blank-`source_id` snapshot itself — that is
+/// [`ClipPropsView::sanitize`]'s job (see `sanitize_multicam_view`).
+pub fn sanitize_multicam_props(props: &mut MulticamProps) {
+    props.source_id = props.source_id.trim().to_string();
+    props.source_name = props.source_name.trim().to_string();
+    props.active_angle_id = props.active_angle_id.trim().to_string();
+    let active_angle_id = props.active_angle_id.clone();
+    props.angles.retain(|angle| !angle.angle_id.trim().is_empty());
+    for angle in &mut props.angles {
+        angle.angle_id = angle.angle_id.trim().to_string();
+        angle.name = angle.name.trim().to_string();
+        angle.media_id = angle.media_id.trim().to_string();
+        angle.offset_sec = sanitize_multicam_offset(angle.offset_sec);
+        angle.is_active = angle.angle_id == active_angle_id;
+    }
+    if let crate::multicam::MulticamAudioMode::Fixed { angle_id } = &mut props.audio_mode {
+        *angle_id = angle_id.trim().to_string();
+    }
+}
+
+/// Sanitize the optional [`ClipPropsView::multicam`] snapshot:
+/// [`sanitize_multicam_props`] on `Some`, then a blank source id
+/// (after trimming) drops the whole snapshot to `None` — it could
+/// never name a source, so the Multicam section must not render for
+/// it (mirrors the `sanitize_optional_id` blank-to-`None` rule for
+/// the linked/nested snapshots).
+fn sanitize_multicam_view(value: &mut Option<MulticamProps>) {
+    if let Some(props) = value.as_mut() {
+        sanitize_multicam_props(props);
+    }
+    if matches!(value.as_ref(), Some(props) if props.source_id.is_empty()) {
+        *value = None;
+    }
+}
+
+/// The multicam tag of a model clip (`metadata.multicam =
+/// {sourceId, angleId}`), or `None` for ordinary clips (T2505):
+/// delegates to `crate::multicam::clip_multicam_tag` over
+/// `clip.metadata` (absent metadata -> `None`; malformed tags — missing
+/// or non-string `sourceId`/`angleId` — read as ordinary clips, the
+/// multicam module's defensive contract).
+pub fn clip_multicam_tag_from_model(
+    clip: &model::Clip,
+) -> Option<crate::multicam::ClipMulticamTag> {
+    let metadata = clip.metadata.as_ref()?;
+    crate::multicam::clip_multicam_tag(metadata)
+}
+
+/// Tag-only (unresolved) multicam snapshot from a model clip
+/// (T2505): `Some` exactly when [`clip_multicam_tag_from_model`]
+/// finds a tag with a non-blank source id — `source_id` +
+/// `active_angle_id` from the tag, no angles, `Follow` placeholder
+/// audio, [`resolved`](MulticamProps::resolved) `false`. This is all
+/// `from_model_clip*` can seed (it has no project sources); the app
+/// host resolves it via [`multicam_props_from_clip_and_sources`].
+/// Sanitized (trimmed) before returning.
+pub fn multicam_props_from_model_clip(clip: &model::Clip) -> Option<MulticamProps> {
+    let tag = clip_multicam_tag_from_model(clip)?;
+    let mut props = MulticamProps {
+        source_id: tag.source_id,
+        source_name: String::new(),
+        active_angle_id: tag.angle_id,
+        angles: Vec::new(),
+        audio_mode: crate::multicam::MulticamAudioMode::Follow,
+        resolved: false,
+    };
+    sanitize_multicam_props(&mut props);
+    if props.source_id.is_empty() {
+        None
+    } else {
+        Some(props)
+    }
+}
+
+/// Angle rows for a multicam source table (T2505): one
+/// [`MulticamAngleRow`] per source angle, in source order — id, name,
+/// and media id copied verbatim, offset sanitized via
+/// [`sanitize_multicam_offset`], and `is_active` set on the row whose
+/// id equals `active_angle_id` (no row is active when the id matches
+/// no angle, e.g. a stale tag). Pure: reads `source` only.
+pub fn multicam_angle_rows(
+    source: &crate::multicam::MulticamSource,
+    active_angle_id: &str,
+) -> Vec<MulticamAngleRow> {
+    source
+        .angles
+        .iter()
+        .map(|angle| MulticamAngleRow {
+            angle_id: angle.id.clone(),
+            name: angle.name.clone(),
+            media_id: angle.media_id.clone(),
+            offset_sec: sanitize_multicam_offset(angle.offset),
+            is_active: angle.id == active_angle_id,
+        })
+        .collect()
+}
+
+/// Resolved multicam snapshot from a source (T2505): angles via
+/// [`multicam_angle_rows`], audio mode cloned from the source,
+/// [`resolved`](MulticamProps::resolved) `true`. `active_angle_id`
+/// is the selected clip's tagged angle (kept verbatim even when it
+/// matches no angle — see [`MulticamProps::active_angle_id`]).
+/// Sanitized before returning. Pure: reads `source` only; callers
+/// holding a tag + sources should prefer
+/// [`multicam_props_from_clip_and_sources`].
+pub fn multicam_props_from_source(
+    source: &crate::multicam::MulticamSource,
+    active_angle_id: &str,
+) -> MulticamProps {
+    let mut props = MulticamProps {
+        source_id: source.id.clone(),
+        source_name: source.name.clone(),
+        active_angle_id: active_angle_id.to_string(),
+        angles: multicam_angle_rows(source, active_angle_id),
+        audio_mode: source.audio.clone(),
+        resolved: true,
+    };
+    sanitize_multicam_props(&mut props);
+    props
+}
+
+/// Multicam snapshot for a model clip against the project's sources
+/// (T2505) — the app host's seeding entry point (called from
+/// `reconcile_inspector`): `None` when the clip carries no multicam
+/// tag; the resolved snapshot ([`multicam_props_from_source`]) when
+/// the tagged source exists in `sources`; otherwise the tag-only
+/// unresolved snapshot ([`multicam_props_from_model_clip`]) so the
+/// section can honestly show the dangling tag instead of vanishing.
+/// Pure: reads `clip` metadata and `sources` only.
+pub fn multicam_props_from_clip_and_sources(
+    clip: &model::Clip,
+    sources: &[crate::multicam::MulticamSource],
+) -> Option<MulticamProps> {
+    let tag = clip_multicam_tag_from_model(clip)?;
+    match crate::multicam::get_multicam_source(sources, &tag.source_id) {
+        Some(source) => Some(multicam_props_from_source(source, &tag.angle_id)),
+        None => multicam_props_from_model_clip(clip),
+    }
+}
+
+/// Display label for a multicam audio mode (T2505): `"Follow active
+/// angle"` in follow mode; `"Fixed: {angle name}"` in fixed mode,
+/// resolving the name from `angles` when present (falling back to
+/// the raw angle id — including a stale fixed id naming no angle).
+pub fn multicam_audio_mode_label(
+    mode: &crate::multicam::MulticamAudioMode,
+    angles: &[MulticamAngleRow],
+) -> String {
+    match mode {
+        crate::multicam::MulticamAudioMode::Follow => "Follow active angle".to_string(),
+        crate::multicam::MulticamAudioMode::Fixed { angle_id } => {
+            let name = angles
+                .iter()
+                .find(|angle| &angle.angle_id == angle_id)
+                .map(|angle| angle.name.as_str())
+                .filter(|name| !name.is_empty());
+            match name {
+                Some(name) => format!("Fixed: {name}"),
+                None => format!("Fixed: {angle_id}"),
+            }
+        }
+    }
+}
+
+/// Offset map for the snapshot's angles (T2505): `angle_id ->
+/// sanitized offset` for every row, in `BTreeMap` (angle-id) order —
+/// the exact input shape of
+/// `crate::multicam::set_multicam_angle_offsets` at the app apply
+/// boundary. Pure: reads `props` only; unresolved snapshots (no
+/// rows) yield an empty map.
+pub fn multicam_offsets(
+    props: &MulticamProps,
+) -> std::collections::BTreeMap<String, f64> {
+    props
+        .angles
+        .iter()
+        .map(|angle| {
+            (
+                angle.angle_id.clone(),
+                sanitize_multicam_offset(angle.offset_sec),
+            )
+        })
+        .collect()
+}
+
+/// Whether a multicam snapshot's editable data (angle offsets +
+/// audio mode) differs from the stored source (T2505) — the app
+/// host's apply-time diff (the Transition snapshot's app-boundary
+/// diff, T2465, is the precedent): `true` when the sanitized audio
+/// modes differ (a `Fixed` angle id compares trimmed) or any source
+/// angle's sanitized offset differs from its snapshot row's (rows
+/// naming no source angle are ignored, matching
+/// `set_multicam_angle_offsets`' unknown-key rule; source angles
+/// without a row compare against [`sanitize_multicam_offset`] of
+/// `0.0`, i.e. they differ unless already at `0.0`).
+///
+/// Always `false` for unresolved snapshots or a snapshot whose
+/// `source_id` is not `source`'s id: there is no seeded source data
+/// to persist, so an unseeded placeholder never writes (the T2465
+/// unseeded-transition rule). Pure: reads both inputs only.
+pub fn multicam_props_differ_from_source(
+    props: &MulticamProps,
+    source: &crate::multicam::MulticamSource,
+) -> bool {
+    if !props.resolved || props.source_id.trim() != source.id {
+        return false;
+    }
+    let audio_differs = match (&props.audio_mode, &source.audio) {
+        (
+            crate::multicam::MulticamAudioMode::Follow,
+            crate::multicam::MulticamAudioMode::Follow,
+        ) => false,
+        (
+            crate::multicam::MulticamAudioMode::Fixed { angle_id: view_id },
+            crate::multicam::MulticamAudioMode::Fixed { angle_id: source_id },
+        ) => view_id.trim() != source_id.trim(),
+        _ => true,
+    };
+    if audio_differs {
+        return true;
+    }
+    let view_offsets = multicam_offsets(props);
+    source.angles.iter().any(|angle| {
+        let view_offset = view_offsets
+            .get(&angle.id)
+            .copied()
+            .unwrap_or_else(|| sanitize_multicam_offset(0.0));
+        view_offset != sanitize_multicam_offset(angle.offset)
+    })
+}
+
+/// Render the Multicam section (T2505, migration 3.5.8): a
+/// "Multicam" collapsing section over a [`MulticamProps`] snapshot,
+/// sanitized first. Shows the source name, one row per angle (name,
+/// `• active` marker for the clip's angle, media id, and an editable
+/// sync-offset `DragValue`), an audio-mode selector (`Follow active
+/// angle` / `Fixed: {angle}` per angle), and [`MULTICAM_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — angles/offsets/audio
+/// mode live on `model::Project::multicam_sources`, so persistence is
+/// the app host's apply (see [`ClipPropsView::multicam`]); angle
+/// *switching* is not offered here (it stays in the app's Multicam
+/// tab). An unresolved snapshot (tag seeded, source not seeded/found)
+/// shows the source id, the active angle id, and an unavailable note
+/// with no editors. [`render_inspector`] calls this when the view
+/// carries a snapshot, after Transition; also callable standalone.
+pub fn render_multicam_section(ui: &mut egui::Ui, multicam: &mut MulticamProps) {
+    sanitize_multicam_props(multicam);
+    let _ = egui::CollapsingHeader::new("Multicam")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_multicam_controls(ui, multicam);
+        });
+}
+
+/// Multicam controls without the section heading (factored out of
+/// [`render_multicam_section`] like the stabilization controls, so a
+/// future isolated wiring can head it without duplicating the body):
+/// source/angle display rows, per-angle offset `DragValue`s, and the
+/// audio-mode selector. Sanitizes first (idempotent).
+fn show_multicam_controls(ui: &mut egui::Ui, multicam: &mut MulticamProps) {
+    sanitize_multicam_props(multicam);
+    if multicam.source_name.is_empty() {
+        ui.label(format!("Source: {}", multicam.source_id));
+    } else {
+        ui.label(format!("Source: {}", multicam.source_name));
+    }
+    if !multicam.resolved {
+        ui.label(format!("Active angle: {}", multicam.active_angle_id));
+        ui.label(
+            egui::RichText::new("Angles unavailable — source was not seeded from the project")
+                .small()
+                .weak(),
+        );
+        ui.label(egui::RichText::new(MULTICAM_APPLY_NOTE).small().weak());
+        return;
+    }
+    for row in &mut multicam.angles {
+        ui.horizontal(|ui| {
+            let label = if row.name.is_empty() {
+                row.angle_id.clone()
+            } else {
+                row.name.clone()
+            };
+            ui.label(if row.is_active {
+                format!("{label} • active")
+            } else {
+                label
+            });
+            ui.label(egui::RichText::new(row.media_id.clone()).small().weak());
+            let response = ui.add(
+                DragValue::new(&mut row.offset_sec)
+                    .speed(0.1)
+                    .suffix(" s"),
+            );
+            response.on_hover_text(
+                "Sync offset: shared-timeline time at which this angle's media time 0 plays",
+            );
+        });
+    }
+    ui.label("Audio mode");
+    ui.horizontal_wrapped(|ui| {
+        let follow_selected =
+            matches!(multicam.audio_mode, crate::multicam::MulticamAudioMode::Follow);
+        if ui
+            .selectable_label(follow_selected, "Follow active angle")
+            .clicked()
+        {
+            multicam.audio_mode = crate::multicam::MulticamAudioMode::Follow;
+        }
+        // Clone the choices first: selecting a fixed angle mutates
+        // `audio_mode` while the row list is only read here.
+        let choices: Vec<(String, String)> = multicam
+            .angles
+            .iter()
+            .map(|angle| {
+                let label = if angle.name.trim().is_empty() {
+                    angle.angle_id.clone()
+                } else {
+                    angle.name.clone()
+                };
+                (angle.angle_id.clone(), label)
+            })
+            .collect();
+        for (angle_id, label) in choices {
+            let selected = matches!(
+                &multicam.audio_mode,
+                crate::multicam::MulticamAudioMode::Fixed { angle_id: fixed }
+                    if fixed == &angle_id
+            );
+            if ui
+                .selectable_label(selected, format!("Fixed: {label}"))
+                .clicked()
+            {
+                multicam.audio_mode =
+                    crate::multicam::MulticamAudioMode::Fixed { angle_id };
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(multicam_audio_mode_label(
+            &multicam.audio_mode,
+            &multicam.angles,
+        ))
+        .small()
+        .weak(),
+    );
+    ui.label(egui::RichText::new(MULTICAM_APPLY_NOTE).small().weak());
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -3413,23 +3961,27 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///    [`render_transition_snapshot_section`] (mounted T2331; the
 ///    lib section over a transient state seeded from the view's
 ///    transition snapshot — see [`ClipPropsView::transition`]).
-/// 4. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
-/// 5. `"Linked"` — only when the view carries a linked-group
+/// 4. `"Multicam"` — only when the view carries a multicam snapshot
+///    (a clip tagged `metadata.multicam`), via
+///    [`render_multicam_section`] (mounted T2505; see
+///    [`ClipPropsView::multicam`]).
+/// 5. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
+/// 6. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 6. `"Nested sequence"` — only when the view carries a nested-
+/// 7. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
-/// 7. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 8. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
-/// 8. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 9. `"Audio effects"` — audio-carrying kinds, via
+/// 9. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 10. `"Audio effects"` — audio-carrying kinds, via
 ///    [`render_audio_effects_section`].
-/// 10. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 11. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–10 that its kind/snapshots
+/// clip renders only the subset in rows 1–11 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -3440,6 +3992,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Timing",
     "Speed",
     "Transition",
+    "Multicam",
     "Transform",
     "Linked",
     "Nested sequence",
@@ -3498,7 +4051,8 @@ pub fn inspector_section_count() -> usize {
 ///
 /// This fn does not decide which sections are *rendered* for a given
 /// clip: that gating stays in [`render_inspector`] (Timing for every
-/// kind, Speed and Transition for Video/Audio clips, Transform for
+/// kind, Speed and Transition for Video/Audio clips, Multicam when
+/// the view carries a multicam snapshot, Transform for
 /// visual kinds, Linked / Nested sequence when the view carries
 /// those snapshots,
 /// Stabilization for video, Audio and Audio effects for
@@ -3523,7 +4077,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `10` — one tab per section title, so tab index == section index (see
+/// `11` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -3539,7 +4093,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `9`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `10`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -4014,12 +4568,13 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             let rendered = match tab {
                 0 => true,
                 1 | 2 => matches!(clip.kind, ClipKind::Video | ClipKind::Audio),
-                3 => clip.kind.is_visual(),
-                4 => clip.group_id.is_some(),
-                5 => clip.nested_sequence_id.is_some(),
-                6 => clip.kind.is_video(),
-                7 | 8 => clip.kind.has_audio(),
-                9 => clip.kind.is_text(),
+                3 => clip.multicam.is_some(),
+                4 => clip.kind.is_visual(),
+                5 => clip.group_id.is_some(),
+                6 => clip.nested_sequence_id.is_some(),
+                7 => clip.kind.is_video(),
+                8 | 9 => clip.kind.has_audio(),
+                10 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -4167,6 +4722,25 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
                 render_transition_snapshot_section(ui, clip);
+                ui.add_space(8.0);
+            }
+
+            // Multicam (T2505, migration 3.5.8): placed after
+            // Transition (its snapshot-seam neighbour), before
+            // Transform, and shown for every kind when the view
+            // carries a multicam snapshot (a clip tagged
+            // `metadata.multicam`, seeded tag-only by
+            // `from_model_clip*` and resolved by the app host — see
+            // `ClipPropsView::multicam`). The section edits offsets +
+            // audio mode in the snapshot only; persistence is the
+            // app host's source-level apply, and its own
+            // `MULTICAM_APPLY_NOTE` says as much in-panel. Angle
+            // switching stays in the Multicam tab.
+            if let Some(multicam) = clip.multicam.as_mut() {
+                if pending_inspector_tab_scroll(pending_tab_scroll, "Multicam") {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+                render_multicam_section(ui, multicam);
                 ui.add_space(8.0);
             }
 
@@ -8629,15 +9203,16 @@ mod tests {
     #[test]
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
-        // order (Timing / Speed / Transition / Transform / Linked /
-        // Nested sequence / Stabilization / Audio / Audio effects /
-        // Text).
+        // order (Timing / Speed / Transition / Multicam / Transform /
+        // Linked / Nested sequence / Stabilization / Audio / Audio
+        // effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
                 "Timing",
                 "Speed",
                 "Transition",
+                "Multicam",
                 "Transform",
                 "Linked",
                 "Nested sequence",
@@ -8648,7 +9223,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 10);
+        assert_eq!(inspector_section_count(), 11);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -8660,13 +9235,14 @@ mod tests {
         assert_eq!(inspector_section_tab("Timing"), 0);
         assert_eq!(inspector_section_tab("Speed"), 1);
         assert_eq!(inspector_section_tab("Transition"), 2);
-        assert_eq!(inspector_section_tab("Transform"), 3);
-        assert_eq!(inspector_section_tab("Linked"), 4);
-        assert_eq!(inspector_section_tab("Nested sequence"), 5);
-        assert_eq!(inspector_section_tab("Stabilization"), 6);
-        assert_eq!(inspector_section_tab("Audio"), 7);
-        assert_eq!(inspector_section_tab("Audio effects"), 8);
-        assert_eq!(inspector_section_tab("Text"), 9);
+        assert_eq!(inspector_section_tab("Multicam"), 3);
+        assert_eq!(inspector_section_tab("Transform"), 4);
+        assert_eq!(inspector_section_tab("Linked"), 5);
+        assert_eq!(inspector_section_tab("Nested sequence"), 6);
+        assert_eq!(inspector_section_tab("Stabilization"), 7);
+        assert_eq!(inspector_section_tab("Audio"), 8);
+        assert_eq!(inspector_section_tab("Audio effects"), 9);
+        assert_eq!(inspector_section_tab("Text"), 10);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -8679,7 +9255,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 10);
+        assert_eq!(inspector_tab_count(), 11);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -8690,6 +9266,7 @@ mod tests {
             "Timing",
             "Speed",
             "Transition",
+            "Multicam",
             "Transform",
             "Linked",
             "Nested sequence",
@@ -8720,7 +9297,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [10, 11, 100, usize::MAX] {
+        for tab in [11, 12, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -8730,8 +9307,8 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (9, "Text").
-        assert_eq!(inspector_tab_count(), 10);
+        // out-of-bounds clamps to the last tab (10, "Text").
+        assert_eq!(inspector_tab_count(), 11);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
@@ -8761,10 +9338,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [10, usize::MAX] {
+        for forged in [11, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 9, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 10, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -8781,9 +9358,10 @@ mod tests {
         // out-of-bounds pending tab matches nothing (no-op).
         assert!(!pending_inspector_tab_scroll(None, "Timing"));
         assert!(pending_inspector_tab_scroll(Some(0), "Timing"));
-        assert!(pending_inspector_tab_scroll(Some(9), "Text"));
-        assert!(!pending_inspector_tab_scroll(Some(9), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(3), "Multicam"));
+        assert!(pending_inspector_tab_scroll(Some(10), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(10), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(11), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -8813,6 +9391,7 @@ mod tests {
             "CollapsingHeader::new(\"Timing\")",
             "render_speed_ramp_section_with_keys(",
             "render_transition_snapshot_section(ui, clip)",
+            "render_multicam_section(ui, multicam)",
             "CollapsingHeader::new(\"Transform\")",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
@@ -8839,6 +9418,7 @@ mod tests {
         // The delegated sections' literal headings live in their
         // helpers (called above in order): pin those titles too.
         for marker in [
+            "CollapsingHeader::new(\"Multicam\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Audio effects\")",
@@ -9060,5 +9640,392 @@ mod tests {
         let merged = merged_volume_db(&[-0.0, 0.0]).expect("unanimous");
         assert_eq!(merged, 0.0);
         assert!(merged.is_sign_positive());
+    }
+
+    // --- multicam section (T2505) ---
+
+    /// Synthetic two-angle multicam source for the T2505 tests (no
+    /// project needed): `angle_a` at offset `0.0`, `angle_b` at
+    /// `2.5`, follow audio.
+    fn sample_multicam_source() -> crate::multicam::MulticamSource {
+        let angle = |id: &str, name: &str, media_id: &str, offset: f64| {
+            crate::multicam::MulticamAngle {
+                id: id.to_string(),
+                name: name.to_string(),
+                media_id: media_id.to_string(),
+                offset,
+                duration: 100.0,
+                color: "#ef4444".to_string(),
+                extra: std::collections::BTreeMap::new(),
+            }
+        };
+        crate::multicam::MulticamSource {
+            id: "mcsrc_1".to_string(),
+            name: "Panel".to_string(),
+            angles: vec![
+                angle("angle_a", "Cam A", "media-a", 0.0),
+                angle("angle_b", "Cam B", "media-b", 2.5),
+            ],
+            sync_method: "manual".to_string(),
+            confidence: None,
+            audio: crate::multicam::MulticamAudioMode::Follow,
+            created_at: 0,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Model clip carrying the `metadata.multicam` tag of
+    /// [`sample_multicam_source`] with `angle_b` active.
+    fn multicam_tagged_model_clip() -> crate::model::Clip {
+        let mut clip = sample_model_clip();
+        clip.metadata = Some(serde_json::json!({
+            "multicam": { "sourceId": "mcsrc_1", "angleId": "angle_b" }
+        }));
+        clip
+    }
+
+    #[test]
+    fn multicam_tag_extraction_and_from_model_seeding() {
+        // Ordinary clip (no metadata): no tag, no snapshot anywhere.
+        let plain = sample_model_clip();
+        assert_eq!(clip_multicam_tag_from_model(&plain), None);
+        assert_eq!(multicam_props_from_model_clip(&plain), None);
+        assert_eq!(
+            multicam_props_from_clip_and_sources(&plain, &[sample_multicam_source()]),
+            None
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").multicam, None);
+        assert_eq!(ClipPropsView::from_model_clip(&plain).multicam, None);
+
+        // Malformed tags read as ordinary clips (defensive contract
+        // of `clip_multicam_tag`): non-object metadata, missing
+        // angleId, non-string sourceId.
+        for metadata in [
+            serde_json::json!("nope"),
+            serde_json::json!({ "multicam": { "sourceId": "mcsrc_1" } }),
+            serde_json::json!({ "multicam": { "sourceId": 7, "angleId": "angle_a" } }),
+            serde_json::json!({ "multicam": { "sourceId": "  ", "angleId": "angle_a" } }),
+        ] {
+            let mut clip = sample_model_clip();
+            clip.metadata = Some(metadata);
+            assert_eq!(
+                multicam_props_from_model_clip(&clip),
+                None,
+                "metadata must not seed: {:?}",
+                clip.metadata
+            );
+        }
+
+        // Tagged clip: `from_model_clip*` seeds the tag-only
+        // unresolved snapshot (source + active angle, no angles) —
+        // the source-level data is not on the clip to read.
+        let clip = multicam_tagged_model_clip();
+        assert_eq!(
+            clip_multicam_tag_from_model(&clip),
+            Some(crate::multicam::ClipMulticamTag::new("mcsrc_1", "angle_b"))
+        );
+        let view = ClipPropsView::from_model_clip(&clip);
+        let snapshot = view.multicam.expect("tagged clip seeds a snapshot");
+        assert_eq!(snapshot.source_id, "mcsrc_1");
+        assert_eq!(snapshot.active_angle_id, "angle_b");
+        assert!(snapshot.source_name.is_empty());
+        assert!(snapshot.angles.is_empty());
+        assert_eq!(
+            snapshot.audio_mode,
+            crate::multicam::MulticamAudioMode::Follow
+        );
+        assert!(!snapshot.resolved);
+    }
+
+    #[test]
+    fn multicam_angle_rows_builder_active_and_sanitized() {
+        let source = sample_multicam_source();
+        let rows = multicam_angle_rows(&source, "angle_b");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].angle_id, "angle_a");
+        assert_eq!(rows[0].name, "Cam A");
+        assert_eq!(rows[0].media_id, "media-a");
+        assert_eq!(rows[0].offset_sec, 0.0);
+        assert!(!rows[0].is_active);
+        assert_eq!(rows[1].angle_id, "angle_b");
+        assert_eq!(rows[1].name, "Cam B");
+        assert_eq!(rows[1].media_id, "media-b");
+        assert_eq!(rows[1].offset_sec, 2.5);
+        assert!(rows[1].is_active);
+
+        // Unknown active id: no row active.
+        assert!(multicam_angle_rows(&source, "gone")
+            .iter()
+            .all(|row| !row.is_active));
+
+        // Offsets sanitize: non-finite -> 0.0, -0.0 -> 0.0, finite
+        // (incl. negative) kept verbatim — no range clamp.
+        let mut dirty = sample_multicam_source();
+        dirty.angles[0].offset = f64::NAN;
+        dirty.angles[1].offset = -3.25;
+        let rows = multicam_angle_rows(&dirty, "angle_a");
+        assert_eq!(rows[0].offset_sec, 0.0);
+        assert_eq!(rows[1].offset_sec, -3.25);
+        assert_eq!(sanitize_multicam_offset(-0.0), 0.0);
+        assert!(sanitize_multicam_offset(-0.0).is_sign_positive());
+        assert_eq!(sanitize_multicam_offset(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_multicam_offset(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_multicam_offset(12.75), 12.75);
+    }
+
+    #[test]
+    fn multicam_props_from_clip_and_sources_resolves_or_dangles() {
+        let clip = multicam_tagged_model_clip();
+        let source = sample_multicam_source();
+
+        // Source present: resolved snapshot with cloned angles/audio.
+        let props = multicam_props_from_clip_and_sources(&clip, &[source.clone()])
+            .expect("tagged clip + present source resolves");
+        assert!(props.resolved);
+        assert_eq!(props.source_id, "mcsrc_1");
+        assert_eq!(props.source_name, "Panel");
+        assert_eq!(props.active_angle_id, "angle_b");
+        assert_eq!(props.angles, multicam_angle_rows(&source, "angle_b"));
+        assert_eq!(props.audio_mode, source.audio);
+
+        // Source absent: still `Some`, but unresolved/tag-only so the
+        // section shows the dangling tag honestly.
+        let dangling = multicam_props_from_clip_and_sources(&clip, &[])
+            .expect("tagged clip keeps a tag-only snapshot");
+        assert!(!dangling.resolved);
+        assert_eq!(dangling.source_id, "mcsrc_1");
+        assert_eq!(dangling.active_angle_id, "angle_b");
+        assert!(dangling.angles.is_empty());
+
+        // Fixed audio + stale active angle survive verbatim.
+        let mut fixed = sample_multicam_source();
+        fixed.audio =
+            crate::multicam::MulticamAudioMode::Fixed { angle_id: "angle_a".to_string() };
+        let mut stale = multicam_tagged_model_clip();
+        stale.metadata = Some(serde_json::json!({
+            "multicam": { "sourceId": "mcsrc_1", "angleId": "gone" }
+        }));
+        let props = multicam_props_from_clip_and_sources(&stale, &[fixed])
+            .expect("stale active angle still resolves the source");
+        assert!(props.resolved);
+        assert_eq!(props.active_angle_id, "gone");
+        assert!(props.angles.iter().all(|row| !row.is_active));
+        assert_eq!(
+            multicam_audio_mode_label(&props.audio_mode, &props.angles),
+            "Fixed: Cam A"
+        );
+        assert_eq!(
+            multicam_audio_mode_label(
+                &crate::multicam::MulticamAudioMode::Follow,
+                &props.angles
+            ),
+            "Follow active angle"
+        );
+        assert_eq!(
+            multicam_audio_mode_label(
+                &crate::multicam::MulticamAudioMode::Fixed {
+                    angle_id: "gone".to_string()
+                },
+                &props.angles
+            ),
+            "Fixed: gone"
+        );
+    }
+
+    #[test]
+    fn multicam_offsets_map_and_differ_from_source() {
+        let source = sample_multicam_source();
+        let props = multicam_props_from_source(&source, "angle_b");
+
+        // Offset map: every row, keyed by angle id.
+        let offsets = multicam_offsets(&props);
+        assert_eq!(offsets.len(), 2);
+        assert_eq!(offsets["angle_a"], 0.0);
+        assert_eq!(offsets["angle_b"], 2.5);
+
+        // Freshly resolved snapshot does not differ from its source.
+        assert!(!multicam_props_differ_from_source(&props, &source));
+
+        // Offset edit differs.
+        let mut edited = props.clone();
+        edited.angles[1].offset_sec = 3.0;
+        assert!(multicam_props_differ_from_source(&edited, &source));
+
+        // Audio-mode edit differs (both directions).
+        let mut edited = props.clone();
+        edited.audio_mode =
+            crate::multicam::MulticamAudioMode::Fixed { angle_id: "angle_a".to_string() };
+        assert!(multicam_props_differ_from_source(&edited, &source));
+
+        // Unresolved snapshot never differs (nothing seeded to
+        // persist), and neither does a snapshot for another source.
+        let unresolved = multicam_props_from_model_clip(&multicam_tagged_model_clip())
+            .expect("tag-only snapshot");
+        assert!(!multicam_props_differ_from_source(&unresolved, &source));
+        let mut other = source.clone();
+        other.id = "mcsrc_2".to_string();
+        assert!(!multicam_props_differ_from_source(&props, &other));
+
+        // Unknown-angle rows are ignored (the pure op's knock-out
+        // rule); a source angle with no row differs unless at 0.0.
+        let mut edited = props.clone();
+        edited.angles.push(MulticamAngleRow {
+            angle_id: "ghost".to_string(),
+            name: "Ghost".to_string(),
+            media_id: "media-x".to_string(),
+            offset_sec: 9.0,
+            is_active: false,
+        });
+        assert!(!multicam_props_differ_from_source(&edited, &source));
+        let mut edited = props.clone();
+        edited.angles.retain(|row| row.angle_id != "angle_b");
+        assert!(multicam_props_differ_from_source(&edited, &source));
+    }
+
+    #[test]
+    fn multicam_sanitize_trims_drops_blank_and_rederives_active() {
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.multicam = Some(MulticamProps {
+            source_id: " mcsrc_1 ".to_string(),
+            source_name: " Panel ".to_string(),
+            active_angle_id: " angle_b ".to_string(),
+            angles: vec![
+                MulticamAngleRow {
+                    angle_id: " angle_a ".to_string(),
+                    name: " Cam A ".to_string(),
+                    media_id: " media-a ".to_string(),
+                    offset_sec: f64::NAN,
+                    is_active: true, // stale: active is angle_b
+                },
+                MulticamAngleRow {
+                    angle_id: "  ".to_string(),
+                    name: "Blank".to_string(),
+                    media_id: "media-x".to_string(),
+                    offset_sec: 1.0,
+                    is_active: false,
+                },
+                MulticamAngleRow {
+                    angle_id: "angle_b".to_string(),
+                    name: String::new(),
+                    media_id: "media-b".to_string(),
+                    offset_sec: -0.0,
+                    is_active: false, // stale: sanitize re-derives
+                },
+            ],
+            audio_mode: crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: " angle_a ".to_string(),
+            },
+            resolved: true,
+        });
+        view.sanitize();
+        let props = view.multicam.expect("non-blank source id survives");
+        assert_eq!(props.source_id, "mcsrc_1");
+        assert_eq!(props.source_name, "Panel");
+        assert_eq!(props.active_angle_id, "angle_b");
+        assert_eq!(props.angles.len(), 2); // blank-id row dropped
+        assert_eq!(props.angles[0].angle_id, "angle_a");
+        assert_eq!(props.angles[0].name, "Cam A");
+        assert_eq!(props.angles[0].offset_sec, 0.0); // NaN -> 0.0
+        assert!(!props.angles[0].is_active);
+        assert_eq!(props.angles[1].offset_sec, 0.0); // -0.0 -> 0.0
+        assert!(props.angles[1].offset_sec.is_sign_positive());
+        assert!(props.angles[1].is_active);
+        assert_eq!(
+            props.audio_mode,
+            crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: "angle_a".to_string()
+            }
+        );
+
+        // Blank source id drops the whole snapshot on sanitize.
+        view.multicam = Some(MulticamProps {
+            source_id: "   ".to_string(),
+            source_name: String::new(),
+            active_angle_id: "angle_a".to_string(),
+            angles: Vec::new(),
+            audio_mode: crate::multicam::MulticamAudioMode::Follow,
+            resolved: false,
+        });
+        view.sanitize();
+        assert_eq!(view.multicam, None);
+    }
+
+    #[test]
+    fn multicam_snapshot_is_not_written_to_model_clip_or_changed_fields() {
+        // Seam (T2505): `apply_to_model_clip` takes only a clip, so
+        // multicam edits stay in the view — the clip's metadata tag
+        // is preserved untouched and neither changed-fields list
+        // reports the snapshot (the host diffs against the source).
+        let mut clip = multicam_tagged_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        let mut edited = multicam_props_from_source(&sample_multicam_source(), "angle_b");
+        edited.angles[1].offset_sec = 9.0;
+        edited.audio_mode =
+            crate::multicam::MulticamAudioMode::Fixed { angle_id: "angle_a".to_string() };
+        view.multicam = Some(edited);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+
+        let metadata_before = clip.metadata.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.metadata, metadata_before);
+
+        let mut baseline_clip = multicam_tagged_model_clip();
+        ClipPropsView::from_model_clip(&multicam_tagged_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn multicam_section_and_inspector_wiring_render_headless() {
+        // Standalone section over a resolved snapshot: rendering
+        // alone (default-open after a warm-up frame) mutates nothing.
+        let source = sample_multicam_source();
+        let expected = multicam_props_from_source(&source, "angle_b");
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_multicam_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Full inspector with a resolved snapshot: selection and the
+        // seeded snapshot survive the render untouched.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.multicam = Some(expected.clone());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.multicam, Some(expected));
+
+        // Tag-only (unresolved) snapshot from `from_model_clip*`
+        // also renders headlessly (the honest unavailable section)
+        // and is not resolved or dropped by rendering.
+        let mut selected = Some(ClipPropsView::from_model_clip(
+            &multicam_tagged_model_clip(),
+        ));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        let snapshot = view.multicam.expect("tag-only snapshot survives");
+        assert!(!snapshot.resolved);
+        assert_eq!(snapshot.source_id, "mcsrc_1");
     }
 }

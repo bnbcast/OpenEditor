@@ -2484,6 +2484,145 @@ pub(crate) struct MulticamPaneTarget {
     pub media_time_sec: f64,
 }
 
+/// Multicam multiview grid selector (T2503, web `MulticamMonitor`
+/// grid parity): how many tile columns the Multicam tab paints.
+/// `Auto` derives columns from the angle count; the fixed grids
+/// pin their nominal dimension (2x2 -> 2 columns, 3x3 -> 3).
+/// Blank seed is `Auto`. Not persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MulticamGrid {
+    #[default]
+    Auto,
+    Grid1x1,
+    Grid2x2,
+    Grid3x3,
+}
+
+impl MulticamGrid {
+    /// Header dropdown label for this grid selection.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MulticamGrid::Auto => "Auto",
+            MulticamGrid::Grid1x1 => "1×1",
+            MulticamGrid::Grid2x2 => "2×2",
+            MulticamGrid::Grid3x3 => "3×3",
+        }
+    }
+
+    /// Tile columns for `angle_count` angles (T2503): fixed grids
+    /// return their nominal dimension; `Auto` is `ceil(sqrt(n))`
+    /// capped at 3 (1->1, 2..=4->2, 5..=9->3). Zero angles still
+    /// yield 1 so callers can divide by the result. Pure.
+    pub(crate) fn columns(self, angle_count: usize) -> usize {
+        match self {
+            MulticamGrid::Grid1x1 => 1,
+            MulticamGrid::Grid2x2 => 2,
+            MulticamGrid::Grid3x3 => 3,
+            MulticamGrid::Auto => {
+                let mut cols = 1usize;
+                while cols * cols < angle_count {
+                    cols += 1;
+                }
+                cols.min(3)
+            }
+        }
+    }
+}
+
+/// One angle of a multicam source resolved for a multiview tile
+/// (T2503): the angle row in source order, whether it is the
+/// clip's active angle, and its media time at the shared
+/// (canonical) playhead — `sharedTime` via
+/// [`crate::multicam::shared_time_at_timeline`] through the
+/// *active* angle's offset, then [`crate::multicam::media_time_at`]
+/// with this angle's offset (seam §3.3 step 4, per angle).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamTileAngle {
+    pub angle: crate::multicam::MulticamAngle,
+    pub media_time_sec: f64,
+    pub is_active: bool,
+}
+
+/// Angles of `clip`'s source in source order with per-angle media
+/// times at `playhead_sec` (T2503). Media times are floored at 0
+/// like [`MulticamPaneTarget`]; no upper clamp (the pane transport
+/// / grab path reports out-of-range times). Pure.
+pub(crate) fn multicam_tile_angles(
+    clip: &MulticamPaneClip,
+    playhead_sec: f64,
+) -> Vec<MulticamTileAngle> {
+    let shared_time = crate::multicam::shared_time_at_timeline(
+        clip.in_point,
+        clip.start_time,
+        playhead_sec,
+        clip.angle.offset,
+    );
+    clip.source
+        .angles
+        .iter()
+        .map(|angle| MulticamTileAngle {
+            is_active: angle.id == clip.angle.id,
+            media_time_sec: crate::multicam::media_time_at(shared_time, angle.offset).max(0.0),
+            angle: angle.clone(),
+        })
+        .collect()
+}
+
+/// One fully-resolved multiview tile (T2503): its angle row, the
+/// shared-clock media time, and the built pane source for that
+/// angle's media (dims scaled by the header Quality like
+/// [`MulticamPaneTarget`]). `source` is `None` when the angle's
+/// media cannot be resolved — the tile still paints (header +
+/// unavailable placeholder) so grid geometry keeps the angle
+/// count, and a switch click surfaces the existing refusal.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamTileTarget {
+    pub angle: crate::multicam::MulticamAngle,
+    pub media_time_sec: f64,
+    pub is_active: bool,
+    pub source: Option<crate::preview::PreviewSource>,
+}
+
+/// In-flight live multicam cut recording (T2504): the native twin of
+/// the web multicam monitor store's recording state
+/// (`multicam-monitor-store.ts`: `recording`/`passStart`/`pending`;
+/// `services/multicam-controller.ts` `startRecording`/`cutToAngle`/
+/// `stopRecording`). Nothing here is a timeline edit: cuts are
+/// collected while playback runs and committed as ONE undo step by
+/// the Stop action ([`crate::multicam::record_multicam_cuts`]).
+/// `cuts` holds `(canonical playhead sec, angle id)` pairs in press
+/// order (the op frame-snaps/sorts them at commit).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamRecording {
+    pub source_id: String,
+    pub cuts: Vec<(f64, String)>,
+    pub started_at: f64,
+}
+
+/// Append one live cut to a recording pass (web `monitor.addCut`):
+/// unconditional, press order preserved, no dedupe — the commit op
+/// drops zero-length intervals and lets the last same-frame cut win.
+/// Pure (no app state). Used by [`NativeEditorApp::record_multicam_cut`].
+pub(crate) fn record_cut_append(recording: &mut MulticamRecording, time: f64, angle_id: &str) {
+    recording.cuts.push((time, angle_id.to_string()));
+}
+
+/// The angle a recording pass shows at `playhead` (web
+/// `activeAngleId(project, playhead, pending)`: the last cut at or
+/// before the playhead, else `None` — the committed model angle).
+/// Pure.
+pub(crate) fn multicam_recording_active_angle_id(
+    recording: &MulticamRecording,
+    playhead: f64,
+) -> Option<String> {
+    recording
+        .cuts
+        .iter()
+        .rev()
+        .find(|(time, _)| *time <= playhead + 1e-6)
+        .map(|(_, angle_id)| angle_id.clone())
+}
+
 /// One resolved selection clip for create-from-selection (T2472):
 /// a mirror-selected clip resolved to its typed model clip. Creation
 /// works from one pick per distinct media id (the first selected
@@ -2753,6 +2892,11 @@ pub struct NativeEditorApp {
     /// selected timeline clip's media from its start under the pane's own
     /// transport (see `PreviewTab`). Not persisted.
     pub preview_tab: PreviewTab,
+    /// Live multicam cut recording (T2504): `Some` while a record
+    /// pass collects cuts on the Multicam tab; `None` (blank seed)
+    /// otherwise. Cleared only by a successful stop-commit or an
+    /// explicit Cancel — never by a refused commit attempt.
+    multicam_recording: Option<MulticamRecording>,
     /// Preview guides toggle (T2291): thirds + centre cross painted over
     /// the fitted picture in `central_preview_ui` when on. Paint-only;
     /// blank seed is off, so existing layout is unchanged until toggled.
@@ -2771,6 +2915,19 @@ pub struct NativeEditorApp {
     /// stamp. Blank seed is `Full`, matching `preview_quality`.
     /// Not persisted.
     preview_loaded_quality: PreviewQuality,
+    /// Multicam multiview grid (T2503): the angle row's grid
+    /// selector (`Auto`/`1×1`/`2×2`/`3×3`, web `MulticamMonitor`
+    /// parity) sizing the Multicam tab's tile grid. Blank seed is
+    /// `Auto` ([`MulticamGrid::default`]). Not persisted.
+    multicam_grid: MulticamGrid,
+    /// Per-angle tile panes for the Multicam multiview grid
+    /// (T2503), keyed by angle id. The *active* angle's tile reuses
+    /// the main `preview` pane (the T2452 bridge already loads and
+    /// writes it), so only non-active angles hold an entry here;
+    /// entries are pruned (and their grabs/pumps cancelled via
+    /// `clear_source`) when an angle leaves the resolved clip or
+    /// the grid stops showing. Blank seed is empty. Not persisted.
+    multicam_tile_panes: Vec<(String, PreviewPane)>,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -3429,11 +3586,16 @@ impl NativeEditorApp {
             // T2291: blank seed is Program (the pre-existing bridge) with
             // guides off — construction stays behaviour-neutral.
             preview_tab: PreviewTab::Program,
+            // T2504: no recording pass in flight at construction.
+            multicam_recording: None,
             preview_guides: false,
             // T2302: blank seed is Full quality, loaded at Full — no
             // spurious reload of an empty pane at construction.
             preview_quality: PreviewQuality::Full,
             preview_loaded_quality: PreviewQuality::Full,
+            // T2503: blank seed is the Auto grid with no tile panes.
+            multicam_grid: MulticamGrid::Auto,
+            multicam_tile_panes: Vec::new(),
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -9189,6 +9351,362 @@ impl NativeEditorApp {
         true
     }
 
+    /// Start a live multicam cut-recording pass (T2504; web
+    /// `startRecording`, `multicam-controller.ts:203-227`): resolve
+    /// the row clip (playhead clip, else selected multicam clip —
+    /// the angle row's resolution) and its source's clip range,
+    /// seek to the range start when the playhead is outside it
+    /// (web seeks when before the first clip or within the last
+    /// frame), open the pass, and play the canonical transport so
+    /// number keys / angle clicks land as cuts in real time.
+    /// Deviations: web also refuses on a playback lock (native has
+    /// no such lock) and resolves the source from the monitor's
+    /// chosen source when the playhead is off-clip (native has no
+    /// chosen-source state). Refusals land on `status_line`.
+    fn start_multicam_recording(&mut self) -> bool {
+        if self.multicam_recording.is_some() {
+            return false;
+        }
+        let Some(row_clip) = self
+            .multicam_clip_under_playhead()
+            .or_else(|| self.multicam_selected_clip())
+        else {
+            self.status_line =
+                "Place a multicam clip on the timeline before recording.".to_string();
+            return false;
+        };
+        let source_id = row_clip.source.id.clone();
+        let plains = self.multicam_plain_clips_snapshot();
+        let sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => Vec::new(),
+        };
+        let refs = crate::multicam::list_multicam_clips(&plains, &sources, Some(&source_id));
+        if refs.is_empty() {
+            self.status_line =
+                "Place a multicam clip on the timeline before recording.".to_string();
+            return false;
+        }
+        let first_start = refs[0].clip.start_time;
+        let last_end = refs
+            .iter()
+            .map(|clip_ref| clip_ref.clip.start_time + clip_ref.clip.duration)
+            .fold(0.0, f64::max);
+        let fps = self.transport.frame_rate();
+        let mut start = self.transport.playhead_sec;
+        if start < first_start || start >= last_end - 1.0 / fps.max(1.0) {
+            start = first_start;
+            self.transport.seek(start);
+        }
+        self.multicam_recording = Some(MulticamRecording {
+            source_id,
+            cuts: Vec::new(),
+            started_at: start,
+        });
+        self.transport.play();
+        self.status_line = "Recording multicam cuts".to_string();
+        true
+    }
+
+    /// Record one live cut to `angle_id` at the canonical playhead
+    /// (T2504; web `cutToAngle`'s recording branch,
+    /// `multicam-controller.ts:251-258`): append the cut, then switch
+    /// ONLY the preview pane to that angle — never
+    /// [`Self::switch_selected_clip_angle`], because the model clip
+    /// keeps its committed angle until Stop commits the pass. The
+    /// pane switch reloads through `load_source_preserving_playhead`
+    /// with the pending-angle target from
+    /// [`Self::multicam_pane_target`] (which resolves the pending
+    /// cut at the playhead exactly like web `activeAngleId`, so the
+    /// per-frame Multicam bridge keeps showing the pending angle
+    /// instead of reverting to the model angle), then writes that
+    /// target's media time. No pane target (retimed clip, playhead
+    /// off-clip, unresolvable media) leaves the pane alone; the cut
+    /// is still recorded. Returns whether a cut was appended.
+    fn record_multicam_cut(&mut self, angle_id: &str) -> bool {
+        let Some(source_id) = self
+            .multicam_recording
+            .as_ref()
+            .map(|recording| recording.source_id.clone())
+        else {
+            return false;
+        };
+        let sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => Vec::new(),
+        };
+        let Some(source) = sources.iter().find(|s| s.id == source_id) else {
+            self.status_line = "That multi-camera source no longer exists.".to_string();
+            return false;
+        };
+        let Some(angle) = source.angles.iter().find(|a| a.id == angle_id) else {
+            self.status_line = "That angle is not part of the source.".to_string();
+            return false;
+        };
+        let angle_name = angle.name.clone();
+        let playhead = self.transport.playhead_sec;
+        if let Some(recording) = self.multicam_recording.as_mut() {
+            record_cut_append(recording, playhead, angle_id);
+        } else {
+            return false;
+        }
+        if let Some(target) = self.multicam_pane_target() {
+            self.preview.load_source_preserving_playhead(target.source.clone());
+            self.preview.transport.playhead_sec = target.media_time_sec;
+            self.preview.transport.duration_sec = target.source.duration_sec;
+            self.preview.transport.frame_rate = target.source.frame_rate;
+            self.preview_loaded_quality = self.preview_quality;
+        }
+        self.status_line = format!("Recorded cut to {angle_name}");
+        true
+    }
+
+    /// Discard the in-flight recording pass without touching the
+    /// model (T2504): clears the pass and pauses the transport the
+    /// pass started. Native addition — web has no cancel (its pass
+    /// ends only via stop-commit, and a refused commit there still
+    /// drops the cuts because `finish()` clears first; native keeps
+    /// the pass on refusal, so Cancel is the explicit discard).
+    /// The preview reverts to the committed angle on the next
+    /// Multicam bridge frame. Returns whether a pass was discarded.
+    fn cancel_multicam_recording(&mut self) -> bool {
+        if self.multicam_recording.take().is_none() {
+            return false;
+        }
+        self.transport.pause();
+        self.status_line = "Multicam recording cancelled".to_string();
+        true
+    }
+
+    /// Stop the recording pass and commit every collected cut as
+    /// ONE undo step (T2504; web `stopRecording`,
+    /// `multicam-controller.ts:229-248`): capture `end_time` at the
+    /// canonical playhead, pause, and run
+    /// [`crate::multicam::record_multicam_cuts`] (T2481) on a
+    /// [`Self::multicam_plain_clips_snapshot`] with
+    /// `project_io::fresh_id("clip")` split ids. Refusals land
+    /// verbatim on `status_line` with no write and the pass RETAINED
+    /// (web drops it via `finish()` before committing — deviation,
+    /// so a refused pass can be continued or cancelled here).
+    ///
+    /// On success: plains write back to the model (survivors take
+    /// media/in/out/start/duration/volume/metadata; split pieces —
+    /// new ids — become model clips via `model_clip_for_pool` on
+    /// their track, the T2499 flatten/insert pattern); a changed id
+    /// set re-mirrors through
+    /// [`Self::rebuild_mirror_after_multicam_structural_change`]
+    /// (T2499 funnel), a tag-only change updates mirror media links
+    /// in place; a Fixed source then re-derives its audio via
+    /// [`Self::rebuild_multicam_audio_for_source`] (its locked
+    /// derived-track refusal is preflighted on the result plains so
+    /// it cannot strand a half-committed write). The undo snapshot
+    /// is captured BEFORE the write-back and executed as a single
+    /// [`undo::SnapshotCommand`] once the mirror settles, so its
+    /// `after` is the post-commit mirror (executing before the
+    /// write-back would make redo re-apply the pre-commit state).
+    /// Known limit, shared with the switch path: the snapshot holds
+    /// timeline mirror clips only, so undo restores the mirror
+    /// split view, not the typed model's pieces. The pass clears
+    /// only here, on success. Returns whether the commit landed.
+    fn stop_multicam_recording(&mut self) -> bool {
+        let Some(recording) = self.multicam_recording.clone() else {
+            return false;
+        };
+        let end_time = self.transport.playhead_sec;
+        self.transport.pause();
+        let plains_before = self.multicam_plain_clips_snapshot();
+        let sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => Vec::new(),
+        };
+        let source_mode = sources
+            .iter()
+            .find(|s| s.id == recording.source_id)
+            .map(|s| s.audio.clone());
+        let cuts: Vec<crate::multicam::MulticamCut> = recording
+            .cuts
+            .iter()
+            .map(|(time, angle_id)| crate::multicam::MulticamCut {
+                time: *time,
+                angle_id: angle_id.clone(),
+            })
+            .collect();
+        let cut_count = cuts.len();
+        let options = crate::multicam::RecordMulticamCutsOptions {
+            cuts,
+            end_time,
+            source_id: Some(recording.source_id.clone()),
+        };
+        let mut id_gen = || project_io::fresh_id("clip");
+        let plains_after = match crate::multicam::record_multicam_cuts(
+            &plains_before,
+            &sources,
+            &options,
+            self.transport.frame_rate(),
+            &mut id_gen,
+        ) {
+            Ok(plains) => plains,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        // Fixed rebuild preflight (the helper's only refusal:
+        // a derived clip of this source on the locked
+        // "Multicam Audio" track) so the post-write rebuild cannot
+        // fail after the model has moved.
+        if matches!(source_mode, Some(crate::multicam::MulticamAudioMode::Fixed { .. })) {
+            let locked_derived = plains_after.iter().any(|p| {
+                p.track_locked
+                    && p.track_kind == "audio"
+                    && p.track_name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME
+                    && p.metadata
+                        .as_ref()
+                        .and_then(crate::multicam::clip_multicam_audio_tag)
+                        .as_deref()
+                        == Some(recording.source_id.as_str())
+            });
+            if locked_derived {
+                self.status_line = "Unlock the Multicam Audio track first.".to_string();
+                return false;
+            }
+        }
+        // The ONE undo snapshot: captured before the write-back.
+        let before_timeline = self.timeline_clips.clone();
+        let before_ids: Vec<String> = plains_before.iter().map(|p| p.id.clone()).collect();
+        let new_plains: Vec<crate::multicam::PlainClip> = plains_after
+            .iter()
+            .filter(|p| !before_ids.contains(&p.id))
+            .cloned()
+            .collect();
+        let removed_ids: Vec<String> = plains_before
+            .iter()
+            .filter(|p| !plains_after.iter().any(|q| q.id == p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        let structural = !new_plains.is_empty() || !removed_ids.is_empty();
+        let mut media_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut media_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for item in &file.project.media_library.items {
+                media_names.insert(item.id.clone(), item.name.clone());
+                if let Some(path) = media_path(item) {
+                    media_paths.insert(item.id.clone(), path);
+                }
+            }
+        }
+        for item in self.media_pool.items() {
+            media_paths
+                .entry(format!("{}", item.id))
+                .or_insert_with(|| item.path.clone());
+        }
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Place a multicam clip on the timeline before recording.".to_string();
+                return false;
+            };
+            for track in &mut file.project.timeline.tracks {
+                if !removed_ids.is_empty() {
+                    track.clips.retain(|clip| !removed_ids.contains(&clip.id));
+                }
+                for clip in &mut track.clips {
+                    if let Some(p) = plains_after.iter().find(|p| p.id == clip.id) {
+                        clip.media_id = p.media_id.clone();
+                        clip.in_point = p.in_point;
+                        clip.out_point = p.out_point;
+                        clip.start_time = p.start_time;
+                        clip.duration = p.duration;
+                        clip.volume = p.volume;
+                        clip.metadata = p.metadata.clone();
+                    }
+                }
+            }
+            for p in &new_plains {
+                let label = media_names
+                    .get(&p.media_id)
+                    .cloned()
+                    .unwrap_or_else(|| p.media_id.clone());
+                let mut clip = model_clip_for_pool(
+                    p.id.clone(),
+                    p.media_id.clone(),
+                    p.track_id.clone(),
+                    label,
+                    p.start_time,
+                    p.duration,
+                );
+                clip.in_point = p.in_point;
+                clip.out_point = p.out_point;
+                clip.volume = p.volume;
+                clip.metadata = p.metadata.clone();
+                if let Some(track) = file
+                    .project
+                    .timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == p.track_id)
+                {
+                    track.clips.push(clip);
+                }
+            }
+        }
+        if structural {
+            self.rebuild_mirror_after_multicam_structural_change();
+        } else {
+            // Tag/media-only commit: timing is untouched, so only
+            // the mirror media links follow the switched angles.
+            for p in &plains_after {
+                if let Some(meta) = self
+                    .clip_media
+                    .iter_mut()
+                    .find(|m| m.model_clip_id.as_deref() == Some(p.id.as_str()))
+                {
+                    meta.model_media_id = Some(p.media_id.clone());
+                    if let Some(path) = media_paths.get(&p.media_id) {
+                        meta.path = Some(path.clone());
+                    }
+                }
+            }
+        }
+        if let Some(mode) = &source_mode {
+            if matches!(mode, crate::multicam::MulticamAudioMode::Fixed { .. }) {
+                let saved_tab = self.preview_tab;
+                match self.rebuild_multicam_audio_for_source(&recording.source_id, mode, None) {
+                    Ok(_) => {
+                        self.preview_tab = saved_tab;
+                        self.restore_multicam_pane_after_rebuild();
+                    }
+                    Err(message) => {
+                        // Preflighted above, so unreachable in
+                        // practice; the pass stays open regardless.
+                        self.preview_tab = saved_tab;
+                        self.status_line = message;
+                        return false;
+                    }
+                }
+            }
+        }
+        let undo_label = format!(
+            "Record {cut_count} multicam cut{}",
+            if cut_count == 1 { "" } else { "s" }
+        );
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            undo_label,
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.multicam_recording = None;
+        self.mark_dirty();
+        self.status_line = if cut_count == 1 {
+            "Recorded 1 multicam cut".to_string()
+        } else {
+            format!("Recorded {cut_count} multicam cuts")
+        };
+        true
+    }
+
     /// Selected clip indices for multicam create-from-selection
     /// (T2472): the timeline multi-selection
     /// (`timeline.selection_set`, T2047) when it holds any in-range
@@ -12978,6 +13496,11 @@ impl NativeEditorApp {
         // T2291: a rebuilt project starts on the Program monitor (the
         // Source target belonged to the replaced project's selection).
         self.preview_tab = PreviewTab::Program;
+        // T2504: a rebuilt project discards any in-flight recording
+        // pass (its source/cuts belonged to the replaced project; a
+        // same-project structural resync during stop-commit works
+        // from its cloned pass state, so clearing here is safe).
+        self.multicam_recording = None;
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
@@ -13792,6 +14315,27 @@ impl NativeEditorApp {
         if clip.retimed {
             return None;
         }
+        // T2504 live-cut recording: while a pass is recording this
+        // clip's source, the pane follows the pending cut at the
+        // playhead (web `activeAngleId(project, playhead, pending)`)
+        // instead of the clip's committed angle, so a preview-only
+        // cut is not reverted by the per-frame bridge. The returned
+        // `clip` snapshot still carries the committed angle.
+        let effective_angle = self
+            .multicam_recording
+            .as_ref()
+            .filter(|recording| recording.source_id == clip.source.id)
+            .and_then(|recording| {
+                multicam_recording_active_angle_id(recording, self.transport.playhead_sec)
+            })
+            .and_then(|angle_id| {
+                clip.source
+                    .angles
+                    .iter()
+                    .find(|a| a.id == angle_id)
+                    .cloned()
+            })
+            .unwrap_or_else(|| clip.angle.clone());
         let file = self.project_file.as_ref()?;
         let mut target_path: Option<PathBuf> = None;
         let mut typed_duration_sec: Option<f64> = None;
@@ -13801,7 +14345,7 @@ impl NativeEditorApp {
             .media_library
             .items
             .iter()
-            .find(|m| m.id == clip.angle.media_id)
+            .find(|m| m.id == effective_angle.media_id)
         {
             target_path = media_path(item);
             typed_duration_sec = Some(item.metadata.duration);
@@ -13812,7 +14356,7 @@ impl NativeEditorApp {
                 .media_pool
                 .items()
                 .iter()
-                .find(|item| format!("{}", item.id) == clip.angle.media_id)
+                .find(|item| format!("{}", item.id) == effective_angle.media_id)
                 .map(|item| item.path.clone());
         }
         let target_path = target_path?;
@@ -13825,8 +14369,8 @@ impl NativeEditorApp {
             .and_then(|item| item.duration_sec)
             .or(typed_duration_sec)
             .or_else(|| {
-                (clip.angle.duration.is_finite() && clip.angle.duration > 0.0)
-                    .then_some(clip.angle.duration)
+                (effective_angle.duration.is_finite() && effective_angle.duration > 0.0)
+                    .then_some(effective_angle.duration)
             });
         let pool_frame_rate = pooled
             .and_then(|item| item.frame_rate)
@@ -13840,7 +14384,7 @@ impl NativeEditorApp {
             clip.angle.offset,
         );
         let media_time_sec =
-            crate::multicam::media_time_at(shared_time, clip.angle.offset).max(0.0);
+            crate::multicam::media_time_at(shared_time, effective_angle.offset).max(0.0);
         let clip_duration_sec = clip.duration_sec;
         Some(MulticamPaneTarget {
             clip,
@@ -13855,6 +14399,91 @@ impl NativeEditorApp {
             },
             media_time_sec,
         })
+    }
+
+    /// Fully-resolved multiview tile targets for `clip` (T2503): one
+    /// [`MulticamTileTarget`] per angle of the clip's source, in
+    /// source order, each resolved exactly like
+    /// `multicam_pane_target` resolves the active angle (typed
+    /// library `media_path` first, then the pool by stringified pool
+    /// id; pool-by-path probed duration/fps, typed metadata, then
+    /// the angle's own duration, clip-span fallback via
+    /// `preview_source_duration_sec`), dims scaled by the header
+    /// Quality (`scaled_dims`, T2302), at the canonical playhead's
+    /// per-angle media time ([`multicam_tile_angles`]). An angle
+    /// whose media cannot be resolved keeps its tile slot with
+    /// `source: None`. The committed angle decides `is_active` —
+    /// a T2504 recording pass's pending cut does not retarget the
+    /// tiles (the main pane keeps its effective-angle bridge).
+    fn multicam_tile_targets(&self, clip: &MulticamPaneClip) -> Vec<MulticamTileTarget> {
+        let tile_angles = multicam_tile_angles(clip, self.transport.playhead_sec);
+        let (composition_w, composition_h) = self.composition_dims();
+        let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
+        tile_angles
+            .into_iter()
+            .map(|tile| {
+                let angle = &tile.angle;
+                let mut target_path: Option<PathBuf> = None;
+                let mut typed_duration_sec: Option<f64> = None;
+                let mut typed_frame_rate: Option<f64> = None;
+                if let Some(file) = self.project_file.as_ref() {
+                    if let Some(item) = file
+                        .project
+                        .media_library
+                        .items
+                        .iter()
+                        .find(|m| m.id == angle.media_id)
+                    {
+                        target_path = media_path(item);
+                        typed_duration_sec = Some(item.metadata.duration);
+                        typed_frame_rate = Some(item.metadata.frame_rate);
+                    }
+                }
+                if target_path.is_none() {
+                    target_path = self
+                        .media_pool
+                        .items()
+                        .iter()
+                        .find(|item| format!("{}", item.id) == angle.media_id)
+                        .map(|item| item.path.clone());
+                }
+                let source = target_path.map(|target_path| {
+                    let pooled = self
+                        .media_pool
+                        .items()
+                        .iter()
+                        .find(|item| item.path == target_path);
+                    let pool_duration_sec = pooled
+                        .and_then(|item| item.duration_sec)
+                        .or(typed_duration_sec)
+                        .or_else(|| {
+                            (angle.duration.is_finite() && angle.duration > 0.0)
+                                .then_some(angle.duration)
+                        });
+                    let pool_frame_rate = pooled
+                        .and_then(|item| item.frame_rate)
+                        .or(typed_frame_rate);
+                    crate::preview::PreviewSource {
+                        path: target_path,
+                        width,
+                        height,
+                        duration_sec: preview_source_duration_sec(
+                            pool_duration_sec,
+                            clip.duration_sec,
+                        ),
+                        frame_rate: pool_frame_rate
+                            .filter(|fps| fps.is_finite() && *fps > 0.0)
+                            .unwrap_or_else(|| self.transport.frame_rate()),
+                    }
+                });
+                MulticamTileTarget {
+                    angle: tile.angle,
+                    media_time_sec: tile.media_time_sec,
+                    is_active: tile.is_active,
+                    source,
+                }
+            })
+            .collect()
     }
 
     /// Render-check plan extraction (PREVIEW-AUDIO-P1 D1): flush the
@@ -15271,6 +15900,20 @@ impl NativeEditorApp {
                     props.transition_cut_index = Some(pos);
                 }
             }
+            // T2505: seed the Multicam section's resolved snapshot
+            // from the tagged source (tag-only until now — see
+            // `ClipPropsView::multicam`).
+            let multicam_seed = model_clip.as_ref().and_then(|c| {
+                self.project_file.as_ref().and_then(|f| {
+                    inspector::multicam_props_from_clip_and_sources(
+                        c,
+                        &f.project.multicam_sources,
+                    )
+                })
+            });
+            if let Some(mc) = multicam_seed {
+                props.multicam = Some(mc);
+            }
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
             self.inspector_seeded_for = identity;
@@ -15519,6 +16162,23 @@ impl NativeEditorApp {
             (Some((_, pos, stored)), Some(cut), Some(cut_index))
                 if cut_index == pos && Some(cut) != stored
         );
+        // T2505: Multicam section snapshot diffed against its tagged
+        // source (project-level, like the Transition cut above — the
+        // clip apply below cannot reach `multicam_sources`).
+        let multicam_snapshot = view.multicam.clone();
+        let multicam_source_before = multicam_snapshot.as_ref().and_then(|p| {
+            self.project_file.as_ref().and_then(|f| {
+                f.project
+                    .multicam_sources
+                    .iter()
+                    .find(|s| s.id == p.source_id)
+                    .cloned()
+            })
+        });
+        let multicam_changed = match (&multicam_snapshot, &multicam_source_before) {
+            (Some(p), Some(s)) => inspector::multicam_props_differ_from_source(p, s),
+            _ => false,
+        };
         let mut clip_changed = false;
         {
             let Some(f) = self.project_file.as_mut() else {
@@ -15591,7 +16251,59 @@ impl NativeEditorApp {
                 self.mark_dirty();
             }
         }
-        clip_changed || transition_applied
+        // T2505: persist Multicam-section edits at the project
+        // boundary. Offsets go through the pure sync setter (which
+        // refuses while clips use the source — web parity; the
+        // refusal lands in `status_line` and only audio persists);
+        // audio mode goes through the tab's setter (T2499), which
+        // rebuilds derived audio and dirties itself.
+        let mut multicam_applied = false;
+        if multicam_changed {
+            if let (Some(p), Some(s)) = (&multicam_snapshot, &multicam_source_before) {
+                let offsets = inspector::multicam_offsets(p);
+                let offsets_differ = s.angles.iter().any(|a| {
+                    offsets.get(&a.id).copied().unwrap_or(0.0)
+                        != inspector::sanitize_multicam_offset(a.offset)
+                });
+                if offsets_differ {
+                    let plains = self.multicam_plain_clips_snapshot();
+                    let sources = self
+                        .project_file
+                        .as_ref()
+                        .map(|f| f.project.multicam_sources.clone())
+                        .unwrap_or_default();
+                    match crate::multicam::set_multicam_angle_offsets(
+                        &sources,
+                        &p.source_id,
+                        &offsets,
+                        &plains,
+                    ) {
+                        Ok(updated) => {
+                            if let Some(f) = self.project_file.as_mut() {
+                                if let Some(s2) =
+                                    f.project.multicam_sources.iter_mut().find(|x| x.id == updated.id)
+                                {
+                                    *s2 = updated;
+                                }
+                            }
+                            multicam_applied = true;
+                            if !transition_applied {
+                                self.mark_dirty();
+                            }
+                        }
+                        Err(msg) => {
+                            self.status_line = msg;
+                        }
+                    }
+                }
+                if p.audio_mode != s.audio {
+                    multicam_applied =
+                        self.set_multicam_audio_mode_for_source(&p.source_id, p.audio_mode.clone())
+                            || multicam_applied;
+                }
+            }
+        }
+        clip_changed || transition_applied || multicam_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -16225,8 +16937,13 @@ impl NativeEditorApp {
     /// needed here: this poll runs in `update` before
     /// `central_preview_ui`, whose Multicam bridge rewrites the
     /// pane playhead to the new angle's media time later in this
-    /// same frame. Native has no live-cut recording yet, so the key
-    /// always switches, as web does when not recording. Polled
+    /// same frame. While a live-cut recording pass is open
+    /// (T2504), the key instead appends a cut at the canonical
+    /// playhead and switches only the preview (web
+    /// `cutToAngleNumber` -> `cutToAngle` recording branch) — for
+    /// the recording source only, unconditionally (web `addCut`
+    /// has no same-angle guard, so the committed angle can be
+    /// re-asserted as a cut), and never the model clip. Polled
     /// from `update()` after `handle_app_shortcuts`.
     fn poll_multicam_angle_key(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() || self.preview_tab != PreviewTab::Multicam {
@@ -16262,6 +16979,20 @@ impl NativeEditorApp {
         let Some(angle) = row_clip.source.angles.get(index) else {
             return;
         };
+        // T2504: while recording, a digit appends a cut (preview
+        // only) instead of switching the model clip; a digit for a
+        // different source than the pass records nothing.
+        let recording_matches = self
+            .multicam_recording
+            .as_ref()
+            .is_some_and(|recording| recording.source_id == row_clip.source.id);
+        if self.multicam_recording.is_some() {
+            if recording_matches {
+                let angle_id = angle.id.clone();
+                self.record_multicam_cut(&angle_id);
+            }
+            return;
+        }
         if angle.id == row_clip.angle.id {
             return;
         }
@@ -17309,6 +18040,11 @@ impl NativeEditorApp {
             self.audio_preview.pause();
         }
         let mirrored_playhead = self.transport.playhead_sec;
+        // T2503: pane playhead before this frame's bridge writes, so
+        // the multiview grid's manual tick of the main pane (active
+        // tile, no `PreviewPane::ui`) can pass the true media-time
+        // advance as its expected-advance `dt` (pump seek detection).
+        let multicam_prev_pane_playhead = self.preview.transport.playhead_sec;
         // T2452 Multicam bridge (seam §3.3/§3.5): canonical-bridged like
         // Program, but the pane clock is the active angle's media time,
         // not the canonical playhead — reload-on-switch plus a per-frame
@@ -17586,6 +18322,17 @@ impl NativeEditorApp {
             // Flatten button for the row clip's source. Each defers
             // to its helper after the row paints (the helpers own
             // the pure-op calls + verbatim refusal status).
+            // T2503 adds the multiview grid selector at the row's
+            // end (the Quality ComboBox pattern above, direct field
+            // bind): it sizes the tile grid painted in place of the
+            // single pane below, and is shown even with no row clip
+            // so the preference is discoverable on the tab.
+            // T2504 adds the live-cut recording controls in this row:
+            // "Record cuts" (enabled only with a resolved row clip)
+            // starts a pass; while recording the row shows a REC cut
+            // count plus Stop/Cancel, angle clicks/keys append cuts
+            // and switch only the preview, and Audio/Flatten/Place
+            // refuse (web disables those controls while recording).
             if self.preview_tab == PreviewTab::Multicam {
                 let row_clip = self
                     .multicam_clip_under_playhead()
@@ -17594,7 +18341,25 @@ impl NativeEditorApp {
                 let mut clicked_insert_angle: Option<String> = None;
                 let mut audio_mode_choice: Option<crate::multicam::MulticamAudioMode> = None;
                 let mut flatten_clicked = false;
-                ui.horizontal(|ui| match &row_clip {
+                let mut record_clicked = false;
+                let mut stop_clicked = false;
+                let mut cancel_clicked = false;
+                // T2504: pending angle at the playhead while a pass
+                // records this row clip's source (web
+                // `activeAngleId`), else the committed angle below.
+                let recording_active_angle_id = row_clip.as_ref().and_then(|clip| {
+                    self.multicam_recording
+                        .as_ref()
+                        .filter(|recording| recording.source_id == clip.source.id)
+                        .and_then(|recording| {
+                            multicam_recording_active_angle_id(
+                                recording,
+                                self.transport.playhead_sec,
+                            )
+                        })
+                });
+                ui.horizontal(|ui| {
+                    match &row_clip {
                     Some(clip) => {
                         ui.label(format!("{}:", clip.source.name));
                         for (index, angle) in clip.source.angles.iter().enumerate() {
@@ -17605,7 +18370,13 @@ impl NativeEditorApp {
                             ))
                             .color(multicam_angle_color(&angle.color));
                             if ui
-                                .selectable_label(angle.id == clip.angle.id, text)
+                                .selectable_label(
+                                    angle.id
+                                        == recording_active_angle_id
+                                            .as_deref()
+                                            .unwrap_or(clip.angle.id.as_str()),
+                                    text,
+                                )
                                 .clicked()
                             {
                                 clicked_angle = Some(angle.id.clone());
@@ -17669,20 +18440,98 @@ impl NativeEditorApp {
                         {
                             flatten_clicked = true;
                         }
+                        if let Some(recording) = &self.multicam_recording {
+                            let count = recording.cuts.len();
+                            ui.label(format!(
+                                "REC · {} {}",
+                                count,
+                                if count == 1 { "cut" } else { "cuts" }
+                            ));
+                            if ui
+                                .button("Stop")
+                                .on_hover_text(
+                                    "Stop recording and apply the recorded cuts",
+                                )
+                                .clicked()
+                            {
+                                stop_clicked = true;
+                            }
+                            if ui
+                                .button("Cancel")
+                                .on_hover_text("Discard the recorded cuts")
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        } else if ui
+                            .button("Record cuts")
+                            .on_hover_text(
+                                "Play and cut live with the number keys 1-9 or the angle buttons",
+                            )
+                            .clicked()
+                        {
+                            record_clicked = true;
+                        }
                     }
                     None => {
                         ui.label("No multicam clip under the playhead");
+                        ui.add_enabled(false, egui::Button::new("Record cuts"))
+                            .on_hover_text(
+                                "Place a multicam clip on the timeline before recording",
+                            );
                     }
+                    }
+                    ui.label("Grid:");
+                    egui::ComboBox::from_id_salt("MulticamGrid")
+                        .selected_text(self.multicam_grid.label())
+                        .show_ui(ui, |ui| {
+                            for grid in [
+                                MulticamGrid::Auto,
+                                MulticamGrid::Grid1x1,
+                                MulticamGrid::Grid2x2,
+                                MulticamGrid::Grid3x3,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.multicam_grid,
+                                    grid,
+                                    grid.label(),
+                                );
+                            }
+                        });
                 });
-                if let Some(angle_id) = clicked_angle {
-                    if let Some(idx) = row_clip.as_ref().and_then(|clip| clip.mirror_idx) {
-                        self.selected_clip = Some(idx);
-                    }
-                    if self.switch_selected_clip_angle(&angle_id) {
-                        if let Some(target) = self.multicam_pane_target() {
-                            self.preview.transport.playhead_sec = target.media_time_sec;
-                            self.preview.transport.duration_sec = target.source.duration_sec;
-                            self.preview.transport.frame_rate = target.source.frame_rate;
+                if stop_clicked {
+                    self.stop_multicam_recording();
+                } else if cancel_clicked {
+                    self.cancel_multicam_recording();
+                } else if record_clicked {
+                    self.start_multicam_recording();
+                } else if self.multicam_recording.is_some()
+                    && (audio_mode_choice.is_some()
+                        || flatten_clicked
+                        || clicked_insert_angle.is_some())
+                {
+                    // Web disables Place/audio/Flatten while
+                    // recording; the native controls stay painted,
+                    // so refuse here instead of mutating the pass's
+                    // source mid-recording.
+                    self.status_line =
+                        "Stop or cancel cut recording before editing the multicam source."
+                            .to_string();
+                } else if let Some(angle_id) = clicked_angle {
+                    if self.multicam_recording.is_some() {
+                        // T2504: append a cut + preview-only switch;
+                        // the model clip switches only on Stop.
+                        self.record_multicam_cut(&angle_id);
+                    } else {
+                        if let Some(idx) = row_clip.as_ref().and_then(|clip| clip.mirror_idx) {
+                            self.selected_clip = Some(idx);
+                        }
+                        if self.switch_selected_clip_angle(&angle_id) {
+                            if let Some(target) = self.multicam_pane_target() {
+                                self.preview.transport.playhead_sec = target.media_time_sec;
+                                self.preview.transport.duration_sec = target.source.duration_sec;
+                                self.preview.transport.frame_rate = target.source.frame_rate;
+                            }
                         }
                     }
                 } else if let Some(mode) = audio_mode_choice {
@@ -17736,6 +18585,35 @@ impl NativeEditorApp {
                 scopes_reserve += 20.0;
             }
             let preview_h = (avail.y - reserve - scopes_reserve).max(60.0);
+            // T2503 multiview grid plan (web `MulticamMonitor`
+            // parity): on the Multicam tab the single pane gives way
+            // to one tile per angle of the row clip's source (the
+            // playhead clip, else the selected multicam clip — the
+            // angle row's resolution) whenever that clip is linear
+            // (not retimed), has more than one angle, and the grid
+            // selector resolves to more than one column (`1×1`
+            // keeps the single pane). Tiles share the canonical
+            // clock: each carries its angle's media time at the
+            // canonical playhead ([`multicam_tile_targets`]). The
+            // waveform strip, scopes and LUT below keep reading the
+            // main pane, which the grid drives manually as the
+            // active angle's tile (see the allocate closure).
+            let multicam_grid_clip = if self.preview_tab == PreviewTab::Multicam {
+                self.multicam_clip_under_playhead()
+                    .or_else(|| self.multicam_selected_clip())
+            } else {
+                None
+            };
+            let multicam_grid_targets: Vec<MulticamTileTarget> = match &multicam_grid_clip {
+                Some(clip) if !clip.retimed => self.multicam_tile_targets(clip),
+                _ => Vec::new(),
+            };
+            let multicam_grid_cols = self.multicam_grid.columns(multicam_grid_targets.len());
+            let show_multicam_grid = self.preview_tab == PreviewTab::Multicam
+                && multicam_grid_targets.len() > 1
+                && multicam_grid_cols > 1;
+            let mut multicam_grid_active = false;
+            let mut clicked_tile_angle: Option<String> = None;
             // Rect the pane's `vertical` inherits (its first widget is the
             // picture), captured before `preview.ui` runs: PreviewPane has
             // no picture-rect accessor (`ui` returns `()`), so the overlay
@@ -17744,8 +18622,283 @@ impl NativeEditorApp {
             let mut preview_pane_rect = area;
             let _ = ui.allocate_ui(egui::vec2(avail.x, preview_h), |ui| {
                 preview_pane_rect = ui.available_rect_before_wrap();
-                self.preview.ui(ui);
+                if show_multicam_grid {
+                    multicam_grid_active = true;
+                    // Drive every tile pane read-only, mirroring
+                    // `PreviewPane::ui`'s poll -> tick -> grab
+                    // sequence without painting its transport bar
+                    // per tile: `poll` lands finished grabs,
+                    // `tick(media_delta)` syncs the decode pump
+                    // (the delta is the expected advance, so normal
+                    // playback never false-seeks; scrub/loop jumps
+                    // fall outside the clamp and read as seeks),
+                    // and `request_frame_if_needed` covers the
+                    // paused/grab path. The active angle's tile is
+                    // the main pane (the bridge above already wrote
+                    // its transport; the stale check here covers
+                    // the selected-clip-off-playhead case where the
+                    // Program copy-in left another source loaded).
+                    let external_playing = self.pump_mirror_playing();
+                    let tile_effect = self.effect_state.clone();
+                    if let Some(active) = multicam_grid_targets.iter().find(|t| t.is_active) {
+                        if let Some(source) = &active.source {
+                            if preview_source_stale(self.preview.source(), source) {
+                                self.preview.load_source(source.clone());
+                                self.preview_loaded_quality = self.preview_quality;
+                            }
+                            self.preview.transport.duration_sec = source.duration_sec;
+                            self.preview.transport.frame_rate = source.frame_rate;
+                        }
+                        self.preview.transport.playhead_sec = active.media_time_sec;
+                        self.preview.transport.playing = false;
+                        self.preview.set_external_playing(external_playing);
+                    }
+                    self.preview.poll(ctx);
+                    let active_delta = match multicam_grid_targets.iter().find(|t| t.is_active) {
+                        Some(active) => {
+                            let delta = active.media_time_sec - multicam_prev_pane_playhead;
+                            if delta.is_finite() && (0.0..=1.0).contains(&delta) {
+                                delta
+                            } else {
+                                0.0
+                            }
+                        }
+                        None => 0.0,
+                    };
+                    self.preview.tick(active_delta, ctx);
+                    self.preview.request_frame_if_needed(ctx);
+                    // Prune tile panes whose angle left the resolved
+                    // clip (cancel their grab/pump first), then sync
+                    // each non-active tile's source + shared clock.
+                    let wanted_ids: Vec<String> = multicam_grid_targets
+                        .iter()
+                        .filter(|target| !target.is_active)
+                        .map(|target| target.angle.id.clone())
+                        .collect();
+                    for (angle_id, pane) in self.multicam_tile_panes.iter_mut() {
+                        if !wanted_ids.contains(angle_id) {
+                            pane.clear_source();
+                        }
+                    }
+                    self.multicam_tile_panes
+                        .retain(|(angle_id, _)| wanted_ids.contains(angle_id));
+                    for target in &multicam_grid_targets {
+                        if target.is_active {
+                            continue;
+                        }
+                        let Some(source) = &target.source else {
+                            continue;
+                        };
+                        let position = match self
+                            .multicam_tile_panes
+                            .iter()
+                            .position(|(id, _)| id == &target.angle.id)
+                        {
+                            Some(position) => position,
+                            None => {
+                                self.multicam_tile_panes
+                                    .push((target.angle.id.clone(), PreviewPane::default()));
+                                self.multicam_tile_panes.len() - 1
+                            }
+                        };
+                        let pane = &mut self.multicam_tile_panes[position].1;
+                        pane.poll(ctx);
+                        let prev_playhead = pane.transport.playhead_sec;
+                        if preview_source_stale(pane.source(), source) {
+                            pane.load_source(source.clone());
+                        }
+                        pane.transport.playhead_sec = target.media_time_sec;
+                        pane.transport.duration_sec = source.duration_sec;
+                        pane.transport.frame_rate = source.frame_rate;
+                        pane.transport.playing = false;
+                        pane.set_external_playing(external_playing);
+                        pane.set_effects(vec![tile_effect.clone()]);
+                        let delta = target.media_time_sec - prev_playhead;
+                        let delta = if delta.is_finite() && (0.0..=1.0).contains(&delta) {
+                            delta
+                        } else {
+                            0.0
+                        };
+                        pane.tick(delta, ctx);
+                        pane.request_frame_if_needed(ctx);
+                    }
+                    // Snapshot each tile's texture (id + size) before
+                    // painting, so the paint closures borrow no pane.
+                    let texture_infos: Vec<_> = multicam_grid_targets
+                        .iter()
+                        .map(|target| {
+                            if target.is_active && target.source.is_none() {
+                                // Unresolvable active media: never
+                                // paint the Program copy-in texture
+                                // as if it were this angle.
+                                None
+                            } else if target.is_active {
+                                self.preview
+                                    .texture()
+                                    .map(|handle| (handle.id(), self.preview.texture_size()))
+                            } else {
+                                self.multicam_tile_panes
+                                    .iter()
+                                    .find(|(id, _)| id == &target.angle.id)
+                                    .and_then(|(_, pane)| {
+                                        pane.texture()
+                                            .map(|handle| (handle.id(), pane.texture_size()))
+                                    })
+                            }
+                        })
+                        .collect();
+                    // Paint the grid: header selectable per tile
+                    // (angle-switch semantics, applied after the
+                    // allocate below) over the fitted texture, or an
+                    // honest placeholder while no frame has landed
+                    // (grab in flight / media unavailable). The
+                    // active tile's cell gets an angle-coloured
+                    // stroke.
+                    let spacing = ui.ctx().style().spacing.item_spacing;
+                    let cols = multicam_grid_cols.max(1);
+                    let rows = (multicam_grid_targets.len() + cols - 1) / cols;
+                    let avail_size = ui.available_size();
+                    let cell_w =
+                        ((avail_size.x - spacing.x * (cols - 1) as f32) / cols as f32).max(1.0);
+                    let cell_h =
+                        ((avail_size.y - spacing.y * (rows - 1) as f32) / rows as f32).max(1.0);
+                    let indexed: Vec<(
+                        usize,
+                        &MulticamTileTarget,
+                        &Option<(egui::TextureId, egui::Vec2)>,
+                    )> = multicam_grid_targets
+                        .iter()
+                        .zip(texture_infos.iter())
+                        .enumerate()
+                        .map(|(index, (target, info))| (index, target, info))
+                        .collect();
+                    for row in indexed.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            for item in row {
+                                let (index, target, texture_info) = *item;
+                                let cell = ui.allocate_ui(egui::vec2(cell_w, cell_h), |ui| {
+                                    let header_text = egui::RichText::new(format!(
+                                        "{} {}",
+                                        index + 1,
+                                        target.angle.name
+                                    ))
+                                    .color(multicam_angle_color(&target.angle.color));
+                                    if ui
+                                        .selectable_label(target.is_active, header_text)
+                                        .clicked()
+                                    {
+                                        clicked_tile_angle = Some(target.angle.id.clone());
+                                    }
+                                    let picture_h = (cell_h - 22.0).max(1.0);
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(cell_w, picture_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    painter.rect_filled(
+                                        rect,
+                                        4.0,
+                                        egui::Color32::from_gray(22),
+                                    );
+                                    match texture_info {
+                                        Some((texture_id, texture_size)) => {
+                                            let fitted = crate::preview::fit_size(
+                                                *texture_size,
+                                                rect.size(),
+                                            );
+                                            if fitted.x > 0.0 && fitted.y > 0.0 {
+                                                let paint_rect = egui::Rect::from_center_size(
+                                                    rect.center(),
+                                                    fitted,
+                                                );
+                                                painter.image(
+                                                    *texture_id,
+                                                    paint_rect,
+                                                    egui::Rect::from_min_max(
+                                                        egui::Pos2::ZERO,
+                                                        egui::Pos2::new(1.0, 1.0),
+                                                    ),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            } else {
+                                                painter.text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "No frame decoded yet",
+                                                    egui::FontId::proportional(13.0),
+                                                    egui::Color32::from_gray(160),
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            let text = if target.source.is_none() {
+                                                "Media unavailable"
+                                            } else {
+                                                "Decoding..."
+                                            };
+                                            painter.text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                text,
+                                                egui::FontId::proportional(13.0),
+                                                egui::Color32::from_gray(160),
+                                            );
+                                        }
+                                    }
+                                });
+                                if target.is_active {
+                                    ui.painter().rect_stroke(
+                                        cell.rect,
+                                        egui::Rounding::same(3.0),
+                                        egui::Stroke::new(
+                                            2.0,
+                                            multicam_angle_color(&target.angle.color),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                } else {
+                    // Grid hidden (other tabs, 1×1, single angle, or
+                    // a retimed/absent row clip): cancel any tile
+                    // panes so no grab/pump outlives the grid, then
+                    // the existing single-pane paint.
+                    for (_, pane) in self.multicam_tile_panes.iter_mut() {
+                        pane.clear_source();
+                    }
+                    self.multicam_tile_panes.clear();
+                    self.preview.ui(ui);
+                }
             });
+            // T2503 tile click: switch the row clip to the clicked
+            // tile's angle (the angle row's semantics — selection
+            // follows the switch, then the pane seek is corrected
+            // to the new angle's media time this same frame).
+            if let Some(angle_id) = clicked_tile_angle {
+                if self.multicam_recording.is_some() {
+                    // T2504: mid-pass a tile click cuts like an
+                    // angle-row click (preview-only until Stop) —
+                    // never a committed switch under the pass.
+                    self.record_multicam_cut(&angle_id);
+                } else {
+                    // Selection first (the switch acts on the
+                    // selected clip), exactly like the angle row.
+                    if let Some(idx) = multicam_grid_clip
+                        .as_ref()
+                        .and_then(|clip| clip.mirror_idx)
+                    {
+                        self.selected_clip = Some(idx);
+                    }
+                    if self.switch_selected_clip_angle(&angle_id) {
+                        if let Some(target) = self.multicam_pane_target() {
+                            self.preview.transport.playhead_sec = target.media_time_sec;
+                            self.preview.transport.duration_sec = target.source.duration_sec;
+                            self.preview.transport.frame_rate = target.source.frame_rate;
+                        }
+                    }
+                }
+            }
 
             // LUT preview guarded apply (T2051, upgrading the T1978
             // skip-apply; mount of T1744/T1971):
@@ -17954,7 +19107,10 @@ impl NativeEditorApp {
                     (preview_pane_rect.height() - 42.0).max(48.0),
                 ),
             );
-            let picture_rect = if self.preview.texture().is_some() {
+            // T2503: in the multiview grid the fitted-main-pane rect
+            // does not describe any tile, so no single-picture rect
+            // is offered (guides below paint nothing this frame).
+            let picture_rect = if !multicam_grid_active && self.preview.texture().is_some() {
                 let fitted =
                     crate::preview::fit_size(self.preview.texture_size(), picture_area.size());
                 if fitted.x > 0.0 && fitted.y > 0.0 {
@@ -27454,6 +28610,117 @@ mod tests {
     }
 
     #[test]
+    fn multicam_grid_columns_table() {
+        // T2503: Auto is ceil(sqrt(n)) capped at 3 (1->1, 2..=4->2,
+        // 5..=9->3, 0->1 so callers can divide); the fixed grids
+        // pin their nominal dimension for every count.
+        let auto = [1usize, 2, 2, 2, 3, 3, 3, 3, 3];
+        for (index, want) in auto.iter().enumerate() {
+            assert_eq!(
+                MulticamGrid::Auto.columns(index + 1),
+                *want,
+                "Auto columns for {} angles",
+                index + 1
+            );
+        }
+        assert_eq!(MulticamGrid::Auto.columns(0), 1, "Auto columns for 0 angles");
+        for count in 0..=9 {
+            assert_eq!(MulticamGrid::Grid1x1.columns(count), 1, "1x1 / {count}");
+            assert_eq!(MulticamGrid::Grid2x2.columns(count), 2, "2x2 / {count}");
+            assert_eq!(MulticamGrid::Grid3x3.columns(count), 3, "3x3 / {count}");
+        }
+        assert_eq!(MulticamGrid::default(), MulticamGrid::Auto);
+        let blank = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            blank.multicam_grid,
+            MulticamGrid::Auto,
+            "blank seed is the Auto grid"
+        );
+        assert!(
+            blank.multicam_tile_panes.is_empty(),
+            "blank seed holds no tile panes"
+        );
+    }
+
+    #[test]
+    fn multicam_tile_angles_and_targets_resolve_in_order() {
+        // T2503: tile angles keep source order with per-angle media
+        // times at the shared clock. Fixture arithmetic mirrors
+        // `multicam_pane_target_follows_playhead_clip_at_media_time`:
+        // clip 2..6, active cam1 (offset 0) in 1.5, so canonical 3.5
+        // is shared 3.0; cam2 (offset 0.5) therefore sits at media
+        // 2.5 on its own file.
+        let mut app = app_with_multicam_clip();
+        app.transport.playhead_sec = 3.5;
+        let clip = app
+            .multicam_clip_under_playhead()
+            .expect("playhead inside the multicam clip");
+
+        let tiles = multicam_tile_angles(&clip, 3.5);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].angle.id, "a1");
+        assert!(tiles[0].is_active);
+        assert!((tiles[0].media_time_sec - 3.0).abs() < 1e-9);
+        assert_eq!(tiles[1].angle.id, "a2");
+        assert!(!tiles[1].is_active);
+        assert!((tiles[1].media_time_sec - 2.5).abs() < 1e-9);
+
+        // Full targets resolve each angle's media in the same order.
+        let targets = app.multicam_tile_targets(&clip);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].angle.id, "a1");
+        assert_eq!(
+            targets[0].source.as_ref().map(|s| s.path.as_path()),
+            Some(std::path::Path::new("cam1.mov"))
+        );
+        assert!((targets[0].media_time_sec - 3.0).abs() < 1e-9);
+        assert_eq!(targets[1].angle.id, "a2");
+        assert_eq!(
+            targets[1].source.as_ref().map(|s| s.path.as_path()),
+            Some(std::path::Path::new("cam2.mov"))
+        );
+        assert!((targets[1].media_time_sec - 2.5).abs() < 1e-9);
+        assert_eq!(targets[1].source.as_ref().expect("cam2 source").duration_sec, 20.0);
+    }
+
+    #[test]
+    fn multicam_grid_renders_headless_and_syncs_tile_panes() {
+        // T2503 headless mount (the scopes/loop-row central-preview
+        // pattern): one click-free Multicam frame with 2 angles on
+        // the Auto grid must come through state-sane — the active
+        // tile is the main pane at its media time, and the single
+        // non-active tile pane holds cam2 loaded at its own media
+        // time. The fixture media files do not exist on disk, so no
+        // texture can land; assertions cover the sync, not pixels
+        // (grab failure is the pane's existing placeholder path).
+        let mut app = app_with_multicam_clip();
+        app.preview_tab = PreviewTab::Multicam;
+        app.transport.playhead_sec = 3.5;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.central_preview_ui(ctx),
+        );
+        assert_eq!(app.preview_tab, PreviewTab::Multicam);
+        assert!((app.preview.transport.playhead_sec - 3.0).abs() < 1e-9);
+        assert_eq!(app.multicam_tile_panes.len(), 1, "one non-active tile pane");
+        let (angle_id, pane) = &app.multicam_tile_panes[0];
+        assert_eq!(angle_id, "a2");
+        assert_eq!(
+            pane.source_path(),
+            Some(std::path::Path::new("cam2.mov"))
+        );
+        assert!((pane.transport.playhead_sec - 2.5).abs() < 1e-9);
+        assert!((pane.transport.duration_sec - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn multicam_angle_index_for_key_table() {
         // T2456 pure classifier: Num1..Num9 -> 0..8 (egui folds
         // numpad digits onto the same Num* keys, so there is no
@@ -27907,6 +29174,276 @@ mod tests {
             assert_eq!(clip_media_id(&app), "media-cam1", "{tab:?}");
             assert!(!app.dirty, "{tab:?}");
         }
+    }
+
+    #[test]
+    fn multicam_recording_append_is_pure_and_preview_only() {
+        // T2504: the append helper is pure press-order push with the
+        // pending-angle lookup mirroring web `activeAngleId`; the
+        // app-level record appends at the canonical playhead and
+        // switches only the pane (model tag/media/timing, mirror,
+        // dirty all untouched), and the pane target follows the
+        // pending angle while the model clip still shows committed.
+        let mut recording = MulticamRecording {
+            source_id: "mcsrc_1".to_string(),
+            cuts: Vec::new(),
+            started_at: 2.0,
+        };
+        record_cut_append(&mut recording, 2.0, "a1");
+        record_cut_append(&mut recording, 3.0, "a2");
+        assert_eq!(
+            recording.cuts,
+            vec![(2.0, "a1".to_string()), (3.0, "a2".to_string())]
+        );
+        assert_eq!(
+            multicam_recording_active_angle_id(&recording, 1.0),
+            None,
+            "before the first cut the committed angle shows"
+        );
+        assert_eq!(
+            multicam_recording_active_angle_id(&recording, 2.5).as_deref(),
+            Some("a1")
+        );
+        assert_eq!(
+            multicam_recording_active_angle_id(&recording, 3.0).as_deref(),
+            Some("a2")
+        );
+
+        let mut app = app_with_multicam_clip();
+        app.preview_tab = PreviewTab::Multicam;
+        app.transport.playhead_sec = 2.5;
+        assert!(app.start_multicam_recording());
+        assert!(app.transport.playing, "web startRecording plays");
+        assert!((app.multicam_recording.as_ref().unwrap().started_at - 2.5).abs() < 1e-9);
+
+        assert!(app.record_multicam_cut("a2"));
+        assert_eq!(
+            app.multicam_recording.as_ref().unwrap().cuts,
+            vec![(2.5, "a2".to_string())]
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(clip.media_id, "media-cam1", "model clip not switched");
+        assert!((clip.in_point - 1.5).abs() < 1e-9);
+        assert_eq!(
+            crate::multicam::clip_multicam_tag(clip.metadata.as_ref().unwrap())
+                .unwrap()
+                .angle_id,
+            "a1"
+        );
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert!(!app.dirty, "collecting cuts is not an edit");
+        // Pane-only switch: cam2 file at the pending media time
+        // (shared 2.0 - a2 offset 0.5), target still snapshots a1.
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov"))
+        );
+        assert!((app.preview.transport.playhead_sec - 1.5).abs() < 1e-9);
+        let target = app.multicam_pane_target().expect("pane target");
+        assert_eq!(target.source.path, PathBuf::from("cam2.mov"));
+        assert!((target.media_time_sec - 1.5).abs() < 1e-9);
+        assert_eq!(target.clip.angle.id, "a1", "committed angle retained");
+    }
+
+    #[test]
+    fn multicam_recording_stop_commits_cuts_as_one_undo_step() {
+        // T2504: cuts [(2,a1),(4,a2)] stopped at 5.0 commit through
+        // `record_multicam_cuts` — the model splits at 4 and at the
+        // end time (tail piece keeps the original angle), the
+        // mirror re-syncs structurally, and the whole pass is ONE
+        // undo entry restoring the pre-commit mirror on undo.
+        let mut app = app_with_multicam_clip();
+        app.preview_tab = PreviewTab::Multicam;
+        app.transport.playhead_sec = 2.0;
+        assert!(app.start_multicam_recording());
+        assert!(app.record_multicam_cut("a1"));
+        app.transport.playhead_sec = 4.0;
+        assert!(app.record_multicam_cut("a2"));
+        app.transport.playhead_sec = 5.0;
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        assert!(app.stop_multicam_recording());
+        assert!(app.multicam_recording.is_none());
+        assert_eq!(app.status_line, "Recorded 2 multicam cuts");
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step for the pass");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Record 2 multicam cuts")
+        );
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let mut clips: Vec<&model::Clip> = file.project.timeline.tracks[0].clips.iter().collect();
+        clips.sort_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap());
+        assert_eq!(clips.len(), 3, "split at the a2 cut and the end time");
+        let angles: Vec<String> = clips
+            .iter()
+            .map(|c| {
+                crate::multicam::clip_multicam_tag(c.metadata.as_ref().unwrap())
+                    .unwrap()
+                    .angle_id
+            })
+            .collect();
+        assert_eq!(angles, vec!["a1", "a2", "a1"]);
+        assert_eq!(clips[0].media_id, "media-cam1");
+        assert!((clips[0].start_time - 2.0).abs() < 1e-9);
+        assert!((clips[0].duration - 2.0).abs() < 1e-9);
+        assert!((clips[0].in_point - 1.5).abs() < 1e-9);
+        assert_eq!(clips[1].media_id, "media-cam2");
+        assert!((clips[1].start_time - 4.0).abs() < 1e-9);
+        assert!((clips[1].duration - 1.0).abs() < 1e-9);
+        assert!((clips[1].in_point - 3.0).abs() < 1e-9);
+        assert!((clips[1].out_point - 4.0).abs() < 1e-9);
+        assert_eq!(clips[2].media_id, "media-cam1");
+        assert!((clips[2].start_time - 5.0).abs() < 1e-9);
+        assert_eq!(app.timeline_clips.len(), 3, "mirror re-synced");
+
+        app.do_undo();
+        assert_eq!(app.timeline_clips.len(), 1, "one undo restores the mirror");
+        assert!(app.undo_stack.can_redo());
+        app.do_redo();
+        assert_eq!(app.timeline_clips.len(), 3, "redo re-applies the mirror");
+    }
+
+    #[test]
+    fn multicam_recording_cancel_discards_pass_without_model_change() {
+        // T2504: Cancel drops the collected cuts (and pauses the
+        // pass transport) with the model/mirror/dirty/undo all
+        // untouched, and the pane target reverts to the committed
+        // angle.
+        let mut app = app_with_multicam_clip();
+        app.preview_tab = PreviewTab::Multicam;
+        app.transport.playhead_sec = 3.0;
+        assert!(app.start_multicam_recording());
+        app.transport.playhead_sec = 4.0;
+        assert!(app.record_multicam_cut("a2"));
+        assert!(app.multicam_recording.is_some());
+
+        assert!(app.cancel_multicam_recording());
+        assert!(app.multicam_recording.is_none());
+        assert_eq!(app.status_line, "Multicam recording cancelled");
+        assert!(!app.transport.playing);
+        let file = app.project_file.as_ref().expect("typed project");
+        let clips = &file.project.timeline.tracks[0].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].media_id, "media-cam1");
+        assert!((clips[0].in_point - 1.5).abs() < 1e-9);
+        assert_eq!(
+            crate::multicam::clip_multicam_tag(clips[0].metadata.as_ref().unwrap())
+                .unwrap()
+                .angle_id,
+            "a1"
+        );
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+        let target = app.multicam_pane_target().expect("pane target");
+        assert_eq!(target.source.path, PathBuf::from("cam1.mov"));
+    }
+
+    #[test]
+    fn multicam_recording_stop_refusal_keeps_pass_and_model() {
+        // T2504: with no multicam clip start refuses verbatim; a
+        // too-short pass surfaces the op's refusal verbatim, keeps
+        // the recording open (web `finish()` drops it — deviation),
+        // and writes nothing.
+        let mut blank_app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!blank_app.start_multicam_recording());
+        assert_eq!(
+            blank_app.status_line,
+            "Place a multicam clip on the timeline before recording."
+        );
+
+        let mut app = app_with_multicam_clip();
+        app.transport.playhead_sec = 2.0;
+        assert!(app.start_multicam_recording());
+        assert!(app.record_multicam_cut("a1"));
+        assert!(!app.stop_multicam_recording(), "end == first cut is too short");
+        assert_eq!(
+            app.status_line,
+            "The recording pass is too short to cut."
+        );
+        assert!(app.multicam_recording.is_some(), "pass retained on refusal");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 1);
+        assert_eq!(file.project.timeline.tracks[0].clips[0].media_id, "media-cam1");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+        assert!(app.cancel_multicam_recording());
+    }
+
+    #[test]
+    fn multicam_number_key_while_recording_appends_without_switching_model() {
+        // T2504 poll branch (harness mirrors the T2456 poll test):
+        // Num2 during a pass appends (playhead, a2) and switches
+        // only the pane — model, selection (starts unselected) and
+        // dirty untouched; Num1 (the committed angle) also appends,
+        // matching web's unconditional `addCut`.
+        fn press_number(ctx: &egui::Context, app: &mut NativeEditorApp, key: egui::Key) {
+            let modifiers = egui::Modifiers::NONE;
+            let events = vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_multicam_angle_key(ctx),
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = app_with_multicam_clip();
+        app.screen = welcome::AppScreen::Editor;
+        app.preview_tab = PreviewTab::Multicam;
+        app.transport.playhead_sec = 3.0;
+        app.selected_clip = None;
+        assert!(app.start_multicam_recording());
+
+        press_number(&ctx, &mut app, egui::Key::Num2);
+        assert_eq!(
+            app.multicam_recording.as_ref().unwrap().cuts,
+            vec![(3.0, "a2".to_string())]
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(clip.media_id, "media-cam1", "model clip not switched");
+        assert_eq!(
+            crate::multicam::clip_multicam_tag(clip.metadata.as_ref().unwrap())
+                .unwrap()
+                .angle_id,
+            "a1"
+        );
+        assert_eq!(app.selected_clip, None, "selection does not follow a cut");
+        assert!(!app.dirty);
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov")),
+            "preview switched only"
+        );
+        assert_eq!(app.status_line, "Recorded cut to Cam 2");
+
+        app.transport.playhead_sec = 3.5;
+        let ctx = egui::Context::default();
+        press_number(&ctx, &mut app, egui::Key::Num1);
+        assert_eq!(
+            app.multicam_recording.as_ref().unwrap().cuts,
+            vec![(3.0, "a2".to_string()), (3.5, "a1".to_string())]
+        );
     }
 
     #[test]
