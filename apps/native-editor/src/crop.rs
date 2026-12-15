@@ -89,7 +89,11 @@ pub const MAX_EDGE_PERCENT: f32 = MAX_EDGE_FRACTION * 100.0;
 /// Non-finite input falls back to `0.0` (no shave on that edge).
 pub fn clamp_edge(value: f32) -> f32 {
     if value.is_finite() {
-        value.clamp(MIN_EDGE_FRACTION, MAX_EDGE_FRACTION)
+        let clamped = value.clamp(MIN_EDGE_FRACTION, MAX_EDGE_FRACTION);
+        // `f32::clamp` returns `-0.0` unchanged for a `-0.0` input;
+        // normalize so sign-bit checks and equality with `0.0`
+        // literals behave (sanitize contract).
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
@@ -112,7 +116,8 @@ pub fn edge_percent(edge: f32) -> f32 {
 /// [`CropRect::sanitize`] (`sanitize_pair`) handles that. Pure.
 pub fn edge_from_percent(pct: f32) -> f32 {
     if pct.is_finite() {
-        pct.clamp(MIN_EDGE_FRACTION * 100.0, MAX_EDGE_PERCENT) / 100.0
+        let edge = pct.clamp(MIN_EDGE_FRACTION * 100.0, MAX_EDGE_PERCENT) / 100.0;
+        if edge == 0.0 { 0.0 } else { edge }
     } else {
         MIN_EDGE_FRACTION
     }

@@ -1228,7 +1228,8 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// `None` via `#[serde(default)]`), so it does not bump this
 /// version either. The T2330 `sei_embed` field on
 /// [`ExportSettingsSnapshot`] is the same kind of compatible
-/// extension (`#[serde(default)]` restores `false`).
+/// extension (`#[serde(default)]` restores `false`). The T2569
+/// `burn_in_captions` field is the same kind of compatible extension.
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -1258,6 +1259,14 @@ pub struct ExportSettingsSnapshot {
     /// restore as `false`.
     #[serde(default)]
     pub sei_embed: bool,
+    /// Whether stage `'video'` burns captions in (T2569; see
+    /// [`ExportSettings::burn_in_captions`]). Compatible extension:
+    /// snapshots written before this field existed restore as
+    /// `false`. (Unlike the snapshot, the live `ExportSettings`
+    /// derives serde directly since T2569 — this DTO remains the
+    /// persisted queue format regardless.)
+    #[serde(default)]
+    pub burn_in_captions: bool,
 }
 
 impl ExportSettingsSnapshot {
@@ -1273,6 +1282,7 @@ impl ExportSettingsSnapshot {
             audio_bitrate_kbps: settings.audio_bitrate_kbps,
             format: settings.format.as_str().to_string(),
             sei_embed: settings.sei_embed,
+            burn_in_captions: settings.burn_in_captions,
         }
     }
 
@@ -1299,6 +1309,7 @@ impl ExportSettingsSnapshot {
             audio_bitrate_kbps: self.audio_bitrate_kbps,
             format,
             sei_embed: self.sei_embed,
+            burn_in_captions: self.burn_in_captions,
         })
     }
 }

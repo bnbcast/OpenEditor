@@ -2336,10 +2336,10 @@ pub fn split_linked_at(
     // `index + inserted`, and its right piece lands right after it.
     let mut inserted_before: usize = 0;
     for index in members {
-        if locked_tracks.contains(&clips[index].track) {
+        let current_index = index + inserted_before;
+        if locked_tracks.contains(&clips[current_index].track) {
             continue;
         }
-        let current_index = index + inserted_before;
         if split_one_at_index(clips, current_index, cut_sec) {
             right_indices.push(current_index + 1);
             inserted_before += 1;
@@ -2413,6 +2413,483 @@ pub fn split_selected_linked(
         vec![clip_index + 1]
     } else {
         Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T2570 (MIGRATION 3.4.3 remainder): J/L split-edit extend to playhead
+// ---------------------------------------------------------------------------
+//
+// Web semantics verified read-only before writing this op — three distinct
+// keyboard behaviours exist there, and only the third is mirrored here:
+//
+// - **Plain `J`/`L` are shuttle** (`keyboard-shortcuts.ts`:
+//   `playback.shuttleBack`/`shuttleForward` on `j`/`l`). Their one editing
+//   override is *dynamic trimming*: with an edit point selected, J/L shuttle
+//   the trim instead of playback (`useKeyboardShortcuts.ts` `dynamicShuttle`,
+//   gated on `dynamicTrimAvailable()`), falling back to shuttle otherwise.
+// - **`Alt+J`/`Alt+L` are the fixed-frame J/L-cuts** (`editing.jCut`/
+//   `editing.lCut` -> `makeSplitEdit(kind)` in
+//   `apps/web/src/services/split-edit-commands.ts:125-146`, planner
+//   `planSplitEdit` in `packages/core/src/editing/split-edit.ts:480-517`):
+//   the *audio* side's cut is placed a fixed `splitEditFrames` (default 12,
+//   store-clamped 1..=300) **before** (J, audio leads) or **after** (L, audio
+//   trails) the reference (video) side's cut, *idempotently* (measured from
+//   the reference edge, never accumulated), and it **requires** linked
+//   video+audio clips — otherwise it fails with `"A split edit needs linked
+//   video and audio clips. Separate the audio first."`
+//   (`split-edit.ts:499-502`). It does not move an edge to the playhead.
+// - **`E` (Extend Edit)** is the move-to-playhead op this function mirrors:
+//   `extendSelectedEdit` (`split-edit-commands.ts:72-91`) picks the edge with
+//   `chooseNudgeEdge` (the clip edge nearest the playhead, ties to the right
+//   edge — `timeline-tool-nudge.ts:19-26`; the context-menu variant
+//   `pickCutEdge` first prefers an edge a neighbour touches, else the same
+//   nearest-edge rule, `split-edit-commands.ts:54-69`), expands the selection
+//   through linked partners when linked selection is on, and calls
+//   `planExtendEdit` (`split-edit.ts:534-552`): each clip's chosen edge moves
+//   by `delta = playhead - edgeTime` with `exact: true` (the distance is
+//   already to a target time, so **no frame snapping** — `resolveMove` only
+//   rounds non-exact deltas to whole frames, `split-edit.ts:274`), skipping
+//   moves within `ADJACENT` (`1e-4`s) of the playhead. The underlying
+//   `resolveMove` (`split-edit.ts:223-302`) then rolls the neighbour's facing
+//   edge with it when the edge is a cut (a same-track clip touches it), or
+//   trims/extends into free space bounded by the gap wall / timeline start
+//   when it is not, clamped by source handles and a one-frame minimum
+//   length. Locked tracks throw `"Unlock the affected tracks before
+//   editing."` (`split-edit.ts:154-155`) before anything is committed, so a
+//   locked refusal is atomic. A `TimelineClip` has no source in/out points
+//   or fps, so the source-handle and frame-snap parts cannot be mirrored
+//   (the web extend is `exact` anyway); minimum-length clamping reuses this
+//   module's existing trim floor ([`ripple_trim_min_duration_sec`]).
+//
+// This native op is the T2570 adaptation of that Extend Edit core, with the
+// direction made explicit instead of playhead-relative (the brief's J/L):
+//
+// - [`SplitEditDirection::J`] moves the **outgoing** (left) clip's end edge
+//   to `at_sec`; [`SplitEditDirection::L`] moves the **incoming** (right)
+//   clip's start edge to `at_sec`. The cut is found per member clip by the
+//   web rule above (touching edge first, else the edge nearest `at_sec`):
+//   a chosen right edge makes the member the outgoing clip, a chosen left
+//   edge makes it the incoming clip, and the other face of the cut is its
+//   temporal same-track neighbour (touching, else nearest on that side).
+//   When the pair is adjacent both faces land on `at_sec` (a roll, exactly
+//   the web adjacent-neighbour behaviour); direction then chooses only
+//   which face is *named* as moving. When there is a gap, only the named
+//   face moves (extend into / trim away from the gap, the web gap-wall
+//   behaviour), unless `at_sec` lies strictly inside the neighbour clip —
+//   the case the web planner would clamp at the wall — where this op
+//   instead fabricates the cut at `at_sec` (split the neighbour there via
+//   the T2541 single-split core [`split_one_at_index`], then trim away the
+//   piece between the old cut and `at_sec`), landing the same geometry as
+//   a roll across the gap. The surviving piece keeps the neighbour's
+//   original label (web `moveEdge` preserves clip identity; only its
+//   start/duration — and, via the remnant builder, its clip-local
+//   keyframes — change), departing from the native split piece's derived
+//   `"(2)"` label for that reason.
+// - **Linked expansion** mirrors `extendSelectedEdit("both")` +
+//   `getLinkedTimelineSelection`: with `linked == true` and a grouped
+//   selected clip, every member of its group ([`group_clip_indices`])
+//   performs the move on its own track (each clamped independently by its
+//   own pair's bounds); with `linked == false`, or an ungrouped selected
+//   clip, only the selected clip's track moves. (Unlike web
+//   `makeSplitEdit`, which centres on a linked A/V pair and moves only the
+//   audio side a fixed frame count, this op extends *every* expanded
+//   member to `at_sec` — it is the Extend Edit shape, not the Alt+J/L
+//   fixed-frame cut; see the mapping above.)
+// - **Clamping.** `at_sec` is clamped into the pair's valid interval
+//   `[outgoing.start + min_duration, incoming.end - min_duration]` (either
+//   bound absent when that side has no clip — free-space extension — with
+//   the timeline start `0.0` as the lower bound when there is no outgoing
+//   clip), so neither piece shrinks below the trim floor; a member whose
+//   clamped target lands within [`TOUCHING_AT_TIME_EPS_SEC`] of its current
+//   face (the web `ADJACENT` skip) contributes nothing. All plans are
+//   computed and lock-validated **before** any clip is mutated: a moving
+//   face or rolled neighbour on a `locked_tracks` track refuses the whole
+//   op atomically with the web locked message (the snapshot/validate-first
+//   pattern of the planner's throw-before-commit, and stricter than
+//   [`split_linked_at`]'s per-member locked skip — a split edit that moved
+//   only the unlocked side would silently unalign a linked pair).
+// - Sanitizing mirrors the neighbouring split ops: stored spans sanitize
+//   via [`edit_clip_span_sec`]; a negative finite `at_sec` sanitizes to
+//   `0.0`. (The web planner instead rejects a negative/non-finite playhead
+//   with `"The playhead position is invalid."`; only the non-finite case is
+//   kept as a refusal here, for consistency with this module's other ops.)
+
+/// Which face of the selected cut a split-edit extend moves (T2570):
+/// `J` extends the outgoing (left) clip's end to the target time, `L`
+/// extends the incoming (right) clip's start to it. See the T2570 section
+/// docs for how this maps to the web Extend Edit / Alt+J/L-cut behaviours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitEditDirection {
+    /// Move the outgoing clip's end edge to the target time.
+    J,
+    /// Move the incoming clip's start edge to the target time.
+    L,
+}
+
+/// Outcome of [`split_edit_extend_to`] (T2570): the extended clip indices,
+/// an atomic web-worded refusal, or a genuine no-op (the cut already sits
+/// at the target within tolerance, or no member could move).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitEditOutcome {
+    /// The edit point moved to the target on at least one track: the final
+    /// slice indices of every clip whose facing edge changed (outgoing
+    /// and, where rolled/fabricated, incoming pieces), sorted ascending
+    /// and de-duplicated. The slice length is unchanged (the fabrication
+    /// split inserts one piece and trims one away).
+    Extended {
+        /// Final slice indices of the clips that moved.
+        indices: Vec<usize>,
+    },
+    /// Nothing was mutated: no clip is selected, the selection is stale,
+    /// `at_sec` is non-finite, or a clip that would move sits on a locked
+    /// track. The message is the web planner's verbatim refusal for the
+    /// corresponding case (see the T2570 section docs).
+    Refused(String),
+    /// Nothing was mutated because every expanded member's cut already
+    /// sits at the target (within [`TOUCHING_AT_TIME_EPS_SEC`]), or is
+    /// clamped back onto its current face by the minimum-length floor.
+    NoOp,
+}
+
+/// One member track's planned split-edit move (T2570, private): the cut
+/// pair on that track and the clamped target time both faces land on.
+struct SplitEditPlan {
+    outgoing: Option<usize>,
+    incoming: Option<usize>,
+    target_sec: f64,
+}
+
+/// Whether `member`'s **right** edge is the cut edge for a target at
+/// `at_sec`, by the web rule (see the T2570 section docs): an edge a
+/// same-track neighbour touches wins (right over left only when both or
+/// neither touch — the `pickCutEdge` fallthrough), otherwise
+/// `chooseNudgeEdge`'s nearest-edge rule with ties to the right edge.
+fn split_edit_right_edge_is_cut(clips: &[TimelineClip], member: usize, at_sec: f64) -> bool {
+    let clip = &clips[member];
+    let (start_sec, end_sec) = edit_clip_span_sec(clip);
+    let track = clip.track;
+    let touches = |edge_sec: f64, is_start: bool| {
+        clips.iter().enumerate().any(|(index, other)| {
+            if index == member || other.track != track {
+                return false;
+            }
+            let (other_start_sec, other_end_sec) = edit_clip_span_sec(other);
+            let neighbour_edge_sec = if is_start {
+                other_end_sec
+            } else {
+                other_start_sec
+            };
+            (neighbour_edge_sec - edge_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC
+        })
+    };
+    let touches_right = touches(end_sec, false);
+    let touches_left = touches(start_sec, true);
+    if touches_right != touches_left {
+        return touches_right;
+    }
+    // `chooseNudgeEdge`: left only when the playhead is strictly nearer
+    // the start than the end; equidistant lands on the right edge.
+    (at_sec - start_sec).abs() >= (at_sec - end_sec).abs()
+}
+
+/// The temporal next same-track clip after `clips[index]`: the candidate
+/// (other than the clip itself) with the smallest sanitized start at or
+/// after the clip's end (within [`TOUCHING_AT_TIME_EPS_SEC`]), ties broken
+/// by sanitized end then slice index. `None` when no same-track clip
+/// starts at/after the end. See the T2570 section docs.
+fn split_edit_next_same_track(clips: &[TimelineClip], index: usize) -> Option<usize> {
+    let clip = &clips[index];
+    let track = clip.track;
+    let (_, end_sec) = edit_clip_span_sec(clip);
+    let mut best: Option<(f64, f64, usize)> = None;
+    for (other_index, other) in clips.iter().enumerate() {
+        if other_index == index || other.track != track {
+            continue;
+        }
+        let (start_sec, other_end_sec) = edit_clip_span_sec(other);
+        if start_sec < end_sec - TOUCHING_AT_TIME_EPS_SEC {
+            continue;
+        }
+        let key = (start_sec, other_end_sec, other_index);
+        if best.is_none_or(|current| key < current) {
+            best = Some(key);
+        }
+    }
+    best.map(|key| key.2)
+}
+
+/// The temporal previous same-track clip before `clips[index]`: the
+/// candidate (other than the clip itself) with the greatest sanitized end
+/// at or before the clip's start (within [`TOUCHING_AT_TIME_EPS_SEC`]),
+/// ties broken by greater start then smaller slice index. `None` when no
+/// same-track clip ends at/before the start. See the T2570 section docs.
+fn split_edit_prev_same_track(clips: &[TimelineClip], index: usize) -> Option<usize> {
+    let clip = &clips[index];
+    let track = clip.track;
+    let (start_sec, _) = edit_clip_span_sec(clip);
+    let mut best: Option<(f64, f64, usize)> = None;
+    for (other_index, other) in clips.iter().enumerate() {
+        if other_index == index || other.track != track {
+            continue;
+        }
+        let (other_start_sec, other_end_sec) = edit_clip_span_sec(other);
+        if other_end_sec > start_sec + TOUCHING_AT_TIME_EPS_SEC {
+            continue;
+        }
+        let key = (other_end_sec, other_start_sec, other_index);
+        if best.is_none_or(|current| {
+            current.0 < key.0
+                || (current.0 == key.0
+                    && (current.1 < key.1 || (current.1 == key.1 && current.2 > key.2)))
+        }) {
+            best = Some(key);
+        }
+    }
+    best.map(|key| key.2)
+}
+
+/// Whether the clips at `outgoing`/`incoming` form an adjacent cut pair:
+/// the incoming sanitized start touches the outgoing sanitized end within
+/// [`TOUCHING_AT_TIME_EPS_SEC`] (the web `ADJACENT` roll condition).
+fn split_edit_pair_adjacent(clips: &[TimelineClip], outgoing: usize, incoming: usize) -> bool {
+    let (_, outgoing_end_sec) = edit_clip_span_sec(&clips[outgoing]);
+    let (incoming_start_sec, _) = edit_clip_span_sec(&clips[incoming]);
+    (incoming_start_sec - outgoing_end_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC
+}
+
+/// Extend the selected cut to `at_sec` (T2570 split-edit extend; see the
+/// T2570 section docs for the full web mapping and the J/L direction
+/// choice): [`SplitEditDirection::J`] lands the outgoing clip's end on
+/// `at_sec`, [`SplitEditDirection::L`] lands the incoming clip's start on
+/// it, splitting the neighbour at `at_sec` and trimming the intervening
+/// piece away when `at_sec` falls strictly inside it.
+///
+/// `selected` is the positional selection used by `timeline.rs` (an index
+/// into `clips`); with `linked == true` a grouped selected clip expands
+/// to its whole [`group_clip_indices`] group (each member on its own
+/// track), otherwise only the selected clip's track moves. `locked_tracks`
+/// names track indices that must not be edited: if any clip that would
+/// move sits on one, the whole op returns
+/// [`SplitEditOutcome::Refused`] with `"Unlock the affected tracks before
+/// editing."` and `clips` is left completely untouched (atomic — unlike
+/// [`split_linked_at`]'s per-member locked skip).
+///
+/// Returns [`SplitEditOutcome::Extended`] with the final indices of the
+/// clips whose facing edge moved, [`SplitEditOutcome::NoOp`] when the cut
+/// already sits at `at_sec` (within tolerance, or clamped back onto its
+/// face), or [`SplitEditOutcome::Refused`] for no selection
+/// (`"Select a clip to extend its edit."`), a stale selection
+/// (`"This timeline item is no longer available."`), or a non-finite
+/// `at_sec` (`"The playhead position is invalid."`) — the web planner's
+/// verbatim strings for each case. The target is clamped by both pieces'
+/// minimum-duration floors (see the section docs); no frame snapping is
+/// applied (the web extend target is exact). Slice length never changes.
+pub fn split_edit_extend_to(
+    clips: &mut Vec<TimelineClip>,
+    selected: Option<usize>,
+    at_sec: f32,
+    direction: SplitEditDirection,
+    linked: bool,
+    locked_tracks: &[usize],
+) -> SplitEditOutcome {
+    let Some(selected_index) = selected else {
+        return SplitEditOutcome::Refused("Select a clip to extend its edit.".to_owned());
+    };
+    if !at_sec.is_finite() {
+        return SplitEditOutcome::Refused("The playhead position is invalid.".to_owned());
+    }
+    let Some(anchor) = clips.get(selected_index) else {
+        return SplitEditOutcome::Refused(
+            "This timeline item is no longer available.".to_owned(),
+        );
+    };
+    let target_sec = sanitize_non_negative(at_sec) as f64;
+    // Linked expansion (web `getLinkedTimelineSelection` under the
+    // linked-selection flag): the selected clip's whole non-empty group,
+    // or just itself when unlinked off here / ungrouped — the same
+    // expansion [`split_selected_linked`] applies.
+    let anchor_group_id = anchor
+        .group_id
+        .as_deref()
+        .filter(|group_id| !group_id.is_empty())
+        .map(|group_id| group_id.to_owned());
+    let members: Vec<usize> = match (linked, &anchor_group_id) {
+        (true, Some(group_id)) => group_clip_indices(clips, group_id),
+        _ => vec![selected_index],
+    };
+
+    // Plan every member track against the entry geometry first: no clip
+    // is mutated until all plans exist and the lock check below passes.
+    let mut plans: Vec<SplitEditPlan> = Vec::new();
+    for member in members {
+        let (outgoing, incoming) = if split_edit_right_edge_is_cut(clips, member, target_sec) {
+            (Some(member), split_edit_next_same_track(clips, member))
+        } else {
+            (split_edit_prev_same_track(clips, member), Some(member))
+        };
+        let face_sec = match direction {
+            SplitEditDirection::J => {
+                outgoing.map(|index| edit_clip_span_sec(&clips[index]).1)
+            }
+            SplitEditDirection::L => {
+                incoming.map(|index| edit_clip_span_sec(&clips[index]).0)
+            }
+        };
+        let Some(face_sec) = face_sec else {
+            continue;
+        };
+        let lower_bound_sec = match outgoing {
+            Some(index) => {
+                let (start_sec, end_sec) = edit_clip_span_sec(&clips[index]);
+                start_sec + ripple_trim_min_duration_sec(end_sec - start_sec)
+            }
+            None => 0.0,
+        };
+        let upper_bound_sec = match incoming {
+            Some(index) => {
+                let (start_sec, end_sec) = edit_clip_span_sec(&clips[index]);
+                end_sec - ripple_trim_min_duration_sec(end_sec - start_sec)
+            }
+            None => f64::INFINITY,
+        };
+        if lower_bound_sec > upper_bound_sec {
+            continue;
+        }
+        let clamped_target_sec = target_sec.clamp(lower_bound_sec, upper_bound_sec);
+        if (clamped_target_sec - face_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC {
+            continue;
+        }
+        // Two members of one group can address the same track pair (a
+        // group carrying two clips on one track); plan it once.
+        if plans
+            .iter()
+            .any(|plan| plan.outgoing == outgoing && plan.incoming == incoming)
+        {
+            continue;
+        }
+        plans.push(SplitEditPlan {
+            outgoing,
+            incoming,
+            target_sec: clamped_target_sec,
+        });
+    }
+    if plans.is_empty() {
+        return SplitEditOutcome::NoOp;
+    }
+
+    // Atomic lock gate (web `assertTrimmable` throwing before commit):
+    // every clip either face move would touch — the moving face and any
+    // rolled/fabricated neighbour (same track as its pair, checked here
+    // by index regardless) — must sit on an unlocked track.
+    for plan in &plans {
+        for index in [plan.outgoing, plan.incoming].into_iter().flatten() {
+            if locked_tracks.contains(&clips[index].track) {
+                return SplitEditOutcome::Refused(
+                    "Unlock the affected tracks before editing.".to_owned(),
+                );
+            }
+        }
+    }
+
+    // Apply. Each plan's fabrication (split + remove of the intervening
+    // piece) is net-zero for slice indices and direct face moves never
+    // insert, so the captured indices stay valid across plans.
+    let mut indices: Vec<usize> = Vec::new();
+    for plan in &plans {
+        let target_sec = plan.target_sec;
+        match direction {
+            SplitEditDirection::J => {
+                // J plans are only built when the outgoing face exists.
+                let Some(outgoing) = plan.outgoing else {
+                    continue;
+                };
+                let (outgoing_start_sec, outgoing_end_sec) = edit_clip_span_sec(&clips[outgoing]);
+                indices.push(outgoing);
+                if let Some(incoming) = plan.incoming {
+                    let (incoming_start_sec, incoming_end_sec) =
+                        edit_clip_span_sec(&clips[incoming]);
+                    if target_sec > incoming_start_sec + TOUCHING_AT_TIME_EPS_SEC
+                        && target_sec < incoming_end_sec - TOUCHING_AT_TIME_EPS_SEC
+                    {
+                        // Target strictly inside the neighbour: fabricate
+                        // the cut there, then trim the piece between the
+                        // old cut and the target away, keeping the
+                        // neighbour's identity/label on the survivor.
+                        let original_label = clips[incoming].label.clone();
+                        if split_one_at_index(clips, incoming, target_sec) {
+                            clips.remove(incoming);
+                            clips[incoming].label = original_label;
+                            indices.push(incoming);
+                        } else {
+                            clips[incoming].start_sec = clamp_non_negative_to_f32(target_sec);
+                            clips[incoming].duration_sec =
+                                clamp_non_negative_to_f32(incoming_end_sec - target_sec);
+                            indices.push(incoming);
+                        }
+                    } else if split_edit_pair_adjacent(clips, outgoing, incoming)
+                        && target_sec < outgoing_end_sec - TOUCHING_AT_TIME_EPS_SEC
+                    {
+                        // Adjacent cut rolling earlier: both faces move.
+                        clips[incoming].start_sec = clamp_non_negative_to_f32(target_sec);
+                        clips[incoming].duration_sec =
+                            clamp_non_negative_to_f32(incoming_end_sec - target_sec);
+                        indices.push(incoming);
+                    }
+                    // Otherwise (gap extend/trim, or target on the
+                    // neighbour's start): only the outgoing face moves.
+                }
+                clips[outgoing].duration_sec =
+                    clamp_non_negative_to_f32(target_sec - outgoing_start_sec);
+            }
+            SplitEditDirection::L => {
+                // L plans are only built when the incoming face exists.
+                let Some(incoming) = plan.incoming else {
+                    continue;
+                };
+                let (incoming_start_sec, incoming_end_sec) = edit_clip_span_sec(&clips[incoming]);
+                indices.push(incoming);
+                if let Some(outgoing) = plan.outgoing {
+                    let (outgoing_start_sec, outgoing_end_sec) =
+                        edit_clip_span_sec(&clips[outgoing]);
+                    if target_sec < outgoing_end_sec - TOUCHING_AT_TIME_EPS_SEC
+                        && target_sec > outgoing_start_sec + TOUCHING_AT_TIME_EPS_SEC
+                    {
+                        // Target strictly inside the neighbour: fabricate
+                        // the cut there, then trim the piece between the
+                        // target and the old cut away (the left remnant
+                        // already ends at the target).
+                        if split_one_at_index(clips, outgoing, target_sec) {
+                            clips.remove(outgoing + 1);
+                            indices.push(outgoing);
+                        } else {
+                            clips[outgoing].duration_sec =
+                                clamp_non_negative_to_f32(target_sec - outgoing_start_sec);
+                            indices.push(outgoing);
+                        }
+                    } else if split_edit_pair_adjacent(clips, outgoing, incoming)
+                        && target_sec > incoming_start_sec + TOUCHING_AT_TIME_EPS_SEC
+                    {
+                        // Adjacent cut rolling later: both faces move.
+                        clips[outgoing].duration_sec =
+                            clamp_non_negative_to_f32(target_sec - outgoing_start_sec);
+                        indices.push(outgoing);
+                    }
+                    // Otherwise (gap extend/trim, or target on the
+                    // neighbour's end): only the incoming face moves.
+                }
+                clips[incoming].start_sec = clamp_non_negative_to_f32(target_sec);
+                clips[incoming].duration_sec =
+                    clamp_non_negative_to_f32(incoming_end_sec - target_sec);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() {
+        SplitEditOutcome::NoOp
+    } else {
+        SplitEditOutcome::Extended { indices }
     }
 }
 
@@ -5678,5 +6155,394 @@ mod tests {
         assert!(split_selected_linked(&mut clips, Some(0), 4.0, true, &[0]).is_empty());
         assert!(split_selected_linked(&mut clips, Some(0), 4.0, false, &[0]).is_empty());
         assert_eq!(clips, before);
+    }
+
+    // --- T2570: J/L split-edit extend to playhead ----------------------------
+
+    #[test]
+    fn split_edit_j_extends_outgoing_end_into_next_clip_region() {
+        // a 0..4 | b 4..8 on track 0; playhead 6 is inside b. J lands the
+        // outgoing end (and the rolled/fabricated incoming start) on 6:
+        // b is split at 6, its 4..6 piece trimmed away, and the survivor
+        // keeps b's label (web moveEdge identity) with no extra clip.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 6.0);
+        approx(clips[1].start_sec, 6.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[0].label, "a");
+        assert_eq!(clips[1].label, "b");
+        // Selected from the incoming side: b's left edge is its touching
+        // cut edge, so J still extends a's end to the playhead.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(1),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        approx(clips[0].duration_sec, 6.0);
+        approx(clips[1].start_sec, 6.0);
+        approx(clips[1].duration_sec, 2.0);
+    }
+
+    #[test]
+    fn split_edit_l_extends_incoming_start_into_previous_clip_region() {
+        // a 0..4 | b 4..8; playhead 2 is inside a. L lands the incoming
+        // start (and the outgoing end) on 2: a is split at 2 and its
+        // 2..4 piece trimmed away, b's head extends back to 2.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(1),
+            2.0,
+            SplitEditDirection::L,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 6.0);
+        assert_eq!(clips[0].label, "a");
+        assert_eq!(clips[1].label, "b");
+        // Selected from the outgoing side, L still moves b's start to 2.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            2.0,
+            SplitEditDirection::L,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 6.0);
+    }
+
+    #[test]
+    fn split_edit_at_exact_edit_point_is_noop() {
+        // Playhead exactly on the cut (4.0): both directions no-op, and
+        // the clips are carried completely verbatim.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let before = clips.clone();
+        assert_eq!(
+            split_edit_extend_to(&mut clips, Some(0), 4.0, SplitEditDirection::J, true, &[]),
+            SplitEditOutcome::NoOp
+        );
+        assert_eq!(
+            split_edit_extend_to(&mut clips, Some(1), 4.0, SplitEditDirection::L, true, &[]),
+            SplitEditOutcome::NoOp
+        );
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn split_edit_locked_partner_refuses_atomically() {
+        // Linked A/V outgoing pair (tracks 0/1, group av-1) ahead of the
+        // next pair; the audio track is locked. The whole op must refuse
+        // with the web locked message and mutate nothing — not even the
+        // unlocked video side (stricter than split_linked_at's skip).
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio-b"),
+        ];
+        let before = clips.clone();
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[1],
+        );
+        assert_eq!(
+            outcome,
+            SplitEditOutcome::Refused(
+                "Unlock the affected tracks before editing.".to_owned()
+            )
+        );
+        assert_eq!(clips, before);
+        // The selected clip's own track locked refuses the same way.
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[0],
+        );
+        assert_eq!(
+            outcome,
+            SplitEditOutcome::Refused(
+                "Unlock the affected tracks before editing.".to_owned()
+            )
+        );
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn split_edit_linked_pair_both_extend_unlinked_single_does_not() {
+        // Linked: selecting the video outgoing clip extends the cut on
+        // BOTH tracks to 6 (web extendSelectedEdit("both") expansion).
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio-b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(
+            outcome,
+            SplitEditOutcome::Extended { indices: vec![0, 1, 2, 3] }
+        );
+        assert_eq!(clips.len(), 4);
+        for index in [0usize, 1] {
+            approx(clips[index].duration_sec, 6.0);
+        }
+        for index in [2usize, 3] {
+            approx(clips[index].start_sec, 6.0);
+            approx(clips[index].duration_sec, 2.0);
+        }
+        assert_eq!(clips[2].label, "video-b");
+        assert_eq!(clips[3].label, "audio-b");
+
+        // Unlinked (linked == false): only the selected clip's track
+        // moves; its grouped partner and the partner's neighbour are
+        // carried verbatim.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio-b"),
+        ];
+        let audio_a = clips[1].clone();
+        let audio_b = clips[3].clone();
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            false,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 2] });
+        approx(clips[0].duration_sec, 6.0);
+        approx(clips[2].start_sec, 6.0);
+        approx(clips[2].duration_sec, 2.0);
+        assert_eq!(clips[1], audio_a);
+        assert_eq!(clips[3], audio_b);
+
+        // Ungrouped selected clip with linked on: still single-track —
+        // two `None`-group clips never link.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+            labelled_clip(1, 0.0, 4.0, "x"),
+            labelled_clip(1, 4.0, 4.0, "y"),
+        ];
+        let x = clips[2].clone();
+        let y = clips[3].clone();
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            6.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        assert_eq!(clips[2], x);
+        assert_eq!(clips[3], y);
+    }
+
+    #[test]
+    fn split_edit_gap_extends_single_face_and_fabricates_across_gap() {
+        // a 0..4, gap, b 6..10. Playhead in the gap: J extends only a's
+        // end into the gap (web gap-wall behaviour); b is untouched.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 6.0, 4.0, "b"),
+        ];
+        let b = clips[1].clone();
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            5.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0] });
+        approx(clips[0].duration_sec, 5.0);
+        assert_eq!(clips[1], b);
+
+        // Playhead inside b beyond the gap: J fabricates the cut at 8 in
+        // b, trims b's intervening piece, and a's end rolls across the
+        // gap to 8. Slice length and b's label are preserved.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 6.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            8.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].duration_sec, 8.0);
+        approx(clips[1].start_sec, 8.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[1].label, "b");
+
+        // L in the gap extends only b's head back into it.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 6.0, 4.0, "b"),
+        ];
+        let a = clips[0].clone();
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(1),
+            5.0,
+            SplitEditDirection::L,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![1] });
+        assert_eq!(clips[0], a);
+        approx(clips[1].start_sec, 5.0);
+        approx(clips[1].duration_sec, 5.0);
+    }
+
+    #[test]
+    fn split_edit_refusals_for_no_selection_stale_and_non_finite() {
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let before = clips.clone();
+        assert_eq!(
+            split_edit_extend_to(&mut clips, None, 6.0, SplitEditDirection::J, true, &[]),
+            SplitEditOutcome::Refused("Select a clip to extend its edit.".to_owned())
+        );
+        assert_eq!(
+            split_edit_extend_to(&mut clips, Some(9), 6.0, SplitEditDirection::L, true, &[]),
+            SplitEditOutcome::Refused(
+                "This timeline item is no longer available.".to_owned()
+            )
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                split_edit_extend_to(
+                    &mut clips,
+                    Some(0),
+                    bad,
+                    SplitEditDirection::J,
+                    true,
+                    &[]
+                ),
+                SplitEditOutcome::Refused("The playhead position is invalid.".to_owned()),
+                "at {bad}"
+            );
+        }
+        assert_eq!(clips, before);
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(
+            split_edit_extend_to(&mut empty, Some(0), 6.0, SplitEditDirection::J, true, &[]),
+            SplitEditOutcome::Refused(
+                "This timeline item is no longer available.".to_owned()
+            )
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn split_edit_adjacent_roll_away_from_neighbour_moves_both_faces() {
+        // a 0..4 | b 4..8. J with the playhead inside a itself (2.0)
+        // rolls the cut earlier: a shrinks to its end at 2 and b's head
+        // extends back to 2 — both faces move, no split is fabricated.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(0),
+            2.0,
+            SplitEditDirection::J,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].duration_sec, 2.0);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 6.0);
+        assert_eq!(clips[1].label, "b");
+
+        // Mirror: L with the playhead inside b rolls the cut later.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        let outcome = split_edit_extend_to(
+            &mut clips,
+            Some(1),
+            6.0,
+            SplitEditDirection::L,
+            true,
+            &[],
+        );
+        assert_eq!(outcome, SplitEditOutcome::Extended { indices: vec![0, 1] });
+        approx(clips[0].duration_sec, 6.0);
+        approx(clips[1].start_sec, 6.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[1].label, "b");
     }
 }

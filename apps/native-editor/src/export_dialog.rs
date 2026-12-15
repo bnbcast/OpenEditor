@@ -780,6 +780,7 @@ pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
         "audio_bitrate_kbps": sanitize_audio_bitrate_kbps(settings.audio_bitrate_kbps),
         "format": settings.format.as_str(),
         "sei_embed": settings.sei_embed,
+        "burn_in_captions": settings.burn_in_captions,
     })
 }
 
@@ -800,8 +801,8 @@ pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
 /// `1..=MAX_VIDEO_BITRATE_KBPS`, and audio bitrate to
 /// `0..=MAX_AUDIO_BITRATE_KBPS` (`0` keeps its ffmpeg-default meaning).
 /// `output_path` must be a string and is otherwise kept verbatim.
-/// `sei_embed` must be a boolean when present; a missing field keeps
-/// the [`ExportSettings::default`] `false`.
+/// `sei_embed` and `burn_in_captions` must be booleans when present; a
+/// missing field keeps the [`ExportSettings::default`] `false`.
 ///
 /// `format` must name a supported container. [`ExportFormat`] exposes
 /// `as_str()` but no parse/`from_str` in `export.rs`, so the match is
@@ -862,6 +863,12 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
             return Err("\"sei_embed\" must be a boolean".to_string());
         };
         settings.sei_embed = sei_embed;
+    }
+    if let Some(burn_in_captions) = map.get("burn_in_captions") {
+        let Some(burn_in_captions) = burn_in_captions.as_bool() else {
+            return Err("\"burn_in_captions\" must be a boolean".to_string());
+        };
+        settings.burn_in_captions = burn_in_captions;
     }
 
     Ok(settings)
@@ -2114,6 +2121,10 @@ impl ExportDialogState {
             self.result = Some(Err(BURN_IN_UNAVAILABLE_ERROR.to_string()));
             return None;
         }
+        // T2569: persist the toggle into settings before enqueue so
+        // the queued snapshot carries the burn-in intent (the drain
+        // re-export path re-attaches from it).
+        self.settings.burn_in_captions = self.burn_in_captions;
         let _job_id = self.enqueue_to_queue(&queue);
         self.started = true;
         self.progress = None;
@@ -2278,7 +2289,7 @@ impl ExportDialogState {
             // the field doc on `burn_in_captions`): a headless/no-click
             // render leaves the choice untouched.
             ui.checkbox(&mut burn_in_captions, "Burn in captions")
-                .on_hover_text("Not yet applied: exports do not burn captions in yet");
+                .on_hover_text("Burns captions into the picture at export (requires ffmpeg subtitles filter)");
             // Loudness-normalize toggle next to burn-in, editing a
             // local copy exactly like the toggles above (see the field
             // doc on `loudnorm`): a headless/no-click render leaves
@@ -2299,10 +2310,11 @@ impl ExportDialogState {
         self.burn_in_captions = burn_in_captions;
         self.loudnorm = loudnorm;
         self.settings.sei_embed = sei_embed;
+        self.settings.burn_in_captions = burn_in_captions;
         if self.burn_in_captions {
             ui.label(
-                "Caption burn-in is not applied yet \
-                 (ASS sidecar + libass are only checked at export)",
+                "Burns captions into the picture at export \
+                 (ASS sidecar; requires the ffmpeg subtitles filter)",
             );
         }
         if self.loudnorm {

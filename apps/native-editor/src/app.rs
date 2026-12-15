@@ -2867,14 +2867,26 @@ fn decode_mono_f32(path: &std::path::Path, max_seconds: f64, rate: u32) -> Optio
 }
 
 /// One angle row of the multicam create-source dialog (T2525):
-/// the chosen media id (`None` until picked) plus the manual sync
-/// offset in seconds (shared time of that media's time 0). The
-/// offset is shown/collected for every row but only consumed when
-/// the dialog's sync is manual (or audio sync falls back to it).
+/// the chosen media id (`None` until picked) plus the per-method
+/// sync evidence. `offset_sec` (manual offsets, shared time of
+/// that media's time 0) is consumed only when the dialog's sync
+/// is manual (or audio sync falls back to it); `timecode` text
+/// (`HH:MM:SS:FF`, T2571) only for timecode sync, `in_point_sec`
+/// only for in-points sync — for those methods `audio_offset`
+/// stays `None` and the manual offset is not carried over.
+/// Markers sync derives its evidence from the timeline at create
+/// time (no per-row field, web parity).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MulticamAngleDraft {
     pub media_id: Option<String>,
     pub offset_sec: f64,
+    /// Start-timecode entry (`HH:MM:SS:FF` or seconds); empty =
+    /// fall back to the media's embedded start timecode.
+    pub timecode: String,
+    /// In point in the angle's own media time (seconds). Seeded
+    /// from the timeline clip's `in_point` when the media is
+    /// picked (web's fallback source); editable before create.
+    pub in_point_sec: f64,
 }
 
 impl MulticamAngleDraft {
@@ -2882,6 +2894,8 @@ impl MulticamAngleDraft {
         Self {
             media_id: None,
             offset_sec: 0.0,
+            timecode: String::new(),
+            in_point_sec: 0.0,
         }
     }
 }
@@ -2889,24 +2903,62 @@ impl MulticamAngleDraft {
 /// Sync choice of the multicam create-source dialog (T2525).
 /// Web's dialog offers audio/timecode/in-points/markers
 /// (`MulticamSourceDialog.tsx:36-41`, `Method` excludes manual);
-/// this dialog keeps only manual offsets and audio sync (the
-/// T2521 decode + GCC-PHAT path), so timecode/in-point/marker
-/// evidence entry is excluded — see the dialog window docs.
+/// this dialog adds manual offsets plus all four web methods
+/// (T2571): timecode from the row entry (or the media's embedded
+/// `metadata.start_timecode`, web's fallback at `:117`), in-points
+/// from the row entry seeded by the timeline clip's `in_point`
+/// (native has no per-media source-marks store — see the window
+/// docs), and markers from the first timeline marker over each
+/// angle's clip (native `Timeline.markers` exists, so the
+/// `markerTimeFor` derivation ports exactly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MulticamCreateSync {
     #[default]
     Manual,
     Audio,
+    Timecode,
+    InPoints,
+    Markers,
+}
+
+impl MulticamCreateSync {
+    /// Core method spelling for `compute_angle_offsets`
+    /// (`MulticamSyncMethod` serde names, `multicam.rs:478`).
+    pub(crate) fn core_method(self) -> crate::multicam::MulticamSyncMethod {
+        match self {
+            Self::Manual => crate::multicam::MulticamSyncMethod::Manual,
+            Self::Audio => crate::multicam::MulticamSyncMethod::Audio,
+            Self::Timecode => crate::multicam::MulticamSyncMethod::Timecode,
+            Self::InPoints => crate::multicam::MulticamSyncMethod::InPoints,
+            Self::Markers => crate::multicam::MulticamSyncMethod::Markers,
+        }
+    }
+
+    /// `CreateMulticamSourceOptions.sync_method` string (web
+    /// `MulticamSourceDialog.tsx:36-41` ids + native `manual`).
+    pub(crate) fn sync_method_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Audio => "audio",
+            Self::Timecode => "timecode",
+            Self::InPoints => "in-points",
+            Self::Markers => "markers",
+        }
+    }
 }
 
 /// Create-source dialog state (T2525, MIGRATION 3.5.8): web
 /// `MulticamSourceDialog.tsx` field mapping — included: name,
-/// per-angle media + offset, sync selector, fixed-audio angle.
-/// Excluded: timecode inputs, in-points, markers, the separate
-/// Analyze-audio step + confidence preview (audio runs at create
-/// time and is gated by [`audio_sync_offsets_or_fallback`]), and
-/// place-at-playhead (the created source is unplaced; the T2516
-/// Place action puts it on the timeline afterwards).
+/// per-angle media + offset/timecode/in-point, sync selector
+/// (manual/audio/timecode/in-points/markers, T2571), fixed-audio
+/// angle. Excluded: the separate Analyze-audio step + confidence
+/// preview (audio runs at create time and is gated by
+/// [`audio_sync_offsets_or_fallback`]), and place-at-playhead
+/// (the created source is unplaced; the T2516 Place action puts
+/// it on the timeline afterwards). Missing per-method evidence
+/// (e.g. no timecode for an angle) is not part of
+/// [`MulticamCreateDialogState::validation_error`]; it refuses
+/// verbatim from `compute_angle_offsets` at create time.
 /// `audio_angle` is a *media id* (`None` = audio follows the
 /// active angle, web's unfixed default); creation converts it to
 /// `NewMulticamAudioMode::Fixed` by media id exactly as web
@@ -3020,6 +3072,129 @@ pub(crate) fn multicam_create_dialog_validation(
     for (index, media_id) in chosen.iter().enumerate() {
         if chosen[..index].contains(media_id) {
             return Some("Each angle must use a different media item.".to_string());
+        }
+    }
+    None
+}
+
+/// Parse a start-timecode entry to seconds (T2571): faithful port
+/// of web `parseFrameTimecode` (`frame-timecode.ts:14-30`) —
+/// accepts `HH:MM:SS:FF`, `MM:SS:FF`, `MM:SS`, or a number of
+/// seconds, snapping to frame boundaries at the (normalized)
+/// project frame rate, and returns `None` for anything else
+/// (empty, signed, non-numeric, seconds/minutes/frames out of
+/// range). Normalization mirrors web's
+/// `normalizeEditingFrameRate` (`editing-frame-rate.ts:17-22`):
+/// non-finite/`<= 0` falls back to 30, capped at 240; the frame
+/// component is bounded by the nominal (rounded) rate.
+pub(crate) fn parse_multicam_timecode(value: &str, frame_rate: f64) -> Option<f64> {
+    fn digits(part: &str, min: usize, max: usize) -> bool {
+        part.len() >= min && part.len() <= max && part.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    fn decimal(part: &str, min_digits: usize, max_digits: usize) -> bool {
+        match part.split_once('.') {
+            Some((whole, fraction)) => {
+                digits(whole, min_digits, max_digits)
+                    && !fraction.is_empty()
+                    && fraction.bytes().all(|byte| byte.is_ascii_digit())
+            }
+            None => digits(part, min_digits, max_digits),
+        }
+    }
+    let rate = if !frame_rate.is_finite() || frame_rate <= 0.0 {
+        30.0
+    } else {
+        frame_rate.min(240.0)
+    };
+    let nominal = (rate.round() as i64).max(1);
+    let parts: Vec<&str> = value.trim().split(':').collect();
+    let frames: f64 = if parts.len() == 1 && decimal(parts[0], 1, usize::MAX) {
+        (parts[0].parse::<f64>().ok()? * rate).round()
+    } else if parts.len() == 2
+        && digits(parts[0], 1, usize::MAX)
+        && decimal(parts[1], 1, 2)
+        && parts[1].parse::<f64>().ok()? < 60.0
+    {
+        let minutes = parts[0].parse::<f64>().ok()?;
+        let seconds = parts[1].parse::<f64>().ok()?;
+        ((minutes * 60.0 + seconds) * rate).round()
+    } else if (parts.len() == 3 || parts.len() == 4)
+        && parts.iter().all(|part| digits(part, 1, usize::MAX))
+    {
+        let mut ints = [0i64; 4];
+        for (index, part) in parts.iter().enumerate() {
+            ints[index] = part.parse::<i64>().ok()?;
+        }
+        let (hours, minutes, seconds, frame) = if parts.len() == 4 {
+            (ints[0], ints[1], ints[2], ints[3])
+        } else {
+            (0, ints[0], ints[1], ints[2])
+        };
+        if seconds >= 60 || frame >= nominal || (parts.len() == 4 && minutes >= 60) {
+            return None;
+        }
+        let total = hours
+            .checked_mul(3600)?
+            .checked_add(minutes.checked_mul(60)?)?
+            .checked_add(seconds)?;
+        (total.checked_mul(nominal)?.checked_add(frame)?) as f64
+    } else {
+        return None;
+    };
+    if !frames.is_finite() || frames < 0.0 || frames > i64::MAX as f64 {
+        return None;
+    }
+    Some(frames / rate)
+}
+
+/// First timeline clip's `in_point` for `media_id`, in track
+/// order (T2571): web's `timelineInPoint` fallback
+/// (`MulticamSourceDialog.tsx:58-64`). Native has no per-media
+/// source-marks store (web's `useSourceMonitorStore.getMarks`
+/// primary source at `:118` has no native counterpart), so this
+/// is the seeded default for the dialog's in-point DragValue.
+pub(crate) fn multicam_timeline_in_point(
+    tracks: &[model::Track],
+    media_id: &str,
+) -> Option<f64> {
+    tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| clip.media_id == media_id)
+        .map(|clip| clip.in_point)
+}
+
+/// First timeline marker over a clip of `media_id`, converted to
+/// that media's own time (T2571): web's `markerTimeFor`
+/// (`MulticamSourceDialog.tsx:44-56`) — first matching clip in
+/// track order, earliest marker inside
+/// `[start_time, start_time + duration]`, then
+/// `in_point + (marker.time - start_time) * speed` (web
+/// `clip.speed ?? 1`). Native `Timeline.markers` + `Clip` fields
+/// carry exactly this data, so markers sync is offered.
+pub(crate) fn multicam_marker_time_for(
+    tracks: &[model::Track],
+    markers: &[model::Marker],
+    media_id: &str,
+) -> Option<f64> {
+    for track in tracks {
+        for clip in &track.clips {
+            if clip.media_id != media_id {
+                continue;
+            }
+            let earliest = markers
+                .iter()
+                .filter(|marker| {
+                    marker.time >= clip.start_time
+                        && marker.time <= clip.start_time + clip.duration
+                })
+                .min_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some(marker) = earliest {
+                return Some(
+                    clip.in_point
+                        + (marker.time - clip.start_time) * clip.speed.unwrap_or(1.0),
+                );
+            }
         }
     }
     None
@@ -11376,7 +11551,17 @@ impl NativeEditorApp {
     /// exists unplaced until the T2516 Place action inserts it.
     /// Derived-audio rebuild is likewise not run at creation
     /// (nothing is placed to derive from; the switch/place paths
-    /// own it).
+    /// own it). Sync evidence follows the dialog selector
+    /// (T2571): manual/audio feed `audio_offset` from the rows;
+    /// timecode parses the row entry at the project frame rate
+    /// (falling back to the media's embedded
+    /// `metadata.start_timecode`, web `:117`), in-points feed
+    /// `in_point`, and markers derive via
+    /// [`multicam_marker_time_for`] — the latter three leave
+    /// `audio_offset` `None` and never consume the manual
+    /// offsets, with confidence `None`. A missing/unparseable
+    /// entry with no embedded fallback refuses verbatim from
+    /// `compute_angle_offsets`.
     ///
     /// Commit (only after the op succeeds): append to
     /// `project.multicam_sources`, set `multicam_chosen_source`
@@ -11399,6 +11584,22 @@ impl NativeEditorApp {
             return false;
         };
         let existing_sources = file.project.multicam_sources.clone();
+        // T2571 per-method evidence sources, cloned up front so
+        // the candidate lookup below can borrow `self` freely:
+        // the project frame rate (timecode parse), each typed
+        // item's embedded start timecode (seconds), and the
+        // timeline tracks/markers (marker derivation).
+        let frame_rate = file.project.settings.frame_rate;
+        let embedded_timecodes: Vec<(String, Option<f64>)> = file
+            .project
+            .media_library
+            .items
+            .iter()
+            .map(|item| (item.id.clone(), item.metadata.start_timecode))
+            .collect();
+        let timeline_tracks = file.project.timeline.tracks.clone();
+        let timeline_markers = file.project.timeline.markers.clone();
+        let requested_sync = self.multicam_create_dialog.sync;
         let candidates = self.multicam_dialog_media_candidates();
         let drafts = self.multicam_create_dialog.angles.clone();
         let mut media: Vec<crate::multicam::PlainMedia> = Vec::with_capacity(drafts.len());
@@ -11427,7 +11628,34 @@ impl NativeEditorApp {
             });
             let mut input = crate::multicam::AngleSyncInput::new(candidate.media_id.clone());
             input.angle_id = Some(angle_id.clone());
-            input.audio_offset = Some(draft.offset_sec);
+            // T2571: evidence follows the selected method.
+            // Manual/audio carry the row offset as `audio_offset`
+            // (audio overwrites it below on an accepted attempt);
+            // timecode/in-points/markers set only their own field
+            // and leave `audio_offset` `None`.
+            match requested_sync {
+                MulticamCreateSync::Manual | MulticamCreateSync::Audio => {
+                    input.audio_offset = Some(draft.offset_sec);
+                }
+                MulticamCreateSync::Timecode => {
+                    input.timecode = parse_multicam_timecode(&draft.timecode, frame_rate).or_else(|| {
+                        embedded_timecodes
+                            .iter()
+                            .find(|(id, _)| id == &candidate.media_id)
+                            .and_then(|(_, embedded)| *embedded)
+                    });
+                }
+                MulticamCreateSync::InPoints => {
+                    input.in_point = Some(draft.in_point_sec);
+                }
+                MulticamCreateSync::Markers => {
+                    input.marker = multicam_marker_time_for(
+                        &timeline_tracks,
+                        &timeline_markers,
+                        &candidate.media_id,
+                    );
+                }
+            }
             inputs.push(input);
             angle_ids.push(angle_id);
             media_ids.push(candidate.media_id.clone());
@@ -11451,12 +11679,19 @@ impl NativeEditorApp {
                 use_audio_sync = true;
             }
         }
+        // Effective method: an accepted audio attempt syncs by
+        // audio; a refused one falls back to manual (honest
+        // suffix below); every other selection maps straight
+        // through (`MulticamCreateSync::core_method`).
+        let effective_sync = if use_audio_sync {
+            MulticamCreateSync::Audio
+        } else if requested_audio {
+            MulticamCreateSync::Manual
+        } else {
+            requested_sync
+        };
         let offsets = match crate::multicam::compute_angle_offsets(
-            if use_audio_sync {
-                crate::multicam::MulticamSyncMethod::Audio
-            } else {
-                crate::multicam::MulticamSyncMethod::Manual
-            },
+            effective_sync.core_method(),
             &inputs,
         ) {
             Ok(offsets) => offsets,
@@ -11477,7 +11712,7 @@ impl NativeEditorApp {
             .collect();
         let options = multicam_create_options(
             Some(self.multicam_create_dialog.name.clone()),
-            if use_audio_sync { "audio" } else { "manual" },
+            effective_sync.sync_method_str(),
             &media_ids,
             &angle_ids,
             &offsets_in_order,
@@ -11539,8 +11774,14 @@ impl NativeEditorApp {
     /// source") hosting `multicam_create_dialog` — the native
     /// counterpart of web `MulticamSourceDialog.tsx`. Included
     /// vs web: name field, per-angle media picker, manual
-    /// offsets, audio-sync attempt, fixed audio angle. Excluded:
-    /// timecode entry, in-points, markers, the separate
+    /// offsets, audio-sync attempt, fixed audio angle, and
+    /// (T2571) timecode entry (`HH:MM:SS:FF` at the project frame
+    /// rate, embedded start timecode as fallback), in-point
+    /// DragValues seeded from the timeline clip's `in_point`
+    /// (native has no per-media source-marks store, so web's
+    /// Source-monitor marks primary source is an honest manual
+    /// subset here), and markers derived from the first timeline
+    /// marker over each angle's clip. Excluded: the separate
     /// Analyze-audio/confidence preview (audio runs at create
     /// and falls back honestly), and place-at-playhead (the
     /// source is created unplaced; T2516 Place inserts it —
@@ -11611,15 +11852,59 @@ impl NativeEditorApp {
                             }
                         });
                         if let Some(media_id) = picked {
-                            self.multicam_create_dialog.angles[index].media_id = Some(media_id);
+                            self.multicam_create_dialog.angles[index].media_id =
+                                Some(media_id.clone());
+                            // T2571: seed the in-point DragValue
+                            // from the timeline clip's `in_point`
+                            // (web's fallback source; native has
+                            // no per-media source marks). The
+                            // value stays editable per row.
+                            if let Some(in_point) = self.project_file.as_ref().and_then(|file| {
+                                multicam_timeline_in_point(
+                                    &file.project.timeline.tracks,
+                                    &media_id,
+                                )
+                            }) {
+                                self.multicam_create_dialog.angles[index].in_point_sec =
+                                    in_point;
+                            }
                         }
-                        ui.label("Offset (s)");
-                        ui.add(
-                            egui::DragValue::new(
-                                &mut self.multicam_create_dialog.angles[index].offset_sec,
-                            )
-                            .speed(0.1),
-                        );
+                        // T2571: the row evidence follows the
+                        // selected sync method (markers derive
+                        // from the timeline — nothing to enter).
+                        match self.multicam_create_dialog.sync {
+                            MulticamCreateSync::Manual | MulticamCreateSync::Audio => {
+                                ui.label("Offset (s)");
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.multicam_create_dialog.angles[index]
+                                            .offset_sec,
+                                    )
+                                    .speed(0.1),
+                                );
+                            }
+                            MulticamCreateSync::Timecode => {
+                                ui.label("Timecode");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.multicam_create_dialog.angles[index].timecode,
+                                    )
+                                    .hint_text("00:00:00:00")
+                                    .desired_width(110.0),
+                                );
+                            }
+                            MulticamCreateSync::InPoints => {
+                                ui.label("In point (s)");
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.multicam_create_dialog.angles[index]
+                                            .in_point_sec,
+                                    )
+                                    .speed(0.1),
+                                );
+                            }
+                            MulticamCreateSync::Markers => {}
+                        }
                         let can_remove = self.multicam_create_dialog.angles.len() > 2;
                         if ui
                             .add_enabled(can_remove, egui::Button::new("Remove"))
@@ -11652,6 +11937,44 @@ impl NativeEditorApp {
                     &mut self.multicam_create_dialog.sync,
                     MulticamCreateSync::Audio,
                     "Audio sync",
+                );
+                ui.radio_value(
+                    &mut self.multicam_create_dialog.sync,
+                    MulticamCreateSync::Timecode,
+                    "Timecode",
+                );
+                ui.radio_value(
+                    &mut self.multicam_create_dialog.sync,
+                    MulticamCreateSync::InPoints,
+                    "In points",
+                );
+                ui.radio_value(
+                    &mut self.multicam_create_dialog.sync,
+                    MulticamCreateSync::Markers,
+                    "Markers",
+                );
+                ui.label(
+                    egui::RichText::new(match self.multicam_create_dialog.sync {
+                        MulticamCreateSync::Manual => {
+                            "Uses the per-angle manual offsets."
+                        }
+                        MulticamCreateSync::Audio => {
+                            "Matches the sound of every camera against the first angle."
+                        }
+                        MulticamCreateSync::Timecode => {
+                            "Enter each camera's start timecode (HH:MM:SS:FF); \
+                             a media's embedded timecode fills blanks."
+                        }
+                        MulticamCreateSync::InPoints => {
+                            "Uses each row's In point in seconds (seeded \
+                             from the clip's In point on the timeline)."
+                        }
+                        MulticamCreateSync::Markers => {
+                            "Uses the first timeline marker over each \
+                             angle's clip on the timeline."
+                        }
+                    })
+                    .weak(),
                 );
                 ui.separator();
                 ui.label("Audio");
@@ -13839,6 +14162,11 @@ impl NativeEditorApp {
         // helper clones the settings, labels the job by file name,
         // and allocates the id `run_next_in_background_native`
         // claims below.
+        // T2569: persist the dialog toggle into settings before
+        // enqueue so the queued snapshot carries burn-in intent
+        // (unconditional: clears a stale true when toggled off).
+        self.export_dialog.settings.burn_in_captions =
+            self.export_dialog.burn_in_captions;
         let job_id = self.export_dialog.enqueue_to_queue(&self.export_queue);
         // T1765 save-on-change: persist right after the enqueue, so
         // the snapshot holds the job as `Queued` before the claim
@@ -14338,9 +14666,37 @@ impl NativeEditorApp {
             };
             plan = plan.with_sei_schedule(Some(schedule));
         }
+        // T2569: queued re-export re-attaches burn-in from the
+        // persisted settings flag (mirrors the sei drain gate:
+        // empty cues leave the job Queued, never claimed).
+        if next_settings.burn_in_captions {
+            let cues: Vec<crate::captions::CaptionCueView> = self
+                .project_file
+                .as_ref()
+                .map(|f| {
+                    f.project
+                        .timeline
+                        .subtitles
+                        .iter()
+                        .map(crate::captions::CaptionCueView::from_model)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cues.is_empty() {
+                self.status_line = format!(
+                    "Queued export {next_id} needs re-export: \
+                     The caption track has no captions to burn in."
+                );
+                return;
+            }
+            plan = plan.with_burn_in(crate::export_queue::BurnInPlan::from_enabled(
+                next_settings.burn_in_captions,
+                cues,
+                self.captions_panel.ass_style.clone(),
+            ));
+        }
         // T2548: queued re-export attaches the current preview LUT
-        // selection the same way (burn-in stays dormant here — its
-        // toggle is dialog-state-only and not persisted in jobs).
+        // selection the same way.
         if self.lut_picker.is_active() {
             if let Some(path) = self.lut_picker.selected_path.clone() {
                 plan = plan.with_lut(Some(crate::export_queue::LutPlan::new(
@@ -34238,6 +34594,10 @@ mod tests {
         for angle in &state.angles {
             assert_eq!(angle.media_id, None);
             assert_eq!(angle.offset_sec, 0.0);
+            // T2571: timecode entry blank, in-point seeded 0 until
+            // a media pick seeds it from the timeline clip.
+            assert_eq!(angle.timecode, "");
+            assert_eq!(angle.in_point_sec, 0.0);
         }
         assert_eq!(state.audio_angle, None);
         assert_eq!(state.sync, MulticamCreateSync::Manual);
@@ -34516,6 +34876,206 @@ mod tests {
         );
         assert!(app.project_file.as_ref().expect("typed project").project.multicam_sources.is_empty());
         assert!(!app.dirty);
+    }
+
+    #[test]
+    fn parse_multicam_timecode_table() {
+        // T2571: web `parseFrameTimecode` (`frame-timecode.ts`)
+        // cases incl. the web test table — valid forms snap to
+        // frames at the given rate; out-of-range/invalid refuse.
+        let valid: Vec<(&str, f64, f64)> = vec![
+            ("12.5", 24.0, 12.5),
+            ("3600", 30.0, 3600.0),
+            ("1:30", 30.0, 90.0),
+            ("01:02:12", 24.0, 62.5),
+            ("00:00:01:12", 24.0, 1.5),
+            ("01:00:00:00", 30.0, 3600.0),
+            ("00:00:10:15", 30.0, 10.5),
+            (" 00:00:02:00 ", 30.0, 2.0),
+        ];
+        for (input, fps, want) in &valid {
+            let got = parse_multicam_timecode(input, *fps).expect("valid timecode");
+            assert!((got - want).abs() < 1e-9, "{input:?}@{fps}: {got} != {want}");
+        }
+        // Sub-frame seconds snap to the nearest frame (web test).
+        let snapped = parse_multicam_timecode("0.04", 24.0).expect("snaps");
+        assert!((snapped - 1.0 / 24.0).abs() < 1e-12);
+        // Fractional project rate: frames count at the nominal
+        // rate, seconds at the actual rate (web round-trip rule).
+        let fractional = parse_multicam_timecode("00:00:01:00", 29.97).expect("fractional");
+        assert!((fractional - 30.0 / 29.97).abs() < 1e-9);
+        // Frame component resets at the nominal rate, not 100/60.
+        assert!(parse_multicam_timecode("00:00:01:30", 60.0).is_some());
+        assert_eq!(parse_multicam_timecode("00:00:01:30", 60.0), Some(1.5));
+        assert!(parse_multicam_timecode("00:00:01:30", 24.0).is_none());
+        // Non-positive rate normalizes to 30 (web editing-frame-rate).
+        assert_eq!(parse_multicam_timecode("00:00:00:29", 0.0), Some(29.0 / 30.0));
+        assert_eq!(parse_multicam_timecode("00:00:00:29", -5.0), Some(29.0 / 30.0));
+
+        for invalid in [
+            "", "oops", "-1", "00:00:60:00", "00:00:00:30", "00:99:00:00",
+            "Infinity", "1:60", "1:2:3:4:5", "12.5.5", "00:00:00:-1",
+        ] {
+            assert_eq!(
+                parse_multicam_timecode(invalid, 30.0),
+                None,
+                "{invalid:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn multicam_create_sync_selector_maps_to_core_method_and_options() {
+        // T2571: each selector maps to its core method + web
+        // sync_method string, with confidence None (only an
+        // accepted audio attempt carries confidences).
+        let table = [
+            (MulticamCreateSync::Manual, "manual", crate::multicam::MulticamSyncMethod::Manual),
+            (MulticamCreateSync::Audio, "audio", crate::multicam::MulticamSyncMethod::Audio),
+            (MulticamCreateSync::Timecode, "timecode", crate::multicam::MulticamSyncMethod::Timecode),
+            (MulticamCreateSync::InPoints, "in-points", crate::multicam::MulticamSyncMethod::InPoints),
+            (MulticamCreateSync::Markers, "markers", crate::multicam::MulticamSyncMethod::Markers),
+        ];
+        let media_ids = vec!["cam1".to_string(), "cam2".to_string()];
+        let angle_ids = vec!["a1".to_string(), "a2".to_string()];
+        for (sync, want_str, want_core) in table {
+            assert_eq!(sync.sync_method_str(), want_str);
+            assert_eq!(sync.core_method(), want_core);
+            let options = multicam_create_options(
+                Some("Take".to_string()),
+                sync.sync_method_str(),
+                &media_ids,
+                &angle_ids,
+                &[0.0, 0.5],
+                None,
+                None,
+            );
+            assert_eq!(options.sync_method, want_str);
+            assert_eq!(options.confidence, None);
+        }
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_timecode_sync() {
+        // T2571: row timecodes at the project fps (30) drive the
+        // offsets (10s / 12.5s -> [0, 2.5]); the manual row
+        // offsets are NOT consumed (audio_offset stays None) and
+        // confidence stays None.
+        let mut app = app_with_selection_clips();
+        app.project_file.as_mut().expect("typed project").project.settings.frame_rate = 30.0;
+        app.multicam_create_dialog.name = "TC Take".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::Timecode;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].timecode = "00:00:10:00".to_string();
+        app.multicam_create_dialog.angles[0].offset_sec = 9.0;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].timecode = "00:00:12:15".to_string();
+        app.multicam_create_dialog.angles[1].offset_sec = 3.0;
+
+        assert!(app.create_multicam_source_from_dialog());
+
+        let source = &app.project_file.as_ref().expect("typed project").project.multicam_sources[0];
+        assert_eq!(source.sync_method, "timecode");
+        assert!(source.confidence.is_none());
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 2.5);
+        assert_eq!(app.status_line, "Created multicam source TC Take");
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_missing_timecode_refuses_verbatim() {
+        // T2571: an angle with no parseable timecode and no
+        // embedded fallback (fixture media carry none) refuses
+        // with `compute_angle_offsets`' own wording in the gate
+        // status, writing nothing and keeping the drafts.
+        let mut app = app_with_selection_clips();
+        app.multicam_source_open = true;
+        app.multicam_create_dialog.name = "TC Missing".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::Timecode;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].timecode = "00:00:10:00".to_string();
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].timecode = "oops".to_string();
+
+        assert!(!app.create_multicam_source_from_dialog());
+        assert_eq!(app.status_line, "Angle 2 has no start timecode.");
+        assert!(app.project_file.as_ref().expect("typed project").project.multicam_sources.is_empty());
+        assert!(!app.dirty);
+        assert!(app.multicam_source_open);
+        assert_eq!(app.multicam_create_dialog.angles[0].timecode, "00:00:10:00");
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_in_points_sync() {
+        // T2571: row in-points (1.5 / 1.0, the fixture clips'
+        // own) drive offsets [0, 0.5]; manual offsets ignored.
+        let mut app = app_with_selection_clips();
+        app.multicam_create_dialog.name = "In Take".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::InPoints;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].in_point_sec = 1.5;
+        app.multicam_create_dialog.angles[0].offset_sec = 9.0;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].in_point_sec = 1.0;
+        app.multicam_create_dialog.angles[1].offset_sec = 3.0;
+
+        assert!(app.create_multicam_source_from_dialog());
+
+        let source = &app.project_file.as_ref().expect("typed project").project.multicam_sources[0];
+        assert_eq!(source.sync_method, "in-points");
+        assert!(source.confidence.is_none());
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 0.5);
+    }
+
+    #[test]
+    fn create_multicam_source_from_dialog_markers_sync() {
+        // T2571: native timeline markers exist, so markers sync
+        // derives per `markerTimeFor` — the fixture clips both
+        // span timeline 2..6 with in-points 1.5/1.0, so a marker
+        // at t=3 maps to media times 2.5/2.0 -> offsets [0, 0.5].
+        let mut app = app_with_selection_clips();
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.timeline.markers.push(model::Marker {
+                id: "marker-1".to_string(),
+                time: 3.0,
+                label: "Sync".to_string(),
+                color: "#ffffff".to_string(),
+                duration: None,
+                comment: None,
+                kind: None,
+                author: None,
+                status: None,
+                replies: None,
+                created_at: None,
+                extra: BTreeMap::new(),
+            });
+            let tracks = &file.project.timeline.tracks;
+            assert_eq!(
+                multicam_timeline_in_point(tracks, "media-cam1"),
+                Some(1.5),
+                "in-point seed source"
+            );
+            assert_eq!(
+                multicam_marker_time_for(tracks, &file.project.timeline.markers, "media-cam2"),
+                Some(2.0)
+            );
+        }
+        app.multicam_create_dialog.name = "Marker Take".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::Markers;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].offset_sec = 9.0;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].offset_sec = 3.0;
+
+        assert!(app.create_multicam_source_from_dialog());
+
+        let source = &app.project_file.as_ref().expect("typed project").project.multicam_sources[0];
+        assert_eq!(source.sync_method, "markers");
+        assert!(source.confidence.is_none());
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 0.5);
     }
 
     #[test]

@@ -251,6 +251,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::effects::EffectState;
 use crate::model;
 
@@ -258,7 +260,8 @@ use crate::model;
 /// `export_args.rs` default path); MKV is selected explicitly via
 /// [`ExportSettings::format`] and emitted as ffmpeg's `matroska` muxer
 /// by [`build_ffmpeg_args`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExportFormat {
     #[default]
     Mp4,
@@ -313,12 +316,20 @@ pub fn export_format_for_path(path: &str) -> Option<ExportFormat> {
     export_format_from_extension(&extension)
 }
 
+/// `serde` skip predicate for the `false`-means-off intent flags on
+/// [`ExportSettings`] (`sei_embed` / `burn_in_captions`): a snapshot
+/// that never opted in carries no key for the flag, and a missing key
+/// restores as the [`Default`] `false`.
+fn bool_is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Settings for one serial export.
 ///
 /// Defaults ([`ExportSettings::default`] / [`ExportSettings::new`]) mirror
 /// `DEFAULT_VIDEO_SETTINGS` in `packages/core/src/export/types.ts`:
 /// 1920x1080, 30 fps, 5000 kbps video, 192 kbps audio, MP4.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettings {
     /// Output path (`.mp4` for MP4, `.mkv` for MKV), passed to ffmpeg
     /// verbatim as the last argument.
@@ -355,7 +366,27 @@ pub struct ExportSettings {
     /// dialog is outside this module's change); the flag exists here
     /// so settings/snapshots carry the intent. No ffmpeg argv reads
     /// this field.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
     pub sei_embed: bool,
+    /// Burn the project's captions into the picture (`subtitles`
+    /// filter over the ASS sidecar, T2569): the intent flag is the
+    /// settings-carried twin of the export dialog's
+    /// `burn_in_captions` toggle (T2534), persisted exactly like
+    /// [`Self::sei_embed`] so a queued job can rebuild its burn-in
+    /// carrier on re-export/drain instead of the toggle staying
+    /// dialog-state-only and dormant in the queue. `false` (the
+    /// [`Default`]) skips burn-in entirely. When `true`, the
+    /// app/queue layer builds the carrier from the project's
+    /// subtitles plus the captions panel's ASS style
+    /// (`crate::export_queue::BurnInPlan::from_enabled`); an empty
+    /// cue list gates there rather than shipping with no captions.
+    /// No ffmpeg argv reads this field directly: the builders take
+    /// the sidecar path explicitly (see
+    /// [`build_ffmpeg_args_with_caption_burnin`]). The dialog
+    /// toggle is copied into these settings at enqueue by the
+    /// app/dialog layer (outside this module's change).
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub burn_in_captions: bool,
 }
 
 impl Default for ExportSettings {
@@ -369,6 +400,7 @@ impl Default for ExportSettings {
             audio_bitrate_kbps: 192,
             format: ExportFormat::Mp4,
             sei_embed: false,
+            burn_in_captions: false,
         }
     }
 }
@@ -9757,6 +9789,7 @@ mod tests {
             audio_bitrate_kbps: 192,
             format: ExportFormat::Mp4,
             sei_embed: false,
+            burn_in_captions: false,
         }
     }
 
@@ -10017,6 +10050,49 @@ mod tests {
             validate_export_settings(&s),
             Err("settings.height must be positive".to_string())
         );
+    }
+
+    #[test]
+    fn export_settings_burn_in_captions_serde_defaults_missing_skips_false_and_roundtrips_true() {
+        // Absent key (a settings snapshot written before
+        // `burn_in_captions` existed) restores as the default
+        // `false`, exactly like `sei_embed` -- a compatible
+        // `#[serde(default)]` extension, not a load failure.
+        let old: ExportSettings =
+            serde_json::from_str(
+                "{\"output_path\":\"x.mp4\",\"width\":1280,\"height\":720,\
+                 \"fps\":30.0,\"video_bitrate_kbps\":5000,\
+                 \"audio_bitrate_kbps\":192,\"format\":\"mp4\"}",
+            )
+            .expect("settings without the new flags must load");
+        assert!(!old.burn_in_captions, "absent burn_in_captions defaults to false");
+        assert!(!old.sei_embed, "absent sei_embed defaults to false");
+        assert_eq!(old.format, ExportFormat::Mp4);
+
+        // `true` round-trips through the value form.
+        let mut on = ExportSettings::new("burn.mp4");
+        on.burn_in_captions = true;
+        on.sei_embed = true;
+        let value =
+            serde_json::to_value(&on).expect("settings with flags on must serialize");
+        assert_eq!(value["burn_in_captions"], serde_json::json!(true));
+        assert_eq!(value["sei_embed"], serde_json::json!(true));
+        let back: ExportSettings =
+            serde_json::from_value(value).expect("serialized settings must parse");
+        assert_eq!(back, on);
+
+        // Skip-when-false bytes: the default (both flags off)
+        // snapshot carries neither key, and still round-trips.
+        let bytes = serde_json::to_string(&ExportSettings::default())
+            .expect("default settings must serialize");
+        assert!(
+            !bytes.contains("burn_in_captions"),
+            "false burn_in_captions is skipped: {bytes}"
+        );
+        assert!(!bytes.contains("sei_embed"), "false sei_embed is skipped: {bytes}");
+        let back: ExportSettings =
+            serde_json::from_str(&bytes).expect("default settings bytes must parse");
+        assert_eq!(back, ExportSettings::default());
     }
 
     #[test]
@@ -16591,8 +16667,12 @@ mod tests {
         assert_eq!(a.iter().filter(|x| *x == "-i").count(), 2, "{}", a.join(" "));
 
         // Leading gap: clip-a starts at 0.5, leaving [0, 0.5).
+        // Its duration shrinks to 2.0 so it still butt-joins clip-b
+        // at 2.5 (moving the start alone would overlap, which
+        // gap-fill correctly rejects).
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(0.5);
+        value["timeline"]["tracks"][0]["clips"][1]["duration"] = serde_json::json!(2.0);
         let project = export_spec_fx_parse(value);
         let (video, _, _, _) =
             export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
