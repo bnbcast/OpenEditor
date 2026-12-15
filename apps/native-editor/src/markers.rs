@@ -455,6 +455,10 @@ pub fn markers_from_json(text: &str) -> Result<Vec<MarkerView>, String> {
     Ok(markers_from_json_with_report(text)?.0)
 }
 
+/// Result of [`markers_from_json_with_report`]: the imported
+/// markers and the number of skipped entries.
+pub type MarkersJsonReport = (Vec<MarkerView>, usize);
+
 /// Like [`markers_from_json`], but also returns the number of skipped
 /// entries: `Ok((markers, skipped))`.
 ///
@@ -478,7 +482,7 @@ pub fn markers_from_json(text: &str) -> Result<Vec<MarkerView>, String> {
 /// non-array top level.
 pub fn markers_from_json_with_report(
     text: &str,
-) -> Result<(Vec<MarkerView>, usize), String> {
+) -> Result<MarkersJsonReport, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|err| format!("invalid markers JSON: {err}"))?;
     let array = value.as_array().ok_or_else(|| {
@@ -862,7 +866,7 @@ pub fn nearest_marker_index(markers: &[MarkerView], time_sec: f64) -> Option<usi
         };
         let distance = (marker_sec - query_sec).abs();
         if distance.is_finite()
-            && best.map_or(true, |(_, best_distance)| distance < best_distance)
+            && best.is_none_or(|(_, best_distance)| distance < best_distance)
         {
             best = Some((index, distance));
         }
@@ -892,7 +896,7 @@ pub fn marker_at_or_before(markers: &[MarkerView], time_sec: f64) -> Option<usiz
     let query_sec = valid_time_sec(time_sec)?;
     markers
         .iter()
-        .rposition(|marker| valid_time_sec(marker.time_sec).map_or(false, |t| t <= query_sec))
+        .rposition(|marker| valid_time_sec(marker.time_sec).is_some_and(|t| t <= query_sec))
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,7 +1049,7 @@ pub fn remove_beat_at(markers: &mut Vec<BeatMarker>, time_sec: f64) -> bool {
     for (idx, beat) in markers.iter().enumerate() {
         let distance = (beat.time - time_sec).abs();
         if distance.is_finite() && distance <= BEAT_REMOVE_EPSILON_SEC {
-            let improves = best.map_or(true, |(_, best_distance)| distance < best_distance);
+            let improves = best.is_none_or(|(_, best_distance)| distance < best_distance);
             if improves {
                 best = Some((idx, distance));
             }
@@ -1103,7 +1107,7 @@ pub fn beats_are_sorted(beats: &[BeatMarker]) -> bool {
         let Some(time_sec) = valid_time_sec(beat.time) else {
             return false;
         };
-        if previous.map_or(false, |prev| time_sec < prev) {
+        if previous.is_some_and(|prev| time_sec < prev) {
             return false;
         }
         previous = Some(time_sec);
@@ -1136,7 +1140,7 @@ pub fn beats_from_times(times: &[f64]) -> Vec<BeatMarker> {
     for time_sec in valid {
         let duplicate = kept
             .last()
-            .map_or(false, |&last| (time_sec - last).abs() <= BEAT_DEDUPE_EPSILON_SEC);
+            .is_some_and(|&last| (time_sec - last).abs() <= BEAT_DEDUPE_EPSILON_SEC);
         if !duplicate {
             kept.push(time_sec);
         }
@@ -1440,11 +1444,14 @@ pub fn detect_onset_times(samples: &[f32], sample_rate: u32, hop: usize) -> Vec<
     onset_times_from_envelope(&envelope, fps)
 }
 
+/// One tempo-histogram candidate: `(bpm, accumulated_weight)`.
+type BpmCandidate = (i64, f64);
+
 /// One histogram vote (web `calculateBpm`): round to the nearest integer
 /// bpm (1 bpm resolution) and accumulate `weight` when it falls inside
 /// the web `[60, 200]` range. Candidates keep first-insertion order so
 /// the strict-`>` winner scan breaks ties exactly like the web `Map`.
-fn add_bpm_candidate(candidates: &mut Vec<(i64, f64)>, bpm: f64, weight: f64) {
+fn add_bpm_candidate(candidates: &mut Vec<BpmCandidate>, bpm: f64, weight: f64) {
     let rounded = bpm.round();
     if !(BEAT_MIN_BPM..=BEAT_MAX_BPM).contains(&rounded) {
         return;
@@ -1479,7 +1486,7 @@ fn tempo_from_onset_times(onsets: &[f64], duration_sec: f64) -> Option<TempoEsti
     if valid_intervals.len() < 3 {
         return None;
     }
-    let mut candidates: Vec<(i64, f64)> = Vec::new();
+    let mut candidates: Vec<BpmCandidate> = Vec::new();
     for interval in &valid_intervals {
         add_bpm_candidate(&mut candidates, 60.0 / interval, 1.0);
         add_bpm_candidate(&mut candidates, 120.0 / interval, 0.5);

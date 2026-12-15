@@ -210,7 +210,8 @@ pub const MAX_JOB_ATTEMPTS: u32 = 3;
 /// (T1451) follows the same precedent: like `attempts`, it is set
 /// only through this module's own construction sites
 /// ([`ExportJob::new`], the snapshot conversions, `retry_job`), so
-/// it breaks no in-workspace literal construction either.
+/// it breaks no in-workspace literal construction either. The
+/// T2723 loudness target fields follow the same precedent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     /// Queue-allocated identity (see [`ExportJobId`]).
@@ -238,6 +239,27 @@ pub struct ExportJob {
     /// successful [`retry_job`]. Persisted in [`ExportJobSnapshot`];
     /// snapshots written before this field existed restore as `None`.
     pub warning: Option<String>,
+    /// Caller loudness target for this job (T2723), in LUFS:
+    /// `Some(target)` is threaded to the measured loudnorm passes
+    /// (sanitized by editor-core into `-40..=-5` LUFS at apply time);
+    /// `None` (the [`ExportJob::new`] default) means the legacy
+    /// `-16` LUFS default. Stored verbatim -- clamping is the
+    /// setting site's job (the app passes the inspector's clamped
+    /// target) and editor-core's apply-time sanitize is the
+    /// backstop. Set via [`ExportQueue::set_loudness_target`] (or
+    /// copied from [`NativeExportPlan`] at claim time in
+    /// [`run_next_in_background_native`]); preserved by
+    /// [`retry_job`]. Persisted in [`ExportJobSnapshot`]; snapshots
+    /// written before this field existed restore as `None` (and
+    /// `None` is omitted from the JSON entirely).
+    pub loudness_target_lufs: Option<f64>,
+    /// Caller true-peak ceiling for this job (T2723), in dBTP:
+    /// `Some(ceiling)` is threaded alongside
+    /// [`Self::loudness_target_lufs`] (sanitized into `-3..=0` dBTP
+    /// at apply time); `None` (the default) means the legacy
+    /// `-1.5` dBTP default. Same storage/persistence rules as
+    /// [`Self::loudness_target_lufs`].
+    pub loudness_true_peak: Option<f64>,
 }
 
 impl ExportJob {
@@ -255,6 +277,8 @@ impl ExportJob {
             state: JobState::Queued,
             attempts: 0,
             warning: None,
+            loudness_target_lufs: None,
+            loudness_true_peak: None,
         }
     }
 }
@@ -388,6 +412,28 @@ impl ExportQueue {
     /// [`job_warning`] function (see there).
     pub fn job_warning(&self, id: ExportJobId) -> Option<&str> {
         crate::export_queue::job_warning(self, id)
+    }
+
+    /// Record (or clear, with `None`s) a job's loudness target
+    /// (T2723); method form of the free [`set_loudness_target`]
+    /// function (see there).
+    pub fn set_loudness_target(
+        &mut self,
+        id: ExportJobId,
+        loudness_target_lufs: Option<f64>,
+        loudness_true_peak: Option<f64>,
+    ) -> bool {
+        crate::export_queue::set_loudness_target(self, id, loudness_target_lufs, loudness_true_peak)
+    }
+
+    /// A job's recorded loudness target, if the job exists (T2723);
+    /// method form of the free [`job_loudness_target`] function (see
+    /// there).
+    pub fn job_loudness_target(
+        &self,
+        id: ExportJobId,
+    ) -> Option<(Option<f64>, Option<f64>)> {
+        crate::export_queue::job_loudness_target(self, id)
     }
 
     /// Remove every terminal job (`Done` / `Failed` / `Cancelled`),
@@ -856,6 +902,45 @@ pub fn job_warning(queue: &ExportQueue, id: ExportJobId) -> Option<&str> {
     queue.get(id).and_then(|job| job.warning.as_deref())
 }
 
+/// Record (or clear) one job's loudness target (T2723): stores
+/// `loudness_target_lufs` / `loudness_true_peak` verbatim on the job
+/// (see [`ExportJob::loudness_target_lufs`]); returns `false` --
+/// changing nothing -- only for an unknown id. Setting a target
+/// never changes the job's state, settings, label, `attempts` or
+/// `warning`, and a successful [`retry_job`] preserves it (unlike
+/// the warning, the target is re-export intent, not a run outcome).
+/// Persisted via [`ExportJobSnapshot`].
+///
+/// Method form: [`ExportQueue::set_loudness_target`].
+pub fn set_loudness_target(
+    queue: &mut ExportQueue,
+    id: ExportJobId,
+    loudness_target_lufs: Option<f64>,
+    loudness_true_peak: Option<f64>,
+) -> bool {
+    let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else {
+        return false;
+    };
+    job.loudness_target_lufs = loudness_target_lufs;
+    job.loudness_true_peak = loudness_true_peak;
+    true
+}
+
+/// One job's recorded loudness target (T2723): `Some((target,
+/// true_peak))` when the job exists (either element may itself be
+/// `None`, meaning the legacy default for that leg), `None` for an
+/// unknown id.
+///
+/// Method form: [`ExportQueue::job_loudness_target`].
+pub fn job_loudness_target(
+    queue: &ExportQueue,
+    id: ExportJobId,
+) -> Option<(Option<f64>, Option<f64>)> {
+    queue
+        .get(id)
+        .map(|job| (job.loudness_target_lufs, job.loudness_true_peak))
+}
+
 /// Whether any job in `queue` is [`JobState::Running`].
 ///
 /// Free-function form of [`ExportQueue::has_running_job`] for callers
@@ -1230,6 +1315,9 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// [`ExportSettingsSnapshot`] is the same kind of compatible
 /// extension (`#[serde(default)]` restores `false`). The T2569
 /// `burn_in_captions` field is the same kind of compatible extension.
+/// The T2723 loudness target fields on [`ExportJobSnapshot`] are the
+/// same kind of compatible extension (`#[serde(default)]` restores
+/// `None`, and `None` is omitted from written JSON).
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -1408,6 +1496,19 @@ pub struct ExportJobSnapshot {
     /// those loading.
     #[serde(default)]
     pub warning: Option<String>,
+    /// Caller loudness target in LUFS ([`ExportJob::loudness_target_lufs`],
+    /// T2723). `None` in snapshots written before T2723 (which carry
+    /// no loudness-target keys); `#[serde(default)]` keeps those
+    /// loading, and `skip_serializing_if` keeps `None` out of
+    /// written JSON entirely (the pre-T2723 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_target_lufs: Option<f64>,
+    /// Caller true-peak ceiling in dBTP
+    /// ([`ExportJob::loudness_true_peak`], T2723); same
+    /// back-compat/omission rules as
+    /// [`Self::loudness_target_lufs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_true_peak: Option<f64>,
 }
 
 impl ExportJobSnapshot {
@@ -1420,6 +1521,8 @@ impl ExportJobSnapshot {
             state: JobStateSnapshot::from_state(&job.state),
             attempts: job.attempts,
             warning: job.warning.clone(),
+            loudness_target_lufs: job.loudness_target_lufs,
+            loudness_true_peak: job.loudness_true_peak,
         }
     }
 
@@ -1434,6 +1537,8 @@ impl ExportJobSnapshot {
             state: self.state.to_state(),
             attempts: self.attempts,
             warning: self.warning.clone(),
+            loudness_target_lufs: self.loudness_target_lufs,
+            loudness_true_peak: self.loudness_true_peak,
         })
     }
 }
@@ -2475,7 +2580,10 @@ impl ExportRunnerConfig {
 /// field breaks no literal anywhere, and mirroring `effects` keeps one
 /// runner-prefs convention. The dialog toggle itself is wired in by
 /// the dialog/app follow-up (out of this file); until then a default
-/// runner's ctx/argv are unchanged.
+/// runner's ctx/argv are unchanged. The T2723 loudness target
+/// ([`ExportRunner::set_loudness_target`]) follows the same
+/// private-field precedent beside it: `None` defaults keep the
+/// legacy `-16` / `-1.5` apply argv byte-identically.
 ///
 /// Phase 1 wiring (T1470, LOUDNORM-RUNNER-SPEC §6/§8): `execute`
 /// resolves [`loudnorm_plan`] before building its ctx -- measured
@@ -2512,6 +2620,8 @@ pub struct ExportRunner {
     cancel: Arc<AtomicBool>,
     effects: Vec<crate::effects::EffectState>,
     loudnorm: bool,
+    loudness_target_lufs: Option<f64>,
+    loudness_true_peak: Option<f64>,
     burn_in_ass: Option<PathBuf>,
     warning: Arc<Mutex<Option<String>>>,
 }
@@ -2526,6 +2636,8 @@ impl ExportRunner {
             cancel: Arc::new(AtomicBool::new(false)),
             effects: Vec::new(),
             loudnorm: false,
+            loudness_target_lufs: None,
+            loudness_true_peak: None,
             burn_in_ass: None,
             warning: Arc::new(Mutex::new(None)),
         }
@@ -2596,6 +2708,60 @@ impl ExportRunner {
     /// / [`ExportRunner::with_loudnorm`] (`false` by default).
     pub fn loudnorm(&self) -> bool {
         self.loudnorm
+    }
+
+    /// Set the loudness target every two-pass loudnorm run on this
+    /// runner applies (T2723, beside [`ExportRunner::set_loudnorm`]):
+    /// `loudness_target_lufs` in LUFS and `loudness_true_peak` in
+    /// dBTP, threaded into the targeted editor-core apply runners
+    /// (`apply_loudnorm_to_wav_with_target_and_timeout_and_cancel` on
+    /// the legacy pipe path in `execute`, and stage `'loudness'`
+    /// via `run_loudnorm_two_pass_stage_observed_with_target` on the
+    /// native path -- where a [`NativeExportPlan`] target, when the
+    /// plan carries one, takes precedence over this runner's). Each
+    /// leg is stored verbatim; `None` (the default) resolves to the
+    /// legacy editor-core default at the apply call site (`-16`
+    /// LUFS / `-1.5` dBTP), never a derived `0.0`. Editor-core
+    /// sanitizes at apply time (`-40..=-5` LUFS / `-3..=0` dBTP,
+    /// non-finite to the defaults) as the backstop, so garbage here
+    /// cannot reach the filter string. Call before wrapping the
+    /// runner in an `Arc` (or use [`ExportRunner::with_loudness_target`]).
+    /// Private fields, not [`ExportRunnerConfig`]: config literals
+    /// exist outside this module (the T1455 precedent above).
+    pub fn set_loudness_target(
+        &mut self,
+        loudness_target_lufs: Option<f64>,
+        loudness_true_peak: Option<f64>,
+    ) {
+        self.loudness_target_lufs = loudness_target_lufs;
+        self.loudness_true_peak = loudness_true_peak;
+    }
+
+    /// Builder form of [`ExportRunner::set_loudness_target`], beside
+    /// [`ExportRunner::with_loudnorm`]:
+    /// `Arc::new(ExportRunner::new(config).with_loudness_target(Some(-14.0), Some(-1.0)))`.
+    pub fn with_loudness_target(
+        mut self,
+        loudness_target_lufs: Option<f64>,
+        loudness_true_peak: Option<f64>,
+    ) -> Self {
+        self.set_loudness_target(loudness_target_lufs, loudness_true_peak);
+        self
+    }
+
+    /// The loudness target configured via
+    /// [`ExportRunner::set_loudness_target`] /
+    /// [`ExportRunner::with_loudness_target`] (`None` by default:
+    /// the legacy `-16` LUFS at the apply call site).
+    pub fn loudness_target_lufs(&self) -> Option<f64> {
+        self.loudness_target_lufs
+    }
+
+    /// The true-peak ceiling configured beside
+    /// [`ExportRunner::loudness_target_lufs`] (`None` by default:
+    /// the legacy `-1.5` dBTP at the apply call site).
+    pub fn loudness_true_peak(&self) -> Option<f64> {
+        self.loudness_true_peak
     }
 
     /// Set the caption ASS sidecar this runner burns into every
@@ -3130,10 +3296,19 @@ impl ExportRunner {
                 index,
                 Arc::clone(&progress_sink),
             );
-            match crate::export::run_loudnorm_two_pass_stage_observed(
+            match crate::export::run_loudnorm_two_pass_stage_observed_with_target(
                 &ffmpeg,
                 &temp.wav_path(),
                 &temp.loudnorm_wav_path(),
+                // T2723: the plan's target wins over the runner's;
+                // either may be None, resolved to the legacy
+                // defaults here at the call site.
+                plan.loudness_target_lufs
+                    .or(self.loudness_target_lufs)
+                    .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS),
+                plan.loudness_true_peak
+                    .or(self.loudness_true_peak)
+                    .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP),
                 &observer,
             ) {
                 Ok(()) => loudnorm_produced = true,
@@ -3527,11 +3702,19 @@ impl ExportRunner {
                             .expect("temp guard created above")
                             .path()
                             .to_path_buf();
-                        match editor_core::audio_probe::apply_loudnorm_to_wav_with_timeout_and_cancel(
+                        match editor_core::audio_probe::apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
                             &ffmpeg_path,
                             &source_wav,
                             &temp_path,
                             &measured,
+                            // T2723: runner target, None = legacy
+                            // defaults resolved here at the call site.
+                            self.loudness_target_lufs.unwrap_or(
+                                editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+                            ),
+                            self.loudness_true_peak.unwrap_or(
+                                editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+                            ),
                             loudnorm_timeout,
                             cancel_token,
                         ) {
@@ -4441,6 +4624,34 @@ pub struct NativeExportPlan {
     /// is dormant on the app path, exactly like `sei_schedule`
     /// was before its wiring.
     pub lut: Option<LutPlan>,
+    /// Caller loudness target for stage `'loudness'` (T2723): the
+    /// integrated-loudness target in LUFS for
+    /// `crate::export::run_loudnorm_two_pass_stage_observed_with_target`
+    /// (sanitized there into `-40..=-5` LUFS). `None` (the
+    /// [`Self::new`] / `From`-tuple default) defers to the runner's
+    /// [`ExportRunner::loudness_target_lufs`] and then to the legacy
+    /// `-16` default in `execute_native` -- never a derived `0.0`.
+    /// App wiring follow-up (exact hunks in the T2723 report):
+    /// `app.rs` attaches the inspector's clamped
+    /// `LoudnessProps.target_lufs` (via `inspector::clamp_target_lufs`)
+    /// here at both native plan sites before
+    /// `run_next_in_background_native`; until then this carrier is
+    /// dormant on the app path, exactly like `sei_schedule` was
+    /// before its wiring. Unlike `'sei'` this is NOT a separate
+    /// stage gate: stage `'loudness'` still runs iff the runner's
+    /// loudnorm toggle is on and a mixdown WAV exists
+    /// ([`Self::stages_run`]), so the spec §6 weights are unchanged
+    /// by this carrier (the burn-in/LUT precedent).
+    pub loudness_target_lufs: Option<f64>,
+    /// Caller true-peak ceiling for stage `'loudness'` (T2723), in
+    /// dBTP (sanitized into `-3..=0` dBTP at apply time); `None`
+    /// (the default) defers to
+    /// [`ExportRunner::loudness_true_peak`] and then the legacy
+    /// `-1.5` default. Same stage-gate rules as
+    /// [`Self::loudness_target_lufs`]. The app wiring passes the
+    /// `-1.0` dBTP normalize ceiling (`app.rs`
+    /// `LOUDNESS_NORMALIZE_TP_CEILING_DBTP`).
+    pub loudness_true_peak: Option<f64>,
 }
 
 impl NativeExportPlan {
@@ -4460,6 +4671,8 @@ impl NativeExportPlan {
             xfade_joins: Vec::new(),
             burn_in: None,
             lut: None,
+            loudness_target_lufs: None,
+            loudness_true_peak: None,
         }
     }
 

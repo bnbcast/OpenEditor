@@ -1796,13 +1796,13 @@ struct FadeDrag {
 }
 
 /// An in-progress drag of one clip's gain line (T2708), anchored at
-/// grab time — the clip's painted rect and its original gain are
-/// snapshotted so a caller-side clip refresh mid-drag cannot feed
-/// back into the drag math, exactly as [`FadeDrag`] anchors its
-/// clip span. The preview gain is recomputed per frame from the
-/// pointer's y via [`clip_gain_at_y`] against the grab-time rect
-/// (the clip itself never moves during a gain drag — disjoint
-/// latch — so the rect is stable), reported live as
+/// grab time — the clip's painted rect is snapshotted so a
+/// caller-side clip refresh mid-drag cannot feed back into the drag
+/// math, exactly as [`FadeDrag`] anchors its clip span. The preview
+/// gain is recomputed per frame from the pointer's y via
+/// [`clip_gain_at_y`] against the grab-time rect (the clip itself
+/// never moves during a gain drag — disjoint latch — so the rect is
+/// stable), reported live as
 /// [`TimelineOutcome::preview_gain_changed`], and painted in place
 /// of the clip's stored volume while active. Disjoint from
 /// [`ClipDrag`] / [`TransitionDrag`] / [`FadeDrag`]: at most one
@@ -1817,10 +1817,8 @@ struct GainDrag {
     /// Clip rect (painted pixels) at grab time; the vertical span
     /// every pointer-y gain formula measures against.
     clip_rect: Rect,
-    /// Gain (sanitized) at grab time.
-    original_volume: f32,
     /// Current clamped gain the line is being dragged to
-    /// (initialised to the clip's gain at grab time).
+    /// (initialised to the clip's sanitized gain at grab time).
     preview_volume: f32,
 }
 
@@ -8539,6 +8537,12 @@ fn clip_gain_fraction_to_db(fraction: f32) -> f32 {
     }
     let fraction = fraction.clamp(0.0, 1.0);
     let unity_from_top = 1.0 - GAIN_LINE_UNITY_FROM_BOTTOM;
+    if fraction >= 1.0 {
+        // Exact floor (the exp/ln round-trip could land a hair
+        // above −60 dB in `f32`, which would read as ~0.001 gain
+        // instead of silence).
+        return GAIN_LINE_DB_MIN;
+    }
     if fraction <= unity_from_top {
         GAIN_LINE_DB_MAX * (1.0 - fraction / unity_from_top)
     } else {
@@ -10872,8 +10876,154 @@ pub fn timeline_ui_readonly(
             }
         }
 
+        // ---- interaction: clip gain lines (T2708) ----
+        // Created after the clip loop and the transition handles but
+        // BEFORE the fade handles below, so (per the T2246 rationale
+        // at the track-header pass below) the gain band wins
+        // egui hit-testing over the clip rects underneath the line,
+        // while the later-created fade corner grips still win their
+        // top-corner zones where the band crosses them at high
+        // gains. A drag may start only outside blade mode, on an
+        // unlocked track, and while no
+        // clip/transition/fade/gain drag is already latched — the
+        // mirror of the fade gates below. The preview gain is
+        // recomputed from the pointer's y via [`clip_gain_at_y`]
+        // against the grab-time rect snapshotted in [`GainDrag`],
+        // reported live as `preview_gain_changed` and on release as
+        // `gain_changed` (the caller writes it to the typed model —
+        // see `ClipGainChanged`); the clip rect itself never moves
+        // during a gain drag (disjoint latch), so the snapshot stays
+        // exact. Like a fade drag-start, latching a gain drag
+        // single-selects the clip.
+        let gain_blade_mode = state.tool.is_blade();
+        for (index, clip) in clips.iter().enumerate() {
+            let gain_drag_this_clip =
+                matches!(state.gain_drag, Some(drag) if drag.clip_index == index);
+            // Blade mode gets no gain widget at all (unlike the
+            // small fade/transition grips): the band spans the full
+            // clip width, so a topmost widget here would swallow
+            // blade-split clicks near the line; skipping lets them
+            // fall through to the clip's blade click below. An
+            // already-latched drag (tool switched mid-drag) keeps
+            // its widget so the release still reports.
+            if gain_blade_mode && !gain_drag_this_clip {
+                continue;
+            }
+            if !gain_drag_this_clip
+                && !intersects_viewport(
+                    clip.start_sec,
+                    clip.start_sec + clip.duration_sec,
+                    view_time_range,
+                )
+            {
+                continue;
+            }
+            let clip_rect = clip_pixel_rect(clip.start_sec, clip.duration_sec, clip.track);
+            let clip_gain_editable = can_edit_track(state, clip.track);
+            let paint_volume =
+                match state.gain_drag.filter(|drag| drag.clip_index == index) {
+                    Some(drag) => drag.preview_volume,
+                    None => clip.sanitized_volume(),
+                };
+            let Some(full_hit_rect) = clip_gain_line_hit_rect(clip_rect, paint_volume) else {
+                continue;
+            };
+            let dragging_this =
+                matches!(state.gain_drag, Some(drag) if drag.clip_index == index);
+            // Same gutter clip as the clip/fade hit rects: the part
+            // scrolled under the frozen headers cannot be grabbed
+            // through them; the active drag keeps its full rect
+            // (egui drag capture makes it moot).
+            let hit_rect = if dragging_this {
+                full_hit_rect
+            } else {
+                full_hit_rect.intersect(timeline_area_rect)
+            };
+            if hit_rect.width() <= 0.0 || hit_rect.height() <= 0.0 {
+                continue;
+            }
+            let response = ui.interact(
+                hit_rect,
+                Id::new(("timeline.gain_line", index)),
+                Sense::click_and_drag(),
+            );
+            let response = if response.hovered() {
+                response.on_hover_text(clip_gain_tooltip())
+            } else {
+                response
+            };
+            if response.has_focus() {
+                any_timeline_widget_focused = true;
+            }
+            if !gain_blade_mode && (dragging_this || response.hovered()) {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            // A plain click on the line (no drag) still selects the
+            // clip: unlike the small fade/transition grips, this
+            // band spans the full clip width at 6px tall, so without
+            // this the band would swallow selection clicks near the
+            // line (egui's topmost widget wins the click). A drag
+            // release is not a click in egui, so this never fires on
+            // top of a gain drag (which already selected at grab).
+            if response.clicked() {
+                state.select_clip(clips, index);
+            }
+            if response.drag_started()
+                && !gain_blade_mode
+                && clip_gain_editable
+                && state.drag.is_none()
+                && state.transition_drag.is_none()
+                && state.fade_drag.is_none()
+                && state.gain_drag.is_none()
+            {
+                state.select_clip(clips, index);
+                let volume_at_grab = clip.sanitized_volume();
+                state.gain_drag = Some(GainDrag {
+                    clip_index: index,
+                    track: clip.track,
+                    clip_rect,
+                    preview_volume: volume_at_grab,
+                });
+            }
+            if response.dragged() {
+                if let Some(drag) =
+                    state.gain_drag.filter(|drag| drag.clip_index == index)
+                {
+                    if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+                        if let Some(new_volume) = clip_gain_at_y(drag.clip_rect, pos.y) {
+                            if let Some(active) = state.gain_drag.as_mut() {
+                                active.preview_volume = new_volume;
+                                outcome.preview_gain_changed =
+                                    Some(gain_change_from_drag(active));
+                            }
+                        }
+                    }
+                }
+            }
+            if response.drag_stopped()
+                && state
+                    .gain_drag
+                    .is_some_and(|drag| drag.clip_index == index)
+            {
+                // Graceful take (see the clip trim arm): if the drag
+                // vanished between the guard and here there is simply
+                // nothing to report this frame.
+                if let Some(finished) = state.gain_drag.take() {
+                    let intent = outcome
+                        .preview_gain_changed
+                        .filter(|intent| {
+                            intent.clip_index == finished.clip_index
+                                && intent.track == finished.track
+                        })
+                        .unwrap_or_else(|| gain_change_from_drag(&finished));
+                    outcome.gain_changed = Some(intent);
+                }
+            }
+        }
+
         // ---- interaction: clip fade handles (T2623) ----
-        // Created after the clip loop and the transition handles so
+        // Created after the clip loop, the transition handles and
+        // the gain lines so
         // (per the T2246 rationale at the track-header pass below)
         // these later-created widgets win egui hit-testing over the
         // clip rects underneath the top corners — the grip zones
@@ -10881,7 +11031,7 @@ pub fn timeline_ui_readonly(
         // so only the top [`FADE_HANDLE_H_PX`] band fade-drags and
         // the trim zones below it are unchanged. A drag may start
         // only outside blade mode, on an unlocked track, and while
-        // no clip/transition/fade drag is already latched — the
+        // no clip/transition/fade/gain drag is already latched — the
         // mirror of the clip-loop gates. The dragged side's preview
         // is recomputed from the pointer via
         // [`fade_duration_at_handle`] against the grab-time clip and
@@ -11263,8 +11413,9 @@ pub fn timeline_ui_readonly(
         // `toggle_automation_expanded`, gated on no drag of any kind
         // being in progress — clip (`is_dragging`), transition handle
         // (`is_dragging_transition_handle`), fade handle
-        // (`is_dragging_fade_handle`) or automation point
-        // (`is_dragging_automation_point`) — the same four-way gate
+        // (`is_dragging_fade_handle`), gain line
+        // (`is_dragging_gain_line`) or automation point
+        // (`is_dragging_automation_point`) — the same five-way gate
         // the T2640 toolbar chips used, so a release landing over a
         // header button can never toggle mid-drag; a gated click
         // neither toggles nor reports. An applied Automation toggle
@@ -11294,6 +11445,7 @@ pub fn timeline_ui_readonly(
                             if !state.is_dragging()
                                 && !state.is_dragging_transition_handle()
                                 && !state.is_dragging_fade_handle()
+                                && !state.is_dragging_gain_line()
                                 && !state.is_dragging_automation_point()
                             {
                                 state.toggle_automation_expanded(track);
@@ -12074,6 +12226,35 @@ pub fn timeline_ui_readonly(
                     for segment in fade_envelope.windows(2) {
                         painter.line_segment([segment[0], segment[1]], envelope_stroke);
                     }
+                }
+                // Gain line (T2708): the web `ClipGainLine` overlay
+                // in scalar form — a horizontal line across the clip
+                // body at the clip gain's dB-scale height (see
+                // `clip_gain_line_points`; no line on too-narrow
+                // clips, mirroring the web width skip), over the
+                // fade envelope and under the outline below.
+                // Durations/ranges are the clip's painted ones (a
+                // trim preview stretches the line with the rect like
+                // the peaks); the gain is the drag preview's while
+                // this clip's line is being dragged, else the clip's
+                // stored (sanitized) volume. Painted in white over a
+                // thin dark underlay so it reads on any clip colour,
+                // at the web line's 1.6px weight.
+                let paint_volume =
+                    match state.gain_drag.filter(|drag| drag.clip_index == index) {
+                        Some(drag) => drag.preview_volume,
+                        None => clip.sanitized_volume(),
+                    };
+                let gain_line = clip_gain_line_points(rect, paint_volume);
+                if gain_line.len() >= 2 {
+                    painter.line_segment(
+                        [gain_line[0], gain_line[1]],
+                        Stroke::new(2.6_f32, Color32::from_black_alpha(90)),
+                    );
+                    painter.line_segment(
+                        [gain_line[0], gain_line[1]],
+                        Stroke::new(1.6_f32, Color32::from_white_alpha(230)),
+                    );
                 }
                 if is_outlined {
                     painter.rect_stroke(
@@ -14422,6 +14603,233 @@ mod tests {
         };
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips[0].sanitized_fade_durations_sec(), (2.0, 0.0));
+    }
+
+    #[test]
+    fn clip_gain_clamp_and_builder_table() {
+        // (candidate, expected sanitized volume): the web
+        // `clampVolume` ceiling `0..=4`, non-finite -> unity `1.0`
+        // (the `model::Clip::volume` load repair / inspector rule).
+        let cases: [(f32, f32); 10] = [
+            (-1.0, 0.0),
+            (-0.0, 0.0),
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (2.5, 2.5),
+            (4.0, 4.0),
+            (5.0, 4.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+        ];
+        for (index, (candidate, expected)) in cases.iter().enumerate() {
+            let got = sanitize_clip_gain(*candidate);
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "sanitize case {index}: expected {expected}, got {got}"
+            );
+        }
+        // The builder clamps onto the stored field; `new` defaults
+        // to unity so existing callers simply get rest level.
+        assert_eq!(clip(0, 0.0, 4.0).volume, 1.0);
+        assert_eq!(clip(0, 0.0, 4.0).with_volume(5.0).volume, 4.0);
+        assert_eq!(clip(0, 0.0, 4.0).with_volume(f32::NAN).volume, 1.0);
+        assert_eq!(clip(0, 0.0, 4.0).with_volume(0.25).volume, 0.25);
+        // Direct field assignment reads back sanitized, without
+        // mutating the stored value.
+        let mut legacy = clip(0, 0.0, 4.0);
+        legacy.volume = 99.0;
+        assert_eq!(legacy.sanitized_volume(), 4.0);
+        assert_eq!(legacy.volume, 99.0);
+        legacy.volume = f32::NAN;
+        assert_eq!(legacy.sanitized_volume(), 1.0);
+    }
+
+    #[test]
+    fn clip_gain_line_geometry_table() {
+        // Rect (100,200)-(300,230): inset span y 201..229 (h=28),
+        // unity (0 dB) at 40% down -> 212.2; the web dB scale, NOT a
+        // linear gain/4 fraction (gain 0.5 would sit at 222.0
+        // linearly; the log knee puts it at ~217.07).
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        let y_cases: [(f32, f32); 6] = [
+            (0.0, 229.0),
+            (0.5, 217.068_3),
+            (1.0, 212.2),
+            (2.0, 206.580_77),
+            (4.0, 201.0),
+            (99.0, 201.0),
+        ];
+        for (index, (volume, expected_y)) in y_cases.iter().enumerate() {
+            let got = clip_gain_line_y(rect, *volume)
+                .unwrap_or_else(|| panic!("y case {index}: expected Some(y)"));
+            assert!(
+                (got - expected_y).abs() < 0.01,
+                "y case {index}: volume {volume} expected y {expected_y}, got {got}"
+            );
+        }
+        // Endpoints span the full rect width at the unity height.
+        let points = clip_gain_line_points(rect, 1.0);
+        assert_eq!(points.len(), 2);
+        assert!((points[0].x - 100.0).abs() < 1e-3 && (points[0].y - 212.2).abs() < 0.01);
+        assert!((points[1].x - 300.0).abs() < 1e-3 && (points[1].y - 212.2).abs() < 0.01);
+        // The web `width <= 24` skip, degenerate and non-finite
+        // rects paint nothing.
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(124.0, 230.0));
+        assert_eq!(clip_gain_line_y(narrow, 1.0), None);
+        assert!(clip_gain_line_points(narrow, 1.0).is_empty());
+        let just_wide_enough =
+            Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(125.0, 230.0));
+        assert!(clip_gain_line_y(just_wide_enough, 1.0).is_some());
+        let flat = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 201.5));
+        assert_eq!(clip_gain_line_y(flat, 1.0), None);
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 200.0), Pos2::new(300.0, 230.0));
+        assert_eq!(clip_gain_line_y(nan_rect, 1.0), None);
+        // Non-finite volume paints at unity (sanitized read).
+        let nan_y = clip_gain_line_y(rect, f32::NAN).unwrap_or(f32::NAN);
+        assert!((nan_y - 212.2).abs() < 0.01, "non-finite volume y: {nan_y}");
+    }
+
+    #[test]
+    fn clip_gain_at_y_inverts_line_and_saturates() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        // Round-trip through the paint mapping for interior gains
+        // (0 and the >= +12 dB top saturate exactly, checked below).
+        for volume in [0.1_f32, 0.25, 0.5, 1.0, 2.0, 3.0] {
+            let y = clip_gain_line_y(rect, volume)
+                .unwrap_or_else(|| panic!("no line y for volume {volume}"));
+            let got = clip_gain_at_y(rect, y)
+                .unwrap_or_else(|| panic!("no gain at y for volume {volume}"));
+            assert!(
+                (got - volume).abs() < 1e-3,
+                "round-trip volume {volume}: expected {volume}, got {got}"
+            );
+        }
+        // Pointer past either body edge saturates: bottom is
+        // silence, top is +12 dB (≈3.981, the dB-scale ceiling —
+        // not the 4.0 linear clamp).
+        assert_eq!(clip_gain_at_y(rect, 229.0), Some(0.0));
+        assert_eq!(clip_gain_at_y(rect, 10_000.0), Some(0.0));
+        let top = clip_gain_at_y(rect, 201.0).unwrap_or(f32::NAN);
+        assert!((top - 3.981_071_7).abs() < 1e-3, "top gain: {top}");
+        let above = clip_gain_at_y(rect, -1_000.0).unwrap_or(f32::NAN);
+        assert!((above - 3.981_071_7).abs() < 1e-3, "above-top gain: {above}");
+        // Degenerate / non-finite inputs have no gain.
+        assert_eq!(clip_gain_at_y(rect, f32::NAN), None);
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(124.0, 230.0));
+        assert_eq!(clip_gain_at_y(narrow, 212.2), None);
+    }
+
+    #[test]
+    fn clip_gain_line_hit_test_and_rect_table() {
+        // Unity line at y=212.2 on this rect; band ±3px inclusive.
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        let cases: [(Pos2, bool); 9] = [
+            (Pos2::new(200.0, 212.2), true),
+            (Pos2::new(200.0, 209.2), true),
+            (Pos2::new(200.0, 215.2), true),
+            (Pos2::new(200.0, 209.1), false),
+            (Pos2::new(200.0, 215.3), false),
+            (Pos2::new(100.0, 212.2), true),
+            (Pos2::new(300.0, 212.2), true),
+            (Pos2::new(99.0, 212.2), false),
+            (Pos2::new(301.0, 212.2), false),
+        ];
+        for (index, (pos, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                clip_gain_line_hit_test(rect, 1.0, *pos),
+                *expected,
+                "hit case {index}: pos {pos:?}"
+            );
+        }
+        assert!(!clip_gain_line_hit_test(rect, 1.0, Pos2::new(f32::NAN, 212.2)));
+        // Too-narrow clips never hit (web width skip).
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(124.0, 230.0));
+        assert!(!clip_gain_line_hit_test(narrow, 1.0, Pos2::new(112.0, 212.2)));
+        // The hit rect is the full width by the ±3px band.
+        let hit_rect = clip_gain_line_hit_rect(rect, 1.0).expect("unity hit rect");
+        assert!((hit_rect.min.x - 100.0).abs() < 1e-3);
+        assert!((hit_rect.max.x - 300.0).abs() < 1e-3);
+        assert!((hit_rect.min.y - 209.2).abs() < 0.01, "band top: {}", hit_rect.min.y);
+        assert!((hit_rect.max.y - 215.2).abs() < 0.01, "band bottom: {}", hit_rect.max.y);
+        assert_eq!(clip_gain_line_hit_rect(narrow, 1.0), None);
+        assert_eq!(clip_gain_tooltip(), "Clip gain — drag to adjust volume");
+    }
+
+    #[test]
+    fn gain_drag_intent_carries_clip_track_and_volume() {
+        let drag = GainDrag {
+            clip_index: 3,
+            track: 1,
+            clip_rect: Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0)),
+            preview_volume: 0.75,
+        };
+        assert_eq!(
+            gain_change_from_drag(&drag),
+            ClipGainChanged {
+                clip_index: 3,
+                track: 1,
+                new_volume: 0.75,
+            }
+        );
+        let outcome = TimelineOutcome::default();
+        assert_eq!(outcome.preview_gain_changed, None);
+        assert_eq!(outcome.gain_changed, None);
+        assert!(!TimelineState::default().is_dragging_gain_line());
+    }
+
+    #[test]
+    fn apply_move_and_trim_applies_gain_reports() {
+        let mut clips = vec![clip(0, 0.0, 4.0)];
+        let outcome = TimelineOutcome {
+            preview_gain_changed: Some(ClipGainChanged {
+                clip_index: 0,
+                track: 0,
+                new_volume: 0.5,
+            }),
+            ..Default::default()
+        };
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].volume, 0.5);
+        let outcome = TimelineOutcome {
+            gain_changed: Some(ClipGainChanged {
+                clip_index: 0,
+                track: 0,
+                new_volume: 2.0,
+            }),
+            ..Default::default()
+        };
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].volume, 2.0);
+        // An out-of-range index applies nothing (and cannot panic).
+        let outcome = TimelineOutcome {
+            gain_changed: Some(ClipGainChanged {
+                clip_index: 9,
+                track: 0,
+                new_volume: 0.0,
+            }),
+            ..Default::default()
+        };
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].volume, 2.0);
+    }
+
+    #[test]
+    fn clip_gain_serde_round_trip_and_legacy_unity_default() {
+        let clip = clip(0, 0.0, 4.0).with_volume(0.5);
+        let json = serde_json::to_string(&clip).expect("serialize clip with volume");
+        assert!(json.contains("\"volume\":0.5"), "volume wire shape: {json}");
+        let restored: TimelineClip =
+            serde_json::from_str(&json).expect("deserialize clip with volume");
+        assert_eq!(restored, clip);
+        // Pre-T2708 JSON (no volume field) deserializes at unity,
+        // never silence (the `default_clip_gain` serde default).
+        let legacy: TimelineClip = serde_json::from_str(
+            r#"{"track":0,"start_sec":0.0,"duration_sec":1.0,"label":"x","color":[255,0,0,255],"peaks":null,"keyframe_secs":[],"group_id":null,"speed_rate":1.0}"#,
+        )
+        .expect("deserialize legacy clip");
+        assert_eq!(legacy.volume, 1.0);
+        assert_eq!(legacy.sanitized_volume(), 1.0);
     }
 
     #[test]

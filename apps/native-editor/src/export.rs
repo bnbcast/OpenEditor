@@ -7081,10 +7081,13 @@ pub fn run_final_mux_stage(
 /// Pass 1 measures `wav_in` via
 /// `editor_core::audio_probe::measure_loudnorm`; pass 2 applies the
 /// measured values via
-/// `editor_core::audio_probe::apply_loudnorm_to_wav`, writing the
-/// pinned 48 kHz `pcm_s16le` WAV `wav_out` that the mux stage then
-/// consumes in place of the raw mixdown. On success `wav_out` exists
-/// as a non-empty file (the editor-core apply runner verifies that).
+/// `editor_core::audio_probe::apply_loudnorm_to_wav_with_target` at
+/// the legacy `-16` LUFS / `-1.5` dBTP defaults (see
+/// [`run_loudnorm_two_pass_stage_with_target`] for caller targets),
+/// writing the pinned 48 kHz `pcm_s16le` WAV `wav_out` that the mux
+/// stage then consumes in place of the raw mixdown. On success
+/// `wav_out` exists as a non-empty file (the editor-core apply runner
+/// verifies that).
 ///
 /// Error naming -- every `Err` is prefixed `stage 'loudness': `
 /// exactly once (spec §6.4/§8), wrapping the editor-core runner's
@@ -7115,10 +7118,43 @@ pub fn run_loudnorm_two_pass_stage(
     wav_in: &Path,
     wav_out: &Path,
 ) -> Result<(), String> {
+    run_loudnorm_two_pass_stage_with_target(
+        ffmpeg,
+        wav_in,
+        wav_out,
+        editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+        editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Target-parametrized variant of [`run_loudnorm_two_pass_stage`]
+/// (T2723, from the T2717 editor-core parametrization): pass 2 applies
+/// via `editor_core::audio_probe::apply_loudnorm_to_wav_with_target`
+/// at the caller's `target_lufs` / `true_peak` (sanitized there into
+/// `-40..=-5` LUFS / `-3..=0` dBTP, non-finite falling back to the
+/// legacy `-16` / `-1.5`). Error naming and every other behaviour are
+/// exactly the plain runner's; [`run_loudnorm_two_pass_stage`] is this
+/// function at the legacy defaults (`-16` LUFS / `-1.5` dBTP), so its
+/// argv and errors are byte-identical to the pre-parametrization
+/// stage.
+pub fn run_loudnorm_two_pass_stage_with_target(
+    ffmpeg: &Path,
+    wav_in: &Path,
+    wav_out: &Path,
+    target_lufs: f64,
+    true_peak: f64,
+) -> Result<(), String> {
     let measured = editor_core::audio_probe::measure_loudnorm(ffmpeg, wav_in)
         .map_err(|e| format!("stage 'loudness': measure failed: {e}"))?;
-    editor_core::audio_probe::apply_loudnorm_to_wav(ffmpeg, wav_in, wav_out, &measured)
-        .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
+    editor_core::audio_probe::apply_loudnorm_to_wav_with_target(
+        ffmpeg,
+        wav_in,
+        wav_out,
+        &measured,
+        target_lufs,
+        true_peak,
+    )
+    .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
 }
 
 /// Probe-failure error for stage `'stabilize'` when the ffmpeg
@@ -8240,6 +8276,33 @@ pub fn run_loudnorm_two_pass_stage_observed(
     wav_out: &Path,
     observer: &StageObserver,
 ) -> Result<(), String> {
+    run_loudnorm_two_pass_stage_observed_with_target(
+        ffmpeg,
+        wav_in,
+        wav_out,
+        editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+        editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+        observer,
+    )
+}
+
+/// Target-parametrized variant of
+/// [`run_loudnorm_two_pass_stage_observed`] (T2723): the target
+/// parameters sit before `observer`, and pass 2 applies via
+/// `editor_core::audio_probe::apply_loudnorm_to_wav_with_target` at
+/// the caller's `target_lufs` / `true_peak` (sanitized there; see
+/// [`run_loudnorm_two_pass_stage_with_target`]). Cancel checks,
+/// coarse progress, and error wrapping are exactly the plain
+/// observed runner's; [`run_loudnorm_two_pass_stage_observed`] is
+/// this function at the legacy `-16` / `-1.5` defaults.
+pub fn run_loudnorm_two_pass_stage_observed_with_target(
+    ffmpeg: &Path,
+    wav_in: &Path,
+    wav_out: &Path,
+    target_lufs: f64,
+    true_peak: f64,
+    observer: &StageObserver,
+) -> Result<(), String> {
     if observer.is_cancelled() {
         return Err(STAGE_CANCELLED_ERROR.to_string());
     }
@@ -8250,8 +8313,15 @@ pub fn run_loudnorm_two_pass_stage_observed(
         return Err(STAGE_CANCELLED_ERROR.to_string());
     }
     (observer.progress)(0.5);
-    editor_core::audio_probe::apply_loudnorm_to_wav(ffmpeg, wav_in, wav_out, &measured)
-        .map_err(|e| format!("stage 'loudness': apply failed: {e}"))?;
+    editor_core::audio_probe::apply_loudnorm_to_wav_with_target(
+        ffmpeg,
+        wav_in,
+        wav_out,
+        &measured,
+        target_lufs,
+        true_peak,
+    )
+    .map_err(|e| format!("stage 'loudness': apply failed: {e}"))?;
     if observer.is_cancelled() {
         return Err(STAGE_CANCELLED_ERROR.to_string());
     }
@@ -8659,6 +8729,24 @@ pub struct NativeExportStages {
     /// skipped whenever `mixdown` produced no WAV (video-only export)
     /// -- there is nothing to measure.
     pub loudness_two_pass: bool,
+    /// Caller loudness target for stage `'loudness'` (T2723): the
+    /// integrated-loudness target in LUFS handed to
+    /// [`run_loudnorm_two_pass_stage_with_target`] (sanitized there
+    /// into `-40..=-5` LUFS). `None` (the [`Default`]) means the
+    /// legacy editor-core default
+    /// (`DEFAULT_LOUDNORM_TARGET_LUFS`, `-16`) -- deliberately an
+    /// `Option`, never a derived `0.0`, which the sanitize clamp
+    /// would read as a `-5` LUFS target instead of "unset". Only
+    /// consulted when [`Self::loudness_two_pass`] runs the stage.
+    pub loudness_target_lufs: Option<f64>,
+    /// Caller true-peak ceiling for stage `'loudness'` (T2723), in
+    /// dBTP, handed to [`run_loudnorm_two_pass_stage_with_target`]
+    /// (sanitized there into `-3..=0` dBTP). `None` (the
+    /// [`Default`]) means the legacy editor-core default
+    /// (`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`, `-1.5`) -- the same
+    /// `Option`-not-`0.0` rule as [`Self::loudness_target_lufs`].
+    /// Only consulted when [`Self::loudness_two_pass`] runs.
+    pub loudness_true_peak: Option<f64>,
     /// Caption sidecar (ASS) to burn into the picture during stage
     /// `'video'`, threaded to [`run_concat_stage_with_burnin`] as
     /// its `burn_in_ass`. `None` (the [`Default`]) spawns the plain
@@ -8728,7 +8816,10 @@ pub struct NativeExportStages {
 ///                     -> temp.wav_path()
 /// stage 'loudness'  (only when `stages.loudness_two_pass` and a WAV
 ///                   was produced)
-///                   run_loudnorm_two_pass_stage(wav, loudnorm_wav_path)
+///                   run_loudnorm_two_pass_stage_with_target(wav,
+///                   loudnorm_wav_path, stages.loudness_target_lufs
+///                   .unwrap_or(-16), stages.loudness_true_peak
+///                   .unwrap_or(-1.5))
 /// stage 'video'     (T2641: when any prepared spec carries masks,
 ///                     `write_clip_mask_raw_files` first writes the
 ///                     gray matte planes into `temp`, then the
@@ -8840,10 +8931,22 @@ pub fn run_native_export_stages(
 
     // Stage 'loudness' -- only when requested AND a WAV exists.
     // Hard Err on failure (see docs): the error is already
-    // stage-prefixed by `run_loudnorm_two_pass_stage`.
+    // stage-prefixed by the stage runner. T2723: caller targets
+    // (None = legacy -16 / -1.5 defaults, resolved here at the call
+    // site so a derived 0.0 can never reach the sanitize clamp).
     let mut loudnorm_produced = false;
     if stages.loudness_two_pass && mixdown_produced {
-        run_loudnorm_two_pass_stage(ffmpeg, &mixdown_wav, &loudnorm_wav)?;
+        run_loudnorm_two_pass_stage_with_target(
+            ffmpeg,
+            &mixdown_wav,
+            &loudnorm_wav,
+            stages
+                .loudness_target_lufs
+                .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS),
+            stages
+                .loudness_true_peak
+                .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP),
+        )?;
         loudnorm_produced = true;
     }
 
@@ -8986,6 +9089,8 @@ pub fn run_native_export(
         output,
         None,
         loudness_two_pass,
+        None,
+        None,
     )
 }
 
@@ -8994,7 +9099,12 @@ pub fn run_native_export(
 /// to [`run_native_export`] plus `burn_in_ass` threaded into
 /// [`NativeExportStages::burn_in_ass`] (stage `'video'`'s concat
 /// builder, see [`build_concat_export_args_with_burnin`]) strictly
-/// before the loudness flag.
+/// before the loudness flag, plus (T2723) the optional loudness
+/// targets threaded into [`NativeExportStages::loudness_target_lufs`]
+/// / [`NativeExportStages::loudness_true_peak`] strictly after it:
+/// `None`/`None` (what [`run_native_export`] passes) is exactly the
+/// pre-T2723 behaviour -- stage `'loudness'` at the legacy
+/// `-16` LUFS / `-1.5` dBTP defaults.
 ///
 /// When `burn_in_ass` is `Some`, burn-in is probe-gated here --
 /// after the pure extraction step (§8 validation-before-spawn: an
@@ -9029,6 +9139,8 @@ pub fn run_native_export_with_options(
     output: &Path,
     burn_in_ass: Option<&Path>,
     loudness_two_pass: bool,
+    loudness_target_lufs: Option<f64>,
+    loudness_true_peak: Option<f64>,
 ) -> Result<(), String> {
     // T2559: gap-filled extraction, so a gapped single-track project
     // exports with black gap segments instead of failing at
@@ -9082,6 +9194,8 @@ pub fn run_native_export_with_options(
         &temp,
         &NativeExportStages {
             loudness_two_pass,
+            loudness_target_lufs,
+            loudness_true_peak,
             burn_in_ass: burn_in_ass.map(Path::to_path_buf),
             xfade_joins,
             sei_schedule,
@@ -16786,6 +16900,8 @@ mod tests {
             &output,
             None,
             false,
+            None,
+            None,
         )
         .expect_err("25 fps sei_embed must fail at extract");
         assert_eq!(
@@ -16807,6 +16923,8 @@ mod tests {
             &output,
             None,
             false,
+            None,
+            None,
         )
         .expect_err("sei_embed with no captions must fail at extract");
         assert_eq!(
@@ -20731,6 +20849,144 @@ mod tests {
         assert!(!err.contains("apply failed"), "{err}");
     }
 
+    #[test]
+    fn run_loudnorm_two_pass_stage_wrapper_equals_targeted_at_legacy_defaults() {
+        // T2723: the legacy stage fn is the targeted fn at the
+        // editor-core defaults (-16 LUFS / -1.5 dBTP), so its errors
+        // (and, by the builder identity asserted below, its spawned
+        // argv) are byte-identical to the pre-parametrization stage.
+        assert_eq!(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS, -16.0);
+        assert_eq!(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP, -1.5);
+        let ffmpeg = loudness_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let legacy = run_loudnorm_two_pass_stage(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+        )
+        .expect_err("missing ffmpeg must be rejected by the measure pass");
+        for (target, tp) in [(-16.0, -1.5)] {
+            let targeted = run_loudnorm_two_pass_stage_with_target(
+                &ffmpeg,
+                Path::new("mixdown.wav"),
+                Path::new("loudnorm.wav"),
+                target,
+                tp,
+            )
+            .expect_err("missing ffmpeg must be rejected by the measure pass");
+            assert_eq!(targeted, legacy, "target={target} tp={tp}");
+        }
+        // Spawn-failure leg (directory passes exists-check): same
+        // byte-identical stage-named measure error through both.
+        let dir = std::env::temp_dir();
+        let legacy_dir = run_loudnorm_two_pass_stage(
+            &dir,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        let targeted_dir = run_loudnorm_two_pass_stage_with_target(
+            &dir,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+            editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        assert_eq!(targeted_dir, legacy_dir);
+        // Argv identity at the defaults, at the builder layer the
+        // stage's apply runner spawns verbatim.
+        let measured = editor_core::audio_probe::LoudnormStats {
+            input_i: -23.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -33.75,
+            target_offset: 0.25,
+        };
+        assert_eq!(
+            editor_core::audio_probe::build_loudnorm_apply_wav_args(
+                "mixdown.wav",
+                "loudnorm.wav",
+                &measured,
+            ),
+            editor_core::audio_probe::build_loudnorm_apply_wav_args_with_target(
+                "mixdown.wav",
+                "loudnorm.wav",
+                &measured,
+                -16.0,
+                -1.5,
+            )
+        );
+    }
+
+    #[test]
+    fn run_loudnorm_two_pass_stage_with_target_custom_target_golden_argv() {
+        // T2723 custom-target leg (-14 LUFS / -1.0 dBTP, the
+        // inspector streaming target + normalize ceiling): the stage
+        // threads these verbatim into
+        // `apply_loudnorm_to_wav_with_target`, whose spawned argv is
+        // `build_loudnorm_apply_wav_args_with_target` -- pinned here
+        // golden (no real ffmpeg runs in unit tests, the existing
+        // stage-test pattern, so the measure leg fails closed below
+        // exactly as on the legacy path while the apply argv is the
+        // pure builder's).
+        let measured = editor_core::audio_probe::LoudnormStats {
+            input_i: -23.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -33.75,
+            target_offset: 0.25,
+        };
+        let args = editor_core::audio_probe::build_loudnorm_apply_wav_args_with_target(
+            "mixdown.wav",
+            "loudnorm.wav",
+            &measured,
+            -14.0,
+            -1.0,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner".to_string(),
+                "-y".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
+                "-i".to_string(),
+                "mixdown.wav".to_string(),
+                "-af".to_string(),
+                "loudnorm=I=-14:TP=-1:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+                 measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true,\
+                 aresample=48000"
+                    .to_string(),
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+                "-f".to_string(),
+                "wav".to_string(),
+                "loudnorm.wav".to_string(),
+            ]
+        );
+        // Through the stage fn itself: a missing ffmpeg still fails
+        // at measure with the stage-named error (custom target does
+        // not change the error shape or reach the apply pass).
+        let ffmpeg = loudness_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_loudnorm_two_pass_stage_with_target(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            -14.0,
+            -1.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the measure pass");
+        assert_eq!(
+            err,
+            format!(
+                "stage 'loudness': measure failed: ffmpeg not found: {}",
+                ffmpeg.display()
+            )
+        );
+    }
+
     // --- observed stages: StageObserver / progress parsing / spawn ----
     // (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7) -----------------------------
     //
@@ -20926,6 +21182,34 @@ mod tests {
         )
         .expect_err("pre-set cancellation must be rejected before measure");
         assert_eq!(err, STAGE_CANCELLED_ERROR);
+    }
+
+    #[test]
+    fn run_loudnorm_two_pass_stage_observed_with_target_cancel_and_wrapper() {
+        // T2723: the targeted observed variant (target params before
+        // the observer) checks cancel before any spawn, exactly like
+        // the legacy wrapper -- which is itself the targeted fn at
+        // (-16, -1.5), so both return the bare cancelled error here.
+        let ffmpeg = loudness_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let targeted = run_loudnorm_two_pass_stage_observed_with_target(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            -14.0,
+            -1.0,
+            &cancelled_stage_observer(),
+        )
+        .expect_err("pre-set cancellation must be rejected before measure");
+        assert_eq!(targeted, STAGE_CANCELLED_ERROR);
+        let legacy = run_loudnorm_two_pass_stage_observed(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            &cancelled_stage_observer(),
+        )
+        .expect_err("pre-set cancellation must be rejected before measure");
+        assert_eq!(legacy, targeted);
     }
 
     // --- extractor: export_specs_from_project (Phase 0, spec §4/§13) --
@@ -26410,6 +26694,11 @@ mod tests {
         );
         assert!(!NativeExportStages::default().loudness_two_pass);
         assert!(NativeExportStages::default().burn_in_ass.is_none());
+        // T2723: targets default to None (legacy -16 / -1.5 at the
+        // call site), never a derived 0.0 the sanitize clamp would
+        // misread as an explicit target.
+        assert_eq!(NativeExportStages::default().loudness_target_lufs, None);
+        assert_eq!(NativeExportStages::default().loudness_true_peak, None);
     }
 
     #[test]
@@ -26788,6 +27077,8 @@ mod tests {
             &output,
             Some(Path::new("/tmp/captions.ass")),
             false,
+            None,
+            None,
         )
         .expect_err("a failed burn-in probe must reject the export");
         assert_eq!(
@@ -26810,6 +27101,8 @@ mod tests {
             &output,
             Some(Path::new("/tmp/captions.ass")),
             false,
+            None,
+            None,
         )
         .expect_err("a missing ffmpeg must fail the burn-in probe");
         assert_eq!(
@@ -26832,6 +27125,8 @@ mod tests {
             &output,
             Some(Path::new("/tmp/captions.ass")),
             false,
+            None,
+            None,
         )
         .expect_err("an ineligible project must fail at extraction");
         assert!(err.starts_with("stage 'extract':"), "{err}");
@@ -26866,6 +27161,8 @@ mod tests {
             &output,
             None,
             false,
+            None,
+            None,
         )
         .expect_err("missing ffmpeg must be rejected at the mixdown stage");
         assert_eq!(

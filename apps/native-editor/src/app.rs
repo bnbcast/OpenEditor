@@ -4613,6 +4613,149 @@ fn run_loudness_measure_job(
     result
 }
 
+/// Outcome kind of one beat-detection worker (T2732): a detected
+/// grid, a successful decode with no detectable beats
+/// ([`crate::markers::detect_beats`] `None` — silence/tone/short
+/// audio), or a decode that produced no samples (ffmpeg spawn /
+/// decode / timeout failure, or a file with no audio stream —
+/// the mono receiver reports every failure as an empty `Vec`).
+/// The latter two leave the timeline fields untouched at apply.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BeatDetectionJobResult {
+    Detected(crate::markers::BeatDetectionResult),
+    NoBeats,
+    DecodeFailed,
+}
+
+/// Result of one beat-detection worker (T2732): the job identity
+/// captured at spawn (generation token + mirror index + typed
+/// model clip id) and the worker's [`BeatDetectionJobResult`], so
+/// the poll can stale-drop a superseded or clip-moved result
+/// (`clip id + job counter` guard, the `MotionTrackingOutcome`
+/// pattern, T2666).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BeatDetectionOutcome {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    result: BeatDetectionJobResult,
+}
+
+/// In-flight beat-detection snapshot (T2732): everything the poll
+/// needs to gate the worker result — the `token` and clip
+/// identity the result must match (the `MotionTrackingPending`
+/// shape, T2666, minus the cancel flag: the mono decode has no
+/// cancel hook, so superseding relies on the token alone).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BeatDetectionPending {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+}
+
+/// Next beat-detection generation token (T2732, mirroring
+/// `next_motion_tracking_token`, T2666): wrapping increment,
+/// skipping 0 so a never-spawned `0` can never match a real
+/// request. Pure.
+pub(crate) fn next_beat_detection_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// What [`apply_beat_detection_result`] did (T2732): the new grid
+/// landed (with its headline numbers for the status line), or the
+/// timeline fields were left exactly as they were — no beats, a
+/// failed decode, or a stale (superseded / wrong-clip) arrival.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BeatDetectionApply {
+    Applied {
+        bpm: f64,
+        confidence: f64,
+        beats: usize,
+    },
+    NoBeats,
+    DecodeFailed,
+    Stale,
+}
+
+/// Apply one beat-detection outcome to the timeline beat fields
+/// (T2732, factored pure core of `poll_beat_detection`): current
+/// only when a request is pending and the outcome's token + clip
+/// identity (mirror index and typed model clip id) match the
+/// pending snapshot exactly — any mismatch is `Stale` and the
+/// fields are untouched. A current `Detected` result replaces
+/// `beat_markers` with the grid and stamps `beat_analysis` from
+/// it (`source_clip_id` = the outcome's model clip id,
+/// `analyzed_at` = the caller-supplied epoch millis, the
+/// `beat-sync-bridge.ts` split T2716 documents); `NoBeats` /
+/// `DecodeFailed` also leave both fields untouched. Dirty/flush
+/// side effects stay with the caller (it owns `mark_dirty`).
+pub(crate) fn apply_beat_detection_result(
+    beat_markers: &mut Option<Vec<crate::markers::BeatMarker>>,
+    beat_analysis: &mut Option<model::BeatAnalysis>,
+    pending: Option<&BeatDetectionPending>,
+    outcome: &BeatDetectionOutcome,
+    analyzed_at_ms: i64,
+) -> BeatDetectionApply {
+    let Some(pending) = pending else {
+        return BeatDetectionApply::Stale;
+    };
+    if pending.token != outcome.token
+        || pending.clip_index != outcome.clip_index
+        || pending.model_clip_id != outcome.model_clip_id
+    {
+        return BeatDetectionApply::Stale;
+    }
+    match &outcome.result {
+        BeatDetectionJobResult::Detected(result) => {
+            let count = result.beats.len();
+            *beat_markers = Some(result.beats.clone());
+            *beat_analysis = Some(model::BeatAnalysis {
+                bpm: result.bpm,
+                confidence: result.confidence,
+                source_clip_id: outcome.model_clip_id.clone(),
+                analyzed_at: analyzed_at_ms,
+                extra: Default::default(),
+            });
+            BeatDetectionApply::Applied {
+                bpm: result.bpm,
+                confidence: result.confidence,
+                beats: count,
+            }
+        }
+        BeatDetectionJobResult::NoBeats => BeatDetectionApply::NoBeats,
+        BeatDetectionJobResult::DecodeFailed => BeatDetectionApply::DecodeFailed,
+    }
+}
+
+/// One beat-detection job, run entirely off the UI thread
+/// (T2732): spawn the mono 8 kHz decode
+/// ([`crate::waveform::spawn_mono_decode`], the
+/// `decode_peaks_for_media` stream/cap/timeout shape) and block
+/// this worker on its single `Vec`, then run the pure
+/// [`crate::markers::detect_beats`] core at
+/// [`crate::waveform::MONO_DECODE_SAMPLE_RATE`] (8000). An empty
+/// delivery (any decode failure per the receiver contract) is
+/// `DecodeFailed` — never a fabricated grid.
+fn run_beat_detection_job(path: PathBuf) -> BeatDetectionJobResult {
+    let rx = crate::waveform::spawn_mono_decode(path);
+    let samples = match rx.recv() {
+        Ok(samples) => samples,
+        Err(_) => return BeatDetectionJobResult::DecodeFailed,
+    };
+    if samples.is_empty() {
+        return BeatDetectionJobResult::DecodeFailed;
+    }
+    match crate::markers::detect_beats(&samples, crate::waveform::MONO_DECODE_SAMPLE_RATE) {
+        Some(result) => BeatDetectionJobResult::Detected(result),
+        None => BeatDetectionJobResult::NoBeats,
+    }
+}
+
 /// One motion-tracking job snapshot (T2666), cloned by value into
 /// the worker thread (the `LoudnessMeasureJob` precedent, T2586):
 /// the selected clip's source file + span in source-media seconds,
@@ -6628,6 +6771,26 @@ pub struct NativeEditorApp {
     /// receiver on a project rebuild makes its send fail silently
     /// after it has deleted its temp WAV.
     loudness_measure_rx: Option<std::sync::mpsc::Receiver<LoudnessMeasureOutcome>>,
+    /// Result channel of the in-flight beat-detection worker
+    /// (T2732): `Some` while a job runs (single-flight), spawned by
+    /// `start_beat_detection_for_selected_clip` when the Markers
+    /// window's "Detect beats" button is clicked, drained by
+    /// `poll_beat_detection` in `update()` (the
+    /// `poll_loudness_measure` pattern, T2586). The worker is
+    /// detached; dropping this receiver on a project rebuild makes
+    /// its send fail silently.
+    beat_detection_rx: Option<std::sync::mpsc::Receiver<BeatDetectionOutcome>>,
+    /// Spawn-time snapshot of the in-flight beat-detection job
+    /// (T2732): `Some` exactly while `beat_detection_rx` is `Some`;
+    /// its token + clip identity gate the worker result
+    /// (stale-drop in `apply_beat_detection_result`). Cleared on
+    /// completion and `rebuild_from_project`.
+    beat_detection_pending: Option<BeatDetectionPending>,
+    /// Last issued beat-detection token (T2732): bumped by
+    /// [`next_beat_detection_token`] on every spawn and on
+    /// rebuild (invalidation), so a late arrival can never match a
+    /// superseded request. Not persisted.
+    beat_detection_token: u64,
     /// Result channel of the in-flight motion-tracking worker
     /// (T2666): `Some` while a job runs (single-flight), spawned by
     /// `start_motion_tracking_for_selected_clip` (the future
@@ -7634,6 +7797,10 @@ impl NativeEditorApp {
             waveform_for: None,
             // T2586: no loudness measure in flight at construction.
             loudness_measure_rx: None,
+            // T2732: no beat detection in flight at construction.
+            beat_detection_rx: None,
+            beat_detection_pending: None,
+            beat_detection_token: 0,
             // T2666: no motion tracking in flight at construction.
             motion_tracking_rx: None,
             motion_tracking_pending: None,
@@ -12232,6 +12399,15 @@ impl NativeEditorApp {
     /// no typed project (mirror-only mode) the section is skipped and
     /// a weak "Beat markers need a project" label is shown instead —
     /// there is nowhere typed to persist beats.
+    ///
+    /// T2732: below the beat section (typed projects only), a
+    /// "Detect beats" button starts
+    /// `start_beat_detection_for_selected_clip` for the selected
+    /// clip (disabled while a job is in flight; a click only
+    /// latches a flag consumed after the window render, so the
+    /// spawn never happens mid-frame inside the closure). A
+    /// stored `beat_analysis` summary shows beside it as a weak
+    /// label. Landing results are written by `poll_beat_detection`.
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -12245,6 +12421,10 @@ impl NativeEditorApp {
         // sorts/mutates it in place); `None` = no typed project
         // (skip-label path below).
         let mut beats_before: Option<Vec<crate::markers::BeatMarker>> = None;
+        // T2732: latched by the beat section's "Detect beats"
+        // button below, consumed after the window render.
+        let mut beat_detect_requested = false;
+        let beat_in_flight = self.beat_detection_rx.is_some();
         egui::Window::new(self.i18n.t("Markers", &[]))
             .id(egui::Id::new("openeditor.markers"))
             .open(&mut open)
@@ -12294,6 +12474,27 @@ impl NativeEditorApp {
                             beats,
                             playhead_sec,
                         );
+                        // T2732: automatic detection for the
+                        // selected clip (the section above only
+                        // edits beats by hand). Disabled while a
+                        // job runs; the click latches a flag the
+                        // post-render tail consumes.
+                        if ui
+                            .add_enabled(
+                                !beat_in_flight,
+                                egui::Button::new("Detect beats"),
+                            )
+                            .on_hover_text("Detect beats in the selected clip's audio")
+                            .clicked()
+                        {
+                            beat_detect_requested = true;
+                        }
+                        if let Some(analysis) = &f.project.timeline.beat_analysis {
+                            ui.weak(format!(
+                                "{:.1} BPM, confidence {:.2}",
+                                analysis.bpm, analysis.confidence
+                            ));
+                        }
                     }
                     None => {
                         ui.weak("Beat markers need a project");
@@ -12325,6 +12526,12 @@ impl NativeEditorApp {
         // T1248 §2.3 snapshot write-back (factored, T2625): undo
         // snapshot + model apply + sequence flush + dirty.
         self.write_back_markers_if_changed();
+        // T2732: the beat section's "Detect beats" click lands
+        // here (post-render, like the write-back above) so the
+        // spawn resolves the clip selected when the frame ended.
+        if beat_detect_requested {
+            self.start_beat_detection_for_selected_clip();
+        }
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -13076,6 +13283,25 @@ impl NativeEditorApp {
         self.model_clip_under_playhead()
             .or_else(|| self.selected_model_clip())
             .and_then(|clip| clip.chroma_key.clone())
+    }
+
+    /// HSL sectors the preview should apply right now (T2725):
+    /// the current preview clip's per-sector HSL from its typed
+    /// `color_grading` (playhead clip else selected, same
+    /// resolution as `current_preview_chroma`). `None` when no
+    /// clip resolves or sectors are identity; sanitising happens
+    /// in `PreviewPane::set_hsl_sectors`.
+    fn current_preview_hsl_sectors(&self) -> Option<crate::color::HslSectors> {
+        let clip = self
+            .model_clip_under_playhead()
+            .or_else(|| self.selected_model_clip())?;
+        let grading = clip.color_grading.as_ref()?;
+        let sectors = crate::color::hsl_sectors_from_color_grading(grading);
+        if sectors.is_identity() {
+            None
+        } else {
+            Some(sectors)
+        }
     }
 
     /// Masks the preview should matte right now (T2621 feed,
@@ -20862,6 +21088,12 @@ impl NativeEditorApp {
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
         self.loudness_measure_rx = None;
+        // T2732: likewise drop any in-flight beat detection and
+        // invalidate its token (the detached worker's send then
+        // fails silently; a racing arrival is stale-dropped).
+        self.beat_detection_rx = None;
+        self.beat_detection_pending = None;
+        self.beat_detection_token = next_beat_detection_token(self.beat_detection_token);
         // T2594: likewise drop any in-flight dialog audio analysis
         // and invalidate its token (the detached worker's send then
         // fails silently; a racing arrival is stale-dropped).
@@ -21005,7 +21237,10 @@ impl NativeEditorApp {
                     .with_fades(
                         clip.fade.as_ref().map_or(0.0, |f| f.fade_in as f32),
                         clip.fade.as_ref().map_or(0.0, |f| f.fade_out as f32),
-                    );
+                    )
+                    // T2708: seed mirror gain from the model clip
+                    // volume (web dB scale clamped in the builder).
+                    .with_volume(clip.volume as f32);
                     // Cached peaks (3B-1 item 6, T1496 pattern):
                     // cache-only lookup at the pool bucket count, no
                     // decode spawn in rebuild (the waveform worker
@@ -22917,6 +23152,90 @@ impl NativeEditorApp {
     /// flight reports so; a missing media file or a degenerate
     /// span reports failure without spending a thread. The span
     /// follows `transcribe_source` (T1293): model `in_point`
+    /// T2726: "Sample background" request (inspector GreenScreen
+    /// button), consumed post-render beside the loudness consume.
+    /// The flag is always cleared, even on refusal. Gates: the
+    /// playhead clip must be the selected clip (the pane stores
+    /// no frame→clip token, so a lagging frame could otherwise
+    /// sample the wrong clip) and multi mode refuses (the
+    /// single-clip greenscreen apply is the only writer).
+    /// Corners disagreeing refuse honestly; otherwise the median
+    /// corner colour is written into the inspector props and
+    /// landed through the existing differ-gated greenscreen
+    /// write-back in `apply_inspector_to_model_clip`.
+    fn consume_greenscreen_sample_request(&mut self) -> bool {
+        let mut requested = false;
+        if let Some(gs) = self
+            .inspector_props
+            .as_mut()
+            .and_then(|props| props.greenscreen.as_mut())
+        {
+            requested = gs.sample_bg_requested;
+            gs.sample_bg_requested = false;
+        }
+        if !requested {
+            return false;
+        }
+        if self.inspector_multi_seed.is_some() {
+            self.status_line =
+                "Sample background refused: unavailable in multi-clip mode".to_string();
+            return true;
+        }
+        let playhead_id = self
+            .model_clip_under_playhead()
+            .map(|clip| clip.id.clone());
+        if playhead_id.is_none() || playhead_id != self.selected_model_clip_id() {
+            self.status_line =
+                "Sample background refused: playhead is not on the selected clip".to_string();
+            return true;
+        }
+        let Some((bytes, width, height)) = self.preview.frame_rgba() else {
+            self.status_line =
+                "Sample background refused: no preview frame to sample".to_string();
+            return true;
+        };
+        if width == 0 || height == 0 {
+            self.status_line =
+                "Sample background refused: no preview frame to sample".to_string();
+            return true;
+        }
+        let (w, h) = (width as usize, height as usize);
+        if bytes.len() < w * h * 4 {
+            self.status_line =
+                "Sample background refused: preview frame incomplete".to_string();
+            return true;
+        }
+        let corner = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2]]
+        };
+        let corners = [
+            corner(0, 0),
+            corner(w - 1, 0),
+            corner(0, h - 1),
+            corner(w - 1, h - 1),
+        ];
+        if inspector::corners_disagree(&corners) {
+            self.status_line =
+                "Sample background refused: frame corners disagree — no single backdrop colour"
+                    .to_string();
+            return true;
+        }
+        let [r, g, b] = inspector::median_corner_color(&corners);
+        if let Some(gs) = self
+            .inspector_props
+            .as_mut()
+            .and_then(|props| props.greenscreen.as_mut())
+        {
+            gs.key_r = f32::from(r) / 255.0;
+            gs.key_g = f32::from(g) / 255.0;
+            gs.key_b = f32::from(b) / 255.0;
+        }
+        self.apply_inspector_to_model_clip();
+        self.status_line = "Sample background applied: preview corners sampled".to_string();
+        true
+    }
+
     /// (finite, `>= 0`, else `0`) to model `out_point` (finite,
     /// past the in-point, else in-point + mirror duration). The
     /// scalar volume filter is baked in only with no
@@ -23084,6 +23403,174 @@ impl NativeEditorApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.status_line = "Loudness measure failed".to_string();
+            }
+        }
+    }
+
+    /// Start beat detection for the selected clip (T2732): the
+    /// Markers window beat section's "Detect beats" button entry
+    /// point (no pre-existing detect action lived in the markers
+    /// panel — `render_beat_markers_section` only adds/deletes by
+    /// hand — so the button sits beside that section in
+    /// `markers_window`). Spawns the single-flight worker
+    /// ([`run_beat_detection_job`]) over the selected clip's media
+    /// path resolved the loudness/motion way (`clip_media[idx].path`,
+    /// file-checked) — the detached-worker spawn pattern of
+    /// `start_motion_tracking_for_selected_clip` (T2666). Returns
+    /// `true` only when a worker was spawned; every refusal is
+    /// silent apart from its named `status_line` (already in
+    /// flight, no typed project to persist beats onto, no
+    /// selection, stale index, missing media file, or no typed
+    /// model clip to stamp as `source_clip_id`).
+    pub(crate) fn start_beat_detection_for_selected_clip(&mut self) -> bool {
+        if self.beat_detection_rx.is_some() {
+            self.status_line = "Beat detection already in progress".to_string();
+            return false;
+        }
+        if self.project_file.is_none() {
+            self.status_line =
+                "Beat detection failed: beat markers need a project".to_string();
+            return false;
+        }
+        let Some(idx) = self.selected_clip else {
+            self.status_line = "Beat detection failed: select a clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Beat detection failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line =
+                "Beat detection failed: clip media file not found".to_string();
+            return false;
+        };
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Beat detection failed: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        let token = next_beat_detection_token(self.beat_detection_token);
+        self.beat_detection_token = token;
+        let outcome_clip_id = Some(model_clip.id.clone());
+        let pending_clip_id = outcome_clip_id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("beat-detection".to_string())
+            .spawn(move || {
+                let result = run_beat_detection_job(path);
+                let _ = tx.send(BeatDetectionOutcome {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: outcome_clip_id,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.beat_detection_rx = Some(rx); // handle dropped, pool-style
+                self.beat_detection_pending = Some(BeatDetectionPending {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: pending_clip_id,
+                });
+                self.status_line = "Detecting beats…".to_string();
+                true
+            }
+            Err(error) => {
+                self.status_line = format!(
+                    "Beat detection failed: could not start worker thread: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Drain the beat-detection worker (T2732), following the
+    /// `poll_loudness_measure` pattern (T2586): `Empty` keeps the
+    /// receiver and schedules a repaint; a terminal arrival clears
+    /// receiver + pending. The result is applied only when the
+    /// selection still resolves to the very clip analysed
+    /// (changed-while-measuring refusal, like loudness) AND
+    /// [`apply_beat_detection_result`] accepts the token + clip
+    /// identity against the pending snapshot. `Applied` writes
+    /// `timeline.beat_markers` / `timeline.beat_analysis` on the
+    /// typed model first, then flushes the active sequence store
+    /// and marks dirty (§0.2), and reports bpm/confidence/count;
+    /// `NoBeats` / `DecodeFailed` / `Stale` leave both fields
+    /// untouched and report why.
+    fn poll_beat_detection(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.beat_detection_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let pending = self.beat_detection_pending.take();
+                let still_current = self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                if !still_current {
+                    self.status_line =
+                        "The clip changed while beats were being detected. Run Detect beats again."
+                            .to_string();
+                    return;
+                }
+                // Scoped so the typed-project borrow ends before
+                // the flush/dirty calls below (§0.2 ordering).
+                let applied = {
+                    let Some(file) = self.project_file.as_mut() else {
+                        self.status_line =
+                            "Beat detection failed: beat markers need a project".to_string();
+                        return;
+                    };
+                    apply_beat_detection_result(
+                        &mut file.project.timeline.beat_markers,
+                        &mut file.project.timeline.beat_analysis,
+                        pending.as_ref(),
+                        &outcome,
+                        now_ms(),
+                    )
+                };
+                match applied {
+                    BeatDetectionApply::Applied {
+                        bpm,
+                        confidence,
+                        beats,
+                    } => {
+                        self.sync_active_sequence_to_store();
+                        self.mark_dirty();
+                        self.status_line = format!(
+                            "Detected beats: {bpm:.1} BPM, confidence {confidence:.2}, {beats} beats"
+                        );
+                    }
+                    BeatDetectionApply::NoBeats => {
+                        self.status_line =
+                            "Beat detection found no beats in the selected clip".to_string();
+                    }
+                    BeatDetectionApply::DecodeFailed => {
+                        self.status_line =
+                            "Beat detection failed: could not decode the selected clip's audio"
+                                .to_string();
+                    }
+                    BeatDetectionApply::Stale => {
+                        self.status_line =
+                            "Beat detection result was superseded. Run Detect beats again."
+                                .to_string();
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.beat_detection_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.beat_detection_pending = None;
+                self.status_line = "Beat detection failed".to_string();
             }
         }
     }
@@ -27868,6 +28355,11 @@ impl NativeEditorApp {
             // `poll_loudness_measure` (update-top drain). No-op
             // until the flag is latched.
             self.consume_loudness_measure_request();
+            // T2726: GreenScreen "Sample background" request,
+            // consumed post-render beside the loudness consume
+            // (flag always cleared; lands via the differ-gated
+            // greenscreen write-back inside the consume fn).
+            self.consume_greenscreen_sample_request();
             // T2666: Motion Tracking Track-button request, consumed
             // post-render beside the loudness consume above (flag
             // always cleared); refusals/status are owned by
@@ -28584,6 +29076,28 @@ impl NativeEditorApp {
                 }
             }
         }
+        // T2708: a finished gain-line drag (release only — the
+        // preview variant never persists; the mirror field was
+        // already applied by `timeline_ui`, so only the typed
+        // clip write happens here).
+        if let Some(changed) = outcome.gain_changed {
+            if let Some(media) = self.clip_media.get(changed.clip_index) {
+                let model_clip_id = media.model_clip_id.clone();
+                if let Some(f) = self.project_file.as_mut() {
+                    if let Some(clip) = f
+                        .project
+                        .timeline
+                        .tracks
+                        .iter_mut()
+                        .flat_map(|t| t.clips.iter_mut())
+                        .find(|c| c.id == model_clip_id)
+                    {
+                        clip.volume = f64::from(changed.new_volume);
+                        self.mark_dirty();
+                    }
+                }
+            }
+        }
 
         // T642: freeze / properties / track-header / duplicate / split
         // outcomes. The widget used above is the slice variant
@@ -28987,6 +29501,11 @@ impl NativeEditorApp {
         // T2617: mirror the current clip's chroma key beside crop;
         // the pane's grab+pump consume it like crop.
         self.preview.set_chroma_key(self.current_preview_chroma());
+        // T2725: feed per-sector HSL (pane applies at decode;
+        // the app grade block below zeroes scalar HSL to avoid
+        // double-apply over the sector-graded retained frame).
+        self.preview
+            .set_hsl_sectors(self.current_preview_hsl_sectors());
         // T2621: feed the current clip's typed masks (preview
         // rasterizer applies them on grab/pump frames). T2654:
         // `current_preview_masks` remaps keyframe times
@@ -30233,7 +30752,19 @@ impl NativeEditorApp {
             // identity gate keeps the common case free.
             if color_grade_preview_should_apply(&self.color_grade_state) {
                 if let Some(fp) = crate::preview::retained_frame_fingerprint(&self.preview) {
-                    let params = color_grade_params(&self.color_grade_state);
+                    // T2725 double-apply guard: the pane already
+                    // applied per-sector HSL at decode, so when
+                    // sectors are active the scalar-mean HSL in
+                    // this post-retain grade is zeroed (identity)
+                    // and the snapshot tracks the EFFECTIVE params.
+                    let effective_grade = if self.current_preview_hsl_sectors().is_some() {
+                        let mut g = self.color_grade_state.clone();
+                        g.hsl = crate::color::HslAdjustment::default();
+                        g
+                    } else {
+                        self.color_grade_state.clone()
+                    };
+                    let params = color_grade_params(&effective_grade);
                     let params_changed = self
                         .grade_applied_params
                         .as_ref()
@@ -30262,7 +30793,7 @@ impl NativeEditorApp {
                                 &mut graded,
                                 width,
                                 height,
-                                &self.color_grade_state,
+                                &effective_grade,
                             ) {
                                 let graded_fp = crate::preview::frame_fingerprint(
                                     &graded, width, height,
@@ -31516,6 +32047,11 @@ impl eframe::App for NativeEditorApp {
         // inspector is closed too). The worker itself starts at
         // the inspector host's post-render consume site.
         self.poll_loudness_measure(ctx);
+        // T2732: beat-detection results poll beside the loudness
+        // drain (write the typed timeline beat fields; lands while
+        // the Markers window is closed too). The worker itself
+        // starts from the Markers window's "Detect beats" button.
+        self.poll_beat_detection(ctx);
         // T2666: motion-tracking results poll beside the loudness
         // drain (store the analysis on the typed clip; lands while
         // the inspector is closed too). The worker itself starts
@@ -50193,6 +50729,157 @@ mod tests {
     }
 
     #[test]
+    fn apply_beat_detection_result_table() {
+        // T2732 pure apply: a current Detected result lands grid +
+        // analysis summary; NoBeats / DecodeFailed / every stale
+        // shape (token, clip id, index, no pending) leaves both
+        // timeline fields exactly untouched.
+        fn detected(bpm: f64, confidence: f64, times: &[f64]) -> BeatDetectionJobResult {
+            BeatDetectionJobResult::Detected(crate::markers::BeatDetectionResult {
+                bpm,
+                confidence,
+                beats: crate::markers::beats_from_times(times),
+                duration_sec: 4.0,
+                downbeat_times: Vec::new(),
+            })
+        }
+        fn outcome(
+            token: u64,
+            clip_index: usize,
+            clip_id: &str,
+            result: BeatDetectionJobResult,
+        ) -> BeatDetectionOutcome {
+            BeatDetectionOutcome {
+                token,
+                clip_index,
+                model_clip_id: Some(clip_id.to_string()),
+                result,
+            }
+        }
+        let pending = BeatDetectionPending {
+            token: 3,
+            clip_index: 1,
+            model_clip_id: Some("clip-1".to_string()),
+        };
+        let old_analysis = model::BeatAnalysis {
+            bpm: 90.0,
+            confidence: 0.5,
+            source_clip_id: Some("old-clip".to_string()),
+            analyzed_at: 7,
+            extra: Default::default(),
+        };
+
+        // Applied: grid replaces, summary stamps outcome clip id +
+        // caller-supplied analyzed_at, extras start empty.
+        let mut markers: Option<Vec<crate::markers::BeatMarker>> = None;
+        let mut analysis: Option<model::BeatAnalysis> = None;
+        let applied = apply_beat_detection_result(
+            &mut markers,
+            &mut analysis,
+            Some(&pending),
+            &outcome(3, 1, "clip-1", detected(120.0, 0.9, &[0.5, 1.0])),
+            12345,
+        );
+        assert_eq!(
+            applied,
+            BeatDetectionApply::Applied {
+                bpm: 120.0,
+                confidence: 0.9,
+                beats: 2,
+            }
+        );
+        assert_eq!(
+            markers,
+            Some(crate::markers::beats_from_times(&[0.5, 1.0]))
+        );
+        assert_eq!(
+            analysis,
+            Some(model::BeatAnalysis {
+                bpm: 120.0,
+                confidence: 0.9,
+                source_clip_id: Some("clip-1".to_string()),
+                analyzed_at: 12345,
+                extra: Default::default(),
+            })
+        );
+
+        // Untouched table: each row runs against seeded fields and
+        // must return the named verdict with both fields preserved.
+        let seeded_markers = crate::markers::beats_from_times(&[0.25]);
+        let untouched: Vec<(
+            &str,
+            Option<BeatDetectionPending>,
+            BeatDetectionOutcome,
+            BeatDetectionApply,
+        )> = vec![
+            (
+                "no beats",
+                Some(pending.clone()),
+                outcome(3, 1, "clip-1", BeatDetectionJobResult::NoBeats),
+                BeatDetectionApply::NoBeats,
+            ),
+            (
+                "decode failed",
+                Some(pending.clone()),
+                outcome(3, 1, "clip-1", BeatDetectionJobResult::DecodeFailed),
+                BeatDetectionApply::DecodeFailed,
+            ),
+            (
+                "stale token",
+                Some(pending.clone()),
+                outcome(2, 1, "clip-1", detected(120.0, 0.9, &[0.5])),
+                BeatDetectionApply::Stale,
+            ),
+            (
+                "stale clip id",
+                Some(pending.clone()),
+                outcome(3, 1, "clip-2", detected(120.0, 0.9, &[0.5])),
+                BeatDetectionApply::Stale,
+            ),
+            (
+                "stale clip index",
+                Some(pending.clone()),
+                outcome(3, 0, "clip-1", detected(120.0, 0.9, &[0.5])),
+                BeatDetectionApply::Stale,
+            ),
+            (
+                "no pending",
+                None,
+                outcome(3, 1, "clip-1", detected(120.0, 0.9, &[0.5])),
+                BeatDetectionApply::Stale,
+            ),
+        ];
+        for (label, row_pending, row_outcome, expected) in &untouched {
+            let mut markers = Some(seeded_markers.clone());
+            let mut analysis = Some(old_analysis.clone());
+            let verdict = apply_beat_detection_result(
+                &mut markers,
+                &mut analysis,
+                row_pending.as_ref(),
+                row_outcome,
+                999,
+            );
+            assert_eq!(&verdict, expected, "{label} verdict");
+            assert_eq!(
+                markers.as_ref(),
+                Some(&seeded_markers),
+                "{label} must not touch beat_markers"
+            );
+            assert_eq!(
+                analysis.as_ref(),
+                Some(&old_analysis),
+                "{label} must not touch beat_analysis"
+            );
+        }
+
+        // Token minting: increments, skipping the never-spawned 0
+        // on wrap (mirrors next_motion_tracking_token, T2666).
+        assert_eq!(next_beat_detection_token(0), 1);
+        assert_eq!(next_beat_detection_token(41), 42);
+        assert_eq!(next_beat_detection_token(u64::MAX), 1);
+    }
+
+    #[test]
     fn marker_change_label_and_label_only_pure_helpers() {
         // T2625 pure helpers: growth/shrinkage name the undo entry,
         // and a label-only diff (per-keystroke rename) is recognised
@@ -52589,7 +53276,7 @@ mod tests {
             restore_base: Some(base),
             verify_probe_pending: false,
         };
-        let (state, action) = step(state, I::ProbeResult(true));
+        let (mut state, action) = step(state, I::ProbeResult(true));
         assert_eq!(action, A::Restore);
         assert_eq!(state.phase, P::VerifyingRestore);
         assert_eq!(state.restore_base, Some(base));

@@ -83,6 +83,14 @@ pub const MIN_SPEED: f64 = 0.25;
 /// Maximum overall clip speed [`atempo_chain`] accepts (`4x`).
 pub const MAX_SPEED: f64 = 4.0;
 
+/// One automation-lane point: `(time_sec, value)` (see the
+/// [`MixdownClip::automation_volume`] field docs for the domains).
+pub type AutomationLanePoint = (f64, f64);
+
+/// One automation lane snapshot: [`AutomationLanePoint`]s (see the
+/// [`MixdownClip::automation_volume`] field docs for the domains).
+pub type AutomationLane = Vec<AutomationLanePoint>;
+
 /// One audio clip placed on the timeline, for [`build_timeline_mixdown_args`].
 ///
 /// All times are seconds. `source_in_sec..source_out_sec` is the span of
@@ -144,7 +152,7 @@ pub struct MixdownClip {
     /// collapsed keeping the last) rather than rejecting dirty
     /// points. Lane times must be shifted whenever
     /// `timeline_start_sec` is rebased by a caller.
-    pub automation_volume: Option<Vec<(f64, f64)>>,
+    pub automation_volume: Option<AutomationLane>,
     /// Optional track pan-automation lane snapshot (Phase 2):
     /// `(timeline_sec, pan)` points, values nominally
     /// `-1.0..=1.0`, same timeline domain and sanitization as
@@ -161,7 +169,7 @@ pub struct MixdownClip {
     /// replaces `pan` with a single constant (midpoint) segment.
     /// Fades on a split clip apply only to the first/last
     /// sub-segment, clamped to its length (see the builder docs).
-    pub automation_pan: Option<Vec<(f64, f64)>>,
+    pub automation_pan: Option<AutomationLane>,
     /// Optional clip volume-automation lane snapshot:
     /// `(clip_local_sec, absolute_linear_gain)` points in
     /// *clip-local timeline-domain* seconds — `0.0` is the
@@ -195,7 +203,7 @@ pub struct MixdownClip {
     /// shift; a left-trim must subtract the trim from the local
     /// times (dropping points before the new start) and a
     /// retime must scale them — neither transform lives here.
-    pub clip_automation_volume: Option<Vec<(f64, f64)>>,
+    pub clip_automation_volume: Option<AutomationLane>,
     /// Optional clip pan-automation lane snapshot:
     /// `(clip_local_sec, pan)` points, values nominally
     /// `-1.0..=1.0`, clip-local timeline domain and
@@ -214,7 +222,7 @@ pub struct MixdownClip {
     /// per-channel gains per sub-segment when both lanes are
     /// present (constant per sub-segment, sampled at its
     /// midpoint, as for the track lane).
-    pub clip_automation_pan: Option<Vec<(f64, f64)>>,
+    pub clip_automation_pan: Option<AutomationLane>,
 }
 
 impl Default for MixdownClip {
@@ -548,14 +556,14 @@ const AUTOMATION_PAN_MAX: f64 = 1.0;
 /// coincident times). `None` and all-invalid lanes sanitize to
 /// empty (= lane absent). Pure and non-mutating.
 fn sanitize_automation_lane(
-    points: Option<&[(f64, f64)]>,
+    points: Option<&[AutomationLanePoint]>,
     min: f64,
     max: f64,
-) -> Vec<(f64, f64)> {
+) -> AutomationLane {
     let Some(points) = points else {
         return Vec::new();
     };
-    let mut kept: Vec<(f64, f64)> = points
+    let mut kept: AutomationLane = points
         .iter()
         .filter(|(time, value)| time.is_finite() && *time >= 0.0 && value.is_finite())
         .map(|(time, value)| {
@@ -567,7 +575,7 @@ fn sanitize_automation_lane(
         })
         .collect();
     kept.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let mut out: Vec<(f64, f64)> = Vec::with_capacity(kept.len());
+    let mut out: AutomationLane = Vec::with_capacity(kept.len());
     for point in kept {
         match out.last_mut() {
             Some(last) if point.0 - last.0 <= AUTOMATION_LANE_EPS_SEC => {
@@ -587,7 +595,7 @@ fn sanitize_automation_lane(
 /// lane reads `0.0` (never reached from the builder, which checks
 /// emptiness first); a non-finite query reads the last held value
 /// (builder segment times are always finite). Pure.
-fn sample_automation_lane(points: &[(f64, f64)], time_sec: f64) -> f64 {
+fn sample_automation_lane(points: &[AutomationLanePoint], time_sec: f64) -> f64 {
     let Some(first) = points.first() else {
         return 0.0;
     };
@@ -640,7 +648,7 @@ fn sample_automation_lane(points: &[(f64, f64)], time_sec: f64) -> f64 {
 /// (validated by the caller).
 fn automation_volume_filter(
     gain: f64,
-    lane: &[(f64, f64)],
+    lane: &[AutomationLanePoint],
     seg_start_sec: f64,
     seg_duration_sec: f64,
 ) -> String {
@@ -664,12 +672,12 @@ fn automation_volume_filter(
 /// (callers check). Pure.
 fn automation_lane_breakpoints(
     gain: f64,
-    lane: &[(f64, f64)],
+    lane: &[AutomationLanePoint],
     seg_start_sec: f64,
     seg_duration_sec: f64,
-) -> Vec<(f64, f64)> {
+) -> Vec<AutomationLanePoint> {
     let seg_end_sec = seg_start_sec + seg_duration_sec;
-    let mut breakpoints: Vec<(f64, f64)> = Vec::with_capacity(lane.len() + 2);
+    let mut breakpoints: Vec<AutomationLanePoint> = Vec::with_capacity(lane.len() + 2);
     breakpoints.push((0.0, gain * sample_automation_lane(lane, seg_start_sec)));
     for &(time, value) in lane {
         if time > seg_start_sec && time < seg_end_sec {
@@ -689,7 +697,7 @@ fn automation_lane_breakpoints(
 /// interval backwards, slopes precomputed in `f64` (see
 /// [`automation_volume_filter`] for the rendering conventions).
 /// Pure string building.
-fn automation_breakpoints_expression(breakpoints: &[(f64, f64)]) -> String {
+fn automation_breakpoints_expression(breakpoints: &[AutomationLanePoint]) -> String {
     let mut expr = fmt_expr_coeff(breakpoints[breakpoints.len() - 1].1);
     for index in (0..breakpoints.len() - 1).rev() {
         let (t0, y0) = breakpoints[index];
@@ -717,7 +725,7 @@ fn automation_breakpoints_expression(breakpoints: &[(f64, f64)]) -> String {
 
 /// Whether every breakpoint value equals the first (the envelope
 /// is constant across the segment). Pure.
-fn automation_breakpoints_all_equal(breakpoints: &[(f64, f64)]) -> bool {
+fn automation_breakpoints_all_equal(breakpoints: &[AutomationLanePoint]) -> bool {
     breakpoints.iter().all(|&(_, value)| value == breakpoints[0].1)
 }
 
@@ -743,8 +751,8 @@ fn automation_breakpoints_all_equal(breakpoints: &[(f64, f64)]) -> bool {
 /// both lanes are expected sanitized.
 fn automation_volume_filter_with_clip_lane(
     gain: f64,
-    track_lane: &[(f64, f64)],
-    clip_lane_abs: &[(f64, f64)],
+    track_lane: &[AutomationLanePoint],
+    clip_lane_abs: &[AutomationLanePoint],
     seg_start_sec: f64,
     seg_duration_sec: f64,
 ) -> String {
@@ -791,7 +799,7 @@ fn automation_volume_filter_with_clip_lane(
 /// and `clip_start` is validated finite, so an overflowing sum
 /// can only land past the clip's (finite) end, where the
 /// interior-point checks simply never select it. Pure.
-fn clip_lane_absolute(lane: &[(f64, f64)], clip_start_sec: f64) -> Vec<(f64, f64)> {
+fn clip_lane_absolute(lane: &[AutomationLanePoint], clip_start_sec: f64) -> AutomationLane {
     lane.iter()
         .map(|&(time, value)| (clip_start_sec + time, value))
         .collect()
@@ -803,10 +811,10 @@ fn clip_lane_absolute(lane: &[(f64, f64)], clip_start_sec: f64) -> Vec<(f64, f64
 /// lane whose points all lie outside/on the span edges) yields
 /// the single whole-clip span — no split. Pure.
 fn automation_pan_segments(
-    lane: &[(f64, f64)],
+    lane: &[AutomationLanePoint],
     clip_start_sec: f64,
     clip_end_sec: f64,
-) -> Vec<(f64, f64)> {
+) -> Vec<AutomationLanePoint> {
     automation_pan_segments_with_clip_lane(lane, &[], clip_start_sec, clip_end_sec)
 }
 
@@ -820,11 +828,11 @@ fn automation_pan_segments(
 /// sanitized (strictly increasing); the merged bounds are
 /// sorted regardless. Pure.
 fn automation_pan_segments_with_clip_lane(
-    track_lane: &[(f64, f64)],
-    clip_lane_abs: &[(f64, f64)],
+    track_lane: &[AutomationLanePoint],
+    clip_lane_abs: &[AutomationLanePoint],
     clip_start_sec: f64,
     clip_end_sec: f64,
-) -> Vec<(f64, f64)> {
+) -> Vec<AutomationLanePoint> {
     let mut bounds: Vec<f64> = vec![clip_start_sec];
     for &(time, _value) in track_lane.iter().chain(clip_lane_abs.iter()) {
         if time > clip_start_sec && time < clip_end_sec {
@@ -858,16 +866,16 @@ struct ValidatedClip {
     left_gain: f32,
     right_gain: f32,
     /// Sanitized track volume lane copy (empty = lane absent).
-    volume_lane: Vec<(f64, f64)>,
+    volume_lane: AutomationLane,
     /// Sanitized track pan lane copy (empty = lane absent).
-    pan_lane: Vec<(f64, f64)>,
+    pan_lane: AutomationLane,
     /// Sanitized clip volume lane copy, clip-local seconds
     /// (empty = lane absent); mapped to absolute timeline
     /// seconds by the builder via [`clip_lane_absolute`].
-    clip_volume_lane: Vec<(f64, f64)>,
+    clip_volume_lane: AutomationLane,
     /// Sanitized clip pan lane copy, clip-local seconds
     /// (empty = lane absent).
-    clip_pan_lane: Vec<(f64, f64)>,
+    clip_pan_lane: AutomationLane,
 }
 
 /// Validate one clip, returning its derived filter facts. `index` is
@@ -1790,11 +1798,11 @@ fn extractor_rack_pan_base(track: &model::Track) -> f64 {
 /// linear between points, holding the last value after it.
 /// `anchor` is clamped into `min..=max` defensively.
 fn anchor_automation_lane(
-    mut points: Vec<(f64, f64)>,
+    mut points: AutomationLane,
     anchor: f64,
     min: f64,
     max: f64,
-) -> Vec<(f64, f64)> {
+) -> AutomationLane {
     let anchor = anchor.clamp(min, max);
     let anchor = if anchor == 0.0 { 0.0 } else { anchor };
     if points
@@ -1811,14 +1819,17 @@ fn anchor_automation_lane(
 /// extractors); `None` stays `None`.
 fn extractor_lane_tuples(
     points: &Option<Vec<model::AutomationPoint>>,
-) -> Option<Vec<(f64, f64)>> {
+) -> Option<AutomationLane> {
     points.as_ref().map(|points| {
         points
             .iter()
             .map(|point| (point.time, point.value))
-            .collect::<Vec<(f64, f64)>>()
+            .collect::<AutomationLane>()
     })
 }
+
+/// Extractor lane pair: `(volume, pan)` lanes (`None` = absent).
+type AutomationLanePair = (Option<AutomationLane>, Option<AutomationLane>);
 
 /// One track's effective automation lanes for extraction
 /// (Phase 2): `track.automation` volume/pan lanes, sanitized
@@ -1837,7 +1848,7 @@ fn extractor_track_automation_lanes(
     track: &model::Track,
     volume_anchor: f64,
     pan_anchor: f64,
-) -> (Option<Vec<(f64, f64)>>, Option<Vec<(f64, f64)>>) {
+) -> AutomationLanePair {
     if track.automation_mode.as_deref() == Some("off") {
         return (None, None);
     }
@@ -1902,7 +1913,7 @@ fn extractor_track_automation_lanes(
 fn extractor_clip_automation_lanes(
     clip: &model::Clip,
     volume_anchor: f64,
-) -> (Option<Vec<(f64, f64)>>, Option<Vec<(f64, f64)>>) {
+) -> AutomationLanePair {
     let Some(automation) = &clip.automation else {
         return (None, None);
     };
@@ -1986,6 +1997,11 @@ fn extractor_clip_is_audio_capable(
         None => track_type == model::TrackType::Audio,
     }
 }
+
+/// Result of the counting extractors: `(clips, skipped)`, where
+/// `skipped` counts the candidates not emitted (see
+/// [`mixdown_clips_from_project_with_skipped`] for the exact rules).
+pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 
 /// Extract [`MixdownClip`]s from a typed project, also counting the
 /// candidate clips that were skipped (see below). Tracks are iterated
@@ -2121,7 +2137,7 @@ fn extractor_clip_is_audio_capable(
 pub fn mixdown_clips_from_project_with_skipped(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
-) -> (Vec<MixdownClip>, usize) {
+) -> MixdownClipsWithSkipped {
     mixdown_clips_from_project_with_skipped_impl(project, media_paths, None)
 }
 
@@ -2142,7 +2158,7 @@ pub fn mixdown_clips_from_project_with_master_override(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     master_override: Option<f32>,
-) -> (Vec<MixdownClip>, usize) {
+) -> MixdownClipsWithSkipped {
     mixdown_clips_from_project_with_skipped_impl(
         project,
         media_paths,
@@ -2157,7 +2173,7 @@ fn mixdown_clips_from_project_with_skipped_impl(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     master_override: Option<f64>,
-) -> (Vec<MixdownClip>, usize) {
+) -> MixdownClipsWithSkipped {
     let timeline = &project.timeline;
     let master_gain = match master_override {
         Some(value) => extractor_clamped_gain(value),
@@ -2315,7 +2331,7 @@ pub fn mixdown_clips_for_track(
     project: &model::Project,
     track_index: usize,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
-) -> (Vec<MixdownClip>, usize) {
+) -> MixdownClipsWithSkipped {
     let Some(track) = project.timeline.tracks.get(track_index) else {
         return (Vec::new(), 0);
     };
@@ -2354,7 +2370,7 @@ pub fn mixdown_clips_for_track_name(
     project: &model::Project,
     name: &str,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
-) -> (Vec<MixdownClip>, usize) {
+) -> MixdownClipsWithSkipped {
     let trimmed_name = name.trim();
     let Some(track_index) = project
         .timeline
@@ -2366,6 +2382,11 @@ pub fn mixdown_clips_for_track_name(
     };
     mixdown_clips_for_track(project, track_index, media_paths)
 }
+
+/// One track stem: `(name, clips)`, where `name` is the track id
+/// in [`stem_clips_by_track`] and the stem file name in
+/// [`stem_export_plan`].
+pub type MixdownStem = (String, Vec<MixdownClip>);
 
 /// Group extracted clips by track for stem mixdowns: one
 /// `(track_id, clips)` entry per timeline track that yields at
@@ -2386,12 +2407,12 @@ pub fn mixdown_clips_for_track_name(
 pub fn stem_clips_by_track(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Vec<(String, Vec<MixdownClip>)> {
+) -> Vec<MixdownStem> {
     // Same single-track filtered-clone delegation as
     // `mixdown_clips_for_track`, reusing one clone buffer instead of
     // cloning the whole project per track.
     let mut filtered = project.clone();
-    let mut stems: Vec<(String, Vec<MixdownClip>)> = Vec::new();
+    let mut stems: Vec<MixdownStem> = Vec::new();
     for track in &project.timeline.tracks {
         filtered.timeline.tracks = vec![track.clone()];
         let (clips, _skipped) = mixdown_clips_from_project_with_skipped_impl(
@@ -2559,7 +2580,7 @@ pub fn stem_export_plan(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     extension: &str,
-) -> Vec<(String, Vec<MixdownClip>)> {
+) -> Vec<MixdownStem> {
     let stems = stem_clips_by_track(project, media_paths);
     if stems.is_empty() {
         return Vec::new();
@@ -2690,7 +2711,7 @@ pub fn mixdown_plan_hash(clips: &[MixdownClip]) -> u64 {
             &clip.clip_automation_volume,
             &clip.clip_automation_pan,
         ] {
-            let points: &[(f64, f64)] = lane.as_deref().unwrap_or(&[]);
+            let points: &[AutomationLanePoint] = lane.as_deref().unwrap_or(&[]);
             hash = fnv1a64_update(hash, &[SEPARATOR]);
             hash = fnv1a64_update(hash, &(points.len() as u64).to_le_bytes());
             for &(time, value) in points {
@@ -3807,7 +3828,7 @@ mod tests {
         .expect("minimal project JSON must parse")
     }
 
-    fn fx_extract(project: &model::Project) -> (Vec<MixdownClip>, usize) {
+    fn fx_extract(project: &model::Project) -> MixdownClipsWithSkipped {
         mixdown_clips_from_project_with_skipped(project, &|media_id: &str| {
             if media_id == "missing" {
                 None

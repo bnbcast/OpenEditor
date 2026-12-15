@@ -21,6 +21,11 @@
 //! streams ffmpeg's stdout in bounded chunks through an incremental
 //! bucketizer (see `decode_peaks_blocking`): retained memory is
 //! O(buckets + chunk), never the whole decoded file.
+//! [`spawn_mono_decode`] exposes the same mono 8 kHz `f32le` stream
+//! as one collected `Vec<f32>` (capped at
+//! [`MONO_DECODE_MAX_SAMPLES`]; empty on any failure, like the
+//! peaks path) for callers that need the samples themselves —
+//! beat detection (T2732) runs `markers::detect_beats` over them.
 //! [`peaks_from_audio_file`] is the synchronous counterpart for callers
 //! holding an explicit ffmpeg path: it decodes to a temporary stereo
 //! 48 kHz WAV (see [`build_peaks_decode_args`]), reads it back with
@@ -2285,6 +2290,91 @@ pub fn decode_peaks_for_media(
     rx
 }
 
+/// Sample rate of the mono decode stream ([`spawn_mono_decode`],
+/// [`decode_peaks_for_media`]): 8 kHz, matching the `-ar 8000` argv
+/// token in `decode_args`.
+pub(crate) const MONO_DECODE_SAMPLE_RATE: u32 = 8000;
+
+/// Retention cap for [`spawn_mono_decode`]: two hours of mono
+/// samples at [`MONO_DECODE_SAMPLE_RATE`] (57,600,000 samples,
+/// ~230 MB as `f32` — large, but bounded, and only reached by a
+/// genuinely two-hour-plus source). Samples past the cap are
+/// drained and discarded, so the delivered `Vec` is the file's
+/// prefix; callers needing whole-file samples (beat detection,
+/// T2732) therefore analyse the first two hours of longer media.
+pub(crate) const MONO_DECODE_MAX_SAMPLES: usize = 2 * 60 * 60 * 8000;
+
+/// Appends `chunk` to `buf`, truncated to at most `cap` samples in
+/// total: once `buf` holds `cap` samples nothing more is retained
+/// (the stream keeps draining upstream — see
+/// `decode_mono_blocking`). Pure; unit-tested directly.
+fn append_mono_samples_capped(buf: &mut Vec<f32>, chunk: &[f32], cap: usize) {
+    if buf.len() >= cap {
+        return;
+    }
+    let take = (cap - buf.len()).min(chunk.len());
+    buf.extend_from_slice(&chunk[..take]);
+}
+
+/// Synchronous mono decode behind [`spawn_mono_decode`]: collects
+/// the whole [`stream_decoded_samples`] stream (the private
+/// chunk-decoder feed, `-ac 1 -ar 8000 -f f32le` per [`decode_args`])
+/// into one `Vec`, capped at `cap` samples via
+/// [`append_mono_samples_capped`], and empty on any failure
+/// (spawn, read, non-zero exit, or the inherited
+/// [`DECODE_TIMEOUT_PER_PASS`] deadline — a hung or very slow
+/// decode therefore yields no partial samples, like the peaks
+/// path). No sidecar cache: unlike peaks, the samples themselves
+/// are the product here.
+fn decode_mono_blocking(path: &Path, cap: usize) -> Vec<f32> {
+    let mut samples: Vec<f32> = Vec::new();
+    let decoded = stream_decoded_samples(path, &mut |chunk| {
+        append_mono_samples_capped(&mut samples, chunk, cap);
+    });
+    match decoded {
+        Some(_) => samples,
+        None => Vec::new(),
+    }
+}
+
+/// Decodes `path` to mono 8 kHz `f32` samples on a background
+/// thread and sends the collected `Vec<f32>` over a channel (the
+/// [`decode_peaks_for_media`] spawn pattern: named thread, a
+/// cloned sender so a spawn failure still reports `Vec::new()`
+/// instead of disconnecting, and the receiver yields exactly one
+/// `Vec` — or disconnects if the send fails because the caller
+/// dropped it).
+///
+/// Every failure — ffmpeg missing/failing to spawn, a decode
+/// failure, a read error, or the per-pass decode timeout
+/// ([`DECODE_TIMEOUT_PER_PASS`], inherited from the underlying
+/// stream) — sends an empty `Vec`, so callers can treat empty as
+/// "no samples" exactly like the peaks path. Successful decodes
+/// are capped at [`MONO_DECODE_MAX_SAMPLES`] (2 h at
+/// [`MONO_DECODE_SAMPLE_RATE`]; the retained prefix is delivered).
+/// Runs off the caller's thread; the standard consumer is a
+/// worker that blocks on `recv()` (app beat detection, T2732).
+pub(crate) fn spawn_mono_decode(
+    path: impl AsRef<Path> + Send + 'static,
+) -> Receiver<Vec<f32>> {
+    let (tx, rx) = channel::<Vec<f32>>();
+    let path = path.as_ref().to_path_buf();
+    // Clone the sender so a spawn failure can still report
+    // `Vec::new()` through the original handle instead of leaving
+    // `rx` disconnected (the `decode_peaks_for_media` pattern).
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mono-decode".to_string())
+        .spawn(move || {
+            let samples = decode_mono_blocking(&path, MONO_DECODE_MAX_SAMPLES);
+            let _ = thread_tx.send(samples);
+        });
+    if spawned.is_err() {
+        let _ = tx.send(Vec::new());
+    }
+    rx
+}
+
 /// Synchronous decode behind [`decode_peaks_for_media`]; empty on error.
 ///
 /// Streaming, in two passes over the ffmpeg pipe. The floor partition
@@ -4526,6 +4616,47 @@ mod tests {
     }
 
     #[test]
+    fn mono_decode_constants_match_decode_args() {
+        // T2732: `spawn_mono_decode` consumers pass
+        // `MONO_DECODE_SAMPLE_RATE` to `markers::detect_beats`, so
+        // the const must stay the `-ar` token of the shared argv
+        // (and `-ac 1` / `-f f32le` is what makes it mono f32);
+        // the cap is exactly two hours at that rate.
+        let args = decode_args(Path::new("clip.wav"));
+        let token_after = |flag: &str| {
+            let pos = args
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("{flag} present in argv"));
+            args[pos + 1].to_string_lossy().into_owned()
+        };
+        assert_eq!(token_after("-ac"), "1");
+        assert_eq!(token_after("-ar"), MONO_DECODE_SAMPLE_RATE.to_string());
+        assert_eq!(token_after("-f"), "f32le");
+        assert_eq!(
+            MONO_DECODE_MAX_SAMPLES,
+            2 * 60 * 60 * MONO_DECODE_SAMPLE_RATE as usize
+        );
+    }
+
+    #[test]
+    fn append_mono_samples_capped_truncates_at_cap() {
+        // T2732 pure cap table: under-cap appends whole, the
+        // crossing chunk truncates, at/over cap and cap 0 retain
+        // nothing further.
+        let mut buf: Vec<f32> = Vec::new();
+        append_mono_samples_capped(&mut buf, &[1.0, 2.0], 5);
+        assert_eq!(buf, vec![1.0, 2.0]);
+        append_mono_samples_capped(&mut buf, &[3.0, 4.0, 5.0, 6.0], 5);
+        assert_eq!(buf, vec![1.0, 2.0, 3.0, 4.0, 5.0], "crossing chunk truncates");
+        append_mono_samples_capped(&mut buf, &[7.0], 5);
+        assert_eq!(buf.len(), 5, "at cap retains nothing more");
+        let mut empty: Vec<f32> = Vec::new();
+        append_mono_samples_capped(&mut empty, &[1.0], 0);
+        assert!(empty.is_empty(), "cap 0 retains nothing");
+    }
+
+    #[test]
     fn build_peaks_decode_args_exact_stereo_argv() {
         // Delegated to `editor_core::decode_args::build_audio_wav_args`
         // at (2, 48000): `-hide_banner` heads the exact 15-token argv.
@@ -4736,6 +4867,20 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("decode thread must send a result");
         assert!(peaks.is_empty());
+    }
+
+    #[test]
+    fn spawn_mono_decode_of_missing_file_sends_empty_vec() {
+        // T2732: same contract as the peaks decode above — ffmpeg
+        // absent, or present-but-unable-to-open the path: either
+        // way the channel delivers one empty vec (the beat worker
+        // maps that to its decode-failed outcome, fields untouched).
+        let missing = PathBuf::from("waveform-definitely-missing-media.xyz");
+        let rx = spawn_mono_decode(missing);
+        let samples = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("mono decode thread must send a result");
+        assert!(samples.is_empty());
     }
 
     #[test]

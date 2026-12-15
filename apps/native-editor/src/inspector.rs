@@ -281,7 +281,14 @@
 //! [`GREENSCREEN_APPLY_NOTE`]). The web preview eyedropper
 //! ("Pick color from preview", the `color-monitor-store` key
 //! picker) has no native counterpart and is not offered; the
-//! section's colour button is the ordinary egui picker.
+//! section's colour button is the ordinary egui picker. Since
+//! T2726 the section also latches a one-shot Sample-background
+//! request beside the picker
+//! ([`GreenScreenProps::sample_bg_requested`], preserved by
+//! sanitize, in no differ, never seeded); the app host consumes
+//! it against the retained preview frame's corners via
+//! [`median_corner_color`] / [`corners_disagree`] (STOP-reported
+//! app hunk — see [`ClipPropsView::greenscreen`]).
 //! UltraKey audit (T2615, no UI added): web `UltraKeyControls`
 //! edits a *separate* pro effect (`"ultra-key"`):
 //! key colour as `keyR`/`keyG`/`keyB` `0..255` ints plus
@@ -687,6 +694,14 @@ pub const SPEED_RAMP_SUMMARY_NOTE: &str =
 /// are made in the Transitions window.
 pub const TRANSITION_VIEW_ONLY_NOTE: &str =
     "Transitions live on the track — duration edits save to the cut after this clip";
+/// Honest export note shown in the Transition section when the
+/// selected cut is a Morph Cut (T2713, T2726): morph-cut rendering
+/// needs the web's optical-flow analysis, which has no native
+/// counterpart, so native export rejects the cut by name instead
+/// of silently substituting a dissolve. Shown only while the
+/// selected cut is a Morph Cut (see
+/// [`render_transition_snapshot_section`]).
+pub const MORPH_CUT_EXPORT_NOTE: &str = "Morph Cut uses web optical-flow analysis — native export rejects it instead of substituting a dissolve; change the kind to export";
 /// Honest scope note shown in the Multicam section (T2505): angle
 /// names (T2537), offsets, and audio mode are stored on the
 /// project-level multicam source (`model::Project::multicam_sources`),
@@ -810,6 +825,12 @@ pub const DEFAULT_GREENSCREEN_SPILL_SUPPRESSION: f32 = 0.0;
 /// (`keyColor || { r: 0, g: 1, b: 0 }`), also the per-channel
 /// non-finite / missing sanitize fallbacks.
 pub const DEFAULT_GREENSCREEN_KEY_COLOR: [f32; 3] = [0.0, 1.0, 0.0];
+/// Corner-disagreement threshold for background sampling (T2726):
+/// a sampled frame's corner colours "disagree" — the backdrop is
+/// not one flat colour, so a median key would be a guess — when
+/// any channel's spread across the corners exceeds this many
+/// `u8` steps (of `255`). See [`corners_disagree`].
+pub const GREENSCREEN_CORNER_DISAGREE_THRESHOLD: u8 = 32;
 /// Minimum blend opacity, in percent (web `BlendingSection.tsx`
 /// Blend Opacity slider `min=0`; stored on the model as
 /// `blendOpacity` on the `0..100` scale).
@@ -2926,6 +2947,16 @@ pub struct ClipPropsView {
     /// [`sanitize`](Self::sanitize) via
     /// [`sanitize_greenscreen_props`] (all unit fields `0..=1`,
     /// non-finite -> per-field web defaults).
+    ///
+    /// Sample request (T2726): the section's "Sample background"
+    /// button latches
+    /// [`sample_bg_requested`](GreenScreenProps::sample_bg_requested)
+    /// on this snapshot; the app host clears it after consuming
+    /// (STOP-reported app hunk beside the chroma write-back —
+    /// corner median/disagreement helpers
+    /// [`median_corner_color`] / [`corners_disagree`] live here so
+    /// that hunk stays thin). The flag is never seeded, is
+    /// preserved by sanitize, and is in neither differ.
     pub greenscreen: Option<GreenScreenProps>,
     /// Blending snapshot for the Blending section (T2624,
     /// migration 3.5.3 remainder): this clip's blend mode (one of
@@ -3353,7 +3384,9 @@ impl ClipPropsView {
         // `0..=1` with per-field web fallbacks via
         // `sanitize_greenscreen_props`. `Some` stays `Some`
         // (a resolved disabled snapshot is a meaningful state,
-        // like the crop identity).
+        // like the crop identity). `sample_bg_requested` is
+        // deliberately preserved: the app host clears it after
+        // consuming a Sample click (see `greenscreen`).
         if let Some(greenscreen) = self.greenscreen.as_mut() {
             sanitize_greenscreen_props(greenscreen);
         }
@@ -4842,7 +4875,8 @@ pub fn render_speed_ramp_section(
 /// preserved.
 ///
 /// Honest scope (see [`TRANSITION_VIEW_ONLY_NOTE`], always
-/// shown): this fn only edits view state. `model::Clip` has no
+/// shown, plus [`MORPH_CUT_EXPORT_NOTE`] when the copied-back cut
+/// is a Morph Cut — T2713/T2726): this fn only edits view state. `model::Clip` has no
 /// transition storage and [`ClipPropsView::apply_to_model_clip`]
 /// takes no track, so persistence is the app host's job (T2465):
 /// it seeds the snapshot pair from the cut after the selected
@@ -4876,6 +4910,22 @@ pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipProp
     }
     view.transition = cut;
     ui.label(egui::RichText::new(TRANSITION_VIEW_ONLY_NOTE).small().weak());
+    // Morph Cut export honesty (T2713/T2726): checked on the
+    // post-render copy-back so the note follows the kind the
+    // section now holds, not the pre-render seed.
+    if selected_cut_is_morph_cut(view) {
+        ui.label(egui::RichText::new(MORPH_CUT_EXPORT_NOTE).small().weak());
+    }
+}
+
+/// Whether the view's selected cut is a Morph Cut (T2726): the
+/// gate for [`MORPH_CUT_EXPORT_NOTE`] in
+/// [`render_transition_snapshot_section`]. `None` (unseeded) and
+/// every other kind are `false`. Pure.
+fn selected_cut_is_morph_cut(view: &ClipPropsView) -> bool {
+    view.transition
+        .as_ref()
+        .is_some_and(|cut| cut.kind == crate::transitions::TransitionKind::MorphCut)
 }
 
 /// One angle row of a multicam source, as shown/edited by the Multicam
@@ -6726,6 +6776,27 @@ pub struct GreenScreenProps {
     /// multicam/masking there is no second data level to resolve
     /// from, so `from_model_clip*` always seeds `true`.
     pub resolved: bool,
+    /// One-shot "Sample background" request (T2726, T2691 §4): set
+    /// by the Green Screen section's Sample button (beside the key
+    /// colour picker); the app host clears it after consuming it
+    /// — reading the corners of the retained preview frame,
+    /// refusing with a status when they disagree (see
+    /// [`corners_disagree`]), and otherwise writing the median
+    /// corner colour ([`median_corner_color`]) into
+    /// `key_r`/`key_g`/`key_b` through the existing
+    /// differ-gated chroma write-back (STOP-reported app hunk —
+    /// the frame lives in the app's preview pane, not here).
+    /// Preserved by [`sanitize_greenscreen_props`] like
+    /// `PlanarProps::track_requested` (a pending request must
+    /// survive sanitizes until the app handles it); never seeded
+    /// from the model (both seed paths start `false`); and
+    /// deliberately absent from every differ —
+    /// [`greenscreen_props_differ_from_model`] compares only via
+    /// [`to_model_chroma_key_option`](Self::to_model_chroma_key_option),
+    /// which ignores it, and neither `changed_fields` list reports
+    /// the snapshot at all — so a latched flag alone never
+    /// materializes a chroma write.
+    pub sample_bg_requested: bool,
 }
 
 impl Default for GreenScreenProps {
@@ -6741,6 +6812,7 @@ impl Default for GreenScreenProps {
             edge_softness: DEFAULT_GREENSCREEN_EDGE_SOFTNESS,
             spill_suppression: DEFAULT_GREENSCREEN_SPILL_SUPPRESSION,
             resolved: false,
+            sample_bg_requested: false,
         }
     }
 }
@@ -6819,9 +6891,13 @@ pub fn clamp_greenscreen_threshold(value: f32, fallback: f32) -> f32 {
 /// (green channel defaults for the colour, tolerance `0.3`, edge
 /// softness `0.1`, spill `0`), so out-of-range stored values
 /// saturate and non-finite ones read as the defaults the web
-/// engine itself falls back to. `enabled` and
-/// [`resolved`](GreenScreenProps::resolved) are left untouched,
-/// and a snapshot stays `Some` at the view level (unlike the
+/// engine itself falls back to. `enabled`,
+/// [`resolved`](GreenScreenProps::resolved), and
+/// [`sample_bg_requested`](GreenScreenProps::sample_bg_requested)
+/// are left untouched (the request flag is preserved like
+/// `PlanarProps::track_requested`: the app host clears it after
+/// consuming a Sample click, and sanitizes must not drop a
+/// pending one), and a snapshot stays `Some` at the view level (unlike the
 /// multicam blank-id drop: disabled is a meaningful resolved
 /// state, exactly like the crop identity). Pure.
 pub fn sanitize_greenscreen_props(props: &mut GreenScreenProps) {
@@ -6902,7 +6978,11 @@ fn greenscreen_effect_number(effect: &model::Effect, key: &str) -> Option<f64> {
 ///
 /// An `"ultra-key"` effect is deliberately *not* a seed source
 /// (a different pro effect with different params — see the
-/// module docs). Pure: reads `clip` only.
+/// module docs). The
+/// [`sample_bg_requested`](GreenScreenProps::sample_bg_requested)
+/// flag is never seeded (`false` on every path, including the
+/// `..Default` disabled-defaults path): it is a one-shot UI
+/// request, not model state. Pure: reads `clip` only.
 pub fn greenscreen_props_from_model_clip(clip: &model::Clip) -> Option<GreenScreenProps> {
     if let Some(effect) = clip.effects.iter().find(|e| e.effect_type == "chromaKey") {
         let key_color = effect.params.get("keyColor");
@@ -6927,6 +7007,7 @@ pub fn greenscreen_props_from_model_clip(clip: &model::Clip) -> Option<GreenScre
             edge_softness: threshold("edgeSoftness", DEFAULT_GREENSCREEN_EDGE_SOFTNESS),
             spill_suppression: threshold("spillSuppression", DEFAULT_GREENSCREEN_SPILL_SUPPRESSION),
             resolved: true,
+            sample_bg_requested: false,
         };
         props.sanitize();
         return Some(props);
@@ -6959,6 +7040,7 @@ pub fn greenscreen_props_from_model_clip(clip: &model::Clip) -> Option<GreenScre
                 DEFAULT_GREENSCREEN_SPILL_SUPPRESSION,
             ),
             resolved: true,
+            sample_bg_requested: false,
         };
         props.sanitize();
         return Some(props);
@@ -6991,8 +7073,12 @@ pub fn greenscreen_props_from_model_clip(clip: &model::Clip) -> Option<GreenScre
 /// for unresolved snapshots: there is no seeded model data to
 /// persist, so an unseeded placeholder never writes (the crop
 /// unresolved rule). Exact `==` on the converted settings,
-/// matching the file's no-epsilon convention. Pure: reads both
-/// inputs only.
+/// matching the file's no-epsilon convention. The
+/// [`sample_bg_requested`](GreenScreenProps::sample_bg_requested)
+/// flag is *not* compared (it has no model spelling and
+/// `to_model_chroma_key_option` ignores it): a latched Sample
+/// request alone never differs — only the colour the app writes
+/// after consuming it does. Pure: reads both inputs only.
 pub fn greenscreen_props_differ_from_model(props: &GreenScreenProps, clip: &model::Clip) -> bool {
     if !props.resolved {
         return false;
@@ -7002,13 +7088,74 @@ pub fn greenscreen_props_differ_from_model(props: &GreenScreenProps, clip: &mode
     props.to_model_chroma_key_option() != seeded.to_model_chroma_key_option()
 }
 
+/// Per-channel median of sampled corner colours (`[r, g, b]`
+/// bytes, T2726): for each channel the values are sorted and the
+/// middle value taken — for an even count (the usual four frame
+/// corners) the mean of the two middle values, truncated to
+/// `u8` — so one aberrant corner (a watermark, a subject touching
+/// an edge) cannot swing the result the way a mean or a single
+/// corner pick would. Pure helper for the app host's Sample
+/// consume (STOP-reported app hunk): the app reads the four
+/// corners off its retained preview frame and passes them here;
+/// this fn touches no frame and no model. An empty slice yields
+/// `[0, 0, 0]` (documented sentinel — callers must gate on a
+/// non-empty sample before trusting the result; [`corners_disagree`]
+/// on the same empty input is `false`, i.e. no evidence either
+/// way, so neither helper invents a colour or a refusal).
+pub fn median_corner_color(corners: &[[u8; 3]]) -> [u8; 3] {
+    if corners.is_empty() {
+        return [0, 0, 0];
+    }
+    let mut median = [0u8; 3];
+    for (channel, out) in median.iter_mut().enumerate() {
+        let mut values: Vec<u8> = corners.iter().map(|corner| corner[channel]).collect();
+        values.sort_unstable();
+        let mid = values.len() / 2;
+        *out = if values.len() % 2 == 1 {
+            values[mid]
+        } else {
+            ((u16::from(values[mid - 1]) + u16::from(values[mid])) / 2) as u8
+        };
+    }
+    median
+}
+
+/// Whether sampled corner colours disagree enough that no single
+/// key colour fits the backdrop (T2726): any channel spreads by
+/// more than [`GREENSCREEN_CORNER_DISAGREE_THRESHOLD`] (`u8`
+/// steps) between its darkest and brightest corner. The app host
+/// refuses a Sample request with a status on `true` rather than
+/// keying on a guessed median (the corners are probably not
+/// backdrop at all — subject, gradient, or a lagging preview
+/// frame). Empty and single-corner inputs never disagree (no
+/// spread to measure). Pure.
+pub fn corners_disagree(corners: &[[u8; 3]]) -> bool {
+    if corners.len() < 2 {
+        return false;
+    }
+    (0..3).any(|channel| {
+        let min = corners.iter().map(|corner| corner[channel]).min();
+        let max = corners.iter().map(|corner| corner[channel]).max();
+        match (min, max) {
+            (Some(low), Some(high)) => {
+                high.saturating_sub(low) > GREENSCREEN_CORNER_DISAGREE_THRESHOLD
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Render the Green Screen section (T2615, migration 3.5.6): a
 /// "Green Screen" collapsing section over a [`GreenScreenProps`]
 /// snapshot, sanitized first. An enable toggle labelled like
 /// web's (`"Enable chroma key"`); while enabled, a key-colour
 /// picker row (the ordinary egui colour button over the `0..=1`
 /// channels — web's preview eyedropper has no native counterpart
-/// and is not offered) and one percent slider per threshold
+/// and is not offered) with a "Sample background" button beside
+/// it (T2726) that only latches
+/// [`sample_bg_requested`](GreenScreenProps::sample_bg_requested)
+/// for the app host to consume against the preview frame, and
+/// one percent slider per threshold
 /// (web `PropertySlider` shape: `0..=1`, shown as `%`), sanitized
 /// after each row; while disabled, the editors are hidden (web
 /// parity). Closes with [`GREENSCREEN_APPLY_NOTE`].
@@ -7054,8 +7201,9 @@ fn show_greenscreen_controls(ui: &mut egui::Ui, props: &mut GreenScreenProps) {
         // Key-colour picker (web `ColorPicker` shape): the egui
         // colour button over the `0..=1` channels, alpha pinned
         // opaque — the same widget+conversion the Text section's
-        // background colour uses. No preview eyedropper exists
-        // natively, so none is offered.
+        // background colour uses. No per-pixel preview eyedropper
+        // exists natively; the Sample button below latches a
+        // corner-median request for the app host instead.
         ui.horizontal(|ui| {
             ui.label("Key color");
             let mut color =
@@ -7073,6 +7221,18 @@ fn show_greenscreen_controls(ui: &mut egui::Ui, props: &mut GreenScreenProps) {
                 props.key_r = f32::from(color.r()) / 255.0;
                 props.key_g = f32::from(color.g()) / 255.0;
                 props.key_b = f32::from(color.b()) / 255.0;
+            }
+            // Sample background (T2726): one-shot request only —
+            // the corners are read from the app's retained preview
+            // frame at the app boundary (STOP-reported hunk), not
+            // here; sanitize preserves the latched flag until the
+            // app host clears it after consuming.
+            if ui
+                .button("Sample background")
+                .on_hover_text("Use the preview frame's corner colours as the key colour")
+                .clicked()
+            {
+                props.sample_bg_requested = true;
             }
         });
         sanitize_greenscreen_props(props);
@@ -16174,6 +16334,7 @@ mod tests {
                 edge_softness: 0.1,
                 spill_suppression: 0.0,
                 resolved: resolved_flag,
+                sample_bg_requested: false,
             });
             view
         };
@@ -17446,6 +17607,7 @@ mod tests {
             edge_softness: -0.0,
             spill_suppression: 2.0,
             resolved: true,
+            sample_bg_requested: false,
         });
         view.sanitize();
         let props = view.greenscreen.expect("snapshot stays Some");
@@ -17469,6 +17631,7 @@ mod tests {
             edge_softness: f32::NAN,
             spill_suppression: f32::INFINITY,
             resolved: true,
+            sample_bg_requested: false,
         };
         props.sanitize();
         assert_eq!(props.key_g, DEFAULT_GREENSCREEN_KEY_COLOR[1]);
@@ -17487,6 +17650,7 @@ mod tests {
             edge_softness: 0.25,
             spill_suppression: 0.125,
             resolved: true,
+            sample_bg_requested: false,
         };
         let before = props.clone();
         sanitize_greenscreen_props(&mut props);
@@ -17584,6 +17748,7 @@ mod tests {
             edge_softness: 0.5,
             spill_suppression: 0.25,
             resolved: true,
+            sample_bg_requested: false,
         });
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
         assert!(!has_unsynced_changes(&view, &clip));
@@ -17616,6 +17781,7 @@ mod tests {
             edge_softness: 0.25,
             spill_suppression: 0.125,
             resolved: true,
+            sample_bg_requested: false,
         };
         let mut props = enabled.clone();
         let ctx = egui::Context::default();
@@ -17693,6 +17859,202 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.greenscreen, None);
+    }
+
+    #[test]
+    fn greenscreen_sample_bg_flag_sanitize_seed_and_differ() {
+        // T2726: the Sample-background request flag is UI-only —
+        // never seeded from the model on any path (typed settings,
+        // `"chromaKey"` effect, or the disabled-defaults path).
+        for clip in [sample_model_clip(), keyed_model_clip(), chroma_key_effect_clip()] {
+            let seeded = greenscreen_props_from_model_clip(&clip).expect("always seeds Some");
+            assert!(!seeded.sample_bg_requested);
+            assert_eq!(
+                ClipPropsView::from_model_clip(&clip)
+                    .greenscreen
+                    .expect("from_model seeds")
+                    .sample_bg_requested,
+                false
+            );
+        }
+        assert!(!GreenScreenProps::default().sample_bg_requested);
+
+        // Sanitize preserves a latched flag (the
+        // `track_requested` rule), at both the props and the
+        // view level, while still clamping the unit fields.
+        let mut props = GreenScreenProps {
+            enabled: true,
+            key_r: f32::NAN,
+            sample_bg_requested: true,
+            ..GreenScreenProps::default()
+        };
+        props.sanitize();
+        assert!(props.sample_bg_requested);
+        assert_eq!(props.key_r, DEFAULT_GREENSCREEN_KEY_COLOR[0]);
+
+        let keyed = keyed_model_clip();
+        let seeded = greenscreen_props_from_model_clip(&keyed).expect("seeded");
+        let mut view = ClipPropsView::from_model_clip(&keyed);
+        let baseline = view.clone();
+        view.greenscreen.as_mut().expect("seeded").sample_bg_requested = true;
+        view.sanitize();
+        assert!(
+            view.greenscreen
+                .as_ref()
+                .expect("snapshot stays Some")
+                .sample_bg_requested,
+            "view sanitize preserves the pending request"
+        );
+
+        // Neither differ reports the flag: the model differ goes
+        // through `to_model_chroma_key_option` (which ignores it),
+        // and neither changed-fields list reports the snapshot.
+        let mut flagged = seeded.clone();
+        flagged.sample_bg_requested = true;
+        assert!(!greenscreen_props_differ_from_model(&flagged, &keyed));
+        assert_eq!(
+            flagged.to_model_chroma_key_option(),
+            seeded.to_model_chroma_key_option()
+        );
+        let plain = sample_model_clip();
+        assert!(greenscreen_props_differ_from_model(&flagged, &plain));
+        let mut flagged_plain =
+            greenscreen_props_from_model_clip(&plain).expect("seeded defaults");
+        flagged_plain.sample_bg_requested = true;
+        assert!(!greenscreen_props_differ_from_model(&flagged_plain, &plain));
+        assert_eq!(changed_fields(&view, &keyed), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &keyed));
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        // The flag alone writes nothing through the model adapter.
+        let mut clip = keyed.clone();
+        let chroma_before = clip.chroma_key.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.chroma_key, chroma_before);
+    }
+
+    #[test]
+    fn greenscreen_sample_bg_button_headless_render() {
+        // Headless pattern (as in the loudness/motion sections):
+        // `RawInput::default()` simulates no click, so rendering
+        // alone never latches the flag — and a latched flag
+        // survives the section's per-render sanitizes untouched
+        // (the app host clears it after consuming; that consume
+        // is the STOP-reported app hunk, not exercised here).
+        let mut props = GreenScreenProps {
+            enabled: true,
+            key_r: 0.25,
+            key_g: 0.5,
+            key_b: 0.75,
+            tolerance: 0.5,
+            edge_softness: 0.25,
+            spill_suppression: 0.125,
+            resolved: true,
+            sample_bg_requested: false,
+        };
+        let expected = props.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_greenscreen_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+        assert!(!props.sample_bg_requested);
+
+        props.sample_bg_requested = true;
+        let expected = props.clone();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_greenscreen_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected, "latched request survives render");
+    }
+
+    #[test]
+    fn greenscreen_corner_helpers_table() {
+        // T2726 pure helpers for the app consume: per-channel
+        // median (even counts average the two middle values,
+        // truncated) and spread->threshold disagreement.
+        assert_eq!(median_corner_color(&[]), [0, 0, 0]);
+        assert!(!corners_disagree(&[]));
+        assert_eq!(median_corner_color(&[[7, 8, 9]]), [7, 8, 9]);
+        assert!(!corners_disagree(&[[7, 8, 9]]));
+
+        assert_eq!(
+            median_corner_color(&[[0, 10, 20], [30, 40, 50], [60, 70, 80]]),
+            [30, 40, 50]
+        );
+        assert_eq!(
+            median_corner_color(&[[10, 20, 30], [20, 40, 50], [30, 60, 70], [44, 80, 90]]),
+            [25, 50, 60]
+        );
+        assert_eq!(median_corner_color(&[[0, 0, 0], [10, 20, 30]]), [5, 10, 15]);
+        // One aberrant corner cannot swing the median.
+        let outlier = [[10, 200, 30], [12, 204, 28], [11, 202, 32], [250, 0, 250]];
+        assert_eq!(median_corner_color(&outlier), [11, 201, 31]);
+        assert!(corners_disagree(&outlier));
+
+        // Disagreement is strict `>` on the threshold, any channel.
+        assert!(!corners_disagree(&[[5, 5, 5], [5, 5, 5]]));
+        assert!(!corners_disagree(&[[0, 0, 0], [32, 32, 32]]));
+        assert!(corners_disagree(&[[0, 0, 0], [33, 32, 32]]));
+        assert!(corners_disagree(&[[100, 0, 0], [100, 33, 0]]));
+        assert!(!corners_disagree(&[[100, 0, 0], [100, 32, 0]]));
+        assert_eq!(
+            GREENSCREEN_CORNER_DISAGREE_THRESHOLD, 32,
+            "threshold pinned for the app refuse gate"
+        );
+    }
+
+    #[test]
+    fn morph_cut_note_gate_and_headless_render() {
+        // T2726 (T2713 STOP): the Morph Cut export note is gated
+        // on the selected cut's kind, post-copy-back.
+        assert_eq!(
+            MORPH_CUT_EXPORT_NOTE,
+            "Morph Cut uses web optical-flow analysis — native export rejects it instead of substituting a dissolve; change the kind to export"
+        );
+        let cut = |kind| crate::transitions::CutTransition {
+            kind,
+            duration_sec: 1.5,
+            alignment: crate::transitions::TransitionAlignment::Center,
+            params: std::collections::BTreeMap::new(),
+        };
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        assert!(!selected_cut_is_morph_cut(&view), "unseeded: no note");
+        view.transition = Some(cut(crate::transitions::TransitionKind::Crossfade));
+        assert!(!selected_cut_is_morph_cut(&view), "crossfade: no note");
+        view.transition = Some(cut(crate::transitions::TransitionKind::Flash));
+        assert!(!selected_cut_is_morph_cut(&view), "flash: no note");
+        view.transition = Some(cut(crate::transitions::TransitionKind::MorphCut));
+        assert!(selected_cut_is_morph_cut(&view), "morph cut: note");
+
+        // Headless render (existing transition pattern): the
+        // Morph Cut snapshot survives the full inspector render
+        // and the gate still holds afterwards.
+        let clip = sample_model_clip();
+        let mut view =
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video);
+        view.transition = Some(cut(crate::transitions::TransitionKind::MorphCut));
+        view.transition_cut_index = Some(2);
+        let expected = view.transition.clone();
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.transition, expected);
+        assert!(selected_cut_is_morph_cut(&view));
     }
 
     // --- blending + anchor snapshots (T2624, migration 3.5.3 remainder) ---

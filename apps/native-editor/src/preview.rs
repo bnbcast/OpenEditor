@@ -63,7 +63,22 @@
 //! `appliesTo=visibility` masks cut the picture in preview v1;
 //! `appliesTo=effects` masks and track-matte masks (whose source
 //! clip pixels the single-clip pane does not have) are skipped by
-//! the rasterizer. [`crop_uv_rect`] remains
+//! the rasterizer. The pane likewise consumes per-hue-sector HSL
+//! ([`PreviewPane::hsl_sectors`] / [`PreviewPane::set_hsl_sectors`],
+//! T2725) — also CPU work, like the matte: there is no ffmpeg
+//! per-sector filter, so grabbed RGBA has the sectors applied on
+//! the grab worker thread after the grab (exact per-pixel
+//! [`crate::color::apply_hsl_sectors_rgba`] via
+//! [`apply_preview_hsl_stage`], whose scalar-HSL zeroing prevents
+//! double-applying the grade's scalar HSL stage, T2714) and pumped
+//! frames are sector-graded in `poll_pump` from their CPU `rgba`
+//! buffer (exact at or below
+//! [`HSL_SECTORS_PUMP_EXACT_MAX_WIDTH`], generated-LUT trilinear
+//! above it — see [`apply_preview_hsl_stage_bounded`]). The pane
+//! carries no `ColorGradeState` of its own (the app's T2577
+//! WB->grade->LUT post-retain block owns the scalar grade), so the
+//! pane paths run the stage with an identity grade: sectors only.
+//! [`crop_uv_rect`] remains
 //! the pure UV mapping for uncropped full-frame textures (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Paused/still
@@ -1842,6 +1857,207 @@ pub(crate) fn cropped_grab_dims(
 }
 
 // ---------------------------------------------------------------------------
+// Per-hue-sector HSL preview apply (T2725)
+// ---------------------------------------------------------------------------
+//
+// CPU stage mirroring the visibility matte (T2621): sectors have no
+// ffmpeg filter (the scalar `hue`/`eq` chain in
+// `crate::color::hsl_filter_chain` is global-only), so grabbed and
+// pumped RGBA is sector-graded on CPU — on the grab worker thread
+// for stills, in `poll_pump` for live frames. The exact per-pixel
+// math is `crate::color::apply_hsl_sectors_rgba` (web hard-sector
+// semantics, no LUT quantization or trilinear boundary blending);
+// export instead serializes [`crate::color::hsl_sectors_to_lut3d`]
+// to a `.cube` for ffmpeg `lut3d` (the documented approximation in
+// `color.rs`, T2714).
+//
+// Double-apply hazard (T2714): a `ColorGradeState` also carries a
+// scalar HSL stage, and the carrier conversion collapses sectors
+// to that scalar by per-array mean — applying both the scalar
+// stage and the sector stage would grade HSL twice and match
+// neither web nor export. [`apply_preview_hsl_stage`] therefore
+// replaces (never supplements) the scalar stage whenever the
+// sectors are non-identity: it clones the grade, resets its `hsl`
+// to [`crate::color::HslAdjustment::default()`] — the identity
+// adjustment, all zeroes (hue offset `0` degrees, saturation
+// offset `0.0` i.e. an `eq` multiplier of `1 + 0`, lightness
+// offset `0.0`; *not* saturation/lightness `1.0`, which would be
+// a maximally saturated/bright grade) — applies
+// [`crate::color::apply_color_grade_rgba`] with the copy (wheels
+// and curves still apply), then applies the sectors. Identity
+// sectors leave the grade byte-for-byte the plain scalar path.
+//
+// The pane itself carries no grade (see the module docs: the
+// app-side T2577 block owns WB->grade->LUT over the retained
+// frame), so the grab/pump paths pass an identity grade and the
+// zeroing is vacuous there; the contract protects any caller that
+// does supply a grade. The app hunk that feeds
+// [`PreviewPane::set_hsl_sectors`] must likewise suppress the
+// scalar HSL in its own grade block while sectors are active —
+// see the T2725 STOP-report in the pane setter docs.
+
+/// Width at/below which the *pump-path* sector apply is exact
+/// (T2725): pumped frames wider than this many pixels take the
+/// generated-LUT path in [`apply_preview_hsl_stage_bounded`]
+/// instead of the exact per-pixel sector apply. Mirrors the
+/// matte's pump bound ([`MASK_PUMP_RASTER_MAX_WIDTH`], also 960):
+/// live playback applies the stage to every displayed frame, so
+/// its per-pixel cost is display-rate work, while grabbed stills
+/// are one-off and always exact.
+pub(crate) const HSL_SECTORS_PUMP_EXACT_MAX_WIDTH: u32 = 960;
+
+/// The effective pane HSL sectors (T2725): `sectors` sanitised
+/// ([`crate::color::HslSectors::sanitize`] — finite values clamped
+/// to the sector ranges, non-finite to neutral `0.0`), or `None`
+/// when there is nothing to apply — absent, or identity after
+/// sanitising. `None` therefore means the exact baseline (no
+/// sector stage), mirroring [`effective_chroma_key`] /
+/// [`effective_crop`]. Pure.
+pub(crate) fn effective_hsl_sectors(
+    sectors: Option<crate::color::HslSectors>,
+) -> Option<crate::color::HslSectors> {
+    let mut clean = sectors?;
+    clean.sanitize();
+    if clean.is_identity() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Local fingerprint of the effective HSL sectors (T2725):
+/// FNV-1a over a canonical rendering of the sanitised sector
+/// values (hue/saturation/luminance per sector, `-0.0` normalised
+/// to `0.0`), or `0` when there is nothing to apply (`None` or
+/// identity after sanitising) — exactly the cases that leave the
+/// frame untouched. Deliberately local like
+/// [`masks_fingerprint_local`]: two spellings that sanitise to the
+/// same sectors (clamped ranges, non-finite -> neutral) share a
+/// fingerprint. Pure.
+pub(crate) fn hsl_sectors_fingerprint_local(sectors: Option<&crate::color::HslSectors>) -> u64 {
+    let Some(clean) = effective_hsl_sectors(sectors.copied()) else {
+        return 0;
+    };
+    let mut text = String::new();
+    for value in clean
+        .hue
+        .iter()
+        .chain(clean.saturation.iter())
+        .chain(clean.luminance.iter())
+    {
+        let value = if *value == 0.0 { 0.0 } else { *value };
+        text.push_str(&format!("{value:.17e};"));
+    }
+    fingerprint_filter_chain(&text)
+}
+
+/// Shared core of [`apply_preview_hsl_stage`] /
+/// [`apply_preview_hsl_stage_bounded`] (T2725): `use_lut` selects
+/// the sector apply (generated [`crate::color::Lut3d`] trilinear
+/// vs the exact per-pixel apply); see those functions for the
+/// contract. Validation runs in the grade call first, so a bad
+/// frame returns `false` untouched before any sector work.
+fn apply_preview_hsl_stage_inner(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    grade: &crate::color::ColorGradeState,
+    sectors: Option<&crate::color::HslSectors>,
+    use_lut: bool,
+) -> bool {
+    let Some(sectors) = effective_hsl_sectors(sectors.copied()) else {
+        return crate::color::apply_color_grade_rgba(rgba, width, height, grade);
+    };
+    let mut zeroed = grade.clone();
+    zeroed.hsl = crate::color::HslAdjustment::default();
+    if !crate::color::apply_color_grade_rgba(rgba, width, height, &zeroed) {
+        return false;
+    }
+    if use_lut {
+        match crate::color::hsl_sectors_to_lut3d(&sectors) {
+            Ok(lut) => {
+                lut.apply(rgba);
+                true
+            }
+            // The generated lattice is size 17 (always in range),
+            // so this is unreachable in practice; fall back to the
+            // exact apply rather than dropping the grade.
+            Err(_) => crate::color::apply_hsl_sectors_rgba(rgba, width, height, &sectors),
+        }
+    } else {
+        crate::color::apply_hsl_sectors_rgba(rgba, width, height, &sectors)
+    }
+}
+
+/// The preview HSL stage (T2725): apply `grade`, then — when
+/// `sectors` are non-identity — the per-hue-sector adjustments,
+/// with the grade's scalar HSL stage *replaced* by the sectors,
+/// never applied in addition (see the section docs for the
+/// double-apply hazard and the identity semantics). Exact
+/// per-pixel sector math ([`crate::color::apply_hsl_sectors_rgba`]);
+/// alpha is untouched by both stages. Pure.
+///
+/// Contract mirrors [`crate::color::apply_color_grade_rgba`]:
+/// returns `false` — without mutating any byte — when `width` or
+/// `height` is `0`, when `width * height * 4` overflows, or when
+/// `rgba.len()` is not exactly `width * height * 4` (validation
+/// runs first, so even an identity grade + identity sectors
+/// return `false` there); returns `true` on success, including
+/// the exact-identity case (identity grade, absent/identity
+/// sectors), where the buffer is left byte-for-byte untouched.
+/// `grade` and `sectors` are sanitised on copies by the callees,
+/// never mutated.
+pub fn apply_preview_hsl_stage(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    grade: &crate::color::ColorGradeState,
+    sectors: Option<&crate::color::HslSectors>,
+) -> bool {
+    apply_preview_hsl_stage_inner(rgba, width, height, grade, sectors, false)
+}
+
+/// [`apply_preview_hsl_stage`] with the pump-path size bound
+/// (T2725): frames wider than
+/// [`HSL_SECTORS_PUMP_EXACT_MAX_WIDTH`] apply the sectors through
+/// the generated LUT ([`crate::color::hsl_sectors_to_lut3d`] +
+/// [`crate::color::Lut3d::apply`]) instead of the exact per-pixel
+/// apply; at/under the bound this is exactly
+/// [`apply_preview_hsl_stage`]. Pure.
+///
+/// Choice, by [`crate::color::Lut3d::apply`]'s cost: its per-pixel
+/// `sample` is three axis computations (one divide by 255 and a
+/// floor each), eight lattice-corner fetches and a 24-term
+/// trilinear blend — fixed arithmetic, no per-pixel divisions
+/// beyond that, no hue/sector branching. The exact apply instead
+/// runs RGB->HSL (max/min, a division by the channel delta and by
+/// `max + min` / `2 - max - min`, a hue branch) plus HSL->RGB
+/// (three `hue2rgb` evaluations with their own branches) per
+/// pixel. Trilinear is therefore the cheaper *per-pixel* path at
+/// display rate, at the documented cost of the LUT approximation
+/// (8-bit lattice quantization, blending across hard sector
+/// boundaries — see `color.rs` T2714) — acceptable for live
+/// pumped frames (the [`MASK_PUMP_RASTER_MAX_WIDTH`] precedent:
+/// bounded pump, exact stills), never for grabbed stills, which
+/// keep [`apply_preview_hsl_stage`] exact like export's exact
+/// preview counterpart (export itself uses the LUT file). The
+/// lattice is regenerated per applied frame (17^3 = 4913 sector
+/// evaluations — under 1% of the pixels of any frame over the
+/// bound at normal aspects, and a trivial absolute cost even at
+/// 961x1); callers with a hot loop could cache it keyed by
+/// [`hsl_sectors_fingerprint_local`], but no cache is kept here.
+pub(crate) fn apply_preview_hsl_stage_bounded(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    grade: &crate::color::ColorGradeState,
+    sectors: Option<&crate::color::HslSectors>,
+) -> bool {
+    let use_lut = width > HSL_SECTORS_PUMP_EXACT_MAX_WIDTH;
+    apply_preview_hsl_stage_inner(rgba, width, height, grade, sectors, use_lut)
+}
+
+// ---------------------------------------------------------------------------
 // Crop source-pixel geometry (T1693; MIGRATION 3.3.3 partial)
 //
 // The canonical crop type is [`crate::crop::CropRect`] (per-edge insets,
@@ -3340,7 +3556,7 @@ struct FrameMessage {
 /// Dedupe key for "the frame at the current playhead was already
 /// requested": `(path, frame_index, width, height,
 /// effects_fingerprint, crop_fingerprint, chroma_fingerprint,
-/// masks_fingerprint)`.
+/// masks_fingerprint, hsl_sectors_fingerprint)`.
 /// Keying on the frame index (not rounded
 /// milliseconds) keeps dedupe correct above 1000 fps, where two
 /// distinct frames can share a millisecond; the effects fingerprint
@@ -3354,8 +3570,12 @@ struct FrameMessage {
 /// [`masks_fingerprint_local`], T2621) does the same across
 /// visibility mattes — the matte is applied post-grab on CPU, so a
 /// mask change must re-grab (paused) rather than dedupe against the
-/// unmatted still.
-type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64, u64);
+/// unmatted still. The HSL-sectors fingerprint (see
+/// [`hsl_sectors_fingerprint_local`], T2725) does the same across
+/// sector grades — the sectors are also applied post-grab on CPU,
+/// so a sector change must re-grab (paused) rather than dedupe
+/// against the ungraded still.
+type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64, u64, u64);
 
 /// Local fingerprint of the visible effects chain for `effects`
 /// (T1223): FNV-1a (64-bit) over the bytes of
@@ -3452,6 +3672,7 @@ fn request_key(
     crop_fingerprint: u64,
     chroma_fingerprint: u64,
     masks_fingerprint: u64,
+    hsl_sectors_fingerprint: u64,
 ) -> RequestKey {
     (
         source.path.clone(),
@@ -3462,6 +3683,7 @@ fn request_key(
         crop_fingerprint,
         chroma_fingerprint,
         masks_fingerprint,
+        hsl_sectors_fingerprint,
     )
 }
 
@@ -3571,6 +3793,33 @@ pub struct PreviewPane {
     /// ([`Self::set_program_frame_rgba`]) are NOT matted — the matte
     /// applies to the grab/pump decode paths only.
     pub masks: Vec<crate::model::ProjectMask>,
+    /// Per-hue-sector HSL adjustments consumed by the preview
+    /// sector stage (T2725; see [`apply_preview_hsl_stage`]):
+    /// grabbed stills are sector-graded with the exact per-pixel
+    /// apply on the grab worker thread (spawn-time snapshot, after
+    /// the matte, before conversion), and pumped frames are
+    /// sector-graded in `poll_pump` from their CPU `rgba` (exact
+    /// at/under [`HSL_SECTORS_PUMP_EXACT_MAX_WIDTH`], generated-LUT
+    /// above it — see [`apply_preview_hsl_stage_bounded`]). `None`
+    /// (the default) and identity sectors are the ungraded
+    /// baseline — byte-identical frames. The app feeds the current
+    /// clip's carrier sectors here beside `set_chroma_key` /
+    /// `set_masks` (that wiring is a follow-up in `app.rs`, not
+    /// done here; see [`Self::set_hsl_sectors`]). Set it via
+    /// [`Self::set_hsl_sectors`] (a direct write bypasses
+    /// sanitising/invalidation, but every consumer re-sanitises on
+    /// read). Changing the effective sectors forces a re-grab
+    /// (see [`Self::set_hsl_sectors`]); no pump restart is needed
+    /// — the sectors are CPU post-processing in `poll_pump`, not
+    /// part of the pump's vf chain, and the next pumped frame is
+    /// graded under the new sectors. Caller-owned like `crop`:
+    /// `load_source`/`clear_source` do not reset it.
+    /// Caller-supplied frames ([`Self::set_program_frame_rgba`])
+    /// are NOT sector-graded — the stage applies to the grab/pump
+    /// decode paths only (the app's post-retain WB/grade/LUT
+    /// composition over a retained, already-sector-graded frame
+    /// is the app's own stage, T2577).
+    pub hsl_sectors: Option<crate::color::HslSectors>,
     /// Display zoom percent for the painted program texture (T2301):
     /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
     /// frame to the picture area exactly as before zoom existed;
@@ -3703,6 +3952,15 @@ pub struct PreviewPane {
     /// pumped frame is delivered; cleared with the pacing state on
     /// every pump stop/restart (see `clear_pump_pacing_state`).
     last_pumped_masks_fingerprint: Option<u64>,
+    /// HSL-sectors fingerprint the last delivered pumped frame was
+    /// sector-graded with (T2725): recorded by `poll_pump` on
+    /// every applied frame so the pause-branch tracker alignment
+    /// can stamp the *delivered* fingerprint, not the current
+    /// sectors (see [`Self::align_grab_trackers_to_current`]).
+    /// `None` until a pumped frame is delivered; cleared with the
+    /// pacing state on every pump stop/restart (see
+    /// `clear_pump_pacing_state`).
+    last_pumped_hsl_sectors_fingerprint: Option<u64>,
     rx: Option<Receiver<FrameMessage>>,
     in_flight: bool,
     pending_seq: Option<u64>,
@@ -3771,6 +4029,7 @@ impl Default for PreviewPane {
             crop: None,
             chroma_key: None,
             masks: Vec::new(),
+            hsl_sectors: None,
             // Manual (not derived) so the zoom default is fit (100.0),
             // not f32's 0.0 (T2301); every other field takes its
             // derived-default value.
@@ -3793,6 +4052,7 @@ impl Default for PreviewPane {
             last_frame_rgba: None,
             last_pump_retain: None,
             last_pumped_masks_fingerprint: None,
+            last_pumped_hsl_sectors_fingerprint: None,
             rx: None,
             in_flight: false,
             pending_seq: None,
@@ -4206,6 +4466,91 @@ impl PreviewPane {
         }
     }
 
+    /// Set the per-hue-sector HSL adjustments consumed by the
+    /// preview sector stage (T2725; see the
+    /// [`hsl_sectors`](PreviewPane::hsl_sectors) field). The
+    /// sectors are sanitised ([`effective_hsl_sectors`]); absent
+    /// or identity-after-sanitising normalises to `None` (the
+    /// ungraded, byte-identical baseline). When the effective
+    /// sectors actually change ([`hsl_sectors_fingerprint_local`]
+    /// differs) it invalidates the current grab (clears
+    /// `last_attempted_key` / `last_grabbed_frame`, the same
+    /// mechanism [`Self::set_masks`] uses) so the next
+    /// [`Self::request_frame_if_needed`] re-grabs even at the same
+    /// paused frame index, now sector-graded; re-setting
+    /// equivalently sanitising sectors (e.g. an embedder mirroring
+    /// the selected clip's sectors every frame) invalidates
+    /// nothing. The sectors fingerprint is also folded into every
+    /// [`RequestKey`], so a stale key can never dedupe a grab for
+    /// the new sectors. No pump restart is needed or done: the
+    /// sectors are CPU post-processing in `poll_pump`, not part of
+    /// the pump's vf chain, so a running pump keeps decoding and
+    /// its next applied frame is graded under the new sectors
+    /// (the on-screen texture keeps the old grade until then;
+    /// tracker alignment stamps the *delivered* fingerprint — see
+    /// [`Self::align_grab_trackers_to_current`]). An in-flight
+    /// grab is not cancelled: it may land one stale-sector frame,
+    /// which the cleared trackers then supersede with a fresh
+    /// grab (the [`Self::set_masks`] caveat).
+    ///
+    /// App feeding is a follow-up in `app.rs` (not done here):
+    /// mirror the current clip's carrier sectors beside
+    /// `set_chroma_key`/`set_masks` in `central_preview_ui`, e.g.
+    /// `pane.set_hsl_sectors(Some(
+    /// crate::color::hsl_sectors_from_color_grading(&grading)))`
+    /// over the playhead-else-selected clip's `color_grading`
+    /// (the `current_preview_chroma` resolution) — and, because
+    /// the retained frame this pane hands back is then already
+    /// sector-graded, extend the app-side grade fingerprint
+    /// snapshot (`grade_applied_params` /
+    /// `color_grade_params`) so the app's own T2577 grade block
+    /// suppresses its scalar HSL stage while the sectors are
+    /// non-identity (the same replacement
+    /// [`apply_preview_hsl_stage`] performs here), or the scalar
+    /// mean HSL would double-apply over the sector grade.
+    pub fn set_hsl_sectors(&mut self, sectors: Option<crate::color::HslSectors>) {
+        let next = effective_hsl_sectors(sectors);
+        let changed = hsl_sectors_fingerprint_local(self.hsl_sectors.as_ref())
+            != hsl_sectors_fingerprint_local(next.as_ref());
+        self.hsl_sectors = next;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
+    }
+
+    /// The effective pane HSL sectors (T2725): the
+    /// [`hsl_sectors`](PreviewPane::hsl_sectors) field sanitised
+    /// (see [`effective_hsl_sectors`]), so a direct field write of
+    /// garbage still grades sanely. `None` applies no stage.
+    fn grab_hsl_sectors(&self) -> Option<crate::color::HslSectors> {
+        effective_hsl_sectors(self.hsl_sectors)
+    }
+
+    /// Sector stage for one pumped frame (T2725): run
+    /// [`apply_preview_hsl_stage_bounded`] over `rgba` with the
+    /// pane's effective sectors (and an identity grade — the pane
+    /// carries no `ColorGradeState`, see the module docs),
+    /// returning the sectors fingerprint the frame was graded
+    /// with (`0` when no sectors apply and the frame is left
+    /// untouched). Per-applied-frame CPU cost, bounded above
+    /// [`HSL_SECTORS_PUMP_EXACT_MAX_WIDTH`] via the generated LUT.
+    fn apply_pane_hsl_sectors_bounded(&self, rgba: &mut [u8], width: u32, height: u32) -> u64 {
+        let sectors = self.grab_hsl_sectors();
+        let fingerprint = hsl_sectors_fingerprint_local(sectors.as_ref());
+        if fingerprint == 0 {
+            return 0;
+        }
+        apply_preview_hsl_stage_bounded(
+            rgba,
+            width,
+            height,
+            &crate::color::ColorGradeState::default(),
+            sectors.as_ref(),
+        );
+        fingerprint
+    }
+
     /// Matting for one pumped frame (T2621): rasterise the pane's
     /// visibility masks (remapped for the pane crop — see
     /// [`remap_masks_for_crop`]) onto `width`x`height` at
@@ -4557,6 +4902,8 @@ impl PreviewPane {
         // stream has delivered nothing yet; the pause branch captures
         // it *before* `stop_pump` reaches here).
         self.last_pumped_masks_fingerprint = None;
+        // Likewise the T2725 delivered-sectors fingerprint.
+        self.last_pumped_hsl_sectors_fingerprint = None;
     }
 
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
@@ -4622,10 +4969,24 @@ impl PreviewPane {
     /// texture. (The matte is CPU work in `poll_pump`, not part of
     /// the pump's vf chain, so the T1301 fingerprint check above
     /// cannot see it — hence the separate delivered fingerprint.)
+    ///
+    /// Sectors honesty (T2725): the same separate-delivered rule
+    /// for the stamp's HSL-sectors fingerprint —
+    /// `delivered_hsl_sectors_fingerprint` (captured by
+    /// `poll_pump` at delivery, or recorded in
+    /// [`Self::last_pumped_hsl_sectors_fingerprint`] for the pause
+    /// branch), falling back to the current sectors only when no
+    /// delivery was recorded (`None`). If sectors changed after
+    /// that delivery, the stamped key differs from the wanted
+    /// key, so the next grab re-grabs sector-graded under the new
+    /// sectors instead of deduping against the stale-graded
+    /// texture. (The sector stage is CPU work in `poll_pump`
+    /// like the matte, so the vf check cannot see it either.)
     fn align_grab_trackers_to_current(
         &mut self,
         pumped_vf_fingerprint: u64,
         delivered_masks_fingerprint: Option<u64>,
+        delivered_hsl_sectors_fingerprint: Option<u64>,
     ) {
         let grab_crop = self.grab_crop();
         let grab_chroma = self.grab_chroma_key();
@@ -4659,6 +5020,9 @@ impl PreviewPane {
                         chroma_fingerprint_local(grab_chroma.as_ref()),
                         delivered_masks_fingerprint
                             .unwrap_or_else(|| masks_fingerprint_local(&self.masks)),
+                        delivered_hsl_sectors_fingerprint.unwrap_or_else(|| {
+                            hsl_sectors_fingerprint_local(self.grab_hsl_sectors().as_ref())
+                        }),
                     ));
                 }
             }
@@ -5278,6 +5642,9 @@ impl PreviewPane {
                 // Fresh stream, fresh delivered-matte fingerprint
                 // (T2621).
                 self.last_pumped_masks_fingerprint = None;
+                // Fresh stream, fresh delivered-sectors fingerprint
+                // (T2725).
+                self.last_pumped_hsl_sectors_fingerprint = None;
                 self.pump_suppress_until_sec = None;
                 true
             }
@@ -5425,6 +5792,18 @@ impl PreviewPane {
             let frame_time_sec = timeline_pts(&frame);
             let masks_fingerprint_used =
                 self.apply_pane_masks_at(&mut frame.rgba, width, height, frame_time_sec);
+            // Per-hue-sector HSL (T2725): pumped frames are
+            // sector-graded here from their CPU `rgba`, after the
+            // matte (disjoint channels — alpha vs colour — so the
+            // order is the grab worker's masks-then-sectors order)
+            // and before conversion, retain, and upload alike,
+            // exactly as grabbed stills are sector-graded on the
+            // grab worker. No sectors -> fingerprint 0, untouched.
+            // Above [`HSL_SECTORS_PUMP_EXACT_MAX_WIDTH`] the stage
+            // is the generated-LUT bound (see
+            // [`apply_preview_hsl_stage_bounded`]).
+            let hsl_sectors_fingerprint_used =
+                self.apply_pane_hsl_sectors_bounded(&mut frame.rgba, width, height);
             match rgba_to_color_image(&frame.rgba, width, height) {
                 Ok(image) => {
                     delivered = self.upload_color_image(ctx, image);
@@ -5453,9 +5832,13 @@ impl PreviewPane {
                 // (T2621) before aligning, so a later pause-branch
                 // alignment stamps the delivered fingerprint.
                 self.last_pumped_masks_fingerprint = Some(masks_fingerprint_used);
+                // Record the sector grade this frame was delivered
+                // with (T2725) before aligning, likewise.
+                self.last_pumped_hsl_sectors_fingerprint = Some(hsl_sectors_fingerprint_used);
                 self.align_grab_trackers_to_current(
                     pump_vf_fingerprint,
                     Some(masks_fingerprint_used),
+                    Some(hsl_sectors_fingerprint_used),
                 );
             }
         }
@@ -5555,11 +5938,15 @@ impl PreviewPane {
                 // the kept texture was matted under those masks, not
                 // necessarily the current ones.
                 let delivered_masks_fingerprint = self.last_pumped_masks_fingerprint;
+                // Likewise the delivered sector grade (T2725).
+                let delivered_hsl_sectors_fingerprint =
+                    self.last_pumped_hsl_sectors_fingerprint;
                 self.stop_pump();
                 if !seek_detected {
                     self.align_grab_trackers_to_current(
                         pumped_vf_fingerprint,
                         delivered_masks_fingerprint,
+                        delivered_hsl_sectors_fingerprint,
                     );
                 }
             }
@@ -5791,6 +6178,7 @@ impl PreviewPane {
             crop_fingerprint_local(self.grab_crop().as_ref()),
             chroma_fingerprint_local(self.grab_chroma_key().as_ref()),
             masks_fingerprint_local(&self.masks),
+            hsl_sectors_fingerprint_local(self.grab_hsl_sectors().as_ref()),
         );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -5896,6 +6284,23 @@ impl PreviewPane {
         } else {
             remap_masks_for_crop(&self.masks, grab_crop.as_ref(), width, height)
         };
+        // T2725: the pane HSL sectors are consumed here too —
+        // also CPU work post-grab on the worker thread (no ffmpeg
+        // per-sector filter), mirroring the masks spawn-time
+        // snapshot above: clone the effective sectors for the
+        // worker, which sector-grades the grabbed RGBA after the
+        // matte and before conversion — so the texture `poll`
+        // uploads and the RGBA it retains are graded identically,
+        // under the sectors at spawn time even if they change
+        // while the grab is in flight (the cleared trackers then
+        // supersede with a fresh grab). No sectors (fingerprint
+        // 0) snapshot nothing and the worker takes the exact
+        // baseline path. The stage runs with an identity grade:
+        // the pane carries no `ColorGradeState` (the app's T2577
+        // block owns the scalar grade over the retained frame),
+        // so this is sectors-only — see [`apply_preview_hsl_stage`]
+        // for the scalar-zeroing contract a graded caller gets.
+        let grab_hsl_sectors = self.grab_hsl_sectors();
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
@@ -5950,6 +6355,24 @@ impl PreviewPane {
                         {
                             apply_masks_to_rgba(&mut rgba, grab_width, grab_height, &alpha);
                         }
+                    }
+                    // Per-hue-sector HSL (T2725): sector-grade
+                    // the raw RGBA after the matte (disjoint
+                    // channels) and before conversion, so the
+                    // `ColorImage` and the retained buffer `poll`
+                    // keeps are the same graded pixels. `None`
+                    // (no/identity sectors) skips this entirely —
+                    // byte-identical baseline. Exact per-pixel
+                    // apply via the stage, never the pump's LUT
+                    // bound: stills are one-off work.
+                    if let Some(sectors) = grab_hsl_sectors.as_ref() {
+                        apply_preview_hsl_stage(
+                            &mut rgba,
+                            grab_width,
+                            grab_height,
+                            &crate::color::ColorGradeState::default(),
+                            Some(sectors),
+                        );
                     }
                     (rgba_to_color_image(&rgba, grab_width, grab_height), Some(rgba))
                 });
@@ -8266,7 +8689,7 @@ mod tests {
         let ctx = Context::default();
         let mut pane = PreviewPane {
             last_grabbed_frame: Some(7),
-            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0)),
+            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0, 0)),
             ..Default::default()
         };
         pane.request_frame_now(&ctx);
@@ -8337,7 +8760,7 @@ mod tests {
         // Same tracker setup as
         // `request_frame_now_clears_frame_tracker_so_retry_can_refire`.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0));
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0, 0, 0));
         pane.set_effects(visible.clone());
         assert_eq!(pane.effects, visible, "effects are stored");
         assert_eq!(
@@ -8360,6 +8783,7 @@ mod tests {
             4,
             effects_fingerprint_local(&visible),
             crop_fingerprint_local(None),
+            0,
             0,
             0,
         ));
@@ -8393,8 +8817,8 @@ mod tests {
             enabled: true,
         }];
         let fp = effects_fingerprint_local(&visible);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
-        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0, 0, 0);
         assert_ne!(plain, effected, "same frame, different chain: different key");
         assert_eq!(plain.4, 0);
         assert_eq!(effected.4, fp);
@@ -9056,6 +9480,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_crop(Some(crop));
         assert_eq!(pane.crop, Some(crop.sanitized()));
@@ -9071,6 +9496,7 @@ mod tests {
             30.0,
             0,
             crop_fingerprint_local(Some(&crop)),
+            0,
             0,
             0,
         ));
@@ -9130,8 +9556,8 @@ mod tests {
         };
         assert_eq!(crop_fingerprint_local(Some(&raw)), crop_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
-        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
+        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0, 0, 0);
         assert_ne!(plain, cropped, "same frame, different crop: different key");
         assert_eq!(plain.5, 0);
         assert_eq!(cropped.5, crop_fp);
@@ -9289,6 +9715,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_chroma_key(Some(green.clone()));
         assert_eq!(pane.chroma_key, Some(green.clone()));
@@ -9305,6 +9732,7 @@ mod tests {
             0,
             0,
             green_fp,
+            0,
             0,
         ));
         pane.set_chroma_key(Some(green.clone()));
@@ -9351,8 +9779,8 @@ mod tests {
         let clamped = test_chroma(true, -1.0, 2.0, 0.0, 0.3, 0.1, 0.0);
         assert_eq!(chroma_fingerprint_local(Some(&clamped)), chroma_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
-        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
+        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp, 0, 0);
         assert_ne!(plain, keyed, "same frame, different chroma: different key");
         assert_eq!(plain.6, 0);
         assert_eq!(keyed.6, chroma_fp);
@@ -9674,8 +10102,8 @@ mod tests {
 
         // RequestKey carries the masks fingerprint in slot 7.
         let source = PreviewSource::new("clip.mov", 640, 360);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0);
-        let matted = request_key(&source, 0.0, 30.0, 0, 0, 0, masks_fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
+        let matted = request_key(&source, 0.0, 30.0, 0, 0, 0, masks_fp, 0);
         assert_ne!(plain, matted, "same frame, different matte: different key");
         assert_eq!(plain.7, 0);
         assert_eq!(matted.7, masks_fp);
@@ -9711,6 +10139,241 @@ mod tests {
         assert_eq!(rgba[3], 255, "inside the triangle the alpha survives");
         assert_eq!(rgba[15], 0, "outside the triangle it is cut (row 3, col 0 alpha)");
         assert_eq!(rgba[0], 200, "colour channels untouched");
+    }
+
+    // --- per-hue-sector HSL preview apply (T2725) --------------------------
+
+    fn test_sectors_red_hue_120() -> crate::color::HslSectors {
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[0] = 120.0; // reds sector: pure red -> pure green
+        sectors
+    }
+
+    #[test]
+    fn hsl_sectors_fingerprint_zero_for_none_and_identity_and_sanitised_equivalences() {
+        assert_eq!(hsl_sectors_fingerprint_local(None), 0);
+        assert_eq!(
+            hsl_sectors_fingerprint_local(Some(&crate::color::HslSectors::default())),
+            0,
+            "identity sectors fingerprint 0"
+        );
+        let reds = test_sectors_red_hue_120();
+        let fp = hsl_sectors_fingerprint_local(Some(&reds));
+        assert_ne!(fp, 0);
+        // A different sector / kind changes the fingerprint.
+        let mut oranges = crate::color::HslSectors::default();
+        oranges.hue[1] = 120.0;
+        assert_ne!(hsl_sectors_fingerprint_local(Some(&oranges)), fp);
+        let mut sat = crate::color::HslSectors::default();
+        sat.saturation[0] = 0.5;
+        assert_ne!(hsl_sectors_fingerprint_local(Some(&sat)), fp);
+        // Non-finite sanitises to neutral: all-NaN is identity.
+        let mut nan = crate::color::HslSectors::default();
+        nan.hue[0] = f64::NAN;
+        assert_eq!(hsl_sectors_fingerprint_local(Some(&nan)), 0);
+        // Clamped spellings that sanitise identically share it.
+        let mut clamped = crate::color::HslSectors::default();
+        clamped.hue[0] = 999.0;
+        let mut at_cap = crate::color::HslSectors::default();
+        at_cap.hue[0] = crate::color::HSL_HUE_MAX_DEG;
+        assert_eq!(
+            hsl_sectors_fingerprint_local(Some(&clamped)),
+            hsl_sectors_fingerprint_local(Some(&at_cap))
+        );
+        // -0.0 normalises to 0.0.
+        let mut neg_zero = crate::color::HslSectors::default();
+        neg_zero.hue[0] = -0.0;
+        neg_zero.saturation[0] = 0.5;
+        let mut pos_zero = crate::color::HslSectors::default();
+        pos_zero.saturation[0] = 0.5;
+        assert_eq!(
+            hsl_sectors_fingerprint_local(Some(&neg_zero)),
+            hsl_sectors_fingerprint_local(Some(&pos_zero))
+        );
+        assert_eq!(effective_hsl_sectors(Some(nan)), None);
+        assert_eq!(
+            effective_hsl_sectors(Some(reds)),
+            Some(reds),
+            "in-range sectors pass through sanitised"
+        );
+    }
+
+    #[test]
+    fn pane_set_hsl_sectors_invalidates_on_effective_change_and_fingerprints_key() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.hsl_sectors, None, "sectors default to None");
+        let reds = test_sectors_red_hue_120();
+        let sectors_fp = hsl_sectors_fingerprint_local(Some(&reds));
+        assert_ne!(sectors_fp, 0);
+
+        pane.last_grabbed_frame = Some(7);
+        pane.set_hsl_sectors(Some(reds));
+        assert_eq!(pane.hsl_sectors, Some(reds), "sectors stored sanitised");
+        assert_eq!(pane.last_grabbed_frame(), None, "sector change invalidates");
+        assert!(pane.last_attempted_key.is_none());
+
+        // Re-mirroring the same sectors every frame invalidates nothing.
+        pane.last_grabbed_frame = Some(7);
+        pane.set_hsl_sectors(Some(reds));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "same sectors keep trackers");
+
+        // Clearing to None is a change; None/identity -> None is not.
+        pane.set_hsl_sectors(None);
+        assert_eq!(pane.hsl_sectors, None);
+        assert_eq!(pane.last_grabbed_frame(), None, "sectors -> None invalidates");
+        pane.last_grabbed_frame = Some(7);
+        pane.set_hsl_sectors(Some(crate::color::HslSectors::default()));
+        assert_eq!(pane.hsl_sectors, None, "identity normalises to None");
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "identity -> None keeps");
+        let mut nan = crate::color::HslSectors::default();
+        nan.saturation[3] = f64::NAN;
+        pane.set_hsl_sectors(Some(nan));
+        assert_eq!(pane.hsl_sectors, None, "all-neutral-after-sanitise is None");
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "neutral -> None keeps");
+
+        // RequestKey carries the sectors fingerprint in slot 8.
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let graded = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, sectors_fp);
+        assert_ne!(plain, graded, "same frame, different sectors: different key");
+        assert_eq!(plain.8, 0);
+        assert_eq!(graded.8, sectors_fp);
+    }
+
+    #[test]
+    fn apply_preview_hsl_stage_identity_is_byte_identical_and_bad_dims_untouched() {
+        let original: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 128];
+        let mut frame = original.clone();
+        assert!(apply_preview_hsl_stage(
+            &mut frame,
+            2,
+            1,
+            &crate::color::ColorGradeState::default(),
+            None,
+        ));
+        assert_eq!(frame, original, "identity grade + no sectors: untouched");
+        assert!(apply_preview_hsl_stage(
+            &mut frame,
+            2,
+            1,
+            &crate::color::ColorGradeState::default(),
+            Some(&crate::color::HslSectors::default()),
+        ));
+        assert_eq!(frame, original, "identity sectors: untouched");
+
+        // Bad dims validate first: false, byte-for-byte untouched,
+        // even with non-identity grade + sectors in play.
+        let mut grade = crate::color::ColorGradeState::default();
+        grade.hsl.saturation = -1.0;
+        let sectors = test_sectors_red_hue_120();
+        assert!(!apply_preview_hsl_stage(&mut frame, 3, 1, &grade, Some(&sectors)));
+        assert_eq!(frame, original, "bad dims: untouched");
+        assert!(!apply_preview_hsl_stage(&mut frame, 0, 1, &grade, Some(&sectors)));
+        assert_eq!(frame, original, "zero dims: untouched");
+    }
+
+    #[test]
+    fn apply_preview_hsl_stage_sectors_change_only_their_sector_hues() {
+        // Pure red is sector 0 (hue 0); pure green is sector 2
+        // (hue 120 degrees). A reds-only +120 hue shift turns the
+        // red pixel green and leaves the green pixel (and both
+        // alphas) exactly alone.
+        let mut frame: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 200];
+        let sectors = test_sectors_red_hue_120();
+        assert!(apply_preview_hsl_stage(
+            &mut frame,
+            2,
+            1,
+            &crate::color::ColorGradeState::default(),
+            Some(&sectors),
+        ));
+        assert_eq!(&frame[0..4], &[0, 255, 0, 255], "reds sector hue-rotated red -> green");
+        assert_eq!(&frame[4..8], &[0, 255, 0, 200], "other sector + alpha untouched");
+    }
+
+    #[test]
+    fn apply_preview_hsl_stage_zeroes_scalar_hsl_when_sectors_active() {
+        // Double-apply guard (T2714): with non-identity sectors the
+        // grade's scalar HSL is replaced (reset to the all-zero
+        // identity adjustment), not applied on top. A scalar
+        // saturation of -1 (greyscale factor 0) must therefore NOT
+        // grey the pixel when sectors are active — the reds hue
+        // shift still lands it on pure green — while the same
+        // grade with identity sectors greys exactly as before.
+        let mut grey_grade = crate::color::ColorGradeState::default();
+        grey_grade.hsl.saturation = -1.0;
+        let sectors = test_sectors_red_hue_120();
+
+        let mut staged = vec![255u8, 0, 0, 255];
+        assert!(apply_preview_hsl_stage(&mut staged, 1, 1, &grey_grade, Some(&sectors)));
+        assert_eq!(staged, vec![0, 255, 0, 255], "scalar HSL zeroed: sectors replace it");
+
+        let mut scalar_only = vec![255u8, 0, 0, 255];
+        assert!(apply_preview_hsl_stage(&mut scalar_only, 1, 1, &grey_grade, None));
+        assert_eq!(
+            scalar_only,
+            vec![54, 54, 54, 255],
+            "identity sectors keep the scalar path (Rec.709 luma of red)"
+        );
+        assert_ne!(staged, scalar_only);
+    }
+
+    #[test]
+    fn apply_preview_hsl_stage_bounded_lut_path_above_exact_width() {
+        assert_eq!(HSL_SECTORS_PUMP_EXACT_MAX_WIDTH, 960);
+        // Pure red is a lattice corner, so the trilinear LUT path
+        // reproduces the exact +120 hue shift exactly there.
+        let sectors = test_sectors_red_hue_120();
+        let mut wide: Vec<u8> = vec![255, 0, 0, 255].repeat(961);
+        assert!(apply_preview_hsl_stage_bounded(
+            &mut wide,
+            961,
+            1,
+            &crate::color::ColorGradeState::default(),
+            Some(&sectors),
+        ));
+        assert!(
+            wide.chunks_exact(4).all(|px| px == [0, 255, 0, 255].as_slice()),
+            "over the bound the LUT path grades every pixel (corner-exact)"
+        );
+        // At the bound the exact path grades identically.
+        let mut at_bound: Vec<u8> = vec![255, 0, 0, 255].repeat(960);
+        assert!(apply_preview_hsl_stage_bounded(
+            &mut at_bound,
+            960,
+            1,
+            &crate::color::ColorGradeState::default(),
+            Some(&sectors),
+        ));
+        assert!(at_bound.chunks_exact(4).all(|px| px == [0, 255, 0, 255].as_slice()));
+        // No sectors: bounded is the identity on an over-wide frame.
+        let mut plain: Vec<u8> = vec![255, 0, 0, 255].repeat(961);
+        assert!(apply_preview_hsl_stage_bounded(
+            &mut plain,
+            961,
+            1,
+            &crate::color::ColorGradeState::default(),
+            None,
+        ));
+        assert!(plain.chunks_exact(4).all(|px| px == [255, 0, 0, 255].as_slice()));
+    }
+
+    #[test]
+    fn pane_apply_pane_hsl_sectors_bounded_grades_and_reports_fingerprint() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 2, 1));
+        let mut rgba: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 200];
+        let original = rgba.clone();
+        assert_eq!(pane.apply_pane_hsl_sectors_bounded(&mut rgba, 2, 1), 0, "no sectors: untouched");
+        assert_eq!(rgba, original);
+
+        pane.set_hsl_sectors(Some(test_sectors_red_hue_120()));
+        let fp = pane.apply_pane_hsl_sectors_bounded(&mut rgba, 2, 1);
+        assert_eq!(fp, hsl_sectors_fingerprint_local(pane.hsl_sectors.as_ref()));
+        assert_ne!(fp, 0);
+        assert_eq!(&rgba[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&rgba[4..8], &[0, 255, 0, 200]);
     }
 
     #[test]
@@ -10157,8 +10820,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0, 0);
-        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0, 0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0, 0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0, 0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);
@@ -11818,8 +12481,8 @@ mod tests {
         // Pump ran under the current effects: stamped, so the grab
         // dedupe does not immediately re-grab this frame.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99, 99, 99));
-        pane.align_grab_trackers_to_current(fp, None);
+        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99, 99, 99, 99));
+        pane.align_grab_trackers_to_current(fp, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.0, PathBuf::from("clip.mov"));
@@ -11831,13 +12494,13 @@ mod tests {
         // the effected still grab can still fire at this frame.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key.clone());
-        pane.align_grab_trackers_to_current(0, None);
+        pane.align_grab_trackers_to_current(0, None, None);
         assert_eq!(pane.last_grabbed_frame(), None, "mismatch clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "mismatch clears attempted key");
 
         // No effects anywhere: baseline stamp with fingerprint 0.
         pane.set_effects(Vec::new());
-        pane.align_grab_trackers_to_current(0, None);
+        pane.align_grab_trackers_to_current(0, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         assert_eq!(pane.last_attempted_key.as_ref().map(|k| k.4), Some(0));
     }
@@ -11864,7 +12527,7 @@ mod tests {
         // fingerprints, so the grab dedupe does not re-grab (the
         // cropped texture is already the frame at this playhead).
         pane.last_grabbed_frame = Some(7);
-        pane.align_grab_trackers_to_current(wanted_fp, None);
+        pane.align_grab_trackers_to_current(wanted_fp, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.4, 0, "no effects chain");
@@ -11874,7 +12537,7 @@ mod tests {
         // cropped pane: cleared, so the cropped still grab fires.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key);
-        pane.align_grab_trackers_to_current(0, None);
+        pane.align_grab_trackers_to_current(0, None, None);
         assert_eq!(pane.last_grabbed_frame(), None, "uncropped pump clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "uncropped pump clears attempted key");
     }
@@ -13179,6 +13842,7 @@ mod tests {
             &PreviewSource::new("clip.mov", 640, 360),
             0.0,
             30.0,
+            0,
             0,
             0,
             0,
