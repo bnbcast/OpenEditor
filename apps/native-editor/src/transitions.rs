@@ -66,15 +66,27 @@
 //! missing file loads as empty), sanitised per-kind on save/load
 //! and on apply.
 //!
-//! Inspector transition section (T1835):
+//! Inspector transition section (T1835; kind picker + alignment
+//! radio T2498, MIGRATION 3.6.4):
 //! [`render_transition_section`] is the collapsible `"Transition"`
-//! section for embedding in an inspector-style UI: the selected
-//! cut's kind label plus a duration drag value bounded by that
+//! section for embedding in an inspector-style UI: a kind
+//! `ComboBox` over every [`TransitionKind`] (the
+//! [`TRANSITION_KIND_INFOS`] display names the Transitions window
+//! grid uses), a duration drag value bounded by the SELECTED
 //! kind's own range ([`kind_info`] / [`clamp_transition_duration`],
-//! T1743). It is NOT wired into `inspector.rs` yet — the inspector
-//! holds no [`TransitionsState`] (its view is per-clip) — so the
-//! app, which owns the state, must pass it in when composing the
-//! inspector panel (see [`render_transition_section`]).
+//! T1743), and a Start/Center/End alignment radio mirroring the
+//! window panel. All three write through the window's setters
+//! ([`TransitionsState::set_selected_kind`] /
+//! [`TransitionsState::set_selected_duration`] /
+//! [`TransitionsState::set_selected_alignment`]) on the same
+//! [`CutTransition`], which already carries kind + duration +
+//! alignment — so no extra view fields are needed for the
+//! inspector's per-clip snapshot (`inspector.rs`
+//! `render_transition_snapshot_section` mounts the section over a
+//! transient [`TransitionsState`] seeded from the view's cut and
+//! copies the selected cut back; the app's T2465 write-back then
+//! upserts that cut, alignment included via `params.alignment`,
+//! onto the owning track — see [`render_transition_section`]).
 //! [`TransitionsState`] carries no cut-time field (`selected_cut`
 //! is a cut INDEX only), so the section labels the selected cut by
 //! index when one is stored at it and otherwise shows a weak
@@ -3519,6 +3531,21 @@ pub fn selected_transition_title(state: &TransitionsState) -> String {
     }
 }
 
+/// Display label for one [`TransitionAlignment`] in the
+/// Start/Center/End radios (`"Start"` / `"Center"` / `"End"`),
+/// iterated in web radio order ([`TransitionAlignment::ALL`]).
+/// Shared by [`render_transitions_panel`] and
+/// [`render_transition_section`] so the two surfaces cannot
+/// drift. (`model` has no label fn for alignment — only the
+/// lowercase wire strings.)
+fn alignment_label(alignment: TransitionAlignment) -> &'static str {
+    match alignment {
+        TransitionAlignment::Start => "Start",
+        TransitionAlignment::Center => "Center",
+        TransitionAlignment::End => "End",
+    }
+}
+
 /// Render the transitions panel into `ui`: a `"Track: {name}"` label
 /// at the top when [`track_label`] is non-empty (T1371 — set
 /// [`TransitionsState::track_name`] per selected track; `None`/blank
@@ -3677,12 +3704,10 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
             ui.label("Alignment:");
             for alignment in TransitionAlignment::ALL.iter().copied() {
                 let selected = alignment == current_alignment;
-                let label = match alignment {
-                    TransitionAlignment::Start => "Start",
-                    TransitionAlignment::Center => "Center",
-                    TransitionAlignment::End => "End",
-                };
-                if ui.selectable_label(selected, label).clicked() {
+                if ui
+                    .selectable_label(selected, alignment_label(alignment))
+                    .clicked()
+                {
                     clicked_alignment = Some(alignment);
                 }
             }
@@ -3701,57 +3726,80 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
     state.sanitize();
 }
 
-/// Render the inspector `"Transition"` section into `ui` (T1835):
+/// Render the inspector `"Transition"` section into `ui` (T1835;
+/// kind picker + alignment radio T2498, MIGRATION 3.6.4):
 /// a collapsible `"Transition"` header — the inspector section
 /// heading style (`egui::CollapsingHeader::new(..)
 /// .default_open(true)`, as in `inspector.rs`; the panel above
-/// uses a plain `ui.heading("Transitions")` instead) — containing
-/// the selected cut's kind label and a duration `DragValue`
-/// bounded by the SELECTED kind's own
-/// `[min, max]` range from [`kind_info`] (T1743), mirroring the
-/// panel's duration drag value (speed 0.01, `" s"` suffix).
+/// uses a plain `ui.heading("Transitions")` instead) — containing,
+/// for the selected cut:
+///
+/// - a Kind `ComboBox` over every [`TransitionKind`] in
+///   [`TRANSITION_KIND_INFOS`] order, labelled with the same
+///   `display_name` strings ([`TransitionKind::label`]) the
+///   Transitions window grid uses;
+/// - a duration `DragValue` bounded by the SELECTED kind's own
+///   `[min, max]` range from [`kind_info`] (T1743), mirroring the
+///   panel's duration drag value (speed 0.01, `" s"` suffix);
+/// - a Start/Center/End alignment radio mirroring the window
+///   panel (T2421): `alignment_label` over
+///   [`TransitionAlignment::ALL`]. Pair cuts only — the selected
+///   cut here is a pair cut between clips `i`/`i + 1`, never a
+///   clip-edge transition (web hides alignment for edge
+///   transitions, and the clip-edge windows ignore it).
 ///
 /// Selection label: [`TransitionsState`] has NO cut-time field —
 /// `selected_cut` is a cut INDEX (`usize`; cut `i` sits between
 /// clips `i` and `i + 1`) and [`CutTransition`] carries only
-/// kind + duration — so there is no timeline time to format.
-/// When a transition is stored at `selected_cut` the section
-/// shows `"Cut {selected_cut + 1}"` (saturating add); when none
-/// is stored it shows the weak label `"No transition selected"`
-/// rather than presenting the synthesised default returned by
+/// kind + duration + alignment — so there is no timeline time to
+/// format. When a transition is stored at `selected_cut` the
+/// section shows `"Cut {selected_cut + 1}"` (saturating add);
+/// when none is stored it shows the weak label
+/// `"No transition selected"` rather than presenting the
+/// synthesised default returned by
 /// [`TransitionsState::selected`] as if a transition were
 /// selected. (An integrator that knows clip timings can render
 /// its own time label alongside this section.)
 ///
-/// Mutation: read-only until the user actually edits the drag
-/// value. The kind/range reads go through
-/// [`TransitionsState::selected`] (pure — inserts nothing) and
-/// the drag value edits a local copy; only on `changed()` is
-/// [`TransitionsState::set_selected_duration`] called, which
-/// inserts the selected cut when absent and clamps via
-/// [`clamp_transition_duration`] (also applied explicitly here;
-/// double-clamping is idempotent). A no-click frame therefore
+/// Mutation: read-only until the user actually edits a control.
+/// Kind/range/alignment reads go through
+/// [`TransitionsState::selected`] (pure — inserts nothing); each
+/// control edits a local copy / collects its click and only then
+/// calls the window's setter —
+/// [`TransitionsState::set_selected_kind`] (re-clamping the
+/// duration into the new kind's range, T1743),
+/// [`TransitionsState::set_selected_duration`] (explicit
+/// [`clamp_transition_duration`] here too; double-clamping is
+/// idempotent), or [`TransitionsState::set_selected_alignment`]
+/// — which insert the selected cut when absent, exactly like
+/// the pre-T2498 duration drag did. A no-click frame therefore
 /// leaves `state` unchanged (see the headless smoke test).
+/// The duration and alignment rows re-read
+/// `state.selected()` after the kind pick, so their bounds and
+/// labels follow a kind change in the same frame.
 ///
-/// Inspector wiring follow-up (not done here, by design):
-/// `inspector.rs::render_inspector` holds no
-/// [`TransitionsState`] — verified: no such field or import; its
-/// view is a per-clip props view — so this section cannot be
-/// reached from `render_inspector` alone. The app owns the
-/// state and must pass it in when composing the inspector
-/// panel, e.g.:
-///
-/// ```ignore
-/// // in the app's inspector panel composition, after pointing
-/// // `transitions.selected_cut` at the inspected cut (e.g. via
-/// // `select_cut` / `sync_cut_count`):
-/// crate::transitions::render_transition_section(ui, &mut self.transitions);
-/// ```
+/// Inspector wiring (T2331/T2465, verified end-to-end):
+/// `inspector.rs::render_transition_snapshot_section` builds a
+/// transient [`TransitionsState`] seeded from the view's
+/// `transition`/`transition_cut_index` snapshot, renders this
+/// section over it, and copies the selected cut back into the
+/// view — [`CutTransition`] already carries kind + duration +
+/// alignment, so kind/alignment edits need no new view fields.
+/// App-side, `transition_snapshot_for_model_clip` seeds that
+/// snapshot from the stored pair transition on the cut AFTER
+/// the selected clip, and `apply_inspector_to_model_clip`
+/// upserts a changed view cut through the Transitions window's
+/// state/write-back onto `model::Track::transitions`
+/// (alignment as `params.alignment`; Center writes no key).
+/// One inherited caveat: a pick that leaves the cut exactly at
+/// the default (crossfade, 1s, Center) on a previously unstored
+/// cut is treated by that write-back as unedited
+/// materialization and not written (the T2303 guard in
+/// `app.rs`) — same as re-picking the default in the window.
 pub fn render_transition_section(ui: &mut Ui, state: &mut TransitionsState) {
     let _ = egui::CollapsingHeader::new("Transition")
         .default_open(true)
         .show(ui, |ui| {
-            let selected = state.selected();
             if state.get(state.selected_cut).is_some() {
                 ui.label(format!(
                     "Cut {}",
@@ -3760,23 +3808,94 @@ pub fn render_transition_section(ui: &mut Ui, state: &mut TransitionsState) {
             } else {
                 ui.label(egui::RichText::new("No transition selected").weak());
             }
-            ui.label(format!("Kind: {}", selected.kind.label()));
-            let info = kind_info(selected.kind);
-            ui.horizontal(|ui| {
-                ui.label("Duration");
-                let mut duration_sec = selected.duration_sec;
-                let response = ui.add(
-                    egui::DragValue::new(&mut duration_sec)
-                        .range(info.min_duration_sec..=info.max_duration_sec)
-                        .speed(0.01)
-                        .suffix(" s"),
-                );
-                if response.changed() {
-                    let clamped =
-                        clamp_transition_duration(selected.kind, duration_sec);
-                    state.set_selected_duration(clamped);
+
+            // Kind picker (T2498): a ComboBox over every kind in
+            // TRANSITION_KIND_INFOS order — the same table (and
+            // display_name strings) the Transitions window grid
+            // iterates. Picks edit a local copy and write through
+            // `set_selected_kind` (the window's setter: inserts
+            // the selected cut when absent, re-clamps the duration
+            // into the new kind's range) only on an actual click,
+            // mirroring the window grid's collect-then-apply
+            // pattern — a no-click frame inserts nothing.
+            {
+                let current_kind = state.selected().kind;
+                let mut picked_kind = current_kind;
+                let mut kind_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.label("Kind");
+                    egui::ComboBox::from_id_salt("Inspector transition kind")
+                        .selected_text(current_kind.label())
+                        .show_ui(ui, |ui| {
+                            for info in TRANSITION_KIND_INFOS {
+                                if ui
+                                    .selectable_value(
+                                        &mut picked_kind,
+                                        info.kind,
+                                        info.display_name,
+                                    )
+                                    .clicked()
+                                {
+                                    kind_clicked = true;
+                                }
+                            }
+                        });
+                });
+                if kind_clicked {
+                    state.set_selected_kind(picked_kind);
                 }
-            });
+            }
+
+            // Duration (T1835/T1743): unchanged drag value,
+            // re-reading the selection so the bounds follow a
+            // kind pick made above in this same frame.
+            {
+                let selected = state.selected();
+                let info = kind_info(selected.kind);
+                ui.horizontal(|ui| {
+                    ui.label("Duration");
+                    let mut duration_sec = selected.duration_sec;
+                    let response = ui.add(
+                        egui::DragValue::new(&mut duration_sec)
+                            .range(info.min_duration_sec..=info.max_duration_sec)
+                            .speed(0.01)
+                            .suffix(" s"),
+                    );
+                    if response.changed() {
+                        let clamped =
+                            clamp_transition_duration(selected.kind, duration_sec);
+                        state.set_selected_duration(clamped);
+                    }
+                });
+            }
+
+            // Alignment radio (T2498): Start/Center/End selectable
+            // labels mirroring the window panel (T2421) — collect
+            // the click and apply it via `set_selected_alignment`
+            // after the row, so a no-click frame inserts nothing
+            // and a pick on an unstored cut inserts it (with the
+            // synthesised default kind/duration), like the drag.
+            {
+                let current_alignment = state.selected().alignment;
+                let mut clicked_alignment: Option<TransitionAlignment> = None;
+                ui.horizontal(|ui| {
+                    ui.label("Alignment:");
+                    for alignment in TransitionAlignment::ALL.iter().copied() {
+                        if ui
+                            .selectable_label(
+                                alignment == current_alignment,
+                                alignment_label(alignment),
+                            )
+                            .clicked()
+                        {
+                            clicked_alignment = Some(alignment);
+                        }
+                    }
+                });
+                if let Some(alignment) = clicked_alignment {
+                    state.set_selected_alignment(alignment);
+                }
+            }
         });
 }
 
@@ -3983,6 +4102,90 @@ mod tests {
             state.get(1).map(|cut| cut.alignment),
             Some(TransitionAlignment::Start),
             "non-selected cuts are untouched"
+        );
+    }
+
+    #[test]
+    fn transition_section_kind_setter_preserves_in_range_duration_and_alignment() {
+        // T2498: the inspector section's Kind ComboBox writes
+        // through `set_selected_kind` (the window setter). A kind
+        // change keeps an in-range duration and the stored
+        // alignment — the setter re-clamps duration only when the
+        // new kind's own range excludes it (see
+        // `selected_kind_and_duration_setters_clamp_per_kind`).
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::Wipe,
+                0.5,
+                TransitionAlignment::End,
+            ),
+        );
+        // Flash range is 0.1..=1.0s, so 0.5s is in range for it.
+        state.set_selected_kind(TransitionKind::Flash);
+        assert_eq!(state.selected().kind, TransitionKind::Flash);
+        assert_eq!(
+            state.selected().duration_sec, 0.5,
+            "kind change leaves an in-range duration unchanged"
+        );
+        assert_eq!(
+            state.selected().alignment,
+            TransitionAlignment::End,
+            "kind change keeps the alignment"
+        );
+        // The model mirror carries both changes: wire type plus
+        // params.alignment.
+        let model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(model.transition_type, TransitionKind::Flash.as_str());
+        assert_eq!(model.duration, 0.5);
+        assert_eq!(
+            model.params.get("alignment"),
+            Some(&serde_json::Value::String("end".to_string()))
+        );
+        assert_eq!(model.alignment(), TransitionAlignment::End);
+    }
+
+    #[test]
+    fn transition_section_alignment_setter_preserves_kind_duration_and_center_clears_params() {
+        // T2498: the inspector section's alignment radio writes
+        // through `set_selected_alignment`. Switching alignment
+        // leaves kind/duration untouched, and Center clears the
+        // model params key (absent is the web-canonical spelling
+        // of center — see `model::Transition::set_alignment`).
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::DipToBlack,
+                0.5,
+                TransitionAlignment::Center,
+            ),
+        );
+        state.set_selected_alignment(TransitionAlignment::Start);
+        assert_eq!(state.selected().kind, TransitionKind::DipToBlack);
+        assert_eq!(state.selected().duration_sec, 0.5);
+        assert_eq!(state.selected().alignment, TransitionAlignment::Start);
+        let model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(
+            model.params.get("alignment"),
+            Some(&serde_json::Value::String("start".to_string()))
+        );
+
+        state.set_selected_alignment(TransitionAlignment::Center);
+        assert_eq!(state.selected().kind, TransitionKind::DipToBlack);
+        assert_eq!(state.selected().duration_sec, 0.5);
+        assert_eq!(state.selected().alignment, TransitionAlignment::Center);
+        let model = state.selected().to_model("t", "a", Some("b"));
+        assert!(
+            !model.params.contains_key("alignment"),
+            "Center clears params.alignment: {model:?}"
+        );
+        assert_eq!(model.alignment(), TransitionAlignment::Center);
+        assert_eq!(
+            CutTransition::from_model(&model).map(|cut| cut.alignment),
+            Some(TransitionAlignment::Center),
+            "centered model round-trips as Center"
         );
     }
 
@@ -6815,7 +7018,8 @@ mod tests {
         // markers section smokes): rendering the section with a
         // default state (nothing stored, cut 0 selected — the
         // weak "No transition selected" branch) must not panic,
-        // and with no pointer input the drag value must not be
+        // and with no pointer input neither the kind ComboBox,
+        // the drag value, nor the alignment radio (T2498) may be
         // applied, so the state is left exactly unchanged (in
         // particular the synthesised default is NOT inserted).
         let mut state = TransitionsState::default();
@@ -6834,11 +7038,18 @@ mod tests {
 
         // Stored-cut branch ("Cut N" label): a stored in-range
         // transition likewise renders without panic and without
-        // mutation on a no-click pass.
+        // mutation on a no-click pass. The stored cut uses a
+        // non-default alignment (End) so the T2498 ComboBox/radio
+        // initial states are covered too, not just their absence
+        // of a click on the synthesised default.
         let mut stored = TransitionsState::default();
         stored.set_cut(
             0,
-            CutTransition::new_with_default(TransitionKind::Flash),
+            CutTransition::new_with_alignment(
+                TransitionKind::Flash,
+                0.3,
+                TransitionAlignment::End,
+            ),
         );
         let stored_before = stored.clone();
         let ctx = egui::Context::default();

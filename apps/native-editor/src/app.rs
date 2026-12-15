@@ -6102,6 +6102,10 @@ impl NativeEditorApp {
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
                 }
+                // T2500: same Fixed-audio reconcile as
+                // `do_undo`/`do_redo` (history jump restores the
+                // mirror the same way).
+                self.reconcile_multicam_audio_after_edit(&[]);
                 self.mark_dirty();
             }
         }
@@ -8069,6 +8073,16 @@ impl NativeEditorApp {
                     return false;
                 }
             }
+            // T2500: reconcile the source's derived audio against
+            // the post-switch pictures (preserves prior derived
+            // ids/volume/metadata by sorted index; no locked
+            // refusal — the rebuild above already gated locks, so
+            // switch atomicity is unchanged). Right after the
+            // rebuild this is normally the idempotent fast path,
+            // but it keeps the switch honest if anything is stale.
+            if self.reconcile_multicam_audio_after_edit(&[source_id.clone()]) {
+                derived_structural = true;
+            }
         }
         // Commit to the typed clip (media/in/out/tag only — the op
         // already refused locked tracks and out-of-footage spans).
@@ -8422,6 +8436,757 @@ impl NativeEditorApp {
             }
         }
         Ok(structural)
+    }
+
+    /// Reconcile Fixed-mode multicam derived audio against the
+    /// current picture clips after an edit (T2500;
+    /// [`crate::multicam::reconcile_multicam_audio`] — web
+    /// `reconcileMulticamAudio`, `fixed-audio.ts:289-341`, run by
+    /// the web executor after every action): snapshot all model
+    /// clips, run the pure reconcile for each affected Fixed
+    /// source (an empty `source_ids` means every Fixed source),
+    /// and write back only when the derived fingerprint or a
+    /// picture volume actually changed — the idempotent fast path
+    /// is the point: an already-consistent timeline writes
+    /// nothing and does not dirty. Reconcile preserves prior
+    /// derived clips' id/volume/metadata by sorted index, is
+    /// infallible, and has NO locked-track refusal (web ignores
+    /// locks here; the rebuild helper's lock gate belongs to the
+    /// mode-switch path), so this helper never refuses either.
+    /// Returns whether the derived set changed STRUCTURALLY (and
+    /// the mirror was re-synced); volume-only fixes (picture
+    /// silencing) still write back and mark dirty but return
+    /// `false`.
+    ///
+    /// Mirror flush first: timeline trim/move edits live in the
+    /// mirror until [`Self::sync_typed_from_mirror`] pushes their
+    /// timing into the model (at save/export), so with any
+    /// affected Fixed source present the helper flushes through
+    /// that funnel before snapshotting — otherwise it would
+    /// reconcile against pre-edit model timing, and a structural
+    /// write-back's mirror rebuild would silently drop mirror
+    /// edits. Known limit of that funnel (not this helper's to
+    /// fix): it pushes timing only for surviving mirror clips,
+    /// so a mirror-deleted picture still exists in the model
+    /// snapshot and still derives a run. With no affected Fixed
+    /// source the helper returns before the flush: no project /
+    /// unknown source / Follow-only is a complete no-op (no
+    /// write, no dirty change).
+    ///
+    /// Call sites (minimal, honest — native has no single edit
+    /// funnel like the web executor): the angle-switch path in
+    /// [`Self::switch_selected_clip_angle`] (post-rebuild; near
+    /// no-op there because T2487's rebuild just derived from the
+    /// same pictures, but it is the switch's own consistency
+    /// guarantee) and undo/redo/history-jump completion
+    /// ([`Self::do_undo`]/[`Self::do_redo`]/history window), the
+    /// paths whose mirror restore can strand derived clips the
+    /// model no longer matches. Excluded, deliberately: the
+    /// timeline outcome branches (trim/move/delete/split/
+    /// duplicate in `editor_ui` and the MCP drains) — each is
+    /// mirror-only with its own bookkeeping and no shared commit
+    /// point, so model-level reconcile there would need the same
+    /// flush per branch (a follow-up funnel change, not a
+    /// minimal hunk); create/mode paths already run
+    /// [`Self::rebuild_multicam_audio_for_source`], which fully
+    /// re-derives. Structural changes re-mirror via
+    /// [`Self::rebuild_after_remote_apply`] wrapped in the same
+    /// transport/selection snapshot-restore as the rebuild helper.
+    fn reconcile_multicam_audio_after_edit(&mut self, source_ids: &[String]) -> bool {
+        // Resolve affected Fixed sources up front (stored modes
+        // never change during a pass): empty filter = all Fixed.
+        let affected: Vec<String> = match self.project_file.as_ref() {
+            Some(file) => file
+                .project
+                .multicam_sources
+                .iter()
+                .filter(|s| source_ids.is_empty() || source_ids.contains(&s.id))
+                .filter(|s| {
+                    matches!(s.audio, crate::multicam::MulticamAudioMode::Fixed { .. })
+                })
+                .map(|s| s.id.clone())
+                .collect(),
+            None => return false,
+        };
+        if affected.is_empty() {
+            return false;
+        }
+        // Flush mirror timing into the model (see doc) so the
+        // snapshot reflects the edit being reconciled.
+        self.sync_typed_from_mirror();
+        let mut plains = self.multicam_plain_clips_snapshot();
+        let sources = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => return false,
+        };
+        let is_derived_affected = |p: &crate::multicam::PlainClip| {
+            p.metadata
+                .as_ref()
+                .and_then(crate::multicam::clip_multicam_audio_tag)
+                .map_or(false, |tag| affected.contains(&tag))
+        };
+        let is_picture_affected = |p: &crate::multicam::PlainClip| {
+            p.metadata
+                .as_ref()
+                .and_then(crate::multicam::clip_multicam_tag)
+                .map_or(false, |tag| affected.contains(&tag.source_id))
+        };
+        // T2487 structural detection, extended with picture
+        // volumes + derived metadata: derived tuples sorted by
+        // (start, id) plus picture (id, volume) pairs sorted by
+        // id — order-insensitive, so reconcile's drop-and-append
+        // cannot false-positive on a consistent timeline.
+        let fingerprint = |list: &[crate::multicam::PlainClip]| {
+            let mut derived: Vec<crate::multicam::PlainClip> = list
+                .iter()
+                .filter(|p| is_derived_affected(*p))
+                .cloned()
+                .collect();
+            derived.sort_by(|a, b| {
+                a.start_time
+                    .partial_cmp(&b.start_time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let derived_fp: Vec<(String, String, String, f64, f64, f64, f64, f64, String)> =
+                derived
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.id.clone(),
+                            p.track_id.clone(),
+                            p.media_id.clone(),
+                            p.start_time,
+                            p.duration,
+                            p.in_point,
+                            p.out_point,
+                            p.volume,
+                            format!("{:?}", p.metadata),
+                        )
+                    })
+                    .collect();
+            let mut picture_vols: Vec<(String, f64)> = list
+                .iter()
+                .filter(|p| is_picture_affected(*p))
+                .map(|p| (p.id.clone(), p.volume))
+                .collect();
+            picture_vols.sort_by(|a, b| a.0.cmp(&b.0));
+            (derived_fp, picture_vols)
+        };
+        let before = fingerprint(&plains);
+        for source_id in &affected {
+            crate::multicam::reconcile_multicam_audio(
+                &mut plains,
+                &sources,
+                Some(source_id.as_str()),
+            );
+        }
+        let after = fingerprint(&plains);
+        if after == before {
+            return false;
+        }
+        let structural = after.0 != before.0;
+        // Write back through the same model-write logic as
+        // `rebuild_multicam_audio_for_source` (duplicated here,
+        // generalized to the affected set, minus its mode update
+        // — reconcile never changes stored modes): drop affected
+        // derived clips, apply snapshot fields to survivors
+        // (picture silencing lands here), create missing derived
+        // tracks, append the reconciled derived clips.
+        let derived_after: Vec<crate::multicam::PlainClip> = plains
+            .iter()
+            .filter(|p| is_derived_affected(*p))
+            .cloned()
+            .collect();
+        let mut media_names: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for item in &file.project.media_library.items {
+                media_names.insert(item.id.clone(), item.name.clone());
+            }
+        }
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                return false;
+            };
+            for track in &mut file.project.timeline.tracks {
+                track.clips.retain(|clip| {
+                    clip.metadata
+                        .as_ref()
+                        .and_then(crate::multicam::clip_multicam_audio_tag)
+                        .map_or(true, |tag| !affected.contains(&tag))
+                });
+                for clip in &mut track.clips {
+                    if let Some(p) = plains.iter().find(|p| p.id == clip.id) {
+                        clip.media_id = p.media_id.clone();
+                        clip.in_point = p.in_point;
+                        clip.out_point = p.out_point;
+                        clip.metadata = p.metadata.clone();
+                        clip.volume = p.volume;
+                    }
+                }
+            }
+            for p in &derived_after {
+                if !file
+                    .project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .any(|t| t.id == p.track_id)
+                {
+                    file.project.timeline.tracks.push(empty_track(
+                        p.track_id.clone(),
+                        crate::model::TrackType::Audio,
+                        crate::multicam::MULTICAM_AUDIO_TRACK_NAME.to_string(),
+                    ));
+                }
+            }
+            for p in &derived_after {
+                let label = media_names
+                    .get(&p.media_id)
+                    .cloned()
+                    .unwrap_or_else(|| p.media_id.clone());
+                let mut clip = model_clip_for_pool(
+                    p.id.clone(),
+                    p.media_id.clone(),
+                    p.track_id.clone(),
+                    label,
+                    p.start_time,
+                    p.duration,
+                );
+                clip.in_point = p.in_point;
+                clip.out_point = p.out_point;
+                clip.volume = p.volume;
+                clip.metadata = p.metadata.clone();
+                if let Some(track) = file
+                    .project
+                    .timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == p.track_id)
+                {
+                    track.clips.push(clip);
+                }
+            }
+        }
+        if structural {
+            // Same snapshot/restore wrap as the rebuild helper:
+            // keep playback state and selection (by model clip id)
+            // across the mirror rebuild `rebuild_after_remote_apply`
+            // performs.
+            let saved_selected_id = self.selected_model_clip_id();
+            let saved_selection_ids: Vec<String> = self
+                .timeline
+                .selection_set
+                .selected_sorted()
+                .iter()
+                .filter_map(|i| self.clip_media.get(*i))
+                .filter_map(|m| m.model_clip_id.clone())
+                .collect();
+            let saved_transport = self.transport.clone();
+            let saved_preview_transport = self.preview.transport.clone();
+            self.rebuild_after_remote_apply();
+            self.transport.playhead_sec = saved_transport.playhead_sec;
+            self.transport.playing = saved_transport.playing;
+            self.transport.rate = saved_transport.rate;
+            self.transport.loop_enabled = saved_transport.loop_enabled;
+            self.transport.loop_in_sec = saved_transport.loop_in_sec;
+            self.transport.loop_out_sec = saved_transport.loop_out_sec;
+            self.transport.last_shuttle_dir = saved_transport.last_shuttle_dir;
+            self.transport.last_shuttle_press = saved_transport.last_shuttle_press;
+            self.preview.transport.playhead_sec = saved_preview_transport.playhead_sec;
+            self.preview.transport.playing = saved_preview_transport.playing;
+            self.preview.transport.loop_enabled = saved_preview_transport.loop_enabled;
+            self.preview.transport.loop_in_sec = saved_preview_transport.loop_in_sec;
+            self.preview.transport.loop_out_sec = saved_preview_transport.loop_out_sec;
+            if let Some(id) = &saved_selected_id {
+                if let Some(idx) = self
+                    .clip_media
+                    .iter()
+                    .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+                {
+                    self.selected_clip = Some(idx);
+                    self.timeline.selected = Some(idx);
+                }
+            }
+            for id in &saved_selection_ids {
+                if let Some(idx) = self
+                    .clip_media
+                    .iter()
+                    .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+                {
+                    self.timeline.selection_set.indices.insert(idx);
+                }
+            }
+        } else {
+            // Volume-only fix: the mirror carries no volume, so no
+            // re-mirror — but the model changed.
+            self.mark_dirty();
+        }
+        structural
+    }
+
+    /// Structural multicam mirror resync (T2499): the
+    /// [`Self::rebuild_after_remote_apply`] funnel wrapped in the
+    /// same snapshot/restore as
+    /// [`Self::rebuild_multicam_audio_for_source`] (selected clip
+    /// id, timeline selection ids, canonical + preview-pane
+    /// transport playback state), extended with the preview TAB —
+    /// `rebuild_from_project` resets it to `Program`, which would
+    /// bounce a Multicam-tab action back to Program, so the saved
+    /// tab is restored and the pane target reloaded via
+    /// [`Self::restore_multicam_pane_after_rebuild`] (the
+    /// tab-enter reload in `central_preview_ui`). Used when a
+    /// multicam edit changes the clip-id set structurally (insert);
+    /// tag-only edits skip it (see
+    /// [`Self::flatten_multicam_clips_for_source`]).
+    fn rebuild_mirror_after_multicam_structural_change(&mut self) {
+        let saved_tab = self.preview_tab;
+        let saved_selected_id = self.selected_model_clip_id();
+        let saved_selection_ids: Vec<String> = self
+            .timeline
+            .selection_set
+            .selected_sorted()
+            .iter()
+            .filter_map(|i| self.clip_media.get(*i))
+            .filter_map(|m| m.model_clip_id.clone())
+            .collect();
+        let saved_transport = self.transport.clone();
+        let saved_preview_transport = self.preview.transport.clone();
+        self.rebuild_after_remote_apply();
+        // Keep the rebuilt duration/fps; restore playback state.
+        self.transport.playhead_sec = saved_transport.playhead_sec;
+        self.transport.playing = saved_transport.playing;
+        self.transport.rate = saved_transport.rate;
+        self.transport.loop_enabled = saved_transport.loop_enabled;
+        self.transport.loop_in_sec = saved_transport.loop_in_sec;
+        self.transport.loop_out_sec = saved_transport.loop_out_sec;
+        self.transport.last_shuttle_dir = saved_transport.last_shuttle_dir;
+        self.transport.last_shuttle_press = saved_transport.last_shuttle_press;
+        self.preview.transport.playhead_sec = saved_preview_transport.playhead_sec;
+        self.preview.transport.playing = saved_preview_transport.playing;
+        self.preview.transport.loop_enabled = saved_preview_transport.loop_enabled;
+        self.preview.transport.loop_in_sec = saved_preview_transport.loop_in_sec;
+        self.preview.transport.loop_out_sec = saved_preview_transport.loop_out_sec;
+        if let Some(id) = &saved_selected_id {
+            if let Some(idx) = self
+                .clip_media
+                .iter()
+                .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+            {
+                self.selected_clip = Some(idx);
+                self.timeline.selected = Some(idx);
+            }
+        }
+        for id in &saved_selection_ids {
+            if let Some(idx) = self
+                .clip_media
+                .iter()
+                .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+            {
+                self.timeline.selection_set.indices.insert(idx);
+            }
+        }
+        self.preview_tab = saved_tab;
+        self.restore_multicam_pane_after_rebuild();
+    }
+
+    /// Reload the Multicam pane target after a mirror rebuild
+    /// cleared the preview source (T2499; `rebuild_from_project`
+    /// calls `preview.clear_source()`): mirrors the Multicam
+    /// tab-enter reload in `central_preview_ui` — load the
+    /// playhead clip's active-angle source at the current quality
+    /// and write its media time. No-op outside the Multicam tab
+    /// or without a pane target (the per-frame bridge in
+    /// `central_preview_ui` owns those cases).
+    fn restore_multicam_pane_after_rebuild(&mut self) {
+        if self.preview_tab != PreviewTab::Multicam {
+            return;
+        }
+        if let Some(target) = self.multicam_pane_target() {
+            self.preview.load_source(target.source.clone());
+            self.preview.transport.playhead_sec = target.media_time_sec;
+            self.preview.transport.duration_sec = target.source.duration_sec;
+            self.preview.transport.frame_rate = target.source.frame_rate;
+            self.preview_loaded_quality = self.preview_quality;
+        }
+    }
+
+    /// Set one source's audio mode from the Multicam tab selector
+    /// (T2499; [`crate::multicam::set_multicam_audio_mode`], T2484 —
+    /// web `setMulticamAudioMode`, `source.ts:540-547`, whose pure
+    /// signature is `set_multicam_audio_mode(sources: &mut
+    /// Vec<MulticamSource>, clips: &mut Vec<PlainClip>, source_id:
+    /// &str, mode: MulticamAudioMode, audio_track_id: &str) ->
+    /// Result<(), String>`).
+    ///
+    /// Equivalence of the two rebuilds: the pure op is exactly
+    /// locked/angle validation + `rebuild_multicam_audio` on the
+    /// given snapshot; [`Self::rebuild_multicam_audio_for_source`]
+    /// is the model write-back wrapper around that same pure
+    /// rebuild. So this helper runs the pure op on CLONES first
+    /// (snapshots from [`Self::multicam_plain_clips_snapshot`] +
+    /// the typed sources; `audio_track_id` is the existing
+    /// `"Multicam Audio"` track id from the plains, else the
+    /// rebuild helper's `project_io::fresh_id("track")` fallback)
+    /// purely as the refusal gate — its errors go verbatim to
+    /// `status_line` with NO model mutation. On `Ok` it applies
+    /// the mode to the model source and invokes the rebuild
+    /// helper, which re-derives derived clips + picture volumes
+    /// from the live model and writes the mode back again
+    /// (idempotent; the validation clone's fresh fallback track
+    /// id, when one was minted, is discarded — the helper mints
+    /// its own and the created track uses that one). A helper
+    /// error (its locked-derived gate, unreachable after the pure
+    /// gate passed) rolls the model source mode back before
+    /// reporting, keeping the refusal atomic. Returns whether
+    /// the mode landed.
+    fn set_multicam_audio_mode_for_source(
+        &mut self,
+        source_id: &str,
+        mode: crate::multicam::MulticamAudioMode,
+    ) -> bool {
+        let saved_tab = self.preview_tab;
+        let mut sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => Vec::new(),
+        };
+        let previous_mode = sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .map(|s| s.audio.clone());
+        let fixed_angle_name = match &mode {
+            crate::multicam::MulticamAudioMode::Fixed { angle_id } => sources
+                .iter()
+                .flat_map(|s| s.angles.iter())
+                .find(|a| &a.id == angle_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| angle_id.clone()),
+            crate::multicam::MulticamAudioMode::Follow => String::new(),
+        };
+        let mut plains = self.multicam_plain_clips_snapshot();
+        let audio_track_id = plains
+            .iter()
+            .find(|p| {
+                p.track_kind == "audio"
+                && p.track_name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME
+            })
+            .map(|p| p.track_id.clone())
+            .unwrap_or_else(|| project_io::fresh_id("track"));
+        // Refusal gate on clones BEFORE any model write (see doc).
+        if let Err(message) = crate::multicam::set_multicam_audio_mode(
+            &mut sources,
+            &mut plains,
+            source_id,
+            mode.clone(),
+            &audio_track_id,
+        ) {
+            self.status_line = message;
+            return false;
+        }
+        // Apply the mode to the model source, then let the rebuild
+        // helper re-derive + write back (it stores the mode too).
+        if let Some(file) = self.project_file.as_mut() {
+            if let Some(s) = file
+                .project
+                .multicam_sources
+                .iter_mut()
+                .find(|s| s.id == source_id)
+            {
+                s.audio = mode.clone();
+            }
+        }
+        match self.rebuild_multicam_audio_for_source(source_id, &mode, None) {
+            Ok(_) => {}
+            Err(message) => {
+                if let Some(previous) = previous_mode {
+                    if let Some(file) = self.project_file.as_mut() {
+                        if let Some(s) = file
+                            .project
+                            .multicam_sources
+                            .iter_mut()
+                            .find(|s| s.id == source_id)
+                        {
+                            s.audio = previous;
+                        }
+                    }
+                }
+                self.preview_tab = saved_tab;
+                self.status_line = message;
+                return false;
+            }
+        }
+        // A structural rebuild re-mirrored through the funnel,
+        // which resets the tab + clears the pane source; restore
+        // both so the selector stays in the Multicam tab.
+        self.preview_tab = saved_tab;
+        self.restore_multicam_pane_after_rebuild();
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = match &mode {
+            crate::multicam::MulticamAudioMode::Follow => {
+                "Multicam audio follows the active angle".to_string()
+            }
+            crate::multicam::MulticamAudioMode::Fixed { .. } => {
+                format!("Multicam audio fixed to {fixed_angle_name}")
+            }
+        };
+        true
+    }
+
+    /// Flatten one source's multicam clips from the Multicam tab
+    /// (T2499; [`crate::multicam::flatten_multicam_clips`], T2464 —
+    /// web `flattenMulticam`, `source.ts:566-591`, whose pure
+    /// signature is `flatten_multicam_clips(clips: &mut
+    /// [PlainClip], source_id: Option<&str>) -> Result<usize,
+    /// String>`: there is NO sources/clip-id parameter, so the
+    /// tab's per-clip button scopes by the row clip's SOURCE and
+    /// every clip of that source flattens to its own active
+    /// angle). Per the op, clips stay byte-identical apart from
+    /// losing their `multicam`/`multicamAudio` tags — the media
+    /// already IS the active angle's (the switch path retargeted
+    /// it), so no retarget happens here; a Fixed source's derived
+    /// clips flatten alongside once no multicam video of the
+    /// source remains. Refusals (locked track / nothing to
+    /// flatten) go verbatim to `status_line` with no write.
+    ///
+    /// Write-back: snapshot every model clip, run the op, then
+    /// apply each flattened plain's media/in/out/metadata to its
+    /// model clip (media/in/out are identity for this op; the
+    /// metadata tag-strip is the change). Mirror: flatten changes
+    /// no clip id and no T2487 derived fingerprint field (id/
+    /// track/media/start/duration/in/out/volume — metadata is not
+    /// in that tuple and the mirror carries no metadata), so the
+    /// mirror updates in place (nothing to move); only if the id
+    /// set or derived fingerprint somehow changed does it resync
+    /// through [`Self::rebuild_mirror_after_multicam_structural_change`].
+    /// Returns whether a flatten landed.
+    fn flatten_multicam_clips_for_source(&mut self, source_id: &str) -> bool {
+        let mut plains = self.multicam_plain_clips_snapshot();
+        let ids_of = |list: &[crate::multicam::PlainClip]| {
+            let mut ids: Vec<String> = list.iter().map(|p| p.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        // T2487 derived fingerprint tuple for this source.
+        let derived_fp = |list: &[crate::multicam::PlainClip]| {
+            list.iter()
+                .filter(|p| {
+                    p.metadata
+                        .as_ref()
+                        .and_then(crate::multicam::clip_multicam_audio_tag)
+                        .as_deref()
+                        == Some(source_id)
+                })
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        p.track_id.clone(),
+                        p.media_id.clone(),
+                        p.start_time,
+                        p.duration,
+                        p.in_point,
+                        p.out_point,
+                        p.volume,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before_ids = ids_of(&plains);
+        let before_derived = derived_fp(&plains);
+        let stripped =
+            match crate::multicam::flatten_multicam_clips(&mut plains, Some(source_id)) {
+                Err(message) => {
+                    self.status_line = message;
+                    return false;
+                }
+                Ok(stripped) => stripped,
+            };
+        let structural = ids_of(&plains) != before_ids || derived_fp(&plains) != before_derived;
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line = "That clip is not a multicam clip.".to_string();
+                return false;
+            };
+            for track in &mut file.project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if let Some(p) = plains.iter().find(|p| p.id == clip.id) {
+                        clip.media_id = p.media_id.clone();
+                        clip.in_point = p.in_point;
+                        clip.out_point = p.out_point;
+                        clip.metadata = p.metadata.clone();
+                    }
+                }
+            }
+        }
+        if structural {
+            self.rebuild_mirror_after_multicam_structural_change();
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = if stripped == 1 {
+            "Flattened 1 multicam clip".to_string()
+        } else {
+            format!("Flattened {stripped} multicam clips")
+        };
+        true
+    }
+
+    /// Insert a multicam clip of `angle_id` at the playhead from
+    /// the angle row's per-angle "＋" button (T2499;
+    /// [`crate::multicam::insert_multicam_clip`], T2464 — web
+    /// `insertMulticamClip`, `source.ts:304-367`, whose pure
+    /// signature is `insert_multicam_clip(sources:
+    /// &[MulticamSource], options: &InsertMulticamClipOptions,
+    /// frame_rate: f64, clip_id: &str, target_track:
+    /// &InsertTargetTrack) -> Result<PlainClip, String>`).
+    ///
+    /// Context (the row clip: playhead clip, else the selected
+    /// multicam clip — the angle row's own resolution): the
+    /// target track is the model track CONTAINING that clip
+    /// (id/index/locked/kind/name lifted into
+    /// [`crate::multicam::InsertTargetTrack`] exactly like the
+    /// plains snapshot builds them); `start_time` is the
+    /// canonical playhead (web's `placeMulticamSource` passes the
+    /// playhead as `startTime`); the shared range is the row
+    /// clip's own shared span
+    /// (`shared_time_at(in_point, active offset)` ..
+    /// `+ duration`, via [`crate::multicam::shared_time_at`]), so
+    /// the inserted clip carries the same shared footage as the
+    /// clip it was inserted from, re-expressed in the chosen
+    /// angle — NOT the op's whole-common-range default (`None`),
+    /// which this row context makes meaningless. Frame rate is
+    /// the canonical transport's; the clip id is
+    /// `project_io::fresh_id("clip")`. Refusals (unknown source/
+    /// angle, locked target track, empty shared range) go
+    /// verbatim to `status_line` with no write. Fixed-audio
+    /// re-derivation for the new picture is deliberately NOT run
+    /// here (web leaves the fixed-audio rebuild to the caller;
+    /// the next switch/mode rebuild reconciles) — honest slice
+    /// limit, matching the task's write-back scope.
+    ///
+    /// Write-back: the returned plain becomes a model clip via
+    /// `model_clip_for_pool` (the T2487 derived-clip construction:
+    /// typed-library label, media-id fallback) with
+    /// in/out/volume/metadata overwritten from the plain, pushed
+    /// onto its track. A new clip is structural, so the mirror
+    /// resyncs through
+    /// [`Self::rebuild_mirror_after_multicam_structural_change`]
+    /// (the `rebuild_after_remote_apply` funnel), restoring the
+    /// prior selection/transport/tab. Returns whether an insert
+    /// landed.
+    fn insert_multicam_clip_at_playhead(&mut self, source_id: &str, angle_id: &str) -> bool {
+        let Some(row_clip) = self
+            .multicam_clip_under_playhead()
+            .or_else(|| self.multicam_selected_clip())
+        else {
+            self.status_line = "No multicam clip under the playhead".to_string();
+            return false;
+        };
+        let sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => {
+                self.status_line = "No multicam clip under the playhead".to_string();
+                return false;
+            }
+        };
+        let angle_name = sources
+            .iter()
+            .flat_map(|s| s.angles.iter())
+            .find(|a| a.id == angle_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| angle_id.to_string());
+        // Target track = the model track holding the row clip.
+        let mut target_track: Option<crate::multicam::InsertTargetTrack> = None;
+        if let Some(file) = self.project_file.as_ref() {
+            for (track_index, track) in file.project.timeline.tracks.iter().enumerate() {
+                if track.clips.iter().any(|c| c.id == row_clip.model_clip_id) {
+                    target_track = Some(crate::multicam::InsertTargetTrack {
+                        track_id: track.id.clone(),
+                        track_index,
+                        track_locked: track.locked,
+                        track_kind: match track.track_type {
+                            crate::model::TrackType::Video => "video".to_string(),
+                            crate::model::TrackType::Audio => "audio".to_string(),
+                            crate::model::TrackType::Image => "image".to_string(),
+                            crate::model::TrackType::Text => "text".to_string(),
+                            crate::model::TrackType::Graphics => "graphics".to_string(),
+                        },
+                        track_name: track.name.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+        let Some(target_track) = target_track else {
+            self.status_line = "That clip is not a multicam clip.".to_string();
+            return false;
+        };
+        let shared_start =
+            crate::multicam::shared_time_at(row_clip.in_point, row_clip.angle.offset);
+        let options = crate::multicam::InsertMulticamClipOptions {
+            source_id: source_id.to_string(),
+            start_time: self.transport.playhead_sec,
+            angle_id: Some(angle_id.to_string()),
+            shared_start: Some(shared_start),
+            shared_end: Some(shared_start + row_clip.duration_sec),
+        };
+        let plain = match crate::multicam::insert_multicam_clip(
+            &sources,
+            &options,
+            self.transport.frame_rate(),
+            &project_io::fresh_id("clip"),
+            &target_track,
+        ) {
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+            Ok(plain) => plain,
+        };
+        let mut media_names: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for item in &file.project.media_library.items {
+                media_names.insert(item.id.clone(), item.name.clone());
+            }
+        }
+        let label = media_names
+            .get(&plain.media_id)
+            .cloned()
+            .unwrap_or_else(|| plain.media_id.clone());
+        let mut model_clip = model_clip_for_pool(
+            plain.id.clone(),
+            plain.media_id.clone(),
+            plain.track_id.clone(),
+            label,
+            plain.start_time,
+            plain.duration,
+        );
+        model_clip.in_point = plain.in_point;
+        model_clip.out_point = plain.out_point;
+        model_clip.volume = plain.volume;
+        model_clip.metadata = plain.metadata.clone();
+        let mut pushed = false;
+        if let Some(file) = self.project_file.as_mut() {
+            if let Some(track) = file
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == plain.track_id)
+            {
+                track.clips.push(model_clip);
+                pushed = true;
+            }
+        }
+        if !pushed {
+            self.status_line = "That clip is not a multicam clip.".to_string();
+            return false;
+        }
+        self.rebuild_mirror_after_multicam_structural_change();
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = format!("Inserted {angle_name} at the playhead");
+        true
     }
 
     /// Selected clip indices for multicam create-from-selection
@@ -15246,6 +16011,11 @@ impl NativeEditorApp {
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
             }
+            // T2500: undo restores only the mirror, which can
+            // strand Fixed derived clips; reconcile them against
+            // the restored timeline (complete no-op without Fixed
+            // multicam sources).
+            self.reconcile_multicam_audio_after_edit(&[]);
             self.mark_dirty();
             self.status_line = "Undo".to_string();
         }
@@ -15258,6 +16028,9 @@ impl NativeEditorApp {
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
             }
+            // T2500: see `do_undo` — redo re-applies to the mirror
+            // only, so reconcile Fixed derived audio the same way.
+            self.reconcile_multicam_audio_after_edit(&[]);
             self.mark_dirty();
             self.status_line = "Redo".to_string();
         }
@@ -16805,11 +17578,22 @@ impl NativeEditorApp {
             // loader inside the switch keeps the verbatim pane
             // playhead until this write). Number keys 1-9 switch the
             // same clip from the `update` poll (T2456).
+            // T2499 adds, in this same row and gated on the same
+            // resolved row clip (a clip with a resolvable source
+            // tag): a per-angle "＋" insert-at-playhead button, the
+            // source audio-mode selector ("Follow" / "Fixed:
+            // <angle>", the Quality ComboBox pattern above), and a
+            // Flatten button for the row clip's source. Each defers
+            // to its helper after the row paints (the helpers own
+            // the pure-op calls + verbatim refusal status).
             if self.preview_tab == PreviewTab::Multicam {
                 let row_clip = self
                     .multicam_clip_under_playhead()
                     .or_else(|| self.multicam_selected_clip());
                 let mut clicked_angle: Option<String> = None;
+                let mut clicked_insert_angle: Option<String> = None;
+                let mut audio_mode_choice: Option<crate::multicam::MulticamAudioMode> = None;
+                let mut flatten_clicked = false;
                 ui.horizontal(|ui| match &row_clip {
                     Some(clip) => {
                         ui.label(format!("{}:", clip.source.name));
@@ -16826,6 +17610,64 @@ impl NativeEditorApp {
                             {
                                 clicked_angle = Some(angle.id.clone());
                             }
+                            if ui
+                                .small_button("＋")
+                                .on_hover_text(format!(
+                                    "Insert a {} clip at the playhead",
+                                    angle.name
+                                ))
+                                .clicked()
+                            {
+                                clicked_insert_angle = Some(angle.id.clone());
+                            }
+                        }
+                        ui.label("Audio:");
+                        let audio_text = match &clip.source.audio {
+                            crate::multicam::MulticamAudioMode::Follow => {
+                                "Follow".to_string()
+                            }
+                            crate::multicam::MulticamAudioMode::Fixed { angle_id } => {
+                                format!(
+                                    "Fixed: {}",
+                                    clip.source
+                                        .angles
+                                        .iter()
+                                        .find(|a| &a.id == angle_id)
+                                        .map(|a| a.name.as_str())
+                                        .unwrap_or(angle_id.as_str())
+                                )
+                            }
+                        };
+                        let mut audio_pick = clip.source.audio.clone();
+                        egui::ComboBox::from_id_salt("MulticamAudioMode")
+                            .selected_text(audio_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut audio_pick,
+                                    crate::multicam::MulticamAudioMode::Follow,
+                                    "Follow",
+                                );
+                                for angle in &clip.source.angles {
+                                    ui.selectable_value(
+                                        &mut audio_pick,
+                                        crate::multicam::MulticamAudioMode::Fixed {
+                                            angle_id: angle.id.clone(),
+                                        },
+                                        format!("Fixed: {}", angle.name),
+                                    );
+                                }
+                            });
+                        if audio_pick != clip.source.audio {
+                            audio_mode_choice = Some(audio_pick);
+                        }
+                        if ui
+                            .button("Flatten")
+                            .on_hover_text(
+                                "Flatten this source's clips to their active angles",
+                            )
+                            .clicked()
+                        {
+                            flatten_clicked = true;
                         }
                     }
                     None => {
@@ -16842,6 +17684,21 @@ impl NativeEditorApp {
                             self.preview.transport.duration_sec = target.source.duration_sec;
                             self.preview.transport.frame_rate = target.source.frame_rate;
                         }
+                    }
+                } else if let Some(mode) = audio_mode_choice {
+                    if let Some(clip) = &row_clip {
+                        let source_id = clip.source.id.clone();
+                        self.set_multicam_audio_mode_for_source(&source_id, mode);
+                    }
+                } else if flatten_clicked {
+                    if let Some(clip) = &row_clip {
+                        let source_id = clip.source.id.clone();
+                        self.flatten_multicam_clips_for_source(&source_id);
+                    }
+                } else if let Some(angle_id) = clicked_insert_angle {
+                    if let Some(clip) = &row_clip {
+                        let source_id = clip.source.id.clone();
+                        self.insert_multicam_clip_at_playhead(&source_id, &angle_id);
                     }
                 }
             }
@@ -25944,7 +26801,13 @@ mod tests {
         assert_eq!(video.in_point, 1.5);
         assert_eq!(video.out_point, 5.5);
         assert_eq!(video.volume, 0.7);
-        let audio_track = &file.project.timeline.tracks[1];
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
         assert_eq!(audio_track.clips.len(), 1);
         assert_eq!(audio_track.clips[0].id, "derived-stale");
         assert_eq!(app.timeline_clips.len(), 1);
@@ -25997,6 +26860,483 @@ mod tests {
         assert_eq!(derived.track_id, audio_track.id);
         assert!((derived.in_point - 1.0).abs() < 1e-9);
         assert!((derived.out_point - 5.0).abs() < 1e-9);
+    }
+
+    /// T2500 fixture tweak: give the stale derived clip a custom
+    /// volume + metadata extra so reconcile's prior-preservation
+    /// (id/volume/metadata by sorted index) is observable.
+    fn customize_stale_derived(app: &mut NativeEditorApp) {
+        let file = app.project_file.as_mut().expect("typed project");
+        let audio = file
+            .project
+            .timeline
+            .tracks
+            .iter_mut()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        let stale = &mut audio.clips[0];
+        stale.volume = 0.8;
+        stale.metadata = Some(serde_json::json!({
+            "multicamAudio": "mcsrc_1", "keepMe": true
+        }));
+    }
+
+    #[test]
+    fn reconcile_after_edit_fixes_stale_derived_preserving_prior_identity() {
+        // T2500: Fixed{a1} with a stale derived clip (cam2 media,
+        // in 1.0 — the a1 run is cam1 media, in 1.5) and an
+        // unsilenced picture (volume 0.7): the helper re-derives
+        // timing/media and silences the picture while preserving
+        // the prior derived clip's id, volume and metadata. A
+        // second call is the idempotent fast path (no structural
+        // change reported).
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .multicam_sources[0]
+            .audio = crate::multicam::MulticamAudioMode::Fixed {
+            angle_id: "a1".to_string(),
+        };
+        add_stale_multicam_audio_track(&mut app, false);
+        customize_stale_derived(&mut app);
+        assert!(!app.dirty, "fixture starts clean");
+
+        assert!(
+            app.reconcile_multicam_audio_after_edit(&["mcsrc_1".to_string()]),
+            "stale derived timing/media is a structural fix"
+        );
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let video = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(video.volume, 0.0, "Fixed silences the picture");
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        assert_eq!(audio_track.clips.len(), 1);
+        let derived = &audio_track.clips[0];
+        assert_eq!(derived.id, "derived-stale", "prior id preserved by index");
+        assert_eq!(derived.volume, 0.8, "prior volume preserved");
+        assert_eq!(derived.media_id, "media-cam1", "fixed a1 media");
+        assert_eq!(derived.start_time, 2.0);
+        assert_eq!(derived.duration, 4.0);
+        assert!((derived.in_point - 1.5).abs() < 1e-9);
+        assert!((derived.out_point - 5.5).abs() < 1e-9);
+        let meta = derived.metadata.as_ref().expect("derived metadata");
+        assert_eq!(meta["keepMe"], serde_json::json!(true), "prior metadata preserved");
+        assert!(app.dirty, "a landed reconcile is an edit");
+        assert_eq!(
+            app.timeline_clips.len(),
+            2,
+            "structural fix re-mirrors picture + derived"
+        );
+
+        assert!(
+            !app.reconcile_multicam_audio_after_edit(&["mcsrc_1".to_string()]),
+            "second pass is the idempotent no-op"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        assert_eq!(audio_track.clips[0].id, "derived-stale");
+    }
+
+    #[test]
+    fn reconcile_after_edit_without_fixed_multicam_is_complete_noop() {
+        // T2500: no typed project, Follow-mode source, and unknown
+        // source ids are complete no-ops — no return-true, no dirty
+        // change, no picture volume touched. (The fixture's
+        // default mode is Follow.)
+        let mut blank = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!blank.reconcile_multicam_audio_after_edit(&[]));
+        assert!(!blank.dirty);
+
+        let mut app = app_with_multicam_clip();
+        let volume_before = app.project_file.as_ref().expect("typed project").project
+            .timeline.tracks[0].clips[0]
+            .volume;
+        assert!(!app.reconcile_multicam_audio_after_edit(&[]), "Follow-only: nothing affected");
+        assert!(!app.reconcile_multicam_audio_after_edit(&["gone".to_string()]));
+        assert!(!app.dirty, "no-op never dirties");
+        assert_eq!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0]
+                .clips[0]
+                .volume,
+            volume_before
+        );
+    }
+
+    #[test]
+    fn undo_reconciles_stale_fixed_multicam_derived_audio() {
+        // T2500: undo completion runs the reconcile — a stale
+        // Fixed derived clip (wrong media/in) and unsilenced
+        // picture are fixed by `do_undo` itself, preserving the
+        // prior derived id, and the redo branch survives the
+        // structural mirror rebuild (undo stack preserved).
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .multicam_sources[0]
+            .audio = crate::multicam::MulticamAudioMode::Fixed {
+            angle_id: "a1".to_string(),
+        };
+        add_stale_multicam_audio_track(&mut app, false);
+        app.sync_undo_clips_from_timeline();
+        let shared = app.undo_clips.clone();
+        app.undo_stack.execute(Box::new(
+            undo::MoveClipCommand::<timeline::TimelineClip>::with_apply(
+                shared,
+                "0".to_string(),
+                2.0,
+                3.0,
+                0,
+                1,
+                apply_timeline_move,
+            ),
+        ));
+        app.timeline_clips = app.undo_clips.borrow().clone();
+        assert_eq!(app.timeline_clips[0].start_sec, 3.0);
+        app.dirty = false;
+
+        app.do_undo();
+
+        assert_eq!(app.status_line, "Undo");
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0, "move undone in the mirror");
+        assert!(app.undo_stack.can_redo(), "redo branch survives the reconcile rebuild");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(
+            file.project.timeline.tracks[0].clips[0].volume, 0.0,
+            "undo reconcile silences the Fixed picture"
+        );
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        assert_eq!(audio_track.clips.len(), 1);
+        let derived = &audio_track.clips[0];
+        assert_eq!(derived.id, "derived-stale", "prior derived id preserved");
+        assert_eq!(derived.media_id, "media-cam1");
+        assert!((derived.in_point - 1.5).abs() < 1e-9);
+        assert!(app.dirty, "undo marks dirty");
+    }
+
+    #[test]
+    fn set_multicam_audio_mode_fixed_derives_and_follow_restores() {
+        // T2499 selector helper: Fixed{a1} derives one a1 clip on a
+        // created "Multicam Audio" track and silences the picture;
+        // Follow drops the derived clip and restores volume 1.
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume = 0.8;
+
+        assert!(app.set_multicam_audio_mode_for_source(
+            "mcsrc_1",
+            crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: "a1".to_string(),
+            },
+        ));
+        assert_eq!(app.status_line, "Multicam audio fixed to Cam 1");
+        assert!(app.dirty);
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            assert_eq!(
+                file.project.multicam_sources[0].audio,
+                crate::multicam::MulticamAudioMode::Fixed {
+                    angle_id: "a1".to_string(),
+                }
+            );
+            assert_eq!(
+                file.project.timeline.tracks[0].clips[0].volume, 0.0,
+                "Fixed silences the picture clip"
+            );
+            let audio_track = file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+                .expect("created Multicam Audio track");
+            assert_eq!(audio_track.clips.len(), 1);
+            let derived = &audio_track.clips[0];
+            assert_eq!(derived.id, crate::multicam::fixed_audio_clip_id("mcsrc_1", 0));
+            assert_eq!(derived.media_id, "media-cam1");
+            assert!((derived.in_point - 1.5).abs() < 1e-9);
+            assert!((derived.out_point - 5.5).abs() < 1e-9);
+            assert_eq!(derived.volume, 1.0);
+            assert_eq!(
+                crate::multicam::clip_multicam_audio_tag(
+                    derived.metadata.as_ref().expect("derived tag")
+                )
+                .as_deref(),
+                Some("mcsrc_1")
+            );
+            assert_eq!(app.timeline_clips.len(), 2, "mirror re-synced");
+            let derived_idx = app
+                .clip_media
+                .iter()
+                .position(|m| m.model_clip_id.as_deref() == Some(derived.id.as_str()))
+                .expect("mirror carries the derived clip");
+            assert_eq!(
+                app.clip_media[derived_idx].model_media_id.as_deref(),
+                Some("media-cam1")
+            );
+            assert_eq!(
+                app.clip_media[derived_idx].path,
+                Some(PathBuf::from("cam1.mov"))
+            );
+        }
+
+        assert!(app.set_multicam_audio_mode_for_source(
+            "mcsrc_1",
+            crate::multicam::MulticamAudioMode::Follow,
+        ));
+        assert_eq!(
+            app.status_line,
+            "Multicam audio follows the active angle"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(
+            file.project.multicam_sources[0].audio,
+            crate::multicam::MulticamAudioMode::Follow
+        );
+        assert_eq!(
+            file.project.timeline.tracks[0].clips[0].volume, 1.0,
+            "Follow restores picture volume"
+        );
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track remains");
+        assert!(audio_track.clips.is_empty(), "derived clips dropped");
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.clip_media.len(), 1);
+    }
+
+    #[test]
+    fn set_multicam_audio_mode_refusals_are_verbatim_and_atomic() {
+        // T2499: the pure gate's errors reach `status_line` verbatim
+        // and no refusal writes the model (mode, volume, tracks,
+        // mirror, dirty all untouched).
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume = 0.7;
+
+        assert!(!app.set_multicam_audio_mode_for_source(
+            "mcsrc_1",
+            crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: "nope".to_string(),
+            },
+        ));
+        assert_eq!(
+            app.status_line,
+            "Choose one of the source's angles for the audio."
+        );
+
+        assert!(!app.set_multicam_audio_mode_for_source(
+            "gone",
+            crate::multicam::MulticamAudioMode::Follow,
+        ));
+        assert_eq!(
+            app.status_line,
+            "That multi-camera source no longer exists."
+        );
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = true;
+        assert!(!app.set_multicam_audio_mode_for_source(
+            "mcsrc_1",
+            crate::multicam::MulticamAudioMode::Fixed {
+                angle_id: "a1".to_string(),
+            },
+        ));
+        assert_eq!(app.status_line, "Unlock the multicam tracks first.");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(
+            file.project.multicam_sources[0].audio,
+            crate::multicam::MulticamAudioMode::Follow
+        );
+        assert_eq!(file.project.timeline.tracks[0].clips[0].volume, 0.7);
+        assert_eq!(file.project.timeline.tracks[0].clips[0].media_id, "media-cam1");
+        assert!(
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .all(|t| t.name != crate::multicam::MULTICAM_AUDIO_TRACK_NAME),
+            "no Multicam Audio track created on refusal"
+        );
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert!(!app.dirty, "refusals never dirty");
+    }
+
+    #[test]
+    fn flatten_multicam_clips_for_source_strips_tag_and_blocks_switch() {
+        // T2499: flatten keeps the active angle's media (cam2 after
+        // the switch), strips the tag (metadata empties to None),
+        // refuses verbatim on a locked track first, and afterwards
+        // both switching and re-flattening refuse.
+        let mut app = app_with_multicam_clip();
+        assert!(app.switch_selected_clip_angle("a2"));
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = true;
+        assert!(!app.flatten_multicam_clips_for_source("mcsrc_1"));
+        assert_eq!(
+            app.status_line,
+            "Unlock the multicam track before flattening."
+        );
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            let clip = &file.project.timeline.tracks[0].clips[0];
+            let tag = crate::multicam::clip_multicam_tag(
+                clip.metadata.as_ref().expect("tag retained"),
+            )
+            .expect("multicam tag retained after locked refusal");
+            assert_eq!(tag.angle_id, "a2");
+        }
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = false;
+        assert!(app.flatten_multicam_clips_for_source("mcsrc_1"));
+        assert_eq!(app.status_line, "Flattened 1 multicam clip");
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            let clip = &file.project.timeline.tracks[0].clips[0];
+            assert_eq!(clip.media_id, "media-cam2", "active angle media kept");
+            assert!((clip.in_point - 1.0).abs() < 1e-9);
+            assert!((clip.out_point - 5.0).abs() < 1e-9);
+            assert_eq!(clip.metadata, None, "tag stripped, empty metadata gone");
+            assert_eq!(app.timeline_clips.len(), 1);
+        }
+
+        assert!(!app.switch_selected_clip_angle("a1"));
+        assert_eq!(app.status_line, "That clip is not a multicam clip.");
+        assert!(!app.flatten_multicam_clips_for_source("mcsrc_1"));
+        assert_eq!(
+            app.status_line,
+            "There are no multicam clips to flatten."
+        );
+    }
+
+    #[test]
+    fn insert_multicam_clip_at_playhead_places_chosen_angle_and_remirrors() {
+        // T2499: refusals first (verbatim, atomic), then a new
+        // multicam clip of the chosen angle lands on the row
+        // clip's track at the playhead carrying the row clip's
+        // shared span (shared 1.5..5.5 -> cam2 media 1.0..5.0),
+        // and the mirror resync carries it.
+        let mut app = app_with_multicam_clip();
+        app.transport.playhead_sec = 3.5;
+
+        assert!(!app.insert_multicam_clip_at_playhead("mcsrc_1", "nope"));
+        assert_eq!(app.status_line, "That angle is not part of the source.");
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = true;
+        assert!(!app.insert_multicam_clip_at_playhead("mcsrc_1", "a2"));
+        assert_eq!(app.status_line, "Unlock the target track first.");
+        assert_eq!(app.timeline_clips.len(), 1, "refusals insert nothing");
+        assert!(!app.dirty, "refusals never dirty");
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = false;
+        assert!(app.insert_multicam_clip_at_playhead("mcsrc_1", "a2"));
+        assert_eq!(app.status_line, "Inserted Cam 2 at the playhead");
+        assert!(app.dirty);
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let track = &file.project.timeline.tracks[0];
+        assert_eq!(track.clips.len(), 2);
+        let new_clip = track
+            .clips
+            .iter()
+            .find(|c| c.id != "clip-mc1")
+            .expect("inserted clip on the row clip's track");
+        assert!((new_clip.start_time - 3.5).abs() < 1e-9, "at the playhead");
+        assert!((new_clip.duration - 4.0).abs() < 1e-9, "row clip shared span");
+        assert_eq!(new_clip.media_id, "media-cam2");
+        assert!((new_clip.in_point - 1.0).abs() < 1e-9);
+        assert!((new_clip.out_point - 5.0).abs() < 1e-9);
+        assert_eq!(new_clip.volume, 1.0);
+        assert_eq!(new_clip.track_id, track.id);
+        let tag = crate::multicam::clip_multicam_tag(
+            new_clip.metadata.as_ref().expect("inserted tag"),
+        )
+        .expect("multicam tag on inserted clip");
+        assert_eq!(tag.source_id, "mcsrc_1");
+        assert_eq!(tag.angle_id, "a2");
+        let new_id = new_clip.id.clone();
+
+        assert_eq!(app.timeline_clips.len(), 2, "mirror re-synced by funnel");
+        let new_idx = app
+            .clip_media
+            .iter()
+            .position(|m| m.model_clip_id.as_deref() == Some(new_id.as_str()))
+            .expect("mirror carries the inserted clip");
+        assert_eq!(
+            app.clip_media[new_idx].model_media_id.as_deref(),
+            Some("media-cam2")
+        );
+        assert_eq!(app.clip_media[new_idx].path, Some(PathBuf::from("cam2.mov")));
+        assert_eq!(app.timeline_clips[new_idx].label, "Cam 2");
+        assert_eq!(app.selected_clip, Some(0), "prior selection preserved");
+        assert!((app.transport.playhead_sec - 3.5).abs() < 1e-9);
     }
 
     #[test]
