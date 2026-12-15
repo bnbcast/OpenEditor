@@ -22610,6 +22610,13 @@ impl NativeEditorApp {
         ctx.memory_mut(|m| m.set_focus_lock_filter(focused, filter));
     }
 
+    /// Left-rail panel width in px (T2607; see the rail block in
+    /// `editor_ui` for the width math). Used as an exact
+    /// width, so a stale stored `PanelState` rect from the narrower
+    /// 44/60px rails cannot shrink the rail back under the label
+    /// budget.
+    const RAIL_WIDTH: f32 = 72.0;
+
     // -- editor layout ---------------------------------------------------
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -22681,28 +22688,35 @@ impl NativeEditorApp {
         // rendered later this frame. `selectable_label` paints the
         // active (visible/open) state. Editor-only by construction:
         // this fn runs only on the Editor screen, never on Welcome.
-        // T2309: widened 44 -> 60px and labels 10 -> 9px (T2295
-        // noted "Inspector"/"Transcript" overflowed slightly at
-        // 44px). Honest width estimate: egui's default
-        // Proportional font (Ubuntu-Light advances, vendored
-        // epaint_default_fonts) measures "Transcript" ~40px at
-        // 9px (~45px at 10px) and "Inspector" ~38px; with
-        // SelectableLabel's 2x4px button padding the widest
-        // label is ~48px, inside the 60-8px padding budget.
-        // Vendored egui 0.29.1 panel.rs: SidePanel::new defaults
-        // width_range to 96..INF, but default_width() lowers
-        // width_range.min via at_most(default), so 44px did
-        // render at 44; however show_inside_dyn starts from any
-        // stored PanelState rect and only clamp_to_range()s it,
-        // so min_width(52)/max_width(64) after default_width(60)
-        // bound a stale stored width to 52..=64 around the 60px
-        // default (fresh panels render exactly 60px).
+        // T2309 widened 44 -> 60px / labels 10 -> 9px, but its
+        // budget missed the panel frame: egui 0.29.1
+        // `Frame::side_top_panel` inner_margin is
+        // `Margin::symmetric(8.0, 2.0)` = 16px horizontally, on
+        // top of SelectableLabel's 2x4px button padding (8px).
+        // Real wrap width at 60px was 60-16-8 = 36px, below the
+        // measured 9px Ubuntu-Light advances ("Transcript"
+        // 40.22px, "Inspector" 37.61px, "Captions" 35.14px;
+        // vendored epaint_default_fonts), so gui-28 wrapped
+        // mid-word ("Inspecto r", "Caption s"). 64px would still
+        // leave only 40px < 40.22px for "Transcript";
+        // exact_width(72px) leaves 48px (7.8px slack over the
+        // widest label, covering glyph rounding / a wider
+        // fallback font) and, as a point width_range, clamps any
+        // stale stored PanelState rect to 72px.
+        // T2607: labels must never wrap mid-word. egui 0.29.1
+        // `SelectableLabel` has no `wrap_mode` setter: it layouts
+        // via `into_galley(ui, None, ..)` falling back to
+        // `Ui::wrap_mode()`, where a `Style::wrap_mode` wins.
+        // Setting Truncate on this panel's Ui (clone-on-write,
+        // scoped to the panel) keeps the SelectableLabel
+        // visuals/WidgetInfo while truncating instead of
+        // wrapping if runtime zoom ever overflows the budget;
+        // the hover text below still names every toggle in full.
         egui::SidePanel::left("rail")
-            .default_width(60.0)
-            .min_width(52.0)
-            .max_width(64.0)
+            .exact_width(Self::RAIL_WIDTH)
             .resizable(false)
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if ui
                     .selectable_label(
                         self.pool_open,
@@ -30308,6 +30322,52 @@ mod tests {
             app.export_total_frames,
             crate::export_dialog::frame_count_for_duration(4.0, 25.0)
         );
+    }
+
+    #[test]
+    fn rail_labels_fit_rail_width_at_9px() {
+        // T2607 (gui-28): every left-rail label must fit the
+        // panel's text budget at its rendered 9px size, measured
+        // with the real default fonts instead of hand arithmetic.
+        // Budget: RAIL_WIDTH minus the SidePanel frame
+        // inner_margin (16px = `Margin::symmetric(8.0, 2.0)` x2)
+        // and SelectableLabel button_padding (8px = 2 x
+        // vec2(4.0, 1.0).x) in egui 0.29.1. Wrap-vs-truncate
+        // itself is a paint-time Ui style setting and is not
+        // observable headlessly; Truncate in the rail code is
+        // the stated fallback if zoom ever overflows this budget.
+        let wrap_width = NativeEditorApp::RAIL_WIDTH - 16.0 - 8.0;
+        let labels = [
+            "Pool",
+            "Inspector",
+            "Captions",
+            "Transcript",
+            "Mixer",
+            "Effects",
+            "Color",
+            "Speed",
+        ];
+        let ctx = egui::Context::default();
+        let mut widths: Vec<(&str, f32)> = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for label in labels {
+                    let galley = ui.painter().layout_no_wrap(
+                        label.to_string(),
+                        egui::FontId::proportional(9.0),
+                        egui::Color32::WHITE,
+                    );
+                    widths.push((label, galley.size().x));
+                }
+            });
+        });
+        assert_eq!(widths.len(), labels.len());
+        for (label, width) in widths {
+            assert!(
+                width <= wrap_width,
+                "rail label {label:?} measures {width}px at 9px, exceeding the {wrap_width}px budget"
+            );
+        }
     }
 
     #[test]
