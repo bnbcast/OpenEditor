@@ -12682,14 +12682,21 @@ mod tests {
                 .expect("constant-dx analysis solves globally");
             assert_eq!(solved.strength, 1.0, "{framing:?} keeps full strength inside budget");
             assert!((solved.zoom - 10.0 / 9.0).abs() < 1e-12, "global zoom 10/9: {solved:?}");
-            // Uniform shown-picture rescales are invariant: the
+            // Uniform shown-picture rescales are invariant when
+            // motion is expressed in the same picture units: the
             // rescaled delta and the half-extent scale together
-            // (200px shown, or a 50px analysis shown at 100px).
-            for (aw, ah, sw, sh) in [(100.0, 100.0, 200u32, 200u32), (50.0, 50.0, 100, 100)] {
+            // (200px shown of a 100px analysis keeps 10/9). The
+            // same numeric motion over a HALVED analysis picture
+            // is relatively twice as large, so zoom doubles its
+            // excess: 50/(50-10) = 1.25 (delta*sx semantics).
+            for (aw, ah, sw, sh, want_zoom) in [
+                (100.0, 100.0, 200u32, 200u32, 10.0 / 9.0),
+                (50.0, 50.0, 100, 100, 1.25),
+            ] {
                 let scaled = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, aw, ah, sw, sh)
                     .expect("rescaled analysis solves globally");
                 assert_eq!(scaled.strength, 1.0);
-                assert!((scaled.zoom - 10.0 / 9.0).abs() < 1e-12, "uniform scale keeps 10/9: {scaled:?}");
+                assert!((scaled.zoom - want_zoom).abs() < 1e-12, "zoom {want_zoom}: {scaled:?}");
             }
         }
     }
@@ -12698,9 +12705,11 @@ mod tests {
     fn warp_preview_transform_global_is_pulse_free_with_golden_affines() {
         // T2831: same stream as the T2795 per-frame golden. The
         // global plan holds zoom 10/9 on EVERY frame (web: "so the
-        // picture never pulses"); deltas [5, 2.5, 0, -2.5, -5]
-        // give tx = zoom*dx = [50, 25, 0, -25, -50]/9 and the
-        // constant ty = 50 - zoom*50 = -50/9.
+        // picture never pulses"); deltas [5, 2.5, 0, -2.5, -5] give
+        // tx = zoom*dx - (zoom-1)*cx = zoom*dx - 50/9 =
+        // [0, -25, -50, -75, -100]/9 (centre term included, as in
+        // the T2795 golden tx=-100/9 at dx=-5) and the constant
+        // ty = 50 - zoom*50 = -50/9.
         let mut motion = test_warp_zero_motion(5);
         for sample in motion.iter_mut().skip(1) {
             sample.0 = 2.5;
@@ -12712,7 +12721,7 @@ mod tests {
         };
         let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
             .expect("global solve");
-        let expected_tx = [50.0 / 9.0, 25.0 / 9.0, 0.0, -25.0 / 9.0, -50.0 / 9.0];
+        let expected_tx = [0.0, -25.0 / 9.0, -50.0 / 9.0, -75.0 / 9.0, -100.0 / 9.0];
         for (i, &tx) in expected_tx.iter().enumerate() {
             let affine = warp_preview_transform_global(
                 &motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, i as f64 / 30.0, solved,
