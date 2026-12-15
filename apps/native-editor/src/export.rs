@@ -926,19 +926,22 @@ pub fn nearest_preset(
 /// `"Vertical"` and `"Square"` all match.
 ///
 /// On a match the result is [`ExportSettings::default()`] with only
-/// `width`/`height` replaced by the preset's dimensions (via
-/// [`apply_resolution_preset`]): `output_path`, `fps`,
-/// `video_bitrate_kbps`, `audio_bitrate_kbps` and `format` stay at the
-/// defaults. Unlike [`ExportPreset::settings`], this does not select a
-/// frame rate or bitrate -- a resolution preset carries dimensions only.
+/// `width`/`height` replaced by the preset's dimensions:
+/// `output_path`, `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps`
+/// and `format` stay at the defaults. Unlike
+/// [`ExportPreset::settings`], this does not select a frame rate or
+/// bitrate -- a resolution preset carries dimensions only.
 ///
 /// Matching is exact-name only (no dimension parsing, no fallback): an
 /// unknown, blank, partial or decorated label -- e.g. `"720"`,
 /// `"4K UHD"` or `"1920x1080"` -- returns `None`.
 pub fn settings_from_resolution_label(label: &str) -> Option<ExportSettings> {
     let preset = preset_by_name(label)?;
-    let mut settings = ExportSettings::default();
-    apply_resolution_preset(&mut settings, preset);
+    let settings = ExportSettings {
+        width: preset.width,
+        height: preset.height,
+        ..ExportSettings::default()
+    };
     Some(settings)
 }
 
@@ -7058,8 +7061,8 @@ pub fn run_concat_stage_with_lut_burnin(
 /// shared tail of [`run_xfade_stage`] /
 /// [`run_xfade_stage_with_burnin`] /
 /// [`run_concat_stage_with_lut_burnin`] /
-/// [`run_xfade_stage_with_lut_burnin`]): the same spawn/`Command::output`
-/// + `stage 'video': `-prefixed error handling as
+/// [`run_xfade_stage_with_lut_burnin`]): the same spawn/`Command::output` +
+/// `stage 'video': `-prefixed error handling as
 /// [`run_concat_stage`], minus its exists-check (the xfade runners
 /// do that first, before building, so a missing binary wins over
 /// builder errors exactly as on the concat path).
@@ -7396,8 +7399,8 @@ pub fn run_concat_stage_with_hsl_sectors_burnin(
 
 /// Per-sector-HSL caption-burn-in variant of [`run_xfade_stage`]
 /// (stage `'video'`, T2741): the argv is built by
-/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips`
-/// + `joins` with cube files under `hsl_sectors_dir` (written
+/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips` +
+/// `joins` with cube files under `hsl_sectors_dir` (written
 /// beforehand by the caller, see [`write_clip_hsl_sectors_cube_files`]);
 /// an all-`None` `joins` spawns exactly
 /// [`run_concat_stage_with_hsl_sectors_burnin`]'s argv by
@@ -8805,8 +8808,8 @@ pub fn run_xfade_stage_observed_with_masks_burnin(
 /// [`run_xfade_stage_observed_with_lut_burnin`]): same
 /// cancellation-first, exists-check-next order and stage-named
 /// errors, but the argv is built by
-/// [`build_xfade_export_args_with_masks_lut_burnin`] for `clips`
-/// + `joins` with `mask_dir`, `lut_segment` (verbatim; `None`
+/// [`build_xfade_export_args_with_masks_lut_burnin`] for `clips` +
+/// `joins` with `mask_dir`, `lut_segment` (verbatim; `None`
 /// the identity case) and `burn_in_ass` threaded through --
 /// `None`/`None` spawns exactly
 /// [`run_xfade_stage_observed_with_masks`]'s argv (an all-`None`
@@ -8893,8 +8896,8 @@ pub fn run_concat_stage_observed_with_hsl_sectors_burnin(
 /// Per-sector-HSL observed variant of
 /// [`run_xfade_stage_with_hsl_sectors_burnin`] (stage `'video'`,
 /// T2748): the argv is built by
-/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips`
-/// + `joins` with cube files under `hsl_sectors_dir` (written
+/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips` +
+/// `joins` with cube files under `hsl_sectors_dir` (written
 /// beforehand by the caller, see [`write_clip_hsl_sectors_cube_files`]);
 /// an all-`None` `joins` spawns exactly
 /// [`run_concat_stage_observed_with_hsl_sectors_burnin`]'s argv by
@@ -10709,8 +10712,8 @@ struct SeiEdit {
 /// File-level CEA-608 SEI embed (stage `'sei'`, T2330 M2+M3): port of
 /// web `embedCea608Sei` (`packages/core/src/export/caption-sei-embed.ts`)
 /// from `Blob` to files. Reads the finished MP4 at `input`, inserts
-/// one A/53 cc_data SEI NAL (via `crate::captions::build_cea608_sei_nal`
-/// + `crate::captions::insert_sei_into_avcc_sample_with_length_size`)
+/// one A/53 cc_data SEI NAL (via `crate::captions::build_cea608_sei_nal` +
+/// `crate::captions::insert_sei_into_avcc_sample_with_length_size`)
 /// into every video sample whose presentation frame (decode time +
 /// composition offset - edit-list start, at the resolved rate) is in
 /// `schedule`, patches the `stsz`/`stco`/`co64` tables and the `mdat`
@@ -13125,6 +13128,20 @@ fn expand_nested_sequence_clip(
     Ok((video_specs, audio_clips))
 }
 
+/// Result of the project extractors
+/// ([`export_specs_from_project`],
+/// [`export_specs_from_project_ranged`], and
+/// [`export_specs_from_project_gapfilled`]): the video specs, the
+/// audio mixdown clips, the timeline duration in seconds, and the
+/// xfade joins parallel to the video specs (see those functions'
+/// docs for the exact rules).
+pub type ExportProjectSpecs = (
+    Vec<ExportClipSpec>,
+    Vec<crate::audio_mixdown::MixdownClip>,
+    f64,
+    Vec<Option<XfadeJoin>>,
+);
+
 /// Range-aware snapshot of a typed project into the two P0 builder
 /// specs plus duration, completing the export-dialog range preference
 /// (T1723): identical to [`export_specs_from_project`] when `range`
@@ -13220,15 +13237,7 @@ pub fn export_specs_from_project_ranged(
     width: u32,
     height: u32,
     range: Option<(f64, f64)>,
-) -> Result<
-    (
-        Vec<ExportClipSpec>,
-        Vec<crate::audio_mixdown::MixdownClip>,
-        f64,
-        Vec<Option<XfadeJoin>>,
-    ),
-    String,
-> {
+) -> Result<ExportProjectSpecs, String> {
     // T2591: with a range set, enable gap-fill so empty time inside
     // the clamped range (edges included) exports as black segments
     // in range-relative coordinates; `None` keeps the legacy
@@ -13263,15 +13272,7 @@ pub fn export_specs_from_project(
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
-) -> Result<
-    (
-        Vec<ExportClipSpec>,
-        Vec<crate::audio_mixdown::MixdownClip>,
-        f64,
-        Vec<Option<XfadeJoin>>,
-    ),
-    String,
-> {
+) -> Result<ExportProjectSpecs, String> {
     export_specs_from_project_ranged(project, media_paths, width, height, None)
 }
 
@@ -13339,15 +13340,7 @@ pub fn export_specs_from_project_gapfilled(
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
-) -> Result<
-    (
-        Vec<ExportClipSpec>,
-        Vec<crate::audio_mixdown::MixdownClip>,
-        f64,
-        Vec<Option<XfadeJoin>>,
-    ),
-    String,
-> {
+) -> Result<ExportProjectSpecs, String> {
     // T2610: seed the nest-expansion chain with the active
     // sequence id (see [`export_specs_from_project_ranged`]).
     let nest_chain: Vec<String> = project.active_sequence_id.iter().cloned().collect();
@@ -13581,15 +13574,7 @@ fn export_specs_from_project_core(
     // is a cycle; the recursive call in
     // `expand_nested_sequence_clip` passes chain + its sequence.
     nest_chain: &[String],
-) -> Result<
-    (
-        Vec<ExportClipSpec>,
-        Vec<crate::audio_mixdown::MixdownClip>,
-        f64,
-        Vec<Option<XfadeJoin>>,
-    ),
-    String,
-> {
+) -> Result<ExportProjectSpecs, String> {
     // Contiguity tolerance (spec §4.2): first clip at 0, each next
     // clip within this of the previous clip's end.
     const TOL_SEC: f64 = 1e-3;
@@ -18398,8 +18383,11 @@ mod tests {
         for preset in EXPORT_RESOLUTION_PRESETS {
             let got = settings_from_resolution_label(preset.name)
                 .unwrap_or_else(|| panic!("{} must be a known label", preset.name));
-            let mut expected = ExportSettings::default();
-            apply_resolution_preset(&mut expected, preset);
+            let expected = ExportSettings {
+                width: preset.width,
+                height: preset.height,
+                ..ExportSettings::default()
+            };
             assert_eq!(got, expected, "{}", preset.name);
             assert_eq!(
                 (got.width, got.height),
@@ -20903,9 +20891,11 @@ mod tests {
         // for unsector'd specs, and the text parses back through
         // `Lut3d::from_cube_text` to the exact sector lattice.
         let temp = TempExportDir::create("hsl-sectors-writer").expect("temp dir");
-        let mut sectors = crate::color::HslSectors::default();
-        sectors.hue[0] = 120.0;
-        sectors.saturation[1] = 0.5;
+        let sectors = crate::color::HslSectors {
+            hue: [120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         let mut graded = concat_clip("a.mp4", 0.0, 1.0, 0.0, 4, 2);
         graded.hsl_sectors = Some(sectors);
         let plain = concat_clip("b.mp4", 0.0, 1.0, 1.0, 4, 2);
@@ -20959,10 +20949,11 @@ mod tests {
         let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("sector grading extracts");
-        let mut expected = crate::color::HslSectors::default();
-        expected.hue[0] = 120.0;
-        expected.saturation[1] = 0.5;
-        expected.luminance[7] = 0.25;
+        let expected = crate::color::HslSectors {
+            hue: [120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            luminance: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25]
+        };
         assert_eq!(video[0].hsl_sectors, Some(expected));
         // The grading carrier itself reconstructs the same sectors.
         assert_eq!(
@@ -24815,8 +24806,10 @@ mod tests {
         // case fails before ffmpeg would read them.
         let ffmpeg = concat_stage_missing_ffmpeg_path();
         let _ = std::fs::remove_file(&ffmpeg);
-        let mut sectors = crate::color::HslSectors::default();
-        sectors.hue[0] = 120.0;
+        let sectors = crate::color::HslSectors {
+            hue: [120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         let mut sector_clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
         sector_clip.hsl_sectors = Some(sectors);
         assert!(clip_uses_hsl_sectors(&sector_clip));

@@ -23,10 +23,12 @@
 //!   after it (see `central_preview_ui`).
 //! - Panels (added outermost-first, central last): top menu bar
 //!   ([`Self::menu_bar`]), left media pool (`media_pool::MediaPool`),
-//!   right inspector (`inspector::render_inspector_panel`, which owns its
-//!   own `SidePanel` — the former placeholder inspector panel is gone so
-//!   panel ids never collide), bottom timeline (`timeline::timeline_ui`),
-//!   central preview (`PreviewPane::ui` + waveform strip + text overlay).
+//!   right inspector (rendered by the app host in its own `SidePanel`
+//!   `inspector_panel` — the id `render_inspector_panel` used, kept so
+//!   panel ids never collide — so the app-side Warp "Analyse warp"
+//!   button row can sit under `render_inspector`, T2768), bottom
+//!   timeline (`timeline::timeline_ui`), central preview
+//!   (`PreviewPane::ui` + waveform strip + text overlay).
 //! - Settings/i18n: [`settings::Settings`] loaded at startup, edited via
 //!   `settings::render_settings_window` with an [`i18n::I18n`] translator;
 //!   changes persist via `Settings::save` and switch `I18n` locale.
@@ -58,6 +60,16 @@
 //!   a plan rebuilt from the current typed project + that job's
 //!   settings, or left `Queued` with a "needs re-export" status when
 //!   no plan can be rebuilt (see `drain_next_queued_export`).
+//! - Warp analysis (T2768): the inspector Warp Stabilizer section's
+//!   "Analyse warp" action is an app-side button row under
+//!   `render_inspector` (latched in a local bool, consumed
+//!   post-render — `inspector.rs` carries no flag for it). It spawns
+//!   the single-flight [`WarpAnalysisJob`] worker (sequential gray
+//!   decode mirroring the motion-tracking job), which estimates a
+//!   per-frame homography per sampled adjacent pair and assembles the
+//!   web v4 `warpAnalysis` value via the T2762 tracking core; the
+//!   poll merges it into the clip's `stabilization` value, preserving
+//!   the stored warp settings and legacy keys.
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -6032,6 +6044,717 @@ fn run_planar_tracking_job(
     .map_err(|error| error.to_string())
 }
 
+/// Maximum clip-local analysis cadence for warp analysis (T2768):
+/// sampled frames are at most this many per second of clip-local
+/// (playback) time — the "≤30fps analysis cadence" of the T2768
+/// spec. The stored `fps` is the resulting source-time cadence
+/// (local cadence / speed), the clock `preview.rs`'s
+/// `WarpAnalysisData::fps` documents ("analysed frames per second
+/// of source time"); at 1x the two coincide.
+const WARP_ANALYSIS_MAX_LOCAL_FPS: f64 = 30.0;
+/// Defensive cap on sampled frames (T2768): mirrors the T2762
+/// series builder's 1,000,000-frame bound, so an absurd span/sample
+/// rate refuses at job build instead of assembling an empty series.
+const WARP_ANALYSIS_MAX_SAMPLES: usize = 1_000_000;
+/// Coverage gate (T2768, audit T2743 §5.3 worker requirement,
+/// defined here because the T2762 pure core carries no worker):
+/// a homography is only supported when its points span at least
+/// this many of the four frame quadrants. A fit from a
+/// single-corner cluster extrapolates perspective wildly outside
+/// the cluster, so one-quadrant (or two-quadrant) support must omit
+/// the pair (the series builder then zero-fills the slot, the
+/// continuity rule of audit §5.2.4) rather than store a tuple.
+pub(crate) const WARP_COVERAGE_MIN_QUADRANTS: usize = 3;
+/// Coverage gate (T2768): each spanned quadrant must carry at
+/// least this many points, so a quadrant counts toward
+/// [`WARP_COVERAGE_MIN_QUADRANTS`] only with real support (a lone
+/// stray survivor in a third quadrant does not qualify).
+pub(crate) const WARP_COVERAGE_MIN_PER_QUADRANT: usize = 2;
+
+/// Per-quadrant point counts for the warp coverage gate (T2768):
+/// `[TL, TR, BL, BR]` split at the frame centre (`width / 2`,
+/// `height / 2`; points on/after the centre fall into the
+/// right/bottom quadrant). Non-finite points are skipped and
+/// zero dimensions count nothing. Pure.
+fn warp_quadrant_counts(
+    points: &[crate::tracking::Point2],
+    width: u32,
+    height: u32,
+) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    if width == 0 || height == 0 {
+        return counts;
+    }
+    let half_x = width as f32 / 2.0;
+    let half_y = height as f32 / 2.0;
+    for point in points {
+        if !point.is_finite() {
+            continue;
+        }
+        let column = usize::from(point.x >= half_x);
+        let row = usize::from(point.y >= half_y);
+        counts[row * 2 + column] += 1;
+    }
+    counts
+}
+
+/// Warp coverage gate (T2768, audit §5.3 as defined at
+/// [`WARP_COVERAGE_MIN_QUADRANTS`]): `true` when at least
+/// [`WARP_COVERAGE_MIN_QUADRANTS`] quadrants each hold at least
+/// [`WARP_COVERAGE_MIN_PER_QUADRANT`] of `points`. Applied twice
+/// per pair in [`warp_pair_estimate`] — once to the tracked
+/// survivors (the cheap pre-RANSAC omit) and once to the RANSAC
+/// inliers (the authoritative support for the stored
+/// homography). Pure.
+fn warp_coverage_ok(
+    points: &[crate::tracking::Point2],
+    width: u32,
+    height: u32,
+) -> bool {
+    warp_quadrant_counts(points, width, height)
+        .iter()
+        .filter(|&&count| count >= WARP_COVERAGE_MIN_PER_QUADRANT)
+        .count()
+        >= WARP_COVERAGE_MIN_QUADRANTS
+}
+
+/// Sampled source frames for one warp analysis (T2768): the
+/// ascending absolute source-frame indices to feed, their source
+/// times (ascending, undeduplicated), and the stored source-time
+/// cadence. Samples are generated clip-locally at
+/// `min(30, source_fps * speed)` frames per local second (so the
+/// source-time spacing is never finer than one native frame) and
+/// mapped per sample through
+/// [`crate::reframe::clip_local_to_source_time`]; the series is
+/// then enumerated in source-time order (frame 0 = earliest
+/// sample), because the stored corrections attach to source
+/// frames on the preview's source clock — playback direction
+/// (reversed) and rate (speed) change which source samples are
+/// taken, never their order. At 1x forward this is exactly the
+/// local sample list. Generation stops one sample past
+/// [`WARP_ANALYSIS_MAX_SAMPLES`] so the builder can refuse by
+/// name. Pure.
+fn warp_analysis_samples(
+    in_point_sec: f64,
+    out_point_sec: f64,
+    speed: f64,
+    reversed: bool,
+    source_fps: f64,
+) -> (Vec<u64>, Vec<f64>, f64) {
+    let invalid = (Vec::new(), Vec::new(), 0.0);
+    if !(in_point_sec.is_finite()
+        && out_point_sec.is_finite()
+        && out_point_sec > in_point_sec
+        && source_fps.is_finite()
+        && source_fps > 0.0)
+    {
+        return invalid;
+    }
+    let speed = crate::speed::clamp_rate(speed);
+    let local_cadence = (source_fps * speed).min(WARP_ANALYSIS_MAX_LOCAL_FPS);
+    if !(local_cadence.is_finite() && local_cadence > 0.0) {
+        return invalid;
+    }
+    let local_duration = (out_point_sec - in_point_sec) / speed;
+    let mut source_times: Vec<f64> = Vec::new();
+    let mut local_index = 0u64;
+    loop {
+        let local_time = local_index as f64 / local_cadence;
+        if !(local_time < local_duration) {
+            break;
+        }
+        source_times.push(crate::reframe::clip_local_to_source_time(
+            in_point_sec,
+            out_point_sec,
+            speed,
+            reversed,
+            local_time,
+        ));
+        local_index += 1;
+        if local_index > WARP_ANALYSIS_MAX_SAMPLES as u64 {
+            break;
+        }
+    }
+    source_times.sort_by(|a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut frames: Vec<u64> = Vec::new();
+    for &time in &source_times {
+        // The 1e-9 (frame-unit) epsilon makes exact half-frame
+        // boundaries round up deterministically despite the
+        // division error in the local sample times; samples are
+        // at least one native frame apart by construction, so it
+        // cannot move a genuine off-boundary time.
+        let scaled = (time * source_fps + 1e-9).round();
+        if scaled.is_finite() {
+            let frame = scaled.max(0.0) as u64;
+            if frames.last().copied() != Some(frame) {
+                frames.push(frame);
+            }
+        }
+    }
+    (frames, source_times, local_cadence / speed)
+}
+
+/// Whether the app-side "Analyse warp" button row shows for a
+/// seeded inspector view (T2768): only for a resolved video warp
+/// snapshot whose stored analysis is missing or fails
+/// [`inspector::warp_analysis_is_valid`] (the snapshot's parse-time
+/// `valid` verdict). A valid analysis hides the row (re-analysis
+/// is a selection reseed away), as do unseeded/audio views. Pure.
+pub(crate) fn warp_analyse_button_visible(
+    props: Option<&inspector::ClipProps>,
+) -> bool {
+    let Some(props) = props else {
+        return false;
+    };
+    let Some(warp) = props.warp.as_ref() else {
+        return false;
+    };
+    props.kind.is_video()
+        && warp.resolved
+        && !warp
+            .analysis
+            .as_ref()
+            .map(|analysis| analysis.valid)
+            .unwrap_or(false)
+}
+
+/// Merge a freshly assembled warp analysis into a clip's stored
+/// stabilization value (T2768): an object `existing` is cloned
+/// and only its `warpAnalysis` key is replaced — the stored
+/// `warp` settings, the legacy stabilization subset (`enabled`,
+/// `strength`, `cropMode`, …) and every unknown key survive
+/// verbatim, and `enabled` is preserved as-is (never invented:
+/// an analysis on a clip whose stabilization is off stays
+/// inactive until the user enables it). An absent or non-object
+/// `existing` starts from an empty object, so the result is
+/// exactly `{"warpAnalysis": …}` (the
+/// `merge_warp_into_stabilization_value` shape). Pure.
+fn merge_warp_analysis_into_stabilization_value(
+    existing: Option<&Value>,
+    analysis: &Value,
+) -> Value {
+    let mut object = match existing.and_then(Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    object.insert("warpAnalysis".to_string(), analysis.clone());
+    Value::Object(object)
+}
+
+/// One motion-tracking job snapshot (T2768, cloned by value into
+/// the worker thread — the [`MotionTrackingJob`] precedent,
+/// T2666): the selected clip's source file, the 480 px analysis
+/// geometry, the sampled absolute source-frame indices to feed,
+/// and the stored-cadence/start-time pair the assembled value
+/// carries. Built purely by [`warp_analysis_job_for_clip`] (all
+/// refusals named there).
+#[derive(Debug, Clone)]
+struct WarpAnalysisJob {
+    path: PathBuf,
+    source_width: u32,
+    source_height: u32,
+    /// Actual decode dimensions (the 480 px analysis cap applied
+    /// to the source size); stored truthfully in the assembled
+    /// analysis, because the plan rescales pixel motion by them
+    /// (T2762 `assemble_warp_analysis_value` docs).
+    analysis_width: u32,
+    analysis_height: u32,
+    /// Stored analysis cadence: analysed frames per second of
+    /// source time (see [`warp_analysis_samples`]).
+    analysis_fps: f64,
+    /// Source time of analysed frame 0 (the earliest sample).
+    start_time: f64,
+    /// Frames to discard from the head of the sequential decode
+    /// (`round(inPoint * sourceFps)`, the tracking STOP note).
+    skip_frames: u64,
+    /// Frames to emit after the skip (through the last sample).
+    max_frames: u64,
+    /// Absolute source-frame indices to feed the pair loop,
+    /// ascending (the sequential decode emits in this order).
+    sample_frames: Vec<u64>,
+    /// Duration-scaled decode budget (shared with the motion job).
+    timeout: Duration,
+    /// Shared cancel flag: set by the poll's rebuild path so a
+    /// superseded worker kills its ffmpeg between frames.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Result of the warp-analysis assembly inside the worker
+/// (T2768): the assembled web-shaped `warpAnalysis` value plus
+/// the honest counts the status line reports — sampled frames
+/// fed, adjacent pairs accepted/omitted, and temporal coverage
+/// (`pairs_ok / pairs_total`, percent). The poll gates the value
+/// through [`inspector::warp_analysis_is_valid`] before any
+/// write, so a degenerate assembly (e.g. no surviving pair)
+/// arrives here and is refused there.
+#[derive(Debug, Clone, PartialEq)]
+struct WarpAnalysisJobResult {
+    value: Value,
+    frames_analysed: usize,
+    pairs_ok: usize,
+    pairs_omitted: usize,
+    coverage_percent: f64,
+}
+
+/// Result of one warp-analysis worker (T2768): the job identity
+/// captured at spawn (snapshot token + mirror index + typed
+/// model id, so the poll can stale-drop — the
+/// [`MotionTrackingOutcome`] pattern) and the assembled result,
+/// or the named worker failure (`Err` text surfaces verbatim).
+#[derive(Debug, Clone, PartialEq)]
+struct WarpAnalysisOutcome {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    result: Result<WarpAnalysisJobResult, String>,
+}
+
+/// In-flight warp-analysis snapshot (T2768): everything the poll
+/// needs to gate the worker result — the `token` the result must
+/// match (cancel/rebuild bump it), the spawn-time clip identity,
+/// and the cancel flag the worker's frame source polls.
+#[derive(Debug, Clone)]
+struct WarpAnalysisPending {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Next warp-analysis snapshot token (T2768, mirroring
+/// `next_motion_tracking_token`, T2666): wrapping increment,
+/// skipping 0 so a never-spawned `0` can never match a real
+/// request. Pure.
+pub(crate) fn next_warp_analysis_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Whether a warp-analysis result still belongs to the pending
+/// request (T2768 stale-drop gate, mirroring
+/// `motion_tracking_is_current`, T2666): current only when a
+/// request is pending and its token equals the result's. Pure.
+pub(crate) fn warp_analysis_is_current(
+    pending_token: Option<u64>,
+    result_token: u64,
+) -> bool {
+    pending_token == Some(result_token)
+}
+
+/// Build one warp-analysis job from a typed clip (T2768): the
+/// factored validation behind
+/// `start_warp_analysis_for_selected_clip`. Refusals are the
+/// named status strings: unknown source dimensions or frame
+/// rate, a locked owning track (`track_locked`, resolved by the
+/// caller from the typed track / timeline mirror so this table
+/// stays pure), non-finite speed, speed keyframes (the constant
+/// rate the sample mapping assumes), freeze frames (the
+/// non-empty list and the web `inPoint == outPoint` shape), a
+/// degenerate span, fewer than two sampled frames, or a sample
+/// count past [`WARP_ANALYSIS_MAX_SAMPLES`]. Retimed clips are
+/// NOT refused — the sample mapping is speed-scaled (see
+/// [`warp_analysis_samples`]). The span follows the motion
+/// builder (model `out_point` finite past the in-point wins;
+/// else in-point + local duration × speed, where the local
+/// duration is the model `duration`, else the mirror duration).
+/// Pure: no I/O, no spawn.
+#[allow(clippy::too_many_arguments)]
+fn warp_analysis_job_for_clip(
+    clip: &model::Clip,
+    path: PathBuf,
+    source_width: u32,
+    source_height: u32,
+    source_fps: f64,
+    mirror_duration_sec: f64,
+    track_locked: bool,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<WarpAnalysisJob, String> {
+    if source_width == 0 || source_height == 0 {
+        return Err(
+            "Analyse warp failed: clip source dimensions are unknown (probe the media first)"
+                .to_string(),
+        );
+    }
+    if !(source_fps.is_finite() && source_fps > 0.0) {
+        return Err("Analyse warp failed: clip frame rate is unknown".to_string());
+    }
+    if track_locked {
+        return Err(
+            "Analyse warp failed: the owning track is locked. Unlock it to analyse warp."
+                .to_string(),
+        );
+    }
+    if clip.speed.is_some_and(|speed| !speed.is_finite()) {
+        return Err("Analyse warp failed: clip speed is not finite".to_string());
+    }
+    if clip
+        .speed_keyframes
+        .as_ref()
+        .map(|frames| !frames.is_empty())
+        .unwrap_or(false)
+    {
+        return Err(
+            "Analyse warp is unavailable for clips with speed keyframes".to_string(),
+        );
+    }
+    if clip
+        .freeze_frames
+        .as_ref()
+        .map(|frames| !frames.is_empty())
+        .unwrap_or(false)
+    {
+        return Err(
+            "Analyse warp is unavailable for clips with freeze frames".to_string(),
+        );
+    }
+    if clip.in_point.is_finite() && clip.out_point == clip.in_point {
+        return Err(
+            "Analyse warp is unavailable for freeze-frame clips (inPoint == outPoint)"
+                .to_string(),
+        );
+    }
+    let speed = crate::speed::clamp_rate(clip.speed.unwrap_or(1.0));
+    let reversed = clip.reversed.unwrap_or(false);
+    let in_point_sec = if clip.in_point.is_finite() && clip.in_point >= 0.0 {
+        clip.in_point
+    } else {
+        0.0
+    };
+    let (out_point_sec, source_span_sec) =
+        if clip.out_point.is_finite() && clip.out_point > in_point_sec {
+            (clip.out_point, clip.out_point - in_point_sec)
+        } else if clip.duration.is_finite() && clip.duration > 0.0 {
+            let span = clip.duration * speed;
+            (in_point_sec + span, span)
+        } else if mirror_duration_sec.is_finite() && mirror_duration_sec > 0.0 {
+            let span = mirror_duration_sec * speed;
+            (in_point_sec + span, span)
+        } else {
+            return Err("Analyse warp failed: clip has no analysable span".to_string());
+        };
+    if !(source_span_sec.is_finite() && source_span_sec > 0.0) {
+        return Err("Analyse warp failed: clip has no analysable span".to_string());
+    }
+    let (sample_frames, source_times, analysis_fps) = warp_analysis_samples(
+        in_point_sec,
+        out_point_sec,
+        speed,
+        reversed,
+        source_fps,
+    );
+    if sample_frames.len() < 2 {
+        return Err(
+            "Analyse warp failed: clip has no analysable span (needs at least two sampled frames)"
+                .to_string(),
+        );
+    }
+    if sample_frames.len() > WARP_ANALYSIS_MAX_SAMPLES {
+        return Err(
+            "Analyse warp failed: clip sample count exceeds the warp analysis bound"
+                .to_string(),
+        );
+    }
+    let start_time = source_times.first().copied().unwrap_or(in_point_sec);
+    let skip_scaled = (in_point_sec * source_fps).round();
+    if !skip_scaled.is_finite() {
+        return Err("Analyse warp failed: clip has no analysable span".to_string());
+    }
+    let skip_frames = skip_scaled.max(0.0) as u64;
+    let last_frame = *sample_frames.last().expect("two samples checked above");
+    let max_frames = last_frame
+        .checked_add(1)
+        .and_then(|end| end.checked_sub(skip_frames))
+        .filter(|count| *count > 0)
+        .ok_or_else(|| "Analyse warp failed: clip has no analysable span".to_string())?;
+    let (analysis_width, analysis_height) =
+        crate::tracking::analysis_dimensions(source_width, source_height);
+    let timeout = editor_core::ffmpeg::effective_timeout(
+        editor_core::ffmpeg::scaled_timeout(
+            editor_core::ffmpeg::DECODE_BASE_TIMEOUT,
+            editor_core::ffmpeg::DECODE_PER_MEDIA_MINUTE,
+            Some(source_span_sec),
+            editor_core::ffmpeg::DECODE_TIMEOUT_CAP,
+        ),
+        editor_core::ffmpeg::runner_timeout_override(),
+    );
+    Ok(WarpAnalysisJob {
+        path,
+        source_width,
+        source_height,
+        analysis_width,
+        analysis_height,
+        analysis_fps,
+        start_time,
+        skip_frames,
+        max_frames,
+        sample_frames,
+        timeout,
+        cancel,
+    })
+}
+
+/// One accepted adjacent-pair estimate (T2768): the destination
+/// analysed-frame index and homography (prev -> curr, row-major
+/// `[f64; 9]`) the series builder consumes, plus the support
+/// counts behind the pair confidence (inlier ratio × mean NCC).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WarpPairEstimate {
+    dest_index: u32,
+    homography: [f64; 9],
+    survivors: usize,
+    inliers: usize,
+    mean_ncc: f64,
+}
+
+/// Estimate the warp homography for one adjacent sampled pair
+/// (T2768): Shi-Tomasi features over the whole previous frame
+/// ([`crate::tracking::detect_planar_features`] with the planar
+/// defaults), pyramidal LK survivors
+/// ([`crate::tracking::track_points_pair_with_config`]), the
+/// coverage gate on the survivors, seeded RANSAC
+/// ([`crate::tracking::ransac_homography`], planar first-pass
+/// tuning), the coverage gate again on the inliers, and the
+/// T2762 decomposition bound check
+/// ([`crate::tracking::decompose_homography_motion`] — `None`
+/// omits the pair; the series builder re-decomposes accepted
+/// homographies identically, so shear stays 0 and rolling modes
+/// remain STOP-rejected downstream). Any refusal omits the pair
+/// (`None`); the caller counts it. Pure: no I/O.
+fn warp_pair_estimate(
+    prev: &crate::tracking::GrayFrame,
+    curr: &crate::tracking::GrayFrame,
+    dest_index: u32,
+) -> Option<WarpPairEstimate> {
+    if prev.width == 0
+        || prev.height == 0
+        || prev.width != curr.width
+        || prev.height != curr.height
+    {
+        return None;
+    }
+    let planar = crate::tracking::PlanarTrackingConfig::default();
+    let width = prev.width as f32;
+    let height = prev.height as f32;
+    let quad: crate::tracking::Quad = [
+        crate::tracking::Point2::new(0.0, 0.0),
+        crate::tracking::Point2::new(width, 0.0),
+        crate::tracking::Point2::new(width, height),
+        crate::tracking::Point2::new(0.0, height),
+    ];
+    let points = crate::tracking::detect_planar_features(
+        prev,
+        &quad,
+        planar.max_detect_points,
+        planar.detect_quality,
+        &[],
+        6.0,
+    );
+    let results =
+        crate::tracking::track_points_pair_with_config(prev, curr, &points, &planar.track);
+    let mut pairs: Vec<crate::tracking::PointPair> = Vec::new();
+    let mut qualities: Vec<f32> = Vec::new();
+    for (point, result) in points.iter().zip(results.iter()) {
+        if result.is_tracked() {
+            pairs.push(crate::tracking::PointPair {
+                from: *point,
+                to: result.pos,
+            });
+            qualities.push(result.quality);
+        }
+    }
+    if pairs.len() < planar.min_points {
+        return None;
+    }
+    let survivor_points: Vec<crate::tracking::Point2> =
+        pairs.iter().map(|pair| pair.from).collect();
+    if !warp_coverage_ok(&survivor_points, prev.width, prev.height) {
+        return None;
+    }
+    let fit = crate::tracking::ransac_homography(
+        &pairs,
+        &crate::tracking::RansacHomographyOptions {
+            threshold: crate::tracking::PLANAR_RANSAC_THRESHOLD,
+            iterations: crate::tracking::PLANAR_RANSAC_ITERATIONS,
+            seed: planar.seed.wrapping_add(dest_index),
+            min_inliers: planar.min_points,
+        },
+    )?;
+    let inlier_points: Vec<crate::tracking::Point2> = pairs
+        .iter()
+        .zip(fit.inliers.iter())
+        .filter(|(_, &ok)| ok)
+        .map(|(pair, _)| pair.from)
+        .collect();
+    if !warp_coverage_ok(&inlier_points, prev.width, prev.height) {
+        return None;
+    }
+    if crate::tracking::decompose_homography_motion(
+        fit.homography.0,
+        prev.width,
+        prev.height,
+    )
+    .is_none()
+    {
+        return None;
+    }
+    let mean_ncc = qualities
+        .iter()
+        .zip(fit.inliers.iter())
+        .filter(|(_, &ok)| ok)
+        .map(|(&quality, _)| f64::from(quality))
+        .sum::<f64>()
+        / inlier_points.len().max(1) as f64;
+    Some(WarpPairEstimate {
+        dest_index,
+        homography: fit.homography.0,
+        survivors: pairs.len(),
+        inliers: fit.inlier_count,
+        mean_ncc,
+    })
+}
+
+/// One warp-analysis job, run entirely off the UI thread
+/// (T2768): resolve ffmpeg like [`run_motion_tracking_job`],
+/// spawn ONE sequential decode with
+/// [`crate::tracking::tracking_decode_args`] (8-bit `gray`
+/// rawvideo at the 480 px analysis cap on stdout, stdin/stderr
+/// nulled, `CREATE_NO_WINDOW` on Windows — the waveform.rs
+/// spawn shape) through [`MotionTrackingFrameSource`], keep
+/// only the job's sampled source frames, estimate one
+/// homography per adjacent sampled pair
+/// ([`warp_pair_estimate`]), and assemble the stored value with
+/// the T2762 core: [`crate::tracking::build_warp_motion_series`]
+/// over the accepted `(dest_index, homography)` entries (frame
+/// 0 seeded zero, omitted pairs zero-filled by the builder)
+/// plus [`crate::tracking::assemble_warp_analysis_value`] at
+/// the stored source-time cadence, frame-0 source time, and
+/// actual decode dimensions. Overall confidence is the mean
+/// over accepted pairs of (inlier ratio × mean inlier NCC) —
+/// the documented native semantic (audit §5.2.5; the plan never
+/// reads the field). Any failure — spawn, decode, cancel —
+/// yields its named message; a completed decode with no
+/// surviving pair still returns the (invalid) assembled value
+/// for the poll's gate to refuse without writing.
+fn run_warp_analysis_job(
+    job: WarpAnalysisJob,
+) -> Result<WarpAnalysisJobResult, String> {
+    use crate::tracking::GrayFrameSource as _;
+    use std::process::{Command, Stdio};
+
+    let program = editor_core::audio_probe::resolve_ffmpeg_program(None)
+        .unwrap_or_else(|_| PathBuf::from("ffmpeg"));
+    let args = crate::tracking::tracking_decode_args(
+        &job.path,
+        job.source_width,
+        job.source_height,
+    );
+    let mut command = Command::new(&program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like waveform's spawn: a console-less
+        // GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ffmpeg: {error}"))?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg warp decode produced no stdout".to_string());
+        }
+    };
+    let deadline = Instant::now().checked_add(job.timeout);
+    let mut source = MotionTrackingFrameSource::new(
+        stdout,
+        Some(child),
+        job.analysis_width,
+        job.analysis_height,
+        job.skip_frames,
+        job.max_frames,
+        deadline,
+        job.cancel.clone(),
+    );
+    let mut prev: Option<crate::tracking::GrayFrame> = None;
+    let mut frames_analysed = 0usize;
+    let mut entries: Vec<(u32, [f64; 9])> = Vec::new();
+    let mut confidence_sum = 0.0f64;
+    let mut confidence_pairs = 0usize;
+    let mut emitted_index = job.skip_frames;
+    while let Some(frame) = source.next_frame() {
+        let frame = frame.map_err(|error| error.to_string())?;
+        let absolute_index = emitted_index;
+        emitted_index = emitted_index.saturating_add(1);
+        if job.sample_frames.binary_search(&absolute_index).is_err() {
+            continue;
+        }
+        frames_analysed += 1;
+        if let Some(prev_frame) = prev.take() {
+            // `sample_frames` is builder-capped at
+            // `WARP_ANALYSIS_MAX_SAMPLES`, so the fed-frame
+            // enumeration fits `u32` comfortably.
+            let dest_index = (frames_analysed - 1) as u32;
+            if let Some(estimate) = warp_pair_estimate(&prev_frame, &frame, dest_index) {
+                if estimate.survivors > 0 {
+                    confidence_sum += (estimate.inliers as f64
+                        / estimate.survivors as f64)
+                        * estimate.mean_ncc;
+                    confidence_pairs += 1;
+                }
+                entries.push((estimate.dest_index, estimate.homography));
+            }
+        }
+        prev = Some(frame);
+    }
+    let pairs_total = frames_analysed.saturating_sub(1);
+    let pairs_ok = entries.len();
+    let pairs_omitted = pairs_total - pairs_ok;
+    let coverage_percent = if pairs_total > 0 {
+        pairs_ok as f64 / pairs_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    let motion = crate::tracking::build_warp_motion_series(
+        &entries,
+        job.analysis_width,
+        job.analysis_height,
+    );
+    let confidence = if confidence_pairs > 0 {
+        confidence_sum / confidence_pairs as f64
+    } else {
+        0.0
+    };
+    let value = crate::tracking::assemble_warp_analysis_value(
+        &motion,
+        job.analysis_fps,
+        job.start_time,
+        job.analysis_width,
+        job.analysis_height,
+        confidence,
+    );
+    Ok(WarpAnalysisJobResult {
+        value,
+        frames_analysed,
+        pairs_ok,
+        pairs_omitted,
+        coverage_percent,
+    })
+}
+
 /// One angle row of the multicam create-source dialog (T2525):
 /// the chosen media id (`None` until picked) plus the per-method
 /// sync evidence. `offset_sec` (manual offsets, shared time of
@@ -7288,6 +8011,29 @@ pub struct NativeEditorApp {
     /// ([`planar_anchor_quad_default`]). Not persisted; cleared on
     /// consumption at spawn and on `rebuild_from_project`.
     planar_anchor_override: Option<[f32; 8]>,
+    /// Result channel of the in-flight warp-analysis worker
+    /// (T2768): `Some` while a job runs (single-flight, tracked
+    /// SEPARATELY from the motion/planar jobs so none destabilizes
+    /// another), spawned by
+    /// `start_warp_analysis_for_selected_clip` when the app-side
+    /// "Analyse warp" button row (under `render_inspector`) is
+    /// clicked, drained by `poll_warp_analysis` in `update()` (the
+    /// `poll_motion_tracking` pattern, T2666). The worker is
+    /// detached; dropping this receiver on a project rebuild makes
+    /// its send fail silently, and the pending cancel flag stops
+    /// its decode between frames.
+    warp_analysis_rx: Option<std::sync::mpsc::Receiver<WarpAnalysisOutcome>>,
+    /// Spawn-time snapshot of the in-flight warp-analysis job
+    /// (T2768): `Some` exactly while `warp_analysis_rx` is `Some`;
+    /// its `token` gates the worker result (stale-drop) and its
+    /// `cancel` flag stops a superseded decode. Cleared on
+    /// completion, cancel, and `rebuild_from_project`.
+    warp_analysis_pending: Option<WarpAnalysisPending>,
+    /// Last issued warp-analysis token (T2768): bumped by
+    /// [`next_warp_analysis_token`] on every spawn and on
+    /// cancel/rebuild (invalidation), so a late arrival can never
+    /// match a superseded request. Not persisted.
+    warp_analysis_token: u64,
     /// Result channel of the in-flight auto-reframe worker
     /// (T2749): `Some` while a job runs (single-flight), spawned by
     /// `start_reframe_for_selected_clip` when the inspector
@@ -8278,6 +9024,10 @@ impl NativeEditorApp {
             planar_track_pending: None,
             planar_track_token: 0,
             planar_anchor_override: None,
+            // T2768: no warp analysis in flight at construction.
+            warp_analysis_rx: None,
+            warp_analysis_pending: None,
+            warp_analysis_token: 0,
             // T2749: no auto-reframe in flight at construction.
             reframe_rx: None,
             reframe_pending: None,
@@ -21842,6 +22592,15 @@ impl NativeEditorApp {
         self.planar_track_token =
             next_motion_tracking_token(self.planar_track_token);
         self.planar_anchor_override = None;
+        // T2768: likewise drop any in-flight warp analysis, flag
+        // its decoder to stop between frames, and invalidate its
+        // token (the detached worker's send then fails silently).
+        if let Some(pending) = self.warp_analysis_pending.take() {
+            pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.warp_analysis_rx = None;
+        self.warp_analysis_token =
+            next_warp_analysis_token(self.warp_analysis_token);
         // T2749: likewise drop any in-flight auto-reframe and
         // invalidate its token (the detached worker's send then
         // fails silently; a racing arrival is stale-dropped).
@@ -25789,6 +26548,357 @@ impl NativeEditorApp {
         true
     }
 
+    /// Start warp analysis for the selected clip (T2768): the
+    /// entry point the app-side "Analyse warp" button row under
+    /// `render_inspector` reaches through its post-render local
+    /// latch (the inspector Warp section itself carries no flag —
+    /// `inspector.rs` is out of this slice's confinement). Spawns
+    /// the single-flight worker ([`run_warp_analysis_job`]) over a
+    /// by-value snapshot built by [`warp_analysis_job_for_clip`]
+    /// — the `start_motion_tracking_for_selected_clip` pattern
+    /// (T2666), tracked in SEPARATE state fields so the jobs never
+    /// destabilize each other. Returns `true` only when a worker
+    /// was spawned; every refusal is silent apart from its named
+    /// `status_line` (no project, no selection, stale index,
+    /// missing media file, no typed model clip, a locked owning
+    /// track, unknown source dimensions/frame rate, a retimed
+    /// shape the constant-rate mapping refuses, or a freeze clip;
+    /// already in flight).
+    ///
+    /// Source geometry resolves pool-probe first, typed metadata
+    /// second (the motion-tracking verdict), then the project
+    /// frame rate for fps; the owning track's lock resolves from
+    /// the typed track and the timeline lock mirror (the reframe
+    /// guard shape) into the builder's `track_locked` input.
+    pub(crate) fn start_warp_analysis_for_selected_clip(&mut self) -> bool {
+        if self.warp_analysis_rx.is_some() {
+            self.status_line = "Warp analysis already in progress".to_string();
+            return false;
+        }
+        if self.project_file.is_none() {
+            self.status_line =
+                "Analyse warp failed: warp analysis needs a project".to_string();
+            return false;
+        }
+        let Some(idx) = self.selected_clip else {
+            self.status_line =
+                "Analyse warp failed: select a video clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Analyse warp failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line =
+                "Analyse warp failed: clip media file not found".to_string();
+            return false;
+        };
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Analyse warp failed: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Locked guard input (the reframe shape): the owning
+        // typed track by the clip it contains; the timeline
+        // widget lock mirror for the same track index counts too.
+        // The named refusal lives in `warp_analysis_job_for_clip`.
+        let track_locked = self
+            .project_file
+            .as_ref()
+            .and_then(|file| {
+                file.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, track)| {
+                        track.clips.iter().any(|clip| clip.id == model_clip.id)
+                    })
+                    .map(|(track_idx, track)| (track_idx, track.locked))
+            })
+            .map(|(track_idx, locked)| locked || self.timeline.track_locked(track_idx))
+            .unwrap_or(false);
+        // Probed pool geometry first (owned snapshot; the pool
+        // borrow ends before the spawn below) — identical
+        // resolution to the motion path.
+        let pooled = self.media_pool.items().iter().find(|item| item.path == path);
+        let pooled_dims = pooled.and_then(|item| match (item.width, item.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+            _ => None,
+        });
+        let pooled_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let typed = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == model_clip.media_id)
+        });
+        let typed_dims = typed.and_then(|item| {
+            let width = u32::try_from(item.metadata.width).ok().filter(|w| *w > 0)?;
+            let height = u32::try_from(item.metadata.height).ok().filter(|h| *h > 0)?;
+            Some((width, height))
+        });
+        let typed_frame_rate = typed
+            .and_then(|item| Some(item.metadata.frame_rate))
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let Some((source_width, source_height)) = pooled_dims.or(typed_dims) else {
+            self.status_line =
+                "Analyse warp failed: clip source dimensions are unknown (probe the media first)"
+                    .to_string();
+            return false;
+        };
+        let Some(frame_rate) = pooled_frame_rate
+            .or(typed_frame_rate)
+            .or_else(|| {
+                let fps = self.transport.frame_rate();
+                fps.is_finite().then_some(fps).filter(|value| *value > 0.0)
+            })
+        else {
+            self.status_line =
+                "Analyse warp failed: clip frame rate is unknown".to_string();
+            return false;
+        };
+        let mirror_duration = f64::from(self.timeline_clips[idx].duration_sec);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = match warp_analysis_job_for_clip(
+            &model_clip,
+            path,
+            source_width,
+            source_height,
+            frame_rate,
+            mirror_duration,
+            track_locked,
+            cancel.clone(),
+        ) {
+            Ok(job) => job,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let model_clip_id = Some(model_clip.id.clone());
+        let token = next_warp_analysis_token(self.warp_analysis_token);
+        self.warp_analysis_token = token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("warp-analysis".to_string())
+            .spawn(move || {
+                let result = run_warp_analysis_job(job);
+                let _ = tx.send(WarpAnalysisOutcome {
+                    token,
+                    clip_index: idx,
+                    model_clip_id,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.warp_analysis_rx = Some(rx); // handle dropped, pool-style
+                self.warp_analysis_pending = Some(WarpAnalysisPending {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: Some(model_clip.id),
+                    cancel,
+                });
+                self.status_line = "Analysing warp…".to_string();
+                true
+            }
+            Err(error) => {
+                self.status_line = format!(
+                    "Analyse warp failed: could not start worker thread: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Drain the warp-analysis worker (T2768), following
+    /// `poll_motion_tracking` (T2666): `Empty` keeps the receiver
+    /// and schedules a repaint; a terminal arrival clears it. A
+    /// result is applied only when its token still matches the
+    /// pending snapshot AND the selection still resolves to the
+    /// very clip analysed — stale arrivals drop with the
+    /// changed-while-analysing status. Success stores via
+    /// `store_warp_analysis` (validity gate, locked re-check,
+    /// stabilization merge, undo snapshot, dirty + store sync);
+    /// the status reports frames analysed, pairs ok/omitted, and
+    /// temporal coverage from the worker result itself. Worker
+    /// failures surface their named message verbatim.
+    fn poll_warp_analysis(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.warp_analysis_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let pending = self.warp_analysis_pending.take();
+                let current = pending.as_ref().is_some_and(|p| {
+                    warp_analysis_is_current(Some(p.token), outcome.token)
+                        && p.clip_index == outcome.clip_index
+                        && p.model_clip_id == outcome.model_clip_id
+                }) && self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                if !current {
+                    self.status_line =
+                        "The clip changed while warp analysis was running. Run Analyse warp again."
+                            .to_string();
+                    return;
+                }
+                let outcome_clip_id = outcome.model_clip_id.clone();
+                match outcome.result {
+                    Ok(result) => {
+                        let frames = result.frames_analysed;
+                        let pairs_ok = result.pairs_ok;
+                        let pairs_omitted = result.pairs_omitted;
+                        let coverage = result.coverage_percent;
+                        if self.store_warp_analysis(outcome_clip_id.as_deref(), result) {
+                            self.status_line = format!(
+                                "Warp analysis stored: {frames} frames analysed ({pairs_ok} pairs ok, {pairs_omitted} omitted, {coverage:.0}% coverage)"
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        self.status_line = format!("Analyse warp failed: {message}");
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.warp_analysis_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(pending) = self.warp_analysis_pending.take() {
+                    pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.status_line = "Analyse warp failed".to_string();
+            }
+        }
+    }
+
+    /// Store one assembled warp analysis on its typed clip
+    /// (T2768): gate the value through
+    /// [`inspector::warp_analysis_is_valid`] first (a degenerate
+    /// assembly refuses by status with no write), re-resolve the
+    /// clip by id and re-check the owning track's lock, then
+    /// merge `warpAnalysis` into the clip's stabilization value
+    /// ([`merge_warp_analysis_into_stabilization_value`],
+    /// preserving the stored warp settings and legacy keys). The
+    /// timeline mirror is snapshotted BEFORE the write and one
+    /// [`undo::SnapshotCommand`] labelled "Analyse warp" is
+    /// executed after it (the motion-apply pattern; honest
+    /// limitation: `timeline::TimelineClip` carries no
+    /// stabilization, so the step records one history entry but
+    /// undo/redo restores the mirror list only). The seeded
+    /// inspector warp readout's analysis is refreshed in place
+    /// (settings snapshot untouched) when the analysed clip is
+    /// still selected, then the project is marked dirty after
+    /// the model write (T1248 §0.2) and the active sequence
+    /// store flushed. Returns `false` with the named status and
+    /// no mutation on any refusal.
+    fn store_warp_analysis(
+        &mut self,
+        model_clip_id: Option<&str>,
+        result: WarpAnalysisJobResult,
+    ) -> bool {
+        if !inspector::warp_analysis_is_valid(&result.value) {
+            self.status_line =
+                "Analyse warp stored nothing: the assembled analysis failed validation. Run Analyse warp again."
+                    .to_string();
+            return false;
+        }
+        let Some(clip_id) = model_clip_id else {
+            self.status_line =
+                "Analyse warp failed: analysed clip has no typed model clip".to_string();
+            return false;
+        };
+        // Locked re-check (the motion-apply shape): the owning
+        // typed track by the clip it contains; the timeline widget
+        // lock mirror for the same track index refuses too.
+        let locked_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == clip_id))
+                .map(|(track_idx, track)| {
+                    (
+                        track.name.clone(),
+                        track.locked || self.timeline.track_locked(track_idx),
+                    )
+                })
+        });
+        if let Some((track_name, true)) = locked_track {
+            self.status_line = format!(
+                "The track \"{track_name}\" is locked. Unlock it to analyse warp."
+            );
+            return false;
+        }
+        let before_timeline = self.timeline_clips.clone();
+        let mut stored = false;
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Analyse warp failed: analysed clip is no longer available"
+                        .to_string();
+                return false;
+            };
+            for track in &mut file.project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if clip.id == clip_id {
+                        let merged = merge_warp_analysis_into_stabilization_value(
+                            clip.stabilization.as_ref(),
+                            &result.value,
+                        );
+                        clip.stabilization = Some(merged);
+                        stored = true;
+                        break;
+                    }
+                }
+                if stored {
+                    break;
+                }
+            }
+        }
+        if !stored {
+            self.status_line =
+                "Analyse warp failed: analysed clip is no longer available".to_string();
+            return false;
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Analyse warp",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        // Refresh only the analysis readout on the seeded warp
+        // snapshot (when the analysed clip is still selected):
+        // the settings half of the snapshot is an unsaved edit
+        // surface and must not be clobbered by a poll.
+        let selected_id = self.selected_model_clip_id();
+        if selected_id.as_deref() == Some(clip_id) {
+            if let Some(props) = self.inspector_props.as_mut() {
+                if let Some(warp) = props.warp.as_mut() {
+                    warp.analysis =
+                        Some(inspector::warp_analysis_from_value(&result.value));
+                }
+            }
+        }
+        self.mark_dirty();
+        self.sync_active_sequence_to_store();
+        true
+    }
+
     /// Normalize the selected clip's loudness to the Loudness
     /// section's target (T2586): plan with [`plan_normalize_gain`]
     /// from the view's measured readouts and apply the gain to the
@@ -29377,15 +30487,17 @@ impl NativeEditorApp {
             }
         }
 
-        // Right: inspector (owns its SidePanel "inspector_panel").
-        // T1817: `render_inspector_panel` returns `()`, so capture the
+        // Right: inspector (app-owned `SidePanel` "inspector_panel",
+        // the id/config `render_inspector_panel` used — T2768 hosts
+        // the panel here so its button row can sit under
+        // `render_inspector`).
+        // T1817: the panel render returns `()`, so capture the
         // pre-render view and write model-backed edits back only when
         // the render actually changed it (name/text still sync via
         // the next `reconcile_inspector`, idempotently).
-        // T2295 rail: `render_inspector_panel` owns its `SidePanel`
-        // (`inspector_panel`, id unchanged), so gating visibility
-        // is simply not calling it while `inspector_open` is off;
-        // `reconcile_inspector` above still syncs the props.
+        // T2295 rail: the app owns the `SidePanel`, so gating
+        // visibility is simply not showing it while `inspector_open`
+        // is off; `reconcile_inspector` above still syncs the props.
         // T2391: refresh the hosted audio rack's cached preset list
         // (`props.audio_fx.preset_names`, rendered by the inspector's
         // Audio effects section via `render_audio_rack_panel`) once
@@ -29410,24 +30522,64 @@ impl NativeEditorApp {
             }
             let inspector_before = self.inspector_props.clone();
             // T2540: multi-selection header (web `MultiClipInspector`
-            // "{n} clips selected" card parity). `render_inspector_panel`
-            // owns its `SidePanel` and draws no slot above
-            // `render_inspector`, so the app host shows the same panel
-            // (id/config unchanged) with the count heading only in
-            // multi mode; the single-clip path calls the lib host
-            // exactly as before.
-            match Self::inspector_multi_title(self.inspector_selection_indices().len()) {
-                Some(title) => {
-                    egui::SidePanel::right("inspector_panel")
-                        .resizable(true)
-                        .default_width(280.0)
-                        .show(ctx, |ui| {
-                            ui.heading(title);
-                            inspector::render_inspector(ui, &mut self.inspector_props);
+            // "{n} clips selected" card parity): the app host shows
+            // its own `SidePanel` with the count heading only in
+            // multi mode. T2768: the same app-owned panel (id/config
+            // identical to `render_inspector_panel`'s) hosts the
+            // app-side "Analyse warp" button row under
+            // `render_inspector` (the voiceover punch-in precedent:
+            // an app-side button beside a lib-rendered section),
+            // because `inspector.rs` is out of this slice's
+            // confinement and carries no warp-request flag. The
+            // click latches the local `warp_analyse_requested` bool
+            // consumed post-render below. `render_inspector`'s
+            // scroll column claims the full remaining height
+            // (`auto_shrink` off), so when the row shows, the render
+            // gets a height reserved minus the row and the row
+            // stays pinned at the panel bottom instead of clipping
+            // outside it.
+            let multi_title =
+                Self::inspector_multi_title(self.inspector_selection_indices().len());
+            let show_warp_analyse =
+                warp_analyse_button_visible(self.inspector_props.as_ref());
+            let warp_in_flight = self.warp_analysis_rx.is_some();
+            let mut warp_analyse_requested = false;
+            egui::SidePanel::right("inspector_panel")
+                .resizable(true)
+                .default_width(280.0)
+                .show(ctx, |ui| {
+                    if let Some(title) = multi_title {
+                        ui.heading(title);
+                    }
+                    if show_warp_analyse {
+                        let reserved_height = (ui.available_height() - 36.0).max(0.0);
+                        let _ = ui.allocate_ui(
+                            egui::vec2(ui.available_width(), reserved_height),
+                            |ui| {
+                                inspector::render_inspector(ui, &mut self.inspector_props);
+                            },
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !warp_in_flight,
+                                    egui::Button::new("Analyse warp"),
+                                )
+                                .on_hover_text(
+                                    "Analyse this clip's warp motion into a stored warpAnalysis (stabilization settings are preserved)",
+                                )
+                                .clicked()
+                            {
+                                warp_analyse_requested = true;
+                            }
+                            if warp_in_flight {
+                                ui.label("Analysing warp…");
+                            }
                         });
-                }
-                None => inspector::render_inspector_panel(ctx, &mut self.inspector_props),
-            }
+                    } else {
+                        inspector::render_inspector(ui, &mut self.inspector_props);
+                    }
+                });
             if inspector_before != self.inspector_props {
                 self.apply_inspector_to_model_clip();
             }
@@ -29519,6 +30671,14 @@ impl NativeEditorApp {
                 });
             if let Some((true, props)) = reframe_request {
                 self.start_reframe_for_selected_clip(props);
+            }
+            // T2768: app-side "Analyse warp" button request,
+            // consumed post-render beside the tracking consumes
+            // above (the local latch set inside the panel closure;
+            // no inspector flag exists for it). Refusals/status
+            // are owned by `start_warp_analysis_for_selected_clip`.
+            if warp_analyse_requested {
+                self.start_warp_analysis_for_selected_clip();
             }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
@@ -33198,6 +34358,12 @@ impl eframe::App for NativeEditorApp {
         // worker itself starts from
         // `start_planar_tracking_for_selected_clip`.
         self.poll_planar_tracking(ctx);
+        // T2768: warp-analysis results poll beside the planar
+        // drain (merge the assembled analysis into the typed
+        // clip's stabilization; lands while the inspector is
+        // closed too). The worker itself starts from the app-side
+        // "Analyse warp" button row under `render_inspector`.
+        self.poll_warp_analysis(ctx);
         // T2749: auto-reframe results poll beside the planar
         // drain (plan + build + keyframe write on the typed clip;
         // lands while the inspector is closed too). The worker
@@ -36635,6 +37801,463 @@ mod tests {
         let application = crate::tracking::get_planar_application(&metadata)
             .expect("re-applied application stored");
         assert_eq!(application.mask_created, Some(false), "re-apply reuses");
+    }
+
+    #[test]
+    fn warp_coverage_gate_table() {
+        // T2768: at least 3 quadrants must each carry at least 2
+        // points (see WARP_COVERAGE_MIN_* docs).
+        let quadrant_points = |counts: [usize; 4]| -> Vec<crate::tracking::Point2> {
+            let mut points = Vec::new();
+            // TL, TR, BL, BR interior anchors, one per count step.
+            let anchors = [(10.0f32, 10.0f32), (60.0, 10.0), (10.0, 60.0), (60.0, 60.0)];
+            for (quadrant, &count) in counts.iter().enumerate() {
+                for step in 0..count {
+                    points.push(crate::tracking::Point2::new(
+                        anchors[quadrant].0 + step as f32,
+                        anchors[quadrant].1 + step as f32,
+                    ));
+                }
+            }
+            points
+        };
+        let cases: [([usize; 4], bool); 6] = [
+            ([0, 0, 0, 0], false),
+            ([8, 0, 0, 0], false),
+            ([5, 5, 0, 0], false),
+            ([2, 2, 2, 0], true),
+            ([1, 5, 5, 0], false),
+            ([2, 2, 2, 2], true),
+        ];
+        for (counts, expected) in cases {
+            let points = quadrant_points(counts);
+            assert_eq!(
+                warp_quadrant_counts(&points, 100, 100),
+                counts,
+                "counts for {counts:?}"
+            );
+            assert_eq!(
+                warp_coverage_ok(&points, 100, 100),
+                expected,
+                "gate for {counts:?}"
+            );
+        }
+        // Centre-boundary points fall into the right/bottom
+        // quadrant, non-finite points are skipped, and a zero
+        // dimension counts nothing.
+        let centre = crate::tracking::Point2::new(50.0, 50.0);
+        assert_eq!(warp_quadrant_counts(&[centre, centre], 100, 100), [0, 0, 0, 2]);
+        assert!(!warp_coverage_ok(
+            &[crate::tracking::Point2::new(f32::NAN, 10.0)],
+            100,
+            100
+        ));
+        assert!(!warp_coverage_ok(&quadrant_points([2, 2, 2, 2]), 0, 100));
+    }
+
+    #[test]
+    fn warp_analysis_merge_preserves_stabilization_keys() {
+        // T2768: only `warpAnalysis` is replaced; stored warp
+        // settings, legacy keys and unknown keys survive, and
+        // `enabled` is never invented.
+        let analysis = serde_json::json!({"version": 4, "fps": 30.0});
+        let existing = serde_json::json!({
+            "enabled": true,
+            "strength": 42,
+            "cropMode": "auto",
+            "warp": {"result": "smoothMotion", "smoothness": 80.0},
+            "warpAnalysis": {"stale": true},
+            "custom": 1,
+        });
+        let merged = merge_warp_analysis_into_stabilization_value(Some(&existing), &analysis);
+        assert_eq!(merged["warp"], serde_json::json!({"result": "smoothMotion", "smoothness": 80.0}));
+        assert_eq!(merged["enabled"], serde_json::json!(true));
+        assert_eq!(merged["strength"], serde_json::json!(42));
+        assert_eq!(merged["cropMode"], serde_json::json!("auto"));
+        assert_eq!(merged["custom"], serde_json::json!(1));
+        assert_eq!(merged["warpAnalysis"], analysis);
+        // No stabilization object: exactly {"warpAnalysis": v}.
+        let created = merge_warp_analysis_into_stabilization_value(None, &analysis);
+        assert_eq!(created, serde_json::json!({"warpAnalysis": analysis.clone()}));
+        assert!(created.get("enabled").is_none(), "enabled never invented");
+        // A non-object existing value starts from an empty object.
+        let garbage = serde_json::json!("garbage");
+        let from_garbage =
+            merge_warp_analysis_into_stabilization_value(Some(&garbage), &analysis);
+        assert_eq!(from_garbage, serde_json::json!({"warpAnalysis": analysis.clone()}));
+        // An existing object without `enabled` stays without it.
+        let disabled = serde_json::json!({"warp": {"smoothness": 80.0}});
+        let merged_disabled =
+            merge_warp_analysis_into_stabilization_value(Some(&disabled), &analysis);
+        assert!(merged_disabled.get("enabled").is_none());
+        assert_eq!(merged_disabled["warp"]["smoothness"], serde_json::json!(80.0));
+    }
+
+    #[test]
+    fn warp_assembled_analysis_value_gate() {
+        // T2768: the T2762 builder+assembler output passes the
+        // inspector shape gate at the actual decode dimensions;
+        // an empty series assembles to a value that fails it.
+        let entries = vec![(1u32, crate::tracking::Homography::IDENTITY.0)];
+        let series = crate::tracking::build_warp_motion_series(&entries, 480, 270);
+        assert_eq!(series.len(), 2, "frame 0 seed plus destination slot");
+        assert_eq!(series[0], crate::tracking::WARP_ZERO_MOTION);
+        assert_eq!(series[1], crate::tracking::WARP_ZERO_MOTION);
+        let value =
+            crate::tracking::assemble_warp_analysis_value(&series, 30.0, 0.5, 480, 270, 0.75);
+        assert!(inspector::warp_analysis_is_valid(&value), "assembled value: {value}");
+        assert_eq!(value["version"], serde_json::json!(4));
+        assert_eq!(value["frameCount"], serde_json::json!(2));
+        assert_eq!(value["width"], serde_json::json!(480));
+        assert_eq!(value["height"], serde_json::json!(270));
+        assert_eq!(value["fps"].as_f64(), Some(30.0));
+        assert_eq!(value["startTime"].as_f64(), Some(0.5));
+        assert_eq!(value["motion"].as_array().map(|motion| motion.len()), Some(16));
+        let empty = crate::tracking::build_warp_motion_series(&[], 480, 270);
+        assert!(empty.is_empty());
+        let invalid =
+            crate::tracking::assemble_warp_analysis_value(&empty, 30.0, 0.5, 480, 270, 0.0);
+        assert!(!inspector::warp_analysis_is_valid(&invalid));
+    }
+
+    #[test]
+    fn warp_analyse_button_visibility_table() {
+        // T2768: the app-side row shows only for a resolved video
+        // warp snapshot with a missing/invalid analysis.
+        assert!(!warp_analyse_button_visible(None));
+        let clip_with = |stabilization: Value| {
+            let mut clip = model_clip_for_pool(
+                "clip-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "T".to_string(),
+                0.0,
+                3.0,
+            );
+            clip.stabilization = Some(stabilization);
+            clip
+        };
+        let props_for = |clip: &model::Clip, kind: inspector::ClipKind| {
+            let mut props = inspector::ClipProps::new(kind, "x".to_string());
+            props.warp = inspector::warp_props_from_model_clip(clip);
+            props
+        };
+        let missing = clip_with(serde_json::json!({"warp": {"smoothness": 50.0}}));
+        let props = props_for(&missing, inspector::ClipKind::Video);
+        assert!(props.warp.is_some(), "seeded warp snapshot");
+        assert!(warp_analyse_button_visible(Some(&props)), "no analysis shows the row");
+        let valid_series =
+            crate::tracking::build_warp_motion_series(&[(1, crate::tracking::Homography::IDENTITY.0)], 480, 270);
+        let valid_value = crate::tracking::assemble_warp_analysis_value(
+            &valid_series,
+            30.0,
+            0.0,
+            480,
+            270,
+            0.9,
+        );
+        let valid = clip_with(serde_json::json!({"warpAnalysis": valid_value}));
+        let props = props_for(&valid, inspector::ClipKind::Video);
+        assert!(!warp_analyse_button_visible(Some(&props)), "valid analysis hides the row");
+        let invalid = clip_with(serde_json::json!({"warpAnalysis": {"version": 4}}));
+        let props = props_for(&invalid, inspector::ClipKind::Video);
+        assert!(warp_analyse_button_visible(Some(&props)), "invalid analysis shows the row");
+        let audio = props_for(&missing, inspector::ClipKind::Audio);
+        assert!(!warp_analyse_button_visible(Some(&audio)), "audio kinds never show the row");
+        let unseeded = inspector::ClipProps::new(inspector::ClipKind::Video, "x".to_string());
+        assert!(!warp_analyse_button_visible(Some(&unseeded)), "no warp snapshot, no row");
+    }
+
+    #[test]
+    fn warp_analysis_job_refusals_and_cadence_table() {
+        // T2768 factored validation: plain 1x builds the expected
+        // skip/sample geometry at the 480px cap; 2x builds at the
+        // speed-scaled source cadence; locked/freeze/retime-shape
+        // rows refuse by name before any spawn.
+        let mut clip = model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "T".to_string(),
+            0.0,
+            3.0,
+        );
+        clip.in_point = 0.5;
+        clip.out_point = 3.5;
+        let build = |clip: &model::Clip,
+                     width: u32,
+                     height: u32,
+                     fps: f64,
+                     locked: bool|
+         -> Result<WarpAnalysisJob, String> {
+            warp_analysis_job_for_clip(
+                clip,
+                PathBuf::from("clip.mp4"),
+                width,
+                height,
+                fps,
+                3.0,
+                locked,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+        let job = build(&clip, 1920, 1080, 25.0, false).expect("plain 1x clip builds");
+        assert_eq!((job.analysis_width, job.analysis_height), (480, 270), "480px decode cap");
+        assert_eq!(job.analysis_fps, 25.0, "1x stored cadence is the source cadence");
+        assert_eq!(job.start_time, 0.5, "frame 0 is the in-point sample");
+        assert_eq!(job.skip_frames, 13, "round(0.5s * 25fps) head discard");
+        assert_eq!(job.sample_frames.len(), 75, "3s at 25fps local cadence");
+        assert_eq!(job.sample_frames.first(), Some(&13));
+        assert_eq!(job.sample_frames.last(), Some(&87));
+        assert_eq!(job.max_frames, 75, "decode bounded through the last sample");
+        let mut retimed = clip.clone();
+        retimed.speed = Some(2.0);
+        let job = build(&retimed, 1920, 1080, 25.0, false).expect("2x builds, speed-scaled");
+        assert_eq!(job.analysis_fps, 15.0, "30 local fps at 2x is 15 per source second");
+        assert_eq!(job.sample_frames.len(), 45, "1.5s local span at 30fps");
+        assert!(
+            build(&clip, 1920, 1080, 25.0, true)
+                .expect_err("locked refuses")
+                .contains("locked")
+        );
+        let mut frozen = clip.clone();
+        frozen.freeze_frames = Some(vec![model::FreezeFrame {
+            id: "ff1".to_string(),
+            clip_id: "clip-1".to_string(),
+            source_time: 1.0,
+            start_time: 0.0,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        }]);
+        assert!(
+            build(&frozen, 1920, 1080, 25.0, false)
+                .expect_err("freeze frames refuse")
+                .contains("freeze frames")
+        );
+        let mut freeze_shape = clip.clone();
+        freeze_shape.in_point = 1.0;
+        freeze_shape.out_point = 1.0;
+        assert!(
+            build(&freeze_shape, 1920, 1080, 25.0, false)
+                .expect_err("in == out refuses")
+                .contains("freeze-frame")
+        );
+        let mut keyframed = clip.clone();
+        keyframed.speed_keyframes = Some(vec![model::SpeedKeyframe {
+            id: "sk1".to_string(),
+            time: 0.0,
+            speed: 2.0,
+            easing: "linear".to_string(),
+            extra: BTreeMap::new(),
+        }]);
+        assert!(
+            build(&keyframed, 1920, 1080, 25.0, false)
+                .expect_err("speed keyframes refuse")
+                .contains("speed keyframes")
+        );
+        assert!(
+            build(&clip, 0, 1080, 25.0, false)
+                .expect_err("zero width refuses")
+                .contains("dimensions are unknown")
+        );
+        assert!(
+            build(&clip, 1920, 1080, 0.0, false)
+                .expect_err("zero fps refuses")
+                .contains("frame rate is unknown")
+        );
+        let mut short = clip.clone();
+        short.in_point = 0.0;
+        short.out_point = 0.01;
+        assert!(
+            build(&short, 1920, 1080, 25.0, false)
+                .expect_err("single-sample span refuses")
+                .contains("at least two sampled frames")
+        );
+        // Token helpers (T2768, multicam mirror): wrapping skip-0.
+        assert_eq!(next_warp_analysis_token(0), 1);
+        assert_eq!(next_warp_analysis_token(u64::MAX), 1);
+        assert!(warp_analysis_is_current(Some(7), 7));
+        assert!(!warp_analysis_is_current(Some(8), 7));
+        assert!(!warp_analysis_is_current(None, 7));
+    }
+
+    #[test]
+    fn warp_analysis_start_without_selection_spawns_nothing() {
+        // T2768: no selection refuses by name, no worker, no
+        // pending snapshot.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = None;
+        assert!(!app.start_warp_analysis_for_selected_clip());
+        assert!(app.warp_analysis_rx.is_none(), "no worker spawned");
+        assert!(app.warp_analysis_pending.is_none(), "no pending snapshot");
+        assert!(
+            app.status_line.contains("select a video clip"),
+            "refusal status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn poll_warp_analysis_stores_valid_value_and_refuses_invalid() {
+        // T2768: a current valid arrival merges `warpAnalysis`
+        // into the clip stabilization (warp settings + legacy
+        // keys preserved), records one "Analyse warp" undo step,
+        // dirties, refreshes the inspector analysis readout, and
+        // reports frames/pairs/coverage; a stale-token arrival
+        // drops and a correctly-tokened invalid assembly refuses
+        // at the shape gate — neither writes.
+        fn stored_stabilization(app: &NativeEditorApp) -> Value {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0]
+                .stabilization
+                .clone()
+                .expect("stabilization stored")
+        }
+        let series = crate::tracking::build_warp_motion_series(
+            &[(1u32, crate::tracking::Homography::IDENTITY.0)],
+            480,
+            270,
+        );
+        let valid_value =
+            crate::tracking::assemble_warp_analysis_value(&series, 30.0, 0.5, 480, 270, 0.8);
+        let other_value =
+            crate::tracking::assemble_warp_analysis_value(&series, 25.0, 0.0, 480, 270, 0.5);
+        let make_result = |value: Value,
+                           frames_analysed: usize,
+                           pairs_ok: usize,
+                           pairs_omitted: usize,
+                           coverage_percent: f64|
+         -> WarpAnalysisJobResult {
+            WarpAnalysisJobResult {
+                value,
+                frames_analysed,
+                pairs_ok,
+                pairs_omitted,
+                coverage_percent,
+            }
+        };
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.timeline.tracks[0].clips[0].stabilization = Some(serde_json::json!({
+                "enabled": true,
+                "strength": 42,
+                "warp": {"result": "smoothMotion", "smoothness": 80.0},
+                "warpAnalysis": {"stale": true},
+            }));
+        }
+        app.reconcile_inspector();
+        assert!(
+            warp_analyse_button_visible(app.inspector_props.as_ref()),
+            "stale analysis shows the row before analysing"
+        );
+        let undo_before = app.undo_stack.undo_len();
+        let pending = |token: u64| WarpAnalysisPending {
+            token,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WarpAnalysisOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_result(valid_value.clone(), 3, 2, 1, 200.0 / 3.0)),
+        })
+        .expect("send outcome");
+        app.warp_analysis_pending = Some(pending(7));
+        app.warp_analysis_rx = Some(rx);
+        app.poll_warp_analysis(&egui::Context::default());
+        assert!(app.dirty, "store marks dirty");
+        assert!(app.warp_analysis_rx.is_none(), "receiver drained");
+        assert!(app.warp_analysis_pending.is_none(), "pending cleared");
+        assert_eq!(app.undo_stack.undo_len(), undo_before + 1, "one Analyse warp undo step");
+        let stored = stored_stabilization(&app);
+        assert_eq!(stored["warp"], serde_json::json!({"result": "smoothMotion", "smoothness": 80.0}));
+        assert_eq!(stored["enabled"], serde_json::json!(true));
+        assert_eq!(stored["strength"], serde_json::json!(42));
+        assert_eq!(stored["warpAnalysis"], valid_value);
+        assert!(inspector::warp_analysis_is_valid(&stored["warpAnalysis"]));
+        assert!(
+            !warp_analyse_button_visible(app.inspector_props.as_ref()),
+            "readout refresh hides the row after storing"
+        );
+        assert!(
+            app.status_line.contains("3 frames analysed"),
+            "frames status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("2 pairs ok") && app.status_line.contains("1 omitted"),
+            "pairs status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("67% coverage"),
+            "coverage status: {}",
+            app.status_line
+        );
+        // Stale arrival: pending token moved on (8) while an old
+        // worker (7) lands a different value.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WarpAnalysisOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_result(other_value, 3, 2, 1, 200.0 / 3.0)),
+        })
+        .expect("send stale outcome");
+        app.warp_analysis_pending = Some(pending(8));
+        app.warp_analysis_rx = Some(rx);
+        app.poll_warp_analysis(&egui::Context::default());
+        assert!(
+            app.status_line.contains("changed while warp analysis was running"),
+            "stale status: {}",
+            app.status_line
+        );
+        assert_eq!(
+            stored_stabilization(&app)["warpAnalysis"],
+            valid_value,
+            "stale result dropped"
+        );
+        // Invalid assembly at the correct token: the shape gate
+        // refuses before any write.
+        let invalid_value = crate::tracking::assemble_warp_analysis_value(
+            &crate::tracking::build_warp_motion_series(&[], 480, 270),
+            30.0,
+            0.5,
+            480,
+            270,
+            0.0,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WarpAnalysisOutcome {
+            token: 9,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_result(invalid_value, 2, 0, 1, 0.0)),
+        })
+        .expect("send invalid outcome");
+        app.warp_analysis_pending = Some(pending(9));
+        app.warp_analysis_rx = Some(rx);
+        app.poll_warp_analysis(&egui::Context::default());
+        assert!(
+            app.status_line.contains("failed validation"),
+            "invalid status: {}",
+            app.status_line
+        );
+        assert_eq!(
+            stored_stabilization(&app)["warpAnalysis"],
+            valid_value,
+            "invalid result wrote nothing"
+        );
     }
 
     #[test]
