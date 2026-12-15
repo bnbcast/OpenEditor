@@ -70,15 +70,19 @@
 //!   web v4 `warpAnalysis` value via the T2762 tracking core; the
 //!   poll merges it into the clip's `stabilization` value, preserving
 //!   the stored warp settings and legacy keys.
-//! - Duck under dialogue (T2836): the inspector hosting shows an
-//!   app-side "Duck under dialogue" button row for audio-carrying,
-//!   non-dialogue-tagged selections (latched in a local bool,
-//!   consumed post-render like "Analyse warp"). Its handler bakes
-//!   the T2830 `crate::ducking` extent envelope into the selected
-//!   clip's volume lane at default `DuckingSettings` (UI sliders
-//!   are a later slice), recording the replaced/applied lanes
+//! - Duck under dialogue (T2836, T2860): the inspector hosting
+//!   shows an app-side "Duck under dialogue" button row for
+//!   audio-carrying, non-dialogue-tagged selections (latched in a
+//!   local bool, consumed post-render like "Analyse warp"). Its
+//!   handler bakes the T2830 `crate::ducking` extent envelope into
+//!   the selected clip's volume lane at the app-held
+//!   `ducking_settings` (seeded default in `blank`, sanitized on
+//!   every slider edit by [`ducking_apply_slider_values`], kept
+//!   across `rebuild_from_project` like the ephemeral
+//!   `beat_sync_config`), recording the replaced/applied lanes
 //!   under `metadata.essentialSound.ducking`; the bake goes stale
-//!   when dialogue moves and re-applying regenerates it.
+//!   when dialogue moves and re-applying regenerates it, and the
+//!   status line names the settings summary actually baked.
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -4640,6 +4644,42 @@ pub(crate) struct DuckingClipApplied {
     pub point_count: usize,
 }
 
+/// Sanitize-on-edit for the ducking slider row (T2860): build the
+/// app-held [`crate::ducking::DuckingSettings`] from the four
+/// slider/display values — amount as the positive *magnitude* in
+/// dB (`1..=40`, displayed unsigned; the sign is applied here as
+/// `-magnitude`), attack/release in seconds (`0.01..=3.0`), hold
+/// in seconds (`0.0..=3.0`) — by delegating to
+/// `DuckingSettings::new(..).sanitize()` (T2830 ducking.rs):
+/// the magnitude is abs-clamped to `1..=40` and negated (so `0`
+/// becomes `-1` dB and a typed negative magnitude still reads as
+/// its absolute duck), attack/release/hold are clamped to their
+/// ranges, and non-finite fields fall back per-field (amount
+/// `-12` dB, attack/release `0.3` s, hold `0.2` s). Pure; the
+/// inspector-host sliders call this on any change so the stored
+/// `ducking_settings` is always sanitized. `pub(crate)` for the
+/// table test below.
+pub(crate) fn ducking_apply_slider_values(
+    amount_magnitude_db: f64,
+    attack_sec: f64,
+    release_sec: f64,
+    hold_sec: f64,
+) -> crate::ducking::DuckingSettings {
+    crate::ducking::DuckingSettings::new(-amount_magnitude_db, attack_sec, release_sec, hold_sec)
+}
+
+/// One-line settings summary for duck status/tooltips (T2860):
+/// the *sanitized* amount/attack/release/hold actually baked,
+/// e.g. `-6.0 dB, attack 0.10 s, release 0.20 s, hold 0.10 s`.
+/// Pure formatting over [`crate::ducking::DuckingSettings::sanitize`].
+fn ducking_settings_summary(settings: &crate::ducking::DuckingSettings) -> String {
+    let sanitized = settings.sanitize();
+    format!(
+        "{:.1} dB, attack {:.2} s, release {:.2} s, hold {:.2} s",
+        sanitized.amount_db, sanitized.attack_sec, sanitized.release_sec, sanitized.hold_sec
+    )
+}
+
 /// Bake ducking under dialogue into one typed clip (T2836, pure
 /// core over the T2830 `crate::ducking` module): compute merged
 /// extents from `trigger_spans` (timeline-domain dialogue spans,
@@ -4669,10 +4709,11 @@ pub(crate) struct DuckingClipApplied {
 /// non-empty first is the T2830 `apply_ducking_to_lane` caller
 /// rule; this fn refuses before materializing a flat lane.
 ///
-/// Settings are passed in; the app handler passes
-/// `DuckingSettings::default()` this slice (UI sliders are a
-/// later slice). The baked lane is a snapshot: it goes stale
-/// when dialogue clips move, and re-applying regenerates it.
+/// Settings are passed in; the app handler passes a sanitized
+/// clone of its app-held `ducking_settings` (T2860 slider row,
+/// seeded at `DuckingSettings::default()`). The baked lane is a
+/// snapshot: it goes stale when dialogue clips move, and
+/// re-applying regenerates it.
 pub(crate) fn apply_ducking_to_clip(
     clip: &mut model::Clip,
     track_locked: bool,
@@ -9107,6 +9148,17 @@ pub struct NativeEditorApp {
     beat_sync_selected_track_ids: Vec<String>,
     beat_sync_preview: String,
     beat_sync_preview_key: String,
+    /// App-held ducking settings (T2860): seeded
+    /// `DuckingSettings::default()` in `blank`, edited by the
+    /// inspector-host slider row beside "Duck under dialogue"
+    /// (sanitized on every edit via [`ducking_apply_slider_values`])
+    /// and read (sanitized clone) by
+    /// `duck_selected_clip_under_dialogue`. Ephemeral user state
+    /// like `beat_sync_config` above: kept across
+    /// `rebuild_from_project` (only the baked lane persists, on
+    /// the typed clip), and not written to the project or
+    /// Settings.
+    ducking_settings: crate::ducking::DuckingSettings,
     /// Shared-handle mirror of the panel markers vec that marker
     /// undo snapshots mutate (T2625, the `undo_clips` pattern):
     /// `markers_window`'s write-back executes one
@@ -10702,6 +10754,9 @@ impl NativeEditorApp {
             beat_sync_selected_track_ids: Vec::new(),
             beat_sync_preview: String::new(),
             beat_sync_preview_key: String::new(),
+            // T2860: ducking slider row starts at the T2830 web
+            // defaults (−12 dB, 0.3 s / 0.3 s, 0.2 s hold).
+            ducking_settings: crate::ducking::DuckingSettings::default(),
             undo_markers: Rc::new(RefCell::new(Vec::new())),
             undo_automation_lanes: Rc::new(RefCell::new(Vec::new())),
             transitions_state: crate::transitions::TransitionsState::default(),
@@ -25087,6 +25142,9 @@ impl NativeEditorApp {
         self.markers_last_snapshot = Vec::new();
         // T2801: beat-sync selection/preview belonged to the replaced
         // project (the config is ephemeral user state and is kept).
+        // T2860: likewise `ducking_settings` is ephemeral app-held
+        // slider state and is kept across rebuilds (only the baked
+        // lane on the typed clip persists, with its project).
         self.beat_sync_selected_track_ids = Vec::new();
         self.beat_sync_preview = String::new();
         self.beat_sync_preview_key = String::new();
@@ -29716,10 +29774,12 @@ impl NativeEditorApp {
     /// web loudness guard wording adapted), a dialogue-tagged
     /// target, and no dialogue under the clip.
     ///
-    /// Settings are the default `DuckingSettings` this slice (UI
-    /// sliders are a later slice; the status line says so). The
-    /// bake is a snapshot — it goes stale when dialogue clips
-    /// move and re-applying regenerates it.
+    /// Settings are the app-held `ducking_settings` (T2860 slider
+    /// row, seeded default), passed as a sanitized clone; the
+    /// status line names that sanitized summary (amount / attack
+    /// / release / hold) so it never claims defaults it did not
+    /// bake. The bake is a snapshot — it goes stale when dialogue
+    /// clips move and re-applying regenerates it.
     ///
     /// Undo: one [`undo::SnapshotCommand`] over the timeline
     /// mirror is executed (label "Duck under dialogue", the
@@ -29787,8 +29847,10 @@ impl NativeEditorApp {
                 )
             })
             .unwrap_or_default();
-        // Default settings this slice (UI sliders later; see docs).
-        let settings = crate::ducking::DuckingSettings::default();
+        // T2860: the app-held slider settings, sanitized clone
+        // (the slider row sanitizes on edit; this re-sanitizes so
+        // a raw field write can never bake out-of-range values).
+        let settings = self.ducking_settings.sanitize();
         let before_timeline = self.timeline_clips.clone();
         let applied = {
             let Some(file) = self.project_file.as_mut() else {
@@ -29826,9 +29888,9 @@ impl NativeEditorApp {
         self.sync_undo_clips_from_timeline();
         self.sync_active_sequence_to_store();
         self.mark_dirty();
-        let magnitude = -settings.sanitize().amount_db;
         self.status_line = format!(
-            "Ducked under dialogue (default settings, −{magnitude:.1} dB): wrote {} volume points — baked — regenerate if dialogue moves. Undo restores the timeline mirror only; it does not revert the model volume lane/gain.",
+            "Ducked under dialogue ({}): wrote {} volume points — baked — regenerate if dialogue moves. Undo restores the timeline mirror only; it does not revert the model volume lane/gain.",
+            ducking_settings_summary(&settings),
             applied.point_count
         );
         true
@@ -33261,11 +33323,16 @@ impl NativeEditorApp {
             // the Essential Sound section (visible per
             // `duck_under_dialogue_button_visible`), latched in
             // `duck_requested` and consumed post-render below.
+            // T2860: directly under that button, two slider rows
+            // edit the app-held `ducking_settings` (amount
+            // magnitude / attack, then release / hold), sanitized
+            // on change via `ducking_apply_slider_values`.
             // `render_inspector`'s scroll column claims the full
             // remaining height (`auto_shrink` off), so when a row
             // shows, the render gets a height reserved minus the
-            // rows (36px each) and the rows stay pinned at the
-            // panel bottom instead of clipping outside it.
+            // rows (36px each: warp row, duck button row, and the
+            // two duck slider rows) and the rows stay pinned at
+            // the panel bottom instead of clipping outside it.
             let multi_title =
                 Self::inspector_multi_title(self.inspector_selection_indices().len());
             let show_warp_analyse =
@@ -33273,6 +33340,10 @@ impl NativeEditorApp {
             let warp_in_flight = self.warp_analysis_rx.is_some();
             let show_duck_under_dialogue =
                 duck_under_dialogue_button_visible(self.inspector_props.as_ref());
+            // T2860: tooltip carries the sanitized settings the
+            // next bake would use (recomputed each frame, so a
+            // slider edit is reflected before the click lands).
+            let duck_hover_settings = ducking_settings_summary(&self.ducking_settings);
             let mut warp_analyse_requested = false;
             let mut duck_requested = false;
             egui::SidePanel::right("inspector_panel")
@@ -33283,10 +33354,16 @@ impl NativeEditorApp {
                         ui.heading(title);
                     }
                     if show_warp_analyse || show_duck_under_dialogue {
-                        let row_count =
-                            usize::from(show_warp_analyse) + usize::from(show_duck_under_dialogue);
+                        // 36px per pinned row: warp button (T2768),
+                        // duck button + its two T2860 slider rows.
+                        let reserved_rows_height = (if show_warp_analyse { 36.0 } else { 0.0 })
+                            + (if show_duck_under_dialogue {
+                                36.0 + 2.0 * 36.0
+                            } else {
+                                0.0
+                            });
                         let reserved_height =
-                            (ui.available_height() - (row_count as f32) * 36.0).max(0.0);
+                            (ui.available_height() - reserved_rows_height).max(0.0);
                         let _ = ui.allocate_ui(
                             egui::vec2(ui.available_width(), reserved_height),
                             |ui| {
@@ -33316,14 +33393,98 @@ impl NativeEditorApp {
                             ui.horizontal(|ui| {
                                 if ui
                                     .button("Duck under dialogue")
-                                    .on_hover_text(
-                                        "Bake a duck under dialogue into this clip's volume lane (default settings: −12 dB, 300 ms attack/release — sliders come in a later slice; regenerate if dialogue moves)",
-                                    )
+                                    .on_hover_text(format!(
+                                        "Bake a duck under dialogue into this clip's volume lane ({duck_hover_settings}; sliders below) — regenerate if dialogue moves"
+                                    ))
                                     .clicked()
                                 {
                                     duck_requested = true;
                                 }
                             });
+                            // T2860 slider rows beside the Duck
+                            // button: amount displays as the
+                            // positive magnitude (1..=40 dB, sign
+                            // applied on edit), attack/release
+                            // 0.01..=3.0 s, hold 0.0..=3.0 s. Any
+                            // change re-sanitizes the whole set via
+                            // `ducking_apply_slider_values` into the
+                            // app-held `ducking_settings`; the
+                            // handler bakes a sanitized clone of it.
+                            let duck_sanitized = self.ducking_settings.sanitize();
+                            let mut amount_magnitude_db = -duck_sanitized.amount_db;
+                            let mut attack_sec = duck_sanitized.attack_sec;
+                            let mut release_sec = duck_sanitized.release_sec;
+                            let mut hold_sec = duck_sanitized.hold_sec;
+                            let mut duck_settings_changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Amount");
+                                duck_settings_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut amount_magnitude_db)
+                                            .range(1.0..=40.0)
+                                            .speed(0.5)
+                                            .suffix(" dB"),
+                                    )
+                                    .on_hover_text(
+                                        "Duck amount as a positive magnitude in dB (stored as the signed negative gain, e.g. 6 = −6 dB)",
+                                    )
+                                    .changed();
+                                ui.label("Attack");
+                                duck_settings_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut attack_sec)
+                                            .range(
+                                                crate::ducking::MIN_ATTACK_SEC
+                                                    ..=crate::ducking::MAX_ATTACK_SEC,
+                                            )
+                                            .speed(0.05)
+                                            .suffix(" s"),
+                                    )
+                                    .on_hover_text(
+                                        "Attack: ramp-down ending where dialogue starts, in seconds",
+                                    )
+                                    .changed();
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Release");
+                                duck_settings_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut release_sec)
+                                            .range(
+                                                crate::ducking::MIN_RELEASE_SEC
+                                                    ..=crate::ducking::MAX_RELEASE_SEC,
+                                            )
+                                            .speed(0.05)
+                                            .suffix(" s"),
+                                    )
+                                    .on_hover_text(
+                                        "Release: ramp-up starting where dialogue ends, in seconds",
+                                    )
+                                    .changed();
+                                ui.label("Hold");
+                                duck_settings_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut hold_sec)
+                                            .range(
+                                                crate::ducking::MIN_HOLD_SEC
+                                                    ..=crate::ducking::MAX_HOLD_SEC,
+                                            )
+                                            .speed(0.05)
+                                            .suffix(" s"),
+                                    )
+                                    .on_hover_text(
+                                        "Hold: padding that keeps the duck down across short dialogue gaps, in seconds",
+                                    )
+                                    .changed();
+                            });
+                            if duck_settings_changed {
+                                self.ducking_settings = ducking_apply_slider_values(
+                                    amount_magnitude_db,
+                                    attack_sec,
+                                    release_sec,
+                                    hold_sec,
+                                );
+                            }
                         }
                     } else {
                         inspector::render_inspector(ui, &mut self.inspector_props);
@@ -41594,6 +41755,174 @@ mod tests {
             );
             assert_eq!(clip, before, "no-trigger refusal wrote nothing for {triggers:?}");
         }
+    }
+
+    #[test]
+    fn ducking_apply_slider_values_sanitizes_on_edit_table() {
+        // T2860 sanitize-on-edit: (displayed magnitude, attack,
+        // release, hold) -> expected sanitized signed settings.
+        // Amount displays as a positive magnitude 1..=40 with the
+        // sign applied in `ducking_apply_slider_values`; the
+        // clamps/fallbacks are T2830 `DuckingSettings::sanitize`.
+        let cases: &[(f64, f64, f64, f64, f64, f64, f64, f64, &str)] = &[
+            (6.0, 0.1, 0.2, 0.1, -6.0, 0.1, 0.2, 0.1, "custom in range"),
+            (12.0, 0.3, 0.3, 0.2, -12.0, 0.3, 0.3, 0.2, "default equivalent"),
+            (1.0, 0.01, 3.0, 0.0, -1.0, 0.01, 3.0, 0.0, "range edges"),
+            (40.0, 3.0, 0.01, 3.0, -40.0, 3.0, 0.01, 3.0, "opposite edges"),
+            (0.0, 0.3, 0.3, 0.2, -1.0, 0.3, 0.3, 0.2, "zero magnitude clamps to -1 dB"),
+            (999.0, 0.3, 0.3, 0.2, -40.0, 0.3, 0.3, 0.2, "magnitude ceiling"),
+            (-6.0, 0.3, 0.3, 0.2, -6.0, 0.3, 0.3, 0.2, "typed negative magnitude"),
+            (
+                12.0,
+                0.0,
+                999.0,
+                0.2,
+                -12.0,
+                0.01,
+                3.0,
+                0.2,
+                "attack floor / release ceiling",
+            ),
+            (
+                12.0,
+                999.0,
+                0.0,
+                0.2,
+                -12.0,
+                3.0,
+                0.01,
+                0.2,
+                "attack ceiling / release floor",
+            ),
+            (
+                12.0,
+                f64::INFINITY,
+                f64::NAN,
+                0.2,
+                -12.0,
+                0.3,
+                0.3,
+                0.2,
+                "non-finite attack/release fall back",
+            ),
+            (12.0, 0.3, 0.3, -1.0, -12.0, 0.3, 0.3, 0.0, "hold floor keeps 0"),
+            (12.0, 0.3, 0.3, 999.0, -12.0, 0.3, 0.3, 3.0, "hold ceiling"),
+            (
+                12.0,
+                0.3,
+                0.3,
+                f64::NAN,
+                -12.0,
+                0.3,
+                0.3,
+                0.2,
+                "non-finite hold falls back",
+            ),
+            (
+                f64::NAN,
+                0.3,
+                0.3,
+                0.2,
+                -12.0,
+                0.3,
+                0.3,
+                0.2,
+                "non-finite magnitude falls back to -12 dB",
+            ),
+        ];
+        for &(magnitude, attack, release, hold, amount, exp_attack, exp_release, exp_hold, what)
+            in cases
+        {
+            let settings = ducking_apply_slider_values(magnitude, attack, release, hold);
+            assert_duck_close(settings.amount_db, amount, what);
+            assert_duck_close(settings.attack_sec, exp_attack, what);
+            assert_duck_close(settings.release_sec, exp_release, what);
+            assert_duck_close(settings.hold_sec, exp_hold, what);
+        }
+        // The summary names the sanitized values actually baked.
+        assert_eq!(
+            ducking_settings_summary(&ducking_apply_slider_values(6.0, 0.1, 0.2, 0.1)),
+            "-6.0 dB, attack 0.10 s, release 0.20 s, hold 0.10 s"
+        );
+    }
+
+    #[test]
+    fn duck_under_dialogue_handler_uses_app_held_custom_settings() {
+        // T2860 handler: `apply_ducking_to_clip` already took a
+        // settings parameter (T2836); the handler now passes the
+        // app-held slider settings instead of the default. A
+        // custom −6 dB bake is distinguishable from the default
+        // −12 dB plateau, and the status line reports the custom
+        // summary honestly (no "default settings" claim).
+        let mut app = app_with_ducking_fixture(true);
+        app.ducking_settings = ducking_apply_slider_values(6.0, 0.1, 0.2, 0.1);
+        // Kept across rebuilds like `beat_sync_config` (ephemeral
+        // app state; only the baked lane persists, on the clip).
+        app.rebuild_from_project();
+        assert_eq!(
+            app.ducking_settings,
+            crate::ducking::DuckingSettings {
+                amount_db: -6.0,
+                attack_sec: 0.1,
+                release_sec: 0.2,
+                hold_sec: 0.1,
+            },
+            "ducking_settings survive rebuild_from_project"
+        );
+        app.selected_clip = Some(0);
+        assert!(
+            app.duck_selected_clip_under_dialogue(),
+            "custom duck applies: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
+        let lane = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .automation
+            .as_ref()
+            .and_then(|automation| automation.volume.clone())
+            .expect("ducked lane");
+        let g6 = 10f64.powf(-6.0 / 20.0);
+        let g12 = 10f64.powf(-12.0 / 20.0);
+        assert_duck_close(
+            duck_lane_value_at(&lane, 7.0),
+            0.5 * g6,
+            "custom -6 dB plateau (not the default -12 dB)",
+        );
+        assert!(
+            (duck_lane_value_at(&lane, 7.0) - 0.5 * g12).abs() > 1e-6,
+            "custom plateau must differ from the default -12 dB plateau"
+        );
+        // Custom attack/release shape: ramp 4.9..5.0 / 9.0..9.2,
+        // not the default 4.7..5.0 / 9.0..9.3.
+        assert_duck_close(
+            duck_lane_value_at(&lane, 4.8),
+            0.5,
+            "custom attack has not started at 4.8s",
+        );
+        assert_duck_close(
+            duck_lane_value_at(&lane, 9.2),
+            0.5,
+            "custom release has ended at 9.2s",
+        );
+        for needle in ["-6.0 dB", "attack 0.10 s", "release 0.20 s", "hold 0.10 s"] {
+            assert!(
+                app.status_line.contains(needle),
+                "status missing {needle:?}: {}",
+                app.status_line
+            );
+        }
+        assert!(
+            !app.status_line.contains("default settings"),
+            "status must not claim default settings: {}",
+            app.status_line
+        );
     }
 
     #[test]

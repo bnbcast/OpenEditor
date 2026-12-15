@@ -10,6 +10,17 @@
 //! spec §3.2 step 3). Action types outside the slice return `false`
 //! (inapplicable no-op; the room sequence still advances — spec
 //! §3.1 "per-action failure on the sequenced path is silent").
+//!
+//! Outbound (T2817 §3b slice 1): a pure mirror-projection diff
+//! ([`diff_projection`]) over [`CollabProjection`]s plus
+//! advance-by-apply ([`advance_baseline`], reusing
+//! [`apply_wire_op`] on a stored baseline project clone) so the
+//! emitter and the slice-1 applier agree by construction and an
+//! echo of our own ops diffs to nothing. Sending (op envelope
+//! minting beyond the caller-supplied `op_id`/`base_seq`, pending
+//! queue, ack/reject handling) stays app/session-side.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -598,6 +609,367 @@ pub fn apply_snapshot_value(project: &mut model::Project, value: &Value) -> bool
         }
         None => false,
     }
+}
+
+// ---------------------------------------------------------------------
+// Outbound mirror-projection diffing (T2817 §3b, slice 1)
+//
+// Two baseline representations, deliberately distinct:
+//
+// * [`CollabProjection`] — the diff input/output side: clip id ->
+//   placement, derived from a typed project (confirmed base, base +
+//   pending, or the live typed model). Pure and comparable.
+// * a stored baseline `model::Project` *clone* — the advance side:
+//   [`advance_baseline`] applies emitted/acked ops to it via
+//   [`apply_wire_op`], and the projection re-derives from the clone.
+//   Applying rather than map-patching is what guarantees
+//   emitter/applier agreement (echo suppression by construction).
+//
+// Wire semantics mirrored exactly from the appliers above:
+// * `clip/add` carries `trackId/mediaId/startTime/clipId` plus
+//   finite `duration/inPoint/outPoint` when available (non-finite
+//   timing fields are *omitted* so the peer applier's fallbacks —
+//   duration `5.0`, in `0`, out `in + duration` — apply, instead of
+//   serializing a non-finite number). The constructed-clip path is
+//   used, never `sourceClip`: the projection stores no
+//   effects/transform/keyframes, so a re-added clip converges to
+//   the applier's constructed defaults for those fields (the
+//   documented D-c fidelity bound).
+// * `clip/remove` carries only `clipId`.
+// * `clip/move` carries only `clipId/startTime/trackId` — the
+//   applier reads nothing else and retains duration/in/out/media.
+//   A duration/in/out-only (or media-only) change therefore emits
+//   *no* slice-1 op (`clip/trim` is a later slice, T2817 §5).
+// * `clip/add` is gated on media-library membership (C10): the
+//   caller passes the *baseline* project's media ids (see
+//   [`shared_media_ids`] — the confirmed library, not the live
+//   local one, whose pool imports are unknown to the room).
+//   Moves/removes are not media-gated: they carry no `mediaId` and
+//   the applier never consults the library for them.
+// * Adds/moves with an empty track id or a non-finite/negative
+//   start are dropped (the applier would reject them); the caller
+//   surfaces a notice for such gated-out local changes. Track
+//   existence/locks are *not* in the projection — the caller
+//   validates against the baseline project, and
+//   `advance_baseline`'s applied count exposes any rejection.
+//
+// Emission order is deterministic and independent of clip vec
+// order (maps are keyed/sorted by clip id): all removes (sorted
+// by id), then all adds (sorted by id — adds append at the peer
+// track end in this order), then all moves (sorted by id). One
+// tick batches into a single `WireOp` with `touches` = the
+// C7 superset for these types (`clip:{id}` + affected
+// `track:{id}`s, plus `media:{id}` on adds; `locks` empty — the
+// projection carries no bin ids). An empty diff yields an empty
+// `Vec` (no empty op is ever produced).
+
+/// Placement of one clip in a [`CollabProjection`]: exactly the
+/// fields the slice-1 wire ops can carry (see module section).
+/// `duration/in_point/out_point` ride along so future trim diffing
+/// can detect timing-only changes and so adds can emit them; in
+/// slice 1 they never trigger a move on their own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectionClip {
+    pub media_id: String,
+    pub track_id: String,
+    pub start_time: f64,
+    pub duration: f64,
+    pub in_point: f64,
+    pub out_point: f64,
+}
+
+/// A placement snapshot keyed by clip id (sorted; iteration and
+/// equality are insertion-order-insensitive). Duplicate ids in the
+/// source clips keep the *first* occurrence and empty ids are
+/// skipped — neither can be named by a wire op (shared-id mirror
+/// clones are the app emitter's notice-and-skip case, T2817 §3b).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CollabProjection {
+    pub clips: BTreeMap<String, ProjectionClip>,
+}
+
+impl CollabProjection {
+    /// Placement of `clip_id`, if present.
+    pub fn get(&self, clip_id: &str) -> Option<&ProjectionClip> {
+        self.clips.get(clip_id)
+    }
+
+    /// Number of named clips in the projection.
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Whether the projection names no clips.
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+}
+
+/// Insert one clip under an explicit containing-track id (first
+/// occurrence of an id wins; empty ids are skipped).
+fn insert_projection_clip(
+    projection: &mut CollabProjection,
+    clip: &model::Clip,
+    containing_track_id: &str,
+) {
+    if clip.id.is_empty() {
+        return;
+    }
+    projection.clips.entry(clip.id.clone()).or_insert(ProjectionClip {
+        media_id: clip.media_id.clone(),
+        track_id: containing_track_id.to_string(),
+        start_time: clip.start_time,
+        duration: clip.duration,
+        in_point: clip.in_point,
+        out_point: clip.out_point,
+    });
+}
+
+/// Projection from a flat clip slice, taking each clip's own
+/// `track_id` as its placement track. Use
+/// [`projection_from_tracks`]/[`projection_from_project`] when the
+/// containing track is known (preferred: the applier locates clips
+/// by containment, so a stale `clip.track_id` must not float a
+/// clip to a different track).
+pub fn projection_from_clips(clips: &[model::Clip]) -> CollabProjection {
+    let mut projection = CollabProjection::default();
+    for clip in clips {
+        let track_id = clip.track_id.clone();
+        insert_projection_clip(&mut projection, clip, &track_id);
+    }
+    projection
+}
+
+/// Projection from tracks, taking each clip's *containing* track
+/// id as its placement track (overriding any stale
+/// `clip.track_id`, mirroring the applier's containment lookup).
+pub fn projection_from_tracks(tracks: &[model::Track]) -> CollabProjection {
+    let mut projection = CollabProjection::default();
+    for track in tracks {
+        for clip in &track.clips {
+            insert_projection_clip(&mut projection, clip, &track.id);
+        }
+    }
+    projection
+}
+
+/// Projection from a typed project: main-timeline tracks only
+/// (sequence timelines are out of slice-1 scope, spec D8 — the
+/// same scope as [`find_clip_location`]).
+pub fn projection_from_project(project: &model::Project) -> CollabProjection {
+    projection_from_tracks(&project.timeline.tracks)
+}
+
+/// The media ids a baseline project shares with the room: its
+/// media-library item ids (C10). Pass this set — computed from
+/// the *baseline/confirmed* project, not the live local one — as
+/// `allowed_media_ids` to [`diff_projection`].
+pub fn shared_media_ids(project: &model::Project) -> BTreeSet<String> {
+    project
+        .media_library
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+/// Build the slice-1 actions for a diff, in deterministic order
+/// (removes, adds, moves; each sorted by clip id via the maps).
+/// `next_action_id` is called once per emitted action, in
+/// emission order, so gated-out clips never consume ids.
+fn diff_actions_inner(
+    baseline: &CollabProjection,
+    current: &CollabProjection,
+    allowed_media_ids: &BTreeSet<String>,
+    timestamp_ms: i64,
+    mut next_action_id: impl FnMut() -> String,
+) -> Vec<WireAction> {
+    let mut actions = Vec::new();
+
+    // Removes: in baseline, absent from current.
+    for clip_id in baseline.clips.keys() {
+        if clip_id.is_empty() || current.clips.contains_key(clip_id) {
+            continue;
+        }
+        actions.push(WireAction::new(
+            "clip/remove",
+            next_action_id(),
+            timestamp_ms,
+            json!({"clipId": clip_id}),
+        ));
+    }
+
+    // Adds: in current, absent from baseline. Media-gated (C10)
+    // plus applier-validity gates (track/start).
+    for (clip_id, clip) in &current.clips {
+        if clip_id.is_empty()
+            || baseline.clips.contains_key(clip_id)
+            || clip.track_id.is_empty()
+            || clip.media_id.is_empty()
+            || !allowed_media_ids.contains(clip.media_id.as_str())
+            || valid_start_time(Some(clip.start_time)).is_none()
+        {
+            continue;
+        }
+        let mut params = Map::new();
+        params.insert("trackId".to_string(), json!(clip.track_id));
+        params.insert("mediaId".to_string(), json!(clip.media_id));
+        params.insert("startTime".to_string(), json!(clip.start_time));
+        params.insert("clipId".to_string(), json!(clip_id));
+        // Non-finite timing is omitted so the peer applier's
+        // fallbacks apply (see section docs); finite values —
+        // even unusual ones — mirror the applier exactly.
+        if clip.duration.is_finite() {
+            params.insert("duration".to_string(), json!(clip.duration));
+        }
+        if clip.in_point.is_finite() {
+            params.insert("inPoint".to_string(), json!(clip.in_point));
+        }
+        if clip.out_point.is_finite() {
+            params.insert("outPoint".to_string(), json!(clip.out_point));
+        }
+        actions.push(WireAction::new(
+            "clip/add",
+            next_action_id(),
+            timestamp_ms,
+            Value::Object(params),
+        ));
+    }
+
+    // Moves: same id in both, placement (track or start) changed.
+    // Exact f64 equality: both sides derive from typed clips
+    // (mirror f32 casts land identically), so no epsilon. A NaN
+    // start compares unequal but then fails the validity gate,
+    // yielding no op. Duration/in/out/media changes alone emit
+    // nothing — `clip/move` cannot carry them.
+    for (clip_id, clip) in &current.clips {
+        let Some(previous) = baseline.clips.get(clip_id) else {
+            continue;
+        };
+        if clip_id.is_empty() || clip.track_id.is_empty() {
+            continue;
+        }
+        let track_changed = clip.track_id != previous.track_id;
+        let start_changed = clip.start_time != previous.start_time;
+        if !track_changed && !start_changed {
+            continue;
+        }
+        if valid_start_time(Some(clip.start_time)).is_none() {
+            continue;
+        }
+        actions.push(WireAction::new(
+            "clip/move",
+            next_action_id(),
+            timestamp_ms,
+            json!({
+                "clipId": clip_id,
+                "startTime": clip.start_time,
+                "trackId": clip.track_id,
+            }),
+        ));
+    }
+
+    actions
+}
+
+/// Diff a baseline projection (confirmed base + pending, as far
+/// as the caller has advanced it — see [`advance_baseline`])
+/// against the current projection, returning the slice-1 wire ops
+/// that take the baseline to the current placement: at most one
+/// batched [`WireOp`] (empty `Vec` when nothing expressible
+/// changed). `op_id`/`base_seq` are the caller's session envelope
+/// (C3: `opId` = `` `${clientId}:${counter}:${now36}` ``,
+/// `baseSeq` = confirmed seq at emit); action ids derive from
+/// `op_id` as `` `{op_id}:{index}` `` (unique because `op_id`
+/// is), minted in emission order. `allowed_media_ids` gates adds
+/// only (C10 — pass [`shared_media_ids`] of the baseline
+/// project). See the section docs for ordering, touches, and the
+/// duration-only/media-only no-op semantics.
+pub fn diff_projection(
+    baseline: &CollabProjection,
+    current: &CollabProjection,
+    allowed_media_ids: &BTreeSet<String>,
+    op_id: &str,
+    base_seq: u64,
+    timestamp_ms: i64,
+) -> Vec<WireOp> {
+    let mut counter = 0u64;
+    let actions = diff_actions_inner(
+        baseline,
+        current,
+        allowed_media_ids,
+        timestamp_ms,
+        || {
+            let id = format!("{op_id}:{counter}");
+            counter += 1;
+            id
+        },
+    );
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    // C7 touches superset for the three slice-1 types, derived
+    // from the projections the actions were diffed from.
+    let mut touches = BTreeSet::new();
+    for action in &actions {
+        let Some(clip_id) = action.params.get("clipId").and_then(Value::as_str) else {
+            continue;
+        };
+        touches.insert(format!("clip:{clip_id}"));
+        match action.action_type.as_str() {
+            "clip/add" => {
+                if let Some(clip) = current.clips.get(clip_id) {
+                    touches.insert(format!("track:{}", clip.track_id));
+                    touches.insert(format!("media:{}", clip.media_id));
+                }
+            }
+            "clip/remove" => {
+                if let Some(clip) = baseline.clips.get(clip_id) {
+                    touches.insert(format!("track:{}", clip.track_id));
+                }
+            }
+            "clip/move" => {
+                if let Some(clip) = current.clips.get(clip_id) {
+                    touches.insert(format!("track:{}", clip.track_id));
+                }
+                if let Some(previous) = baseline.clips.get(clip_id) {
+                    if previous.track_id != action.params["trackId"].as_str().unwrap_or_default()
+                    {
+                        touches.insert(format!("track:{}", previous.track_id));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    vec![WireOp {
+        op_id: op_id.to_string(),
+        base_seq,
+        actions,
+        touches: touches.into_iter().collect(),
+        locks: Vec::new(),
+    }]
+}
+
+/// Advance a stored baseline project clone by applying `ops` to
+/// it through the slice-1 applier ([`apply_wire_op`] per op, in
+/// order). Returns the number of actions that applied; the
+/// caller must compare it against the total action count — a
+/// shortfall means the applier rejected something (locked/missing
+/// track, media absent from the *baseline* library, duplicate id)
+/// and the baseline did *not* advance for that action, so the
+/// next diff will re-offer it instead of silently diverging.
+///
+/// Echo suppression by construction: after emitting a diff and
+/// advancing the baseline with it, re-diffing the advanced
+/// baseline against the same current projection yields no ops for
+/// every expressible change (add/remove/move), including when
+/// the only residual divergence is duration/in/out-only, which
+/// slice-1 moves cannot carry.
+pub fn advance_baseline(baseline_project: &mut model::Project, ops: &[WireOp]) -> usize {
+    ops.iter()
+        .map(|op| apply_wire_op(baseline_project, op))
+        .sum()
 }
 
 #[cfg(test)]
@@ -1216,5 +1588,539 @@ mod tests {
         let encoded = serde_json::to_value(&snap).expect("snapshot serializes");
         assert_eq!(encoded["seq"].as_u64(), Some(42));
         assert!(encoded.get("project").is_some());
+    }
+
+    // ---- T2817 outbound projection diff (pure) ----
+
+    fn typed_clip(
+        id: &str,
+        media_id: &str,
+        track_id: &str,
+        start: f64,
+        duration: f64,
+        in_point: f64,
+        out_point: f64,
+    ) -> model::Clip {
+        serde_json::from_value(json!({
+            "id": id,
+            "mediaId": media_id,
+            "trackId": track_id,
+            "startTime": start,
+            "duration": duration,
+            "inPoint": in_point,
+            "outPoint": out_point,
+            "transform": default_transform_json(),
+        }))
+        .expect("typed clip parses")
+    }
+
+    fn pclip(
+        media_id: &str,
+        track_id: &str,
+        start: f64,
+        duration: f64,
+    ) -> ProjectionClip {
+        ProjectionClip {
+            media_id: media_id.to_string(),
+            track_id: track_id.to_string(),
+            start_time: start,
+            duration,
+            in_point: 0.0,
+            out_point: duration,
+        }
+    }
+
+    fn projection(entries: &[(&str, ProjectionClip)]) -> CollabProjection {
+        let mut projection = CollabProjection::default();
+        for (id, clip) in entries {
+            projection.clips.insert((*id).to_string(), clip.clone());
+        }
+        projection
+    }
+
+    fn allowed_media(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn diff_ops(
+        baseline: &CollabProjection,
+        current: &CollabProjection,
+        allowed: &BTreeSet<String>,
+    ) -> Vec<WireOp> {
+        diff_projection(
+            baseline,
+            current,
+            allowed,
+            "c-test:1:op",
+            41,
+            1_700_000_000_000,
+        )
+    }
+
+    fn flat_actions(ops: &[WireOp]) -> Vec<WireAction> {
+        ops.iter().flat_map(|op| op.actions.clone()).collect()
+    }
+
+    fn action_summary(actions: &[WireAction]) -> Vec<(&str, &str)> {
+        actions
+            .iter()
+            .map(|action| {
+                (
+                    action.action_type.as_str(),
+                    action.params["clipId"]
+                        .as_str()
+                        .expect("every diff action carries clipId"),
+                )
+            })
+            .collect()
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn projection_from_clips_first_wins_skips_empty_reorder_insensitive() {
+        let clips = vec![
+            typed_clip("clip-b", "media-1", "track-1", 2.0, 1.0, 0.0, 1.0),
+            typed_clip("clip-a", "media-1", "track-3", 0.0, 1.0, 0.0, 1.0),
+            typed_clip("clip-c", "media-2", "track-1", 5.0, 2.0, 1.0, 3.0),
+        ];
+        let reversed: Vec<model::Clip> = clips.iter().rev().cloned().collect();
+        assert_eq!(
+            projection_from_clips(&clips),
+            projection_from_clips(&reversed),
+            "keyed by id: vec order does not matter",
+        );
+        let proj = projection_from_clips(&clips);
+        assert_eq!(proj.len(), 3);
+        assert_eq!(proj.get("clip-c").expect("clip-c").in_point, 1.0);
+
+        // Duplicate ids: first occurrence wins. Empty ids: skipped.
+        let with_dupes = vec![
+            typed_clip("clip-b", "media-1", "track-1", 2.0, 1.0, 0.0, 1.0),
+            typed_clip("clip-b", "media-1", "track-3", 99.0, 1.0, 0.0, 1.0),
+            typed_clip("", "media-1", "track-1", 0.0, 1.0, 0.0, 1.0),
+        ];
+        let proj = projection_from_clips(&with_dupes);
+        assert_eq!(proj.len(), 1);
+        let clip_b = proj.get("clip-b").expect("clip-b present");
+        assert_eq!(clip_b.start_time, 2.0, "first duplicate wins");
+        assert_eq!(clip_b.track_id, "track-1");
+    }
+
+    #[test]
+    fn projection_from_project_uses_containing_track_and_shared_media() {
+        let mut project = fixture_project();
+        // Stale clip.track_id: containment (track-1) must win.
+        project.timeline.tracks[0].clips[0].track_id = "track-3".to_string();
+        let proj = projection_from_project(&project);
+        assert_eq!(proj.len(), 2, "clip-1 + clip-2 (locked track included)");
+        assert_eq!(proj.get("clip-1").expect("clip-1").track_id, "track-1");
+        assert_eq!(proj.get("clip-1").expect("clip-1").media_id, "media-1");
+        assert_eq!(
+            shared_media_ids(&project),
+            allowed_media(&["media-1", "media-2"])
+        );
+    }
+
+    #[test]
+    fn diff_no_op_empty_and_identical() {
+        let allowed = allowed_media(&["media-1"]);
+        assert!(diff_ops(
+            &CollabProjection::default(),
+            &CollabProjection::default(),
+            &allowed
+        )
+        .is_empty());
+        let proj = projection(&[
+            ("clip-a", pclip("media-1", "track-1", 0.0, 4.0)),
+            ("clip-b", pclip("media-1", "track-3", 3.0, 2.0)),
+        ]);
+        assert!(diff_ops(&proj, &proj.clone(), &allowed).is_empty());
+    }
+
+    #[test]
+    fn diff_add_params_envelope_and_touches() {
+        let allowed = allowed_media(&["media-1"]);
+        let current = projection(&[("clip-new", pclip("media-1", "track-3", 2.5, 3.0))]);
+        let ops = diff_ops(&CollabProjection::default(), &current, &allowed);
+        assert_eq!(ops.len(), 1, "one batched op per tick");
+        let op = &ops[0];
+        assert_eq!(op.op_id, "c-test:1:op");
+        assert_eq!(op.base_seq, 41);
+        assert!(op.locks.is_empty());
+        assert_eq!(
+            op.touches,
+            strings(&["clip:clip-new", "media:media-1", "track:track-3"])
+        );
+        assert_eq!(op.actions.len(), 1);
+        let action = &op.actions[0];
+        assert_eq!(action.action_type, "clip/add");
+        assert_eq!(action.id, "c-test:1:op:0", "action id derives from op_id");
+        assert_eq!(action.timestamp, 1_700_000_000_000);
+        assert_eq!(action.params["trackId"], json!("track-3"));
+        assert_eq!(action.params["mediaId"], json!("media-1"));
+        assert_eq!(action.params["startTime"], json!(2.5));
+        assert_eq!(action.params["clipId"], json!("clip-new"));
+        assert_eq!(action.params["duration"], json!(3.0));
+        assert_eq!(action.params["inPoint"], json!(0.0));
+        assert_eq!(action.params["outPoint"], json!(3.0));
+        assert_eq!(action.params.as_object().expect("params object").len(), 7);
+    }
+
+    #[test]
+    fn diff_remove_params_and_touches() {
+        let allowed = allowed_media(&["media-1"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let ops = diff_ops(&baseline, &CollabProjection::default(), &allowed);
+        assert_eq!(ops.len(), 1);
+        let op = &ops[0];
+        assert_eq!(
+            op.touches,
+            strings(&["clip:clip-1", "track:track-1"]),
+            "remove touches its baseline track",
+        );
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/remove", "clip-1")]);
+        assert_eq!(actions[0].params, json!({"clipId": "clip-1"}));
+    }
+
+    #[test]
+    fn diff_move_same_and_cross_track_carries_no_duration() {
+        let allowed = allowed_media(&["media-1"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+
+        // Same-track start change: explicit trackId, no duration key
+        // (the applier's move cannot carry duration; the peer keeps
+        // its own duration verbatim).
+        let same_track = projection(&[("clip-1", pclip("media-1", "track-1", 20.0, 4.0))]);
+        let ops = diff_ops(&baseline, &same_track, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/move", "clip-1")]);
+        assert_eq!(actions[0].params["startTime"], json!(20.0));
+        assert_eq!(actions[0].params["trackId"], json!("track-1"));
+        assert!(actions[0].params.get("duration").is_none());
+        assert_eq!(
+            ops[0].touches,
+            strings(&["clip:clip-1", "track:track-1"])
+        );
+
+        // Cross-track: touches both source and target tracks.
+        let cross = projection(&[("clip-1", pclip("media-1", "track-3", 1.0, 4.0))]);
+        let ops = diff_ops(&baseline, &cross, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(actions[0].params["trackId"], json!("track-3"));
+        assert!(actions[0].params.get("duration").is_none());
+        assert_eq!(
+            ops[0].touches,
+            strings(&["clip:clip-1", "track:track-1", "track:track-3"])
+        );
+    }
+
+    #[test]
+    fn diff_mixed_order_is_removes_adds_moves_sorted_by_id() {
+        let allowed = allowed_media(&["media-1", "media-2"]);
+        let baseline = projection(&[
+            ("clip-remove-b", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-move-b", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-remove-a", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-keep", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-move-a", pclip("media-1", "track-1", 0.0, 1.0)),
+        ]);
+        let current = projection(&[
+            ("clip-move-a", pclip("media-1", "track-3", 3.0, 1.0)),
+            ("clip-add-b", pclip("media-1", "track-3", 1.0, 2.0)),
+            ("clip-keep", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-move-b", pclip("media-1", "track-1", 7.0, 1.0)),
+            ("clip-add-a", pclip("media-1", "track-1", 2.0, 2.0)),
+        ]);
+        let ops = diff_ops(&baseline, &current, &allowed);
+        assert_eq!(ops.len(), 1, "mixed tick batches into one op");
+        let actions = flat_actions(&ops);
+        assert_eq!(
+            action_summary(&actions),
+            vec![
+                ("clip/remove", "clip-remove-a"),
+                ("clip/remove", "clip-remove-b"),
+                ("clip/add", "clip-add-a"),
+                ("clip/add", "clip-add-b"),
+                ("clip/move", "clip-move-a"),
+                ("clip/move", "clip-move-b"),
+            ],
+            "deterministic regardless of source vec order",
+        );
+        // Action ids mint in emission order over emitted actions only.
+        let ids: Vec<&str> = actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "c-test:1:op:0",
+                "c-test:1:op:1",
+                "c-test:1:op:2",
+                "c-test:1:op:3",
+                "c-test:1:op:4",
+                "c-test:1:op:5",
+            ]
+        );
+        assert_eq!(
+            ops[0].touches,
+            strings(&[
+                "clip:clip-add-a",
+                "clip:clip-add-b",
+                "clip:clip-move-a",
+                "clip:clip-move-b",
+                "clip:clip-remove-a",
+                "clip:clip-remove-b",
+                "media:media-1",
+                "track:track-1",
+                "track:track-3",
+            ])
+        );
+    }
+
+    #[test]
+    fn diff_media_gate_excludes_adds_only() {
+        // C10: an add whose media is outside the shared set is
+        // excluded (the peer applier would silently no-op it while
+        // still advancing seq — emitting it would be a lie).
+        let current = projection(&[
+            ("clip-ok", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-local", pclip("media-local", "track-1", 2.0, 1.0)),
+        ]);
+        let ops = diff_ops(
+            &CollabProjection::default(),
+            &current,
+            &allowed_media(&["media-1"]),
+        );
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/add", "clip-ok")]);
+        assert!(diff_ops(
+            &CollabProjection::default(),
+            &current,
+            &allowed_media(&[])
+        )
+        .is_empty());
+
+        // Moves/removes carry no mediaId and are not library-gated:
+        // a baseline clip whose media left the allowed set can
+        // still be moved/removed.
+        let baseline = projection(&[
+            ("clip-x", pclip("media-local", "track-1", 0.0, 1.0)),
+            ("clip-y", pclip("media-local", "track-1", 0.0, 1.0)),
+        ]);
+        let current = projection(&[("clip-x", pclip("media-local", "track-1", 5.0, 1.0))]);
+        let ops = diff_ops(&baseline, &current, &allowed_media(&[]));
+        let actions = flat_actions(&ops);
+        assert_eq!(
+            action_summary(&actions),
+            vec![("clip/remove", "clip-y"), ("clip/move", "clip-x")]
+        );
+    }
+
+    #[test]
+    fn diff_duration_inout_and_media_only_changes_are_no_ops() {
+        // Slice-1 wire semantics: `clip/move` carries only
+        // clipId/startTime/trackId, so timing-only and media-only
+        // changes have no expressible op (T2817 §3b: unsynced
+        // notice, candidate for a later trim slice).
+        let allowed = allowed_media(&["media-1", "media-2"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let mut inout_only = pclip("media-1", "track-1", 0.0, 4.0);
+        inout_only.in_point = 1.0;
+        inout_only.out_point = 2.0;
+        let cases: Vec<(&str, ProjectionClip)> = vec![
+            ("duration only", pclip("media-1", "track-1", 0.0, 9.0)),
+            ("in/out only", inout_only),
+            ("media only", pclip("media-2", "track-1", 0.0, 4.0)),
+        ];
+        for (label, current_clip) in cases {
+            let current = projection(&[("clip-1", current_clip)]);
+            assert!(
+                diff_ops(&baseline, &current, &allowed).is_empty(),
+                "{label} must emit no slice-1 op",
+            );
+        }
+        // Start + duration together: the move emits (start), and
+        // duration stays behind (not a move param) — documented
+        // divergence, peers keep the old duration.
+        let current = projection(&[("clip-1", pclip("media-1", "track-1", 5.0, 9.0))]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/move", "clip-1")]);
+        assert!(actions[0].params.get("duration").is_none());
+    }
+
+    #[test]
+    fn diff_invalid_starts_and_empty_track_excluded() {
+        let allowed = allowed_media(&["media-1"]);
+        // Adds the peer applier would reject (negative / NaN /
+        // infinite start, empty track) are dropped by the diff.
+        let current = projection(&[
+            ("clip-neg", pclip("media-1", "track-1", -1.0, 1.0)),
+            ("clip-nan", pclip("media-1", "track-1", f64::NAN, 1.0)),
+            ("clip-inf", pclip("media-1", "track-1", f64::INFINITY, 1.0)),
+            ("clip-notrack", pclip("media-1", "", 0.0, 1.0)),
+        ]);
+        assert!(diff_ops(&CollabProjection::default(), &current, &allowed).is_empty());
+        // A move to an invalid start is likewise dropped.
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 1.0))]);
+        let current = projection(&[("clip-1", pclip("media-1", "track-1", f64::NAN, 1.0))]);
+        assert!(diff_ops(&baseline, &current, &allowed).is_empty());
+    }
+
+    #[test]
+    fn diff_nonfinite_timing_omitted_from_add_params() {
+        // Non-finite duration/out are omitted (not serialized — a
+        // NaN would become JSON null anyway) so the peer applier
+        // applies its fallbacks; finite inPoint is kept.
+        let allowed = allowed_media(&["media-1"]);
+        let mut clip = pclip("media-1", "track-1", 0.0, f64::NAN);
+        clip.in_point = 0.5;
+        let current = projection(&[("clip-x", clip)]);
+        let actions = flat_actions(&diff_ops(
+            &CollabProjection::default(),
+            &current,
+            &allowed,
+        ));
+        assert_eq!(action_summary(&actions), vec![("clip/add", "clip-x")]);
+        let params = actions[0].params.as_object().expect("params object");
+        assert!(!params.contains_key("duration"));
+        assert!(!params.contains_key("outPoint"));
+        assert_eq!(actions[0].params["inPoint"], json!(0.5));
+    }
+
+    #[test]
+    fn echo_round_trip_advance_baseline_converges_projections() {
+        // The core echo-suppression contract: diff, advance the
+        // baseline project by applying the ops through the real
+        // applier, and the re-diff against the same live project
+        // is empty — here with full projection equality because
+        // every change is slice-1 expressible.
+        let mut baseline = fixture_project();
+        let mut live = fixture_project();
+        let clip_del = typed_clip("clip-del", "media-1", "track-1", 10.0, 1.0, 0.0, 1.0);
+        baseline.timeline.tracks[0].clips.push(clip_del.clone());
+        live.timeline.tracks[0].clips.push(clip_del);
+
+        // Live edits: add clip-new (track-3), move clip-1 ->
+        // track-3 @5, remove clip-del.
+        live.timeline.tracks[2]
+            .clips
+            .push(typed_clip("clip-new", "media-1", "track-3", 2.0, 3.0, 0.5, 3.5));
+        let mut moved = live.timeline.tracks[0].clips[0].clone();
+        moved.start_time = 5.0;
+        moved.track_id = "track-3".to_string();
+        live.timeline.tracks[0].clips.remove(0);
+        live.timeline.tracks[2].clips.push(moved);
+        live.timeline.tracks[0]
+            .clips
+            .retain(|clip| clip.id != "clip-del");
+
+        let allowed = shared_media_ids(&baseline);
+        let baseline_proj = projection_from_project(&baseline);
+        let live_proj = projection_from_project(&live);
+        let ops = diff_projection(
+            &baseline_proj,
+            &live_proj,
+            &allowed,
+            "c-test:9:op",
+            8,
+            1_700_000_000_000,
+        );
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].actions.len(), 3, "remove + add + move");
+        let expected = ops[0].actions.len();
+        assert_eq!(
+            advance_baseline(&mut baseline, &ops),
+            expected,
+            "every emitted action applies to the baseline clone",
+        );
+        let advanced = projection_from_project(&baseline);
+        assert_eq!(advanced, live_proj);
+        assert!(
+            diff_projection(
+                &advanced,
+                &live_proj,
+                &allowed,
+                "c-test:10:op",
+                9,
+                1_700_000_000_000,
+            )
+            .is_empty(),
+            "echo of own ops must diff to nothing",
+        );
+    }
+
+    #[test]
+    fn echo_duration_divergence_still_diffs_empty_after_advance() {
+        // Move + duration change together: advance applies the
+        // move (start/track) only, so baseline duration stays 4
+        // while live is 9 — yet the re-diff is empty because the
+        // residual difference is duration-only (unexpressible).
+        let mut baseline = fixture_project();
+        let mut live = fixture_project();
+        {
+            let clip = &mut live.timeline.tracks[0].clips[0];
+            clip.start_time = 6.0;
+            clip.duration = 9.0;
+            clip.out_point = 9.0;
+        }
+        let allowed = shared_media_ids(&baseline);
+        let ops = diff_projection(
+            &projection_from_project(&baseline),
+            &projection_from_project(&live),
+            &allowed,
+            "c-test:11:op",
+            10,
+            1_700_000_000_000,
+        );
+        assert_eq!(flat_actions(&ops).len(), 1, "the move");
+        assert_eq!(advance_baseline(&mut baseline, &ops), 1);
+        assert_eq!(
+            track_clips(&baseline, "track-1")[0].duration, 4.0,
+            "peer-side duration retained by the move applier",
+        );
+        let advanced = projection_from_project(&baseline);
+        let live_proj = projection_from_project(&live);
+        assert_ne!(advanced, live_proj, "duration field still diverges");
+        assert!(
+            diff_projection(&advanced, &live_proj, &allowed, "c-test:12:op", 11, 0).is_empty(),
+            "duration-only residual must not re-emit",
+        );
+    }
+
+    #[test]
+    fn advance_baseline_counts_rejections_without_mutating_them() {
+        // Locked-track move/remove are rejected by the applier;
+        // the applied count exposes the shortfall so the caller
+        // does not mistake a rejected op for an advanced baseline.
+        // (fixture track-2 is locked and holds clip-2.)
+        let mut baseline = fixture_project();
+        let op = WireOp {
+            op_id: "c-test:rej".to_string(),
+            base_seq: 0,
+            actions: vec![
+                action(
+                    "clip/move",
+                    "act-rej1",
+                    json!({"clipId": "clip-1", "startTime": 1.0, "trackId": "track-2"}),
+                ),
+                action("clip/remove", "act-rej2", json!({"clipId": "clip-2"})),
+                action(
+                    "clip/add",
+                    "act-rej3",
+                    json!({"trackId": "track-3", "mediaId": "media-1", "startTime": 0.0, "clipId": "clip-ok"}),
+                ),
+            ],
+            touches: vec![],
+            locks: vec![],
+        };
+        assert_eq!(advance_baseline(&mut baseline, &[op]), 1);
+        let clip1 = &track_clips(&baseline, "track-1")[0];
+        assert_eq!(clip1.id, "clip-1");
+        assert_eq!(clip1.start_time, 0.0, "rejected move did not mutate");
+        assert_eq!(clip1.track_id, "track-1");
+        assert!(clip_exists(&baseline, "clip-2"), "locked remove rejected");
+        assert!(clip_exists(&baseline, "clip-ok"), "valid add applied");
     }
 }
