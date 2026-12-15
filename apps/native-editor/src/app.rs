@@ -9536,6 +9536,328 @@ type TransitionSnapshot = (usize, usize, Option<crate::transitions::CutTransitio
 /// `NativeEditorApp::inspector_seed_identity`.
 type InspectorSeedIdentity = (usize, usize, String);
 
+/// One pending Graphics-window parameter edit (T2812): an editor
+/// in [`NativeEditorApp::graphic_instances_window`] changed this
+/// frame; recorded inside the window render closure and applied
+/// after it closes via
+/// [`NativeEditorApp::apply_graphic_parameter_edit`] (the
+/// collect-then-act pattern the row actions already use).
+struct GraphicParamEdit {
+    instance_id: String,
+    param_id: String,
+    value: Value,
+}
+
+/// Which widget family a graphic parameter definition gets in the
+/// Graphics window (T2812): a non-empty `options` list always
+/// wins (the model carries `options: Vec<String>`, so the combo
+/// value is a string whatever the declared type), else the
+/// verbatim `param_type` spelling decides — `"text"`/`"font"`/
+/// `"color"` share the text editor, `"number"`/`"slider"` share
+/// the numeric one, and anything else (a future `"select"` with
+/// no options, a `"mystery"` type, …) is `"unsupported"`: no
+/// editor is offered, because the pure setter's coercion refuses
+/// unknown types anyway. Pure.
+fn graphic_param_widget_kind(definition: &model::GraphicParameter) -> &'static str {
+    if definition
+        .options
+        .as_ref()
+        .is_some_and(|options| !options.is_empty())
+    {
+        return "options";
+    }
+    match definition.param_type.as_str() {
+        "text" | "font" | "color" => "text",
+        "number" | "slider" => "number",
+        "checkbox" => "checkbox",
+        "position" => "position",
+        _ => "unsupported",
+    }
+}
+
+/// UI text -> stored value (T2812): only the string-valued
+/// parameter types (`text`/`font`/`color`) take a text edit;
+/// every other type is a mismatch the editor must not produce
+/// (`None`). The pure setter's coercion still has the final
+/// word (empty font, malformed color, …). Pure.
+fn graphic_param_value_from_text(param_type: &str, text: &str) -> Option<Value> {
+    match param_type {
+        "text" | "font" | "color" => Some(Value::String(text.to_string())),
+        _ => None,
+    }
+}
+
+/// UI combo pick -> stored value (T2812): `options` are strings
+/// in the model, so the picked option stores verbatim as a
+/// string value. Pure.
+fn graphic_param_value_from_option(option: &str) -> Value {
+    Value::String(option.to_string())
+}
+
+/// UI number -> stored value (T2812): finite only, and only for
+/// `number`/`slider` (range clamping itself is the pure setter's
+/// job, not the editor's). Pure.
+fn graphic_param_value_from_number(param_type: &str, value: f64) -> Option<Value> {
+    if !matches!(param_type, "number" | "slider") || !value.is_finite() {
+        return None;
+    }
+    serde_json::Number::from_f64(value).map(Value::Number)
+}
+
+/// UI checkbox -> stored value (T2812): only `checkbox` takes a
+/// bool edit. Pure.
+fn graphic_param_value_from_bool(param_type: &str, value: bool) -> Option<Value> {
+    match param_type {
+        "checkbox" => Some(Value::Bool(value)),
+        _ => None,
+    }
+}
+
+/// UI position pair -> stored value (T2812): only `position`
+/// takes an `{x, y}` edit, and only finite coordinates (the
+/// setter reduces to exactly `{x, y}` on write). Pure.
+fn graphic_param_value_from_position(param_type: &str, x: f64, y: f64) -> Option<Value> {
+    if param_type != "position" || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some(serde_json::json!({ "x": x, "y": y }))
+}
+
+/// Editor seed text for a string-valued (or options) parameter
+/// row (T2812): the stored string verbatim; a non-string stored
+/// value seeds its JSON spelling so the editor shows the honest
+/// current state instead of a misleading blank. Pure.
+fn graphic_param_current_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Editor seed number for a `number`/`slider` row (T2812): the
+/// finite stored number, else the definition default's finite
+/// number, else the definition `min`, else `0.0`. Pure.
+fn graphic_param_current_number(value: &Value, definition: &model::GraphicParameter) -> f64 {
+    value
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .or_else(|| definition.default_value.as_f64().filter(|v| v.is_finite()))
+        .or_else(|| definition.min.filter(|v| v.is_finite()))
+        .unwrap_or(0.0)
+}
+
+/// Editor seed checked state for a `checkbox` row (T2812): the
+/// stored bool, else the definition default's bool, else
+/// `false`. Pure.
+fn graphic_param_current_bool(value: &Value, definition: &model::GraphicParameter) -> bool {
+    value
+        .as_bool()
+        .or_else(|| definition.default_value.as_bool())
+        .unwrap_or(false)
+}
+
+/// Editor seed pair for a `position` row (T2812): finite stored
+/// `x`/`y`, each falling back to the definition default's
+/// coordinate, else `0.0`. Pure.
+fn graphic_param_current_position(
+    value: &Value,
+    definition: &model::GraphicParameter,
+) -> (f64, f64) {
+    let axis = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                definition
+                    .default_value
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+            })
+            .unwrap_or(0.0)
+    };
+    (axis("x"), axis("y"))
+}
+
+/// Record the frame's first parameter edit (T2812): later edits
+/// in the same frame wait for the next one (one write-back per
+/// frame, like one row action per frame). A `None` value (a UI
+/// value the per-type helper refused to build) records nothing.
+fn record_graphic_param_edit(
+    pending: &mut Option<GraphicParamEdit>,
+    instance_id: &str,
+    param_id: &str,
+    value: Option<Value>,
+) {
+    if pending.is_none() {
+        if let Some(value) = value {
+            *pending = Some(GraphicParamEdit {
+                instance_id: instance_id.to_string(),
+                param_id: param_id.to_string(),
+                value,
+            });
+        }
+    }
+}
+
+/// The per-instance parameter editors of the Graphics window
+/// (T2812, T2753 slice (c) app binding): one compact row per
+/// [`crate::graphic_instances::instance_parameters`] row, the
+/// widget chosen by [`graphic_param_widget_kind`]:
+///
+/// | definition | widget |
+/// | --- | --- |
+/// | `options` present (non-empty) | combo of the options |
+/// | `text`/`font`/`color` | single-line text edit |
+/// | `number`/`slider` | `DragValue` (`min`/`max` range when present, `step` as drag speed when present) |
+/// | `checkbox` | checkbox |
+/// | `position` | two `DragValue`s, `x` then `y` |
+/// | anything else | honest label with the current value in `Debug` — no editor (the setter refuses unknown types anyway) |
+///
+/// On an egui `changed()` the UI value is converted by the
+/// per-type `graphic_param_value_from_*` helpers and recorded
+/// as the frame's pending [`GraphicParamEdit`] (first edit
+/// wins); the caller applies it after the window closes via
+/// [`NativeEditorApp::apply_graphic_parameter_edit`]. Text
+/// edits therefore commit per keystroke, exactly like the
+/// numeric drags commit per step. Editors are seeded from the
+/// row's stored `current_value` each frame, so a refused write
+/// leaves the stored value standing.
+fn render_graphic_parameter_editors(
+    ui: &mut egui::Ui,
+    instance_id: &str,
+    rows: &[crate::graphic_instances::ParamRow],
+    pending: &mut Option<GraphicParamEdit>,
+) {
+    for row in rows {
+        let definition = &row.definition;
+        match graphic_param_widget_kind(definition) {
+            "options" => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", row.label));
+                    let selected = graphic_param_current_text(&row.current_value);
+                    let mut picked: Option<String> = None;
+                    egui::ComboBox::from_id_salt(format!(
+                        "graphic-param-{instance_id}-{}",
+                        row.id
+                    ))
+                    .selected_text(selected.clone())
+                    .show_ui(ui, |ui| {
+                        for option in definition.options.as_deref().unwrap_or(&[]) {
+                            if ui
+                                .selectable_label(selected == *option, option)
+                                .clicked()
+                            {
+                                picked = Some(option.to_string());
+                            }
+                        }
+                    });
+                    if let Some(option) = picked {
+                        record_graphic_param_edit(
+                            pending,
+                            instance_id,
+                            &row.id,
+                            Some(graphic_param_value_from_option(&option)),
+                        );
+                    }
+                });
+            }
+            "text" => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", row.label));
+                    let mut text = graphic_param_current_text(&row.current_value);
+                    let response =
+                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0));
+                    if response.changed() {
+                        record_graphic_param_edit(
+                            pending,
+                            instance_id,
+                            &row.id,
+                            graphic_param_value_from_text(&row.param_type, &text),
+                        );
+                    }
+                });
+            }
+            "number" => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", row.label));
+                    let mut value =
+                        graphic_param_current_number(&row.current_value, definition);
+                    let mut drag = egui::DragValue::new(&mut value);
+                    let min = definition.min.filter(|v| v.is_finite());
+                    let max = definition.max.filter(|v| v.is_finite());
+                    match (min, max) {
+                        (Some(lo), Some(hi)) if lo <= hi => {
+                            drag = drag.range(lo..=hi);
+                        }
+                        (Some(lo), None) => {
+                            drag = drag.range(lo..=f64::MAX);
+                        }
+                        (None, Some(hi)) => {
+                            drag = drag.range(f64::MIN..=hi);
+                        }
+                        _ => {}
+                    }
+                    if let Some(step) =
+                        definition.step.filter(|s| s.is_finite() && *s > 0.0)
+                    {
+                        drag = drag.speed(step);
+                    }
+                    if ui.add(drag).changed() {
+                        record_graphic_param_edit(
+                            pending,
+                            instance_id,
+                            &row.id,
+                            graphic_param_value_from_number(&row.param_type, value),
+                        );
+                    }
+                });
+            }
+            "checkbox" => {
+                let mut checked = graphic_param_current_bool(&row.current_value, definition);
+                if ui.checkbox(&mut checked, row.label.as_str()).changed() {
+                    record_graphic_param_edit(
+                        pending,
+                        instance_id,
+                        &row.id,
+                        graphic_param_value_from_bool(&row.param_type, checked),
+                    );
+                }
+            }
+            "position" => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", row.label));
+                    let (mut x, mut y) =
+                        graphic_param_current_position(&row.current_value, definition);
+                    let speed = definition
+                        .step
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .unwrap_or(1.0);
+                    ui.label("x");
+                    let response_x = ui.add(egui::DragValue::new(&mut x).speed(speed));
+                    ui.label("y");
+                    let response_y = ui.add(egui::DragValue::new(&mut y).speed(speed));
+                    if response_x.changed() || response_y.changed() {
+                        record_graphic_param_edit(
+                            pending,
+                            instance_id,
+                            &row.id,
+                            graphic_param_value_from_position(&row.param_type, x, y),
+                        );
+                    }
+                });
+            }
+            _ => {
+                ui.label(format!(
+                    "{}: {:?} (unsupported parameter type {:?})",
+                    row.label, row.current_value, row.param_type
+                ));
+            }
+        }
+    }
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -20194,13 +20516,13 @@ impl NativeEditorApp {
     }
 
     /// Graphics panel (T2758, T2753 slice (a); T2767 Expand;
-    /// T2774 Delete/Ungroup): toggled `egui::Window` (View/Window
-    /// menus, beside Shapes) hosting the instance list from
-    /// `crate::graphic_instances` over the typed project's
-    /// `graphic_instances`. Rows are re-derived from
-    /// `project_file` each frame it is open; with no typed
-    /// project the honest empty state renders and no row button
-    /// is offered (`can_act` = project present).
+    /// T2774 Delete/Ungroup; T2812 parameter editors): toggled
+    /// `egui::Window` (View/Window menus, beside Shapes) hosting
+    /// the instance list from `crate::graphic_instances` over
+    /// the typed project's `graphic_instances`. Rows are
+    /// re-derived from `project_file` each frame it is open;
+    /// with no typed project the honest empty state renders and
+    /// no row button is offered (`can_act` = project present).
     ///
     /// Row actions (collect-then-act like `shapes_window`): the
     /// render closure only reports the clicked
@@ -20209,6 +20531,22 @@ impl NativeEditorApp {
     /// [`Self::expand_graphic_instance`],
     /// [`Self::delete_graphic_instance`] or
     /// [`Self::ungroup_graphic_instance`].
+    ///
+    /// Parameter sections (T2812): below the instance list, one
+    /// collapsible `Parameters` section per instance that
+    /// declares parameters, built from
+    /// [`crate::graphic_instances::instance_parameters`] rows
+    /// re-derived each frame like the list rows. There is no
+    /// selection model in this window, so every instance with
+    /// parameters gets a section (collapsed by default; the
+    /// heading names the instance and its id so equal names
+    /// still get distinct collapsing ids). Editors only
+    /// *record* a [`GraphicParamEdit`]; the write runs after the
+    /// window closes via [`Self::apply_graphic_parameter_edit`]
+    /// — the same collect-then-act pattern as the row actions,
+    /// applied first when both land in one frame. Window-hosted
+    /// v1: no inspector binding yet (`inspector.rs` untouched,
+    /// documented scope).
     fn graphic_instances_window(&mut self, ctx: &egui::Context) {
         if !self.graphic_instances_open {
             return;
@@ -20218,8 +20556,29 @@ impl NativeEditorApp {
             Some(file) => crate::graphic_instances::graphic_instance_rows(&file.project),
             None => Vec::new(),
         };
+        // T2812: per-instance parameter rows, derived each frame
+        // like `rows`; only instances declaring parameters get a
+        // section.
+        let param_sections: Vec<(String, String, Vec<crate::graphic_instances::ParamRow>)> =
+            match &self.project_file {
+                Some(file) => file
+                    .project
+                    .list_graphic_instances()
+                    .iter()
+                    .filter_map(|instance| {
+                        let params = crate::graphic_instances::instance_parameters(instance);
+                        if params.is_empty() {
+                            None
+                        } else {
+                            Some((instance.id.clone(), instance.name.clone(), params))
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
         let mut open = self.graphic_instances_open;
         let mut row_action: Option<crate::graphic_instances::GraphicRowAction> = None;
+        let mut param_edit: Option<GraphicParamEdit> = None;
         egui::Window::new(self.i18n.t("Graphics", &[]))
             .id(egui::Id::new("openeditor.graphics"))
             .open(&mut open)
@@ -20229,8 +20588,33 @@ impl NativeEditorApp {
                     &rows,
                     has_project,
                 );
+                if has_project && !param_sections.is_empty() {
+                    ui.separator();
+                    for (instance_id, name, params) in &param_sections {
+                        let heading = if name.trim().is_empty() {
+                            format!("Parameters — {instance_id}")
+                        } else {
+                            format!("Parameters — {name} ({instance_id})")
+                        };
+                        let _ = egui::CollapsingHeader::new(heading).show(ui, |ui| {
+                            render_graphic_parameter_editors(
+                                ui,
+                                instance_id,
+                                params,
+                                &mut param_edit,
+                            );
+                        });
+                    }
+                }
             });
         self.graphic_instances_open = open;
+        // T2812: a parameter edit collected this frame applies
+        // first; a row action clicked in the same frame then
+        // acts on the edited instance (both were rendered from
+        // the same pre-edit rows).
+        if let Some(edit) = param_edit {
+            self.apply_graphic_parameter_edit(&edit.instance_id, &edit.param_id, &edit.value);
+        }
         match row_action {
             Some(crate::graphic_instances::GraphicRowAction::Expand(instance_id)) => {
                 self.expand_graphic_instance(&instance_id);
@@ -20455,6 +20839,81 @@ impl NativeEditorApp {
              and removed the instance record - no undo (side-array write; timeline \
              undo does not cover text/shape/svg side arrays or graphic instances)",
             outcome.released_member_ids.len()
+        );
+    }
+
+    /// Apply one Graphics-window parameter edit (T2812): write
+    /// one parameter value into the typed project's instance and
+    /// re-expand its members in one step via the pure
+    /// [`crate::graphic_instances::set_instance_parameter`]
+    /// (`project_file.project` is the typed `model::Project` —
+    /// there is no further `.project` nesting).
+    ///
+    /// Flow mirrors [`Self::expand_graphic_instance`]: on `Err`
+    /// (unknown instance/parameter, a value the type's coercion
+    /// refuses, or a re-expansion refusal such as a visible
+    /// svg/image layer) the refusal lands verbatim on
+    /// `status_line` and nothing was mutated — the pure setter
+    /// is atomic — so no dirty marking and no preview reseed.
+    /// On `Ok`, `mark_dirty()` runs AFTER the write (T1248
+    /// order: the autosave snapshot it takes must contain the
+    /// write), previews are reseeded via
+    /// [`Self::reseed_graphic_instance_previews`] exactly like
+    /// Expand, and status reports the coerced new value plus the
+    /// honest rewritten member counts.
+    ///
+    /// Undo (parent decision, T2767 shapes precedent, restated
+    /// in the T2803 setter docs): NO `undo::SnapshotCommand` is
+    /// recorded — the timeline undo mirror covers neither the
+    /// side arrays nor the `graphic_instances` vec/`values`
+    /// written here — so the status line says "no undo".
+    /// `sync_active_sequence_to_store` is deliberately NOT
+    /// called, for the same reason as Expand/Delete/Ungroup.
+    fn apply_graphic_parameter_edit(
+        &mut self,
+        instance_id: &str,
+        param_id: &str,
+        value: &Value,
+    ) {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                self.status_line = format!(
+                    "set parameter {param_id} on instance {instance_id}: no project loaded"
+                );
+                return;
+            };
+            crate::graphic_instances::set_instance_parameter(
+                &mut f.project,
+                instance_id,
+                param_id,
+                value,
+            )
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Verbatim refusal (unknown id/parameter, a
+                // coercion rejection, or a re-expansion refusal);
+                // the pure setter refused before any write, so
+                // nothing mutated and no dirty.
+                self.status_line = err;
+                return;
+            }
+        };
+        // T1248 order: the write already landed above; only now
+        // dirty (the autosave snapshot must contain it).
+        self.mark_dirty();
+        self.reseed_graphic_instance_previews();
+        let text_count = outcome.members_replaced.text_clips.len();
+        let shape_count = outcome.members_replaced.shape_clips.len();
+        self.status_line = format!(
+            "Set parameter {param_id} on graphic {instance_id} to {}: rewrote {} member \
+             clip(s) ({} text, {} shape) - no undo (side-array write; timeline undo \
+             does not cover text/shape/svg side arrays or graphic instances)",
+            outcome.new_value,
+            text_count + shape_count,
+            text_count,
+            shape_count
         );
     }
 
@@ -42392,6 +42851,347 @@ mod tests {
         assert_eq!(app.text_clips.len(), 1, "refused ungroup leaves previews untouched");
         assert_eq!(app.shape_overlay_clips.len(), 1);
         assert!(!app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn graphic_param_helpers_map_ui_values_per_type() {
+        // T2812 pure helpers: UI string/f64/bool (+ position
+        // pair, + combo pick) -> `Value`, gated per parameter
+        // type; widget-kind classification (non-empty options
+        // always win); and the current-value seeds the editors
+        // initialise from. The pure setter's own coercion
+        // (clamping, trimming, refusals) is covered in
+        // `graphic_instances` (T2803) — these helpers only build
+        // the `Value` the setter then owns.
+        for param_type in ["text", "font", "color"] {
+            assert_eq!(
+                graphic_param_value_from_text(param_type, "hello"),
+                Some(serde_json::json!("hello")),
+                "{param_type}"
+            );
+        }
+        for param_type in ["number", "slider", "checkbox", "position", "select", "mystery"] {
+            assert_eq!(
+                graphic_param_value_from_text(param_type, "hello"),
+                None,
+                "{param_type}"
+            );
+        }
+        // A combo pick stores the option string verbatim.
+        assert_eq!(
+            graphic_param_value_from_option("Roboto"),
+            serde_json::json!("Roboto")
+        );
+        for param_type in ["number", "slider"] {
+            assert_eq!(
+                graphic_param_value_from_number(param_type, 2.5),
+                Some(serde_json::json!(2.5)),
+                "{param_type}"
+            );
+            assert_eq!(graphic_param_value_from_number(param_type, f64::NAN), None, "{param_type}");
+            assert_eq!(
+                graphic_param_value_from_number(param_type, f64::INFINITY),
+                None,
+                "{param_type}"
+            );
+        }
+        assert_eq!(graphic_param_value_from_number("text", 2.5), None);
+        assert_eq!(
+            graphic_param_value_from_bool("checkbox", true),
+            Some(serde_json::json!(true))
+        );
+        assert_eq!(
+            graphic_param_value_from_bool("checkbox", false),
+            Some(serde_json::json!(false))
+        );
+        assert_eq!(graphic_param_value_from_bool("slider", true), None);
+        assert_eq!(
+            graphic_param_value_from_position("position", 1.5, -2.0),
+            Some(serde_json::json!({"x": 1.5, "y": -2.0}))
+        );
+        assert_eq!(graphic_param_value_from_position("position", f64::NAN, 0.0), None);
+        assert_eq!(
+            graphic_param_value_from_position("position", 0.0, f64::INFINITY),
+            None
+        );
+        assert_eq!(graphic_param_value_from_position("text", 1.0, 2.0), None);
+
+        // Widget classification: non-empty options always win;
+        // an empty options list falls through to the type; a
+        // `select` (not in the web union) without options is
+        // unsupported, with options it is a combo.
+        let param = |raw: serde_json::Value| -> model::GraphicParameter {
+            serde_json::from_value(raw).expect("parameter JSON must parse")
+        };
+        let kind_cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({"id": "p", "label": "P", "type": "text", "defaultValue": "x", "targets": []}), "text"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "font", "defaultValue": "x", "targets": []}), "text"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "color", "defaultValue": "#fff", "targets": []}), "text"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "number", "defaultValue": 5, "targets": []}), "number"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "slider", "defaultValue": 5, "targets": []}), "number"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "checkbox", "defaultValue": true, "targets": []}), "checkbox"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "position", "defaultValue": {"x": 0, "y": 0}, "targets": []}), "position"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "select", "defaultValue": "a", "targets": []}), "unsupported"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "mystery", "defaultValue": 0, "targets": []}), "unsupported"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "text", "defaultValue": "a", "options": ["a", "b"], "targets": []}), "options"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "mystery", "defaultValue": "a", "options": ["a"], "targets": []}), "options"),
+            (serde_json::json!({"id": "p", "label": "P", "type": "text", "defaultValue": "a", "options": [], "targets": []}), "text"),
+        ];
+        for (raw, expected) in kind_cases {
+            let definition = param(raw);
+            assert_eq!(
+                graphic_param_widget_kind(&definition),
+                expected,
+                "{}",
+                definition.param_type
+            );
+        }
+
+        // Current-value seeds.
+        assert_eq!(graphic_param_current_text(&serde_json::json!("Hi")), "Hi");
+        assert_eq!(graphic_param_current_text(&serde_json::json!(42)), "42");
+        assert_eq!(graphic_param_current_text(&Value::Null), "null");
+        let with_default = |default: serde_json::Value, extra: serde_json::Value| {
+            let mut raw = serde_json::json!({
+                "id": "p", "label": "P", "type": "number",
+                "defaultValue": default, "targets": []
+            });
+            if let serde_json::Value::Object(map) = &mut raw {
+                if let serde_json::Value::Object(extra_map) = extra {
+                    map.extend(extra_map);
+                }
+            }
+            param(raw)
+        };
+        let def5 = with_default(serde_json::json!(5), serde_json::json!({ "min": 10 }));
+        assert_eq!(graphic_param_current_number(&serde_json::json!(48), &def5), 48.0);
+        assert_eq!(
+            graphic_param_current_number(&serde_json::json!("x"), &def5),
+            5.0,
+            "non-number stored value falls back to the default"
+        );
+        let def_null_min = with_default(Value::Null, serde_json::json!({ "min": 10 }));
+        assert_eq!(
+            graphic_param_current_number(&serde_json::json!("x"), &def_null_min),
+            10.0,
+            "then to the definition min"
+        );
+        let def_null = with_default(Value::Null, serde_json::json!({}));
+        assert_eq!(graphic_param_current_number(&serde_json::json!("x"), &def_null), 0.0);
+        let def_true = param(serde_json::json!({
+            "id": "p", "label": "P", "type": "checkbox",
+            "defaultValue": true, "targets": []
+        }));
+        assert_eq!(graphic_param_current_bool(&serde_json::json!(false), &def_true), false);
+        assert_eq!(
+            graphic_param_current_bool(&serde_json::json!("x"), &def_true),
+            true,
+            "non-bool stored value falls back to the default"
+        );
+        let def_pos = param(serde_json::json!({
+            "id": "p", "label": "P", "type": "position",
+            "defaultValue": {"x": 3, "y": 4}, "targets": []
+        }));
+        assert_eq!(
+            graphic_param_current_position(&serde_json::json!({"x": 1, "y": 2}), &def_pos),
+            (1.0, 2.0)
+        );
+        assert_eq!(
+            graphic_param_current_position(&serde_json::json!({"x": "a"}), &def_pos),
+            (3.0, 4.0),
+            "malformed/missing axes fall back to the default's"
+        );
+        assert_eq!(graphic_param_current_position(&Value::Null, &def_null), (0.0, 0.0));
+    }
+
+    #[test]
+    fn apply_graphic_parameter_edit_writes_reseeds_and_refuses_cleanly() {
+        // T2812: a parameter edit writes the coerced value into
+        // the typed project's instance `values`, re-expands its
+        // members, marks dirty after the write, reseeds the
+        // text/shape preview mirrors, and reports the new value
+        // + honest counts with a no-undo note — recording NO
+        // undo snapshot (the T2767/T2803 decision, mirrored from
+        // the Expand test via this direct apply call). Refusals
+        // land verbatim on status with no mutation and no dirty.
+        let instance: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g1", "name": "Lower third", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-1", "name": "Lower third",
+                "category": "lower-third", "description": "", "tags": [],
+                "duration": 4,
+                "layers": [
+                    {"id": "bar", "name": "bar", "kind": "shape", "visible": true,
+                     "x": 960, "y": 540, "width": 162, "height": 162,
+                     "rotation": 0, "opacity": 1,
+                     "shape": {"shapeType": "rectangle", "style": {}}},
+                    {"id": "title", "name": "title", "kind": "text", "visible": true,
+                     "x": 480, "y": 270, "width": 400, "height": 100,
+                     "rotation": 0, "opacity": 1,
+                     "text": {"text": "Hi", "style": {"fontSize": 48}}}
+                ],
+                "parameters": [
+                    {"id": "headline", "label": "Headline", "type": "text",
+                     "defaultValue": "Hi",
+                     "targets": [{"layerId": "title", "property": "text"}]},
+                    {"id": "size", "label": "Size", "type": "slider",
+                     "defaultValue": 48, "min": 10, "max": 100,
+                     "targets": [{"layerId": "title", "property": "fontSize"}]}
+                ]
+            },
+            "values": {}
+        }))
+        .expect("graphic instance JSON must parse");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        if let Some(f) = &mut app.project_file {
+            f.project.graphic_instances = Some(vec![instance]);
+        }
+        app.dirty = false;
+        let stored = |app: &NativeEditorApp, param_id: &str| {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .get_graphic_instance("g1")
+                .and_then(|instance| instance.values.get(param_id))
+                .cloned()
+        };
+
+        // Text edit through the factored helper + apply fn.
+        let value =
+            graphic_param_value_from_text("text", "Brand new").expect("text helper builds");
+        app.apply_graphic_parameter_edit("g1", "headline", &value);
+        assert!(app.dirty, "parameter edit must mark dirty after the write");
+        assert!(
+            app.status_line.contains(
+                "Set parameter headline on graphic g1 to \"Brand new\": rewrote 2 member \
+                 clip(s) (1 text, 1 shape)"
+            ),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("no undo"),
+            "status must label no-undo honestly: {}",
+            app.status_line
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "parameter edit records no SnapshotCommand (no-undo slice)"
+        );
+        assert_eq!(stored(&app, "headline"), Some(serde_json::json!("Brand new")));
+        let file = app.project_file.as_ref().expect("typed project");
+        let title = file
+            .project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == "g1__title")
+            .expect("re-expanded title member");
+        assert_eq!(title.text, "Brand new", "member re-expanded with the new value");
+        // Previews reseeded from the model.
+        let preview_text_ids: Vec<&str> = app
+            .text_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_text_ids, ["g1__title"]);
+        let preview_shape_ids: Vec<&str> = app
+            .shape_overlay_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_shape_ids, ["g1__bar"]);
+
+        // Slider edit: the pure setter clamps 999 to the
+        // definition max (100) and reports the coerced value.
+        app.dirty = false;
+        let value =
+            graphic_param_value_from_number("slider", 999.0).expect("number helper builds");
+        app.apply_graphic_parameter_edit("g1", "size", &value);
+        assert!(app.dirty, "slider edit must mark dirty after the write");
+        assert!(
+            app.status_line.contains(
+                "Set parameter size on graphic g1 to 100: rewrote 2 member \
+                 clip(s) (1 text, 1 shape)"
+            ),
+            "status: {}",
+            app.status_line
+        );
+        assert_eq!(stored(&app, "size"), Some(serde_json::json!(100)));
+        assert!(!app.undo_stack.can_undo());
+
+        // Refusal: a wrong-typed value (direct fn call, bypassing
+        // the helpers) lands verbatim on status — no dirty, no
+        // mutation, no undo. An unknown instance likewise.
+        app.dirty = false;
+        app.apply_graphic_parameter_edit("g1", "headline", &serde_json::json!(42));
+        assert!(!app.dirty, "refused parameter edit must not mark dirty");
+        assert!(
+            app.status_line.contains(
+                "set parameter headline on instance g1: value cannot be coerced to text parameter"
+            ),
+            "status: {}",
+            app.status_line
+        );
+        assert_eq!(
+            stored(&app, "headline"),
+            Some(serde_json::json!("Brand new")),
+            "refusal leaves the stored value untouched"
+        );
+        assert!(!app.undo_stack.can_undo());
+        app.apply_graphic_parameter_edit("ghost", "headline", &serde_json::json!("X"));
+        assert!(!app.dirty, "unknown-instance edit must not mark dirty");
+        assert!(
+            app.status_line
+                .contains("set parameter headline on instance ghost: no such graphic instance"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(!app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn render_graphic_parameter_editors_smoke() {
+        // T2812 headless smoke (the `graphic_instances` render
+        // smoke pattern): every widget family draws without
+        // input and records no edit. The commit paths are
+        // covered by `apply_graphic_parameter_edit_*` above,
+        // which drives the apply fn directly.
+        let row = |raw: serde_json::Value| -> crate::graphic_instances::ParamRow {
+            let definition: model::GraphicParameter =
+                serde_json::from_value(raw).expect("parameter JSON must parse");
+            crate::graphic_instances::ParamRow {
+                id: definition.id.clone(),
+                label: definition.label.clone(),
+                param_type: definition.param_type.clone(),
+                current_value: definition.default_value.clone(),
+                definition,
+            }
+        };
+        let rows = vec![
+            row(serde_json::json!({"id": "headline", "label": "Headline", "type": "text", "defaultValue": "Hi", "targets": []})),
+            row(serde_json::json!({"id": "family", "label": "Family", "type": "font", "defaultValue": "Inter", "targets": []})),
+            row(serde_json::json!({"id": "tint", "label": "Tint", "type": "color", "defaultValue": "#00ff88", "targets": []})),
+            row(serde_json::json!({"id": "size", "label": "Size", "type": "slider", "defaultValue": 48, "min": 10, "max": 100, "step": 1, "targets": []})),
+            row(serde_json::json!({"id": "count", "label": "Count", "type": "number", "defaultValue": 5, "targets": []})),
+            row(serde_json::json!({"id": "flag", "label": "Flag", "type": "checkbox", "defaultValue": true, "targets": []})),
+            row(serde_json::json!({"id": "pos", "label": "Pos", "type": "position", "defaultValue": {"x": 0, "y": 0}, "targets": []})),
+            row(serde_json::json!({"id": "style", "label": "Style", "type": "select", "defaultValue": "a", "options": ["a", "b"], "targets": []})),
+            row(serde_json::json!({"id": "mystery", "label": "Mystery", "type": "mystery", "defaultValue": 0, "targets": []})),
+        ];
+        let ctx = egui::Context::default();
+        let mut pending: Option<GraphicParamEdit> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_graphic_parameter_editors(ui, "g1", &rows, &mut pending);
+            });
+        });
+        assert!(pending.is_none(), "no input must record no edit");
     }
 
     #[test]
