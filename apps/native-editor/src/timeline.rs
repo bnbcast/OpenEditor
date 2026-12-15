@@ -160,6 +160,44 @@
 //!   [`TimelineOutcome::transition_duration_changed`] (the caller
 //!   applies it — this widget owns no transition cuts), clamped by
 //!   [`transition_duration_at_handle`].
+//! - Clip fades (T2623, MIGRATION 3.4.12 remainder):
+//!   [`TimelineClip::fade_in_sec`] / [`TimelineClip::fade_out_sec`]
+//!   (the mirror of `model::ClipFade`, seeded/applied by the caller —
+//!   see the apply snippet below) paint as an envelope overlay over
+//!   the clip fill/peaks (see [`fade_envelope_points`]: the
+//!   piecewise-linear minimum of the two ramps, web
+//!   `AudioClipFade`/`getClipFadeEnvelopePoints` semantics minus
+//!   origin/transition ramps), and the clip's top corners carry
+//!   draggable grips ([`FADE_HANDLE_W_PX`] × [`FADE_HANDLE_H_PX`],
+//!   see [`fade_handle_rects`]) — a native affordance following the
+//!   T2507 transition-grip precedent (web has no fade drag handles;
+//!   its inspector sliders cap each side at `clip.duration / 2`,
+//!   which is also this drag's clamp — see
+//!   [`fade_duration_at_handle`]). Dragging a grip reports the pair
+//!   live as [`TimelineOutcome::preview_fade_changed`] and on release
+//!   as [`TimelineOutcome::fade_duration_changed`]; the mutating
+//!   variants apply both to the mirror fields (like a trim) while
+//!   `timeline_ui_readonly` only reports. Only the top corner band
+//!   fade-drags — the full-height trim zones below it are unchanged.
+//!   STOP-report (app.rs apply, deliberately not done here — this
+//!   widget owns no model clips): (1) seed at the mirror rebuild
+//!   (`app.rs` `TimelineClip::new(..).with_keyframes(..)
+//!   .with_speed_rate(..)` chain): add
+//!   `.with_fades(clip.fade.as_ref().map_or(0.0, |f| f.fade_in as f32),
+//!   clip.fade.as_ref().map_or(0.0, |f| f.fade_out as f32))` —
+//!   `origin` is not mirrored (a native drag always writes
+//!   clip-local durations). (2) apply beside the trim block, on
+//!   `outcome.fade_duration_changed` only (never the preview): resolve
+//!   `clip_media[changed.clip_index].model_clip_id`, find that clip in
+//!   `project_file.project.timeline.tracks`, and write
+//!   `clip.fade = Some(model::ClipFade { fade_in: changed
+//!   .new_fade_in_sec as f64, fade_out: changed.new_fade_out_sec as
+//!   f64, origin: <existing origin with `fade_in` set `Some(false)` if
+//!   the in value changed, likewise `fade_out`; `None` when both are
+//!   `Some(false)`>, extra: <existing extra or default> })` — the web
+//!   `audio/setFade` executor's origin rule — then `mark_dirty()`.
+//!   The mirror fields are already applied by `timeline_ui`, so the
+//!   app must not re-write them from the outcome.
 //! - Peer playheads (T2383, struct form T2581): [`PeerPlayhead`]
 //!   entries in [`TimelineState::peer_playheads`] paint as a 1.5px
 //!   coloured line down the track rows (below the ruler) plus a
@@ -554,7 +592,9 @@ where
 /// [`TimelineClip::with_thumb`]); `keyframe_secs` starts empty
 /// (attach keyframe times with [`TimelineClip::with_keyframes`]);
 /// `speed_rate` starts at `1.0`
-/// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]).
+/// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]);
+/// `fade_in_sec`/`fade_out_sec` start at `0.0` (no fades — attach
+/// durations with [`TimelineClip::with_fades`]).
 ///
 /// Serde (T2585): derives `Serialize`/`Deserialize` so
 /// `undo::NamedVersions<TimelineClip>` persistence
@@ -9981,6 +10021,7 @@ pub fn timeline_ui_readonly(
                     && span_editable
                     && state.drag.is_none()
                     && state.transition_drag.is_none()
+                    && state.fade_drag.is_none()
                 {
                     if let Some(resolved) = resolved {
                         let neighbour_span = |clip_index: usize| {
@@ -10052,6 +10093,152 @@ pub fn timeline_ui_readonly(
                                 transition_duration_changed_from_drag(&finished)
                             });
                         outcome.transition_duration_changed = Some(intent);
+                    }
+                }
+            }
+        }
+
+        // ---- interaction: clip fade handles (T2623) ----
+        // Created after the clip loop and the transition handles so
+        // (per the T2246 rationale at the track-header pass below)
+        // these later-created widgets win egui hit-testing over the
+        // clip rects underneath the top corners — the grip zones
+        // (see `fade_handle_rect`) sit inside the clips' trim zones,
+        // so only the top [`FADE_HANDLE_H_PX`] band fade-drags and
+        // the trim zones below it are unchanged. A drag may start
+        // only outside blade mode, on an unlocked track, and while
+        // no clip/transition/fade drag is already latched — the
+        // mirror of the clip-loop gates. The dragged side's preview
+        // is recomputed from the pointer via
+        // [`fade_duration_at_handle`] against the grab-time clip and
+        // the *other* side's grab-time fade, reported live as
+        // `preview_fade_changed` and on release as
+        // `fade_duration_changed` (the caller writes it to the typed
+        // model — see `ClipFadeDurationChanged`); the clip rect
+        // itself never moves during a fade drag (disjoint latch), so
+        // the grip rects derive from the clip's own range. Like a
+        // clip drag-start, latching a fade drag single-selects the
+        // clip (the inspector then shows the clip being faded).
+        let fade_blade_mode = state.tool.is_blade();
+        for (index, clip) in clips.iter().enumerate() {
+            let fade_drag_this_clip =
+                matches!(state.fade_drag, Some(drag) if drag.clip_index == index);
+            if !fade_drag_this_clip
+                && !intersects_viewport(
+                    clip.start_sec,
+                    clip.start_sec + clip.duration_sec,
+                    view_time_range,
+                )
+            {
+                continue;
+            }
+            let clip_rect = clip_pixel_rect(clip.start_sec, clip.duration_sec, clip.track);
+            let clip_fade_editable = can_edit_track(state, clip.track);
+            for edge in [FadeHandleEdge::Head, FadeHandleEdge::Tail] {
+                let dragging_this_edge = matches!(
+                    state.fade_drag,
+                    Some(drag) if drag.clip_index == index && drag.edge == edge
+                );
+                let full_handle_rect = fade_handle_rect(clip_rect, edge);
+                // Same gutter clip as the clip hit rects: the part
+                // scrolled under the frozen headers cannot be
+                // grabbed through them; the active drag keeps its
+                // full rect (egui drag capture makes it moot).
+                let handle_rect = if dragging_this_edge {
+                    full_handle_rect
+                } else {
+                    full_handle_rect.intersect(timeline_area_rect)
+                };
+                if handle_rect.width() <= 0.0 || handle_rect.height() <= 0.0 {
+                    continue;
+                }
+                let response = ui.interact(
+                    handle_rect,
+                    Id::new(("timeline.fade_handle", index, edge.index())),
+                    Sense::click_and_drag(),
+                );
+                let response = if response.hovered() {
+                    response.on_hover_text(fade_handle_tooltip(edge))
+                } else {
+                    response
+                };
+                if response.has_focus() {
+                    any_timeline_widget_focused = true;
+                }
+                if !fade_blade_mode && (dragging_this_edge || response.hovered()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                if response.drag_started()
+                    && !fade_blade_mode
+                    && clip_fade_editable
+                    && state.drag.is_none()
+                    && state.transition_drag.is_none()
+                    && state.fade_drag.is_none()
+                {
+                    state.select_clip(clips, index);
+                    let (fade_in_at_grab, fade_out_at_grab) =
+                        clip.sanitized_fade_durations_sec();
+                    state.fade_drag = Some(FadeDrag {
+                        clip_index: index,
+                        track: clip.track,
+                        edge,
+                        clip_start_sec: sanitize_non_negative(clip.start_sec),
+                        clip_duration_sec: sanitize_non_negative(clip.duration_sec),
+                        original_fade_in_sec: fade_in_at_grab,
+                        original_fade_out_sec: fade_out_at_grab,
+                        preview_fade_in_sec: fade_in_at_grab,
+                        preview_fade_out_sec: fade_out_at_grab,
+                    });
+                }
+                if response.dragged() {
+                    if let Some(drag) = state.fade_drag.filter(|drag| {
+                        drag.clip_index == index && drag.edge == edge
+                    }) {
+                        if let Some(pointer_sec_now) = pointer_sec(ui) {
+                            let other_fade_sec = match edge {
+                                FadeHandleEdge::Head => drag.original_fade_out_sec,
+                                FadeHandleEdge::Tail => drag.original_fade_in_sec,
+                            };
+                            if let Some(new_duration_sec) = fade_duration_at_handle(
+                                edge,
+                                drag.clip_start_sec,
+                                drag.clip_duration_sec,
+                                other_fade_sec,
+                                pointer_sec_now,
+                            ) {
+                                if let Some(active) = state.fade_drag.as_mut() {
+                                    match edge {
+                                        FadeHandleEdge::Head => {
+                                            active.preview_fade_in_sec = new_duration_sec
+                                        }
+                                        FadeHandleEdge::Tail => {
+                                            active.preview_fade_out_sec = new_duration_sec
+                                        }
+                                    }
+                                    outcome.preview_fade_changed =
+                                        Some(fade_change_from_drag(active));
+                                }
+                            }
+                        }
+                    }
+                }
+                if response.drag_stopped()
+                    && state
+                        .fade_drag
+                        .is_some_and(|drag| drag.clip_index == index && drag.edge == edge)
+                {
+                    // Graceful take (see the clip trim arm): if the
+                    // drag vanished between the guard and here there
+                    // is simply nothing to report this frame.
+                    if let Some(finished) = state.fade_drag.take() {
+                        let intent = outcome
+                            .preview_fade_changed
+                            .filter(|intent| {
+                                intent.clip_index == finished.clip_index
+                                    && intent.track == finished.track
+                            })
+                            .unwrap_or_else(|| fade_change_from_drag(&finished));
+                        outcome.fade_duration_changed = Some(intent);
                     }
                 }
             }
@@ -11036,6 +11223,46 @@ pub fn timeline_ui_readonly(
                         ));
                     },
                 );
+                // Fade envelope (T2623): the web `AudioClipFade`
+                // overlay — a translucent polygon under the gain
+                // line, over the fill/peaks/diamonds and under the
+                // outline below. Durations are the drag preview's
+                // while this clip's grip is being dragged, else the
+                // clip's stored (sanitized) pair; the fraction is
+                // against the *painted* duration, so a trim preview
+                // stretches the envelope with the rect like the
+                // peaks. The polygon closes the polyline down to the
+                // rect's bottom corners — the region under a
+                // min-of-linear-ramps envelope is convex, so
+                // `convex_polygon` triangulates it exactly. Colours
+                // mirror web (fill ≈12% opacity, 1.2px line) in white
+                // so they read on any clip colour.
+                let (paint_fade_in_sec, paint_fade_out_sec) =
+                    match state.fade_drag.filter(|drag| drag.clip_index == index) {
+                        Some(drag) => (drag.preview_fade_in_sec, drag.preview_fade_out_sec),
+                        None => clip.sanitized_fade_durations_sec(),
+                    };
+                let fade_envelope = fade_envelope_points(
+                    rect,
+                    duration_sec,
+                    paint_fade_in_sec,
+                    paint_fade_out_sec,
+                );
+                if fade_envelope.len() >= 2 {
+                    let mut polygon = fade_envelope.clone();
+                    polygon.push(Pos2::new(rect.max.x, rect.max.y - 1.0));
+                    polygon.push(Pos2::new(rect.min.x, rect.max.y - 1.0));
+                    painter.add(Shape::convex_polygon(
+                        polygon,
+                        Color32::from_white_alpha(31),
+                        Stroke::NONE,
+                    ));
+                    let envelope_stroke =
+                        Stroke::new(1.2_f32, Color32::from_white_alpha(204));
+                    for segment in fade_envelope.windows(2) {
+                        painter.line_segment([segment[0], segment[1]], envelope_stroke);
+                    }
+                }
                 if is_outlined {
                     painter.rect_stroke(
                         rect,
@@ -11066,6 +11293,47 @@ pub fn timeline_ui_readonly(
                         ],
                         handle_stroke,
                     );
+                }
+                // Fade grips (T2623): small corner triangles at the
+                // clip's top corners (see `fade_handle_triangle_points`),
+                // painted on every clip like the transition grips —
+                // a side with a fade (or the side being dragged)
+                // paints bright, a fadeless side paints faint so the
+                // drag-to-create affordance still reads. Interaction
+                // (and its lock/blade gates) lives in the fade-handle
+                // pass above; painting is ungated, mirroring the
+                // transition grips.
+                for edge in [FadeHandleEdge::Head, FadeHandleEdge::Tail] {
+                    let (edge_fade_sec, is_dragged_edge) = match edge {
+                        FadeHandleEdge::Head => (
+                            paint_fade_in_sec,
+                            matches!(
+                                state.fade_drag,
+                                Some(drag)
+                                    if drag.clip_index == index
+                                        && drag.edge == FadeHandleEdge::Head
+                            ),
+                        ),
+                        FadeHandleEdge::Tail => (
+                            paint_fade_out_sec,
+                            matches!(
+                                state.fade_drag,
+                                Some(drag)
+                                    if drag.clip_index == index
+                                        && drag.edge == FadeHandleEdge::Tail
+                            ),
+                        ),
+                    };
+                    let grip_alpha = if is_dragged_edge || edge_fade_sec > 0.0 {
+                        204
+                    } else {
+                        70
+                    };
+                    painter.add(Shape::convex_polygon(
+                        fade_handle_triangle_points(rect, edge).to_vec(),
+                        Color32::from_white_alpha(grip_alpha),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    ));
                 }
                 // Label plus the `×2.0`-style speed badge at non-normal
                 // rates (see `TimelineClip::display_label`); an empty

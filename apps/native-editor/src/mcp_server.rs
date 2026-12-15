@@ -2303,7 +2303,10 @@ fn handle_rpc_message(
                     mirrored clip at a list_clips index; applied:false, \
                     queued:true, blocked under the confirmation policy), \
                     list_clips / get_clip (read the mirrored clip list by index), \
-                    and get_timeline_summary (track/clip counts and duration). \
+                    get_timeline_summary (track/clip counts and duration), and \
+                    get_capabilities / list_transitions / get_export_options \
+                    (pure static catalogs: tool names, transition kinds, effect \
+                    ranges and export presets). \
                     The full tool registry arrives in later waves.",
             }),
         )),
@@ -5043,6 +5046,9 @@ mod tests {
             "list_pending_actions",
             "list_clips",
             "get_timeline_summary",
+            "get_capabilities",
+            "list_transitions",
+            "get_export_options",
         ] {
             let schema = &by_name(name)["inputSchema"];
             assert_eq!(schema["properties"], json!({}), "{name} permissive properties");
@@ -5642,7 +5648,10 @@ mod tests {
                 "get_timeline_summary",
                 "delete_clip",
                 "trim_clip",
-                "split_clip"
+                "split_clip",
+                "get_capabilities",
+                "list_transitions",
+                "get_export_options"
             ]
         );
         for tool in tools {
@@ -6083,7 +6092,10 @@ mod tests {
                 "get_timeline_summary",
                 "delete_clip",
                 "trim_clip",
-                "split_clip"
+                "split_clip",
+                "get_capabilities",
+                "list_transitions",
+                "get_export_options"
             ]
         );
         // The shared per-tool schema rides along over stdio too.
