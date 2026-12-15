@@ -186,7 +186,7 @@
 //! itself and selects these runners directly. With overlay specs
 //! present the same composition splices onto the overlay graph's
 //! terminal `[vout]` instead, producing `[vfinal]` (T2587; see
-//! the two-track overlay paragraph below), while all-base argv
+//! the multi-track overlay paragraph below), while all-base argv
 //! stays byte-identical.
 //!
 //! Per-clip colour grading (T2565, MIGRATION 3.5.4 remainder): the
@@ -237,9 +237,10 @@
 //! input). [`run_native_export_with_options`] extracts through the
 //! gap-filled entry, so gapped single-track projects export through
 //! the native-direct path instead of failing at stage `'extract'`;
-//! gapless projects are byte-identical, overlaps and multi-track
-//! projects still reject by name, and gap-fill combined with xfade
-//! transitions rejects at extract. The ranged entry
+//! gapless projects are byte-identical, overlaps still reject by
+//! name (multi-track compositing is the next paragraph's slice),
+//! and gap-fill combined with xfade transitions rejects at
+//! extract. The ranged entry
 //! ([`export_specs_from_project_ranged`], T2591) gap-fills the same
 //! way inside its clamped range -- interior gaps between
 //! range-clipped segments and empty head/tail at the range edges
@@ -247,35 +248,49 @@
 //! routes ranged extraction through that entry, so no app change
 //! was needed there.
 //!
-//! Two-track overlay compositing (T2576, MIGRATION 3.10.3 second
-//! slice, same gap-filled entry only): with exactly two visible
-//! visual tracks the LAST stored track is the base (bottom /
-//! first-rendered -- the timeline stores the front-most track at
-//! index 0, so painter order walks last-to-first) and the FIRST
-//! stored track is the overlay. Base specs keep the rules above
-//! (gap-fill included); overlay specs follow them in the same
-//! video vec with [`ClipRole::Overlay`] (gaps allowed -- absent
-//! specs -- overlaps within the overlay rejected). The concat
-//! builder then ends the base concat at `[vbase]` and composites
-//! each overlay input sequentially (`overlay=eof_action=pass`
-//! gated by `enable='between(t,s,e)'`) into the final `[vout]`;
-//! all-base argv stays byte-identical. Xfade joins combined with
-//! overlay specs, and transitions on either track of a two-track
-//! project, reject by name at extract (and in
-//! [`build_xfade_export_args`]) -- that reject is unchanged, so an
-//! active-join xfade builder never reaches the terminal segments.
-//! Overlay specs combined with the LUT / caption-burn-in terminal
-//! segments compose on the overlay terminal (T2587): the segments
-//! splice onto `[vout]` (the fold's output) producing `[vfinal]`
+//! Multi-track overlay compositing (T2576 two-track slice,
+//! generalized to any count `>= 2` in T2596, MIGRATION 3.10.3
+//! second slice, same gap-filled entry only): painter order
+//! walks last-to-first (web `getVisibleTrackRenderOrder`,
+//! `timeline-items.ts:57-69` -- the timeline stores the
+//! front-most track at index 0), so the LAST stored visible
+//! track is the base (bottom / first-rendered) and the tracks
+//! above it fold upward in stored order `len-2, len-3, ...` --
+//! the FIRST stored track composites last, i.e. on top. Base
+//! specs keep the rules above (gap-fill included); overlay
+//! specs follow them in the same video vec in FOLD order (base
+//! specs first, then every overlay track's specs in the fold
+//! order just named, each marked [`ClipRole::Overlay`]; gaps
+//! allowed within an overlay track -- absent specs -- overlaps
+//! within one overlay track rejected, naming that track). For
+//! exactly two tracks the sole overlay is the first-stored
+//! track and the emitted specs/argv are byte-identical to
+//! T2576. The concat builder then ends the base concat at
+//! `[vbase]` and composites each overlay spec sequentially in
+//! vec order (`overlay=eof_action=pass` gated by
+//! `enable='between(t,s,e)'`) into the final `[vout]` -- the
+//! builder knows no track boundaries beyond the contiguous
+//! `[base..., overlay...]` role partition, so fold order is
+//! exactly the extractor's append order; all-base argv stays
+//! byte-identical. Xfade joins combined with overlay specs,
+//! and transitions on ANY track (base or any overlay track) of
+//! a multi-track project, reject by name at extract (and in
+//! [`build_xfade_export_args`]) -- that reject is unchanged, so
+//! an active-join xfade builder never reaches the terminal
+//! segments. Overlay specs combined with the LUT /
+//! caption-burn-in terminal segments compose on the overlay
+//! terminal (T2587): the segments splice onto `[vout]` (the
+//! fold's output) producing `[vfinal]`
 //! (`[vout]<lut>[vlut];[vlut]subtitles=...[vfinal]`, or the
 //! single-segment shapes onto `[vfinal]`) with `-map [vfinal]`,
 //! LUT before subtitles exactly as on the `[v]` path; the
-//! xfade-delegated builders reach this through their inactive-joins
-//! concat delegation. Three or more visible visual
-//! tracks still reject with the legacy multi-track error, as do
-//! two-track projects through the base/ranged entries. Audio is
-//! unchanged: the same delegated mixdown extraction as the
-//! single-track path (no overlay-track audio rule is added here).
+//! xfade-delegated builders reach this through their
+//! inactive-joins concat delegation. Any count of visible
+//! visual tracks `>= 2` extracts through this entry; multi-
+//! track projects through the base/ranged entries still reject
+//! with the legacy multi-track error. Audio is unchanged: the
+//! same delegated mixdown extraction as the single-track path
+//! (no overlay-track audio rule is added here).
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -2405,11 +2420,14 @@ pub fn build_mixdown_args(inputs: &[PathBuf], output: &Path) -> Vec<OsString> {
     args
 }
 
-/// Which timeline track an [`ExportClipSpec`] belongs to (T2576):
-/// a two-track overlay export carries base specs first and overlay
-/// specs after them in the one video vec (the extractor's
-/// 4-tuple shape is unchanged; see
-/// [`export_specs_from_project_gapfilled`]). `serde`-less like
+/// Which timeline track an [`ExportClipSpec`] belongs to (T2576,
+/// generalized to any overlay-track count in T2596):
+/// a multi-track overlay export carries base specs first and
+/// overlay specs after them in the one video vec, in fold order
+/// (base, then the track stored just above the base, then the
+/// next track up, ... first-stored last; see
+/// [`export_specs_from_project_gapfilled`]). The extractor's
+/// 4-tuple shape is unchanged. `serde`-less like
 /// [`ExportClipSpec`] itself: specs are a pure in-memory builder
 /// carrier, never deserialized, so the enum needs no wire form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2420,11 +2438,11 @@ pub enum ClipRole {
     /// compositing existed is a base spec.
     #[default]
     Base,
-    /// Upper track composited over the finished base stream: each
-    /// overlay spec renders only inside its
-    /// `enable='between(t,s,e)'` window (see
-    /// [`build_concat_export_args`]); overlay gaps are absent
-    /// specs, never black segments.
+    /// An upper track composited over the finished base stream
+    /// (and over every overlay folded before it): each overlay
+    /// spec renders only inside its `enable='between(t,s,e)'`
+    /// window (see [`build_concat_export_args`]); overlay gaps
+    /// are absent specs, never black segments.
     Overlay,
 }
 
@@ -2522,10 +2540,11 @@ pub struct ExportClipSpec {
     /// `crop_malformed_reason`); black gap segments always carry
     /// `None`.
     pub crop: Option<model::Crop>,
-    /// Track role (T2576): [`ClipRole::Base`] for the bottom /
-    /// first-rendered track's specs, [`ClipRole::Overlay`] for the
+    /// Track role (T2576/T2596): [`ClipRole::Base`] for the bottom
+    /// / first-rendered track's specs, [`ClipRole::Overlay`] for an
     /// upper track's. In a mixed vec every base spec precedes every
-    /// overlay spec -- [`build_concat_export_args`] rejects any
+    /// overlay spec, with overlay specs in fold order (see
+    /// [`ClipRole`]) -- [`build_concat_export_args`] rejects any
     /// other order by name. Black gap segments are always `Base`.
     pub role: ClipRole,
 }
@@ -3406,7 +3425,7 @@ fn black_gap_chain(
     )
 }
 
-/// One overlay-input filter chain for the two-track concat builder
+/// One overlay-input filter chain for the overlay concat builder
 /// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]` (the crop segment is T2593's, spliced before `scale=` exactly as in [`concat_export_clip_chain`]).
 /// Deliberately a sibling of [`concat_export_clip_chain`] rather
 /// than a flag on it, so the legacy per-input bytes cannot move:
@@ -3519,14 +3538,19 @@ fn export_args_with_filter_graph(
     args
 }
 
-/// Two-track overlay variant of the concat graph (T2576), called by
+/// Multi-track overlay variant of the concat graph (T2576,
+/// generalized to any overlay count in T2596), called by
 /// [`build_concat_export_args`] only when `clips[base_count..]` are
 /// overlay specs: the base specs render through the existing concat
 /// graph terminating at `[vbase]` (a single base spec's chain labels
 /// `[vbase]` directly; several butt-join via `concat=n=..[vbase]`,
 /// black gap segments included), each overlay spec renders through
 /// [`overlay_export_clip_chain`] into `[ov{j}]`, and the overlays
-/// fold sequentially:
+/// fold sequentially in vec order (the fold loop below is already
+/// per-spec, so any number of overlay specs -- from one or many
+/// source tracks -- needs no track-boundary logic here; the
+/// extractor appends overlay specs in fold order and each spec
+/// carries its absolute `timeline_start`):
 ///
 /// ```text
 /// [vbase][ov0]overlay=eof_action=pass:enable='between(t,s0,e0)'[tmp0];
@@ -3536,7 +3560,8 @@ fn export_args_with_filter_graph(
 /// (each intermediate label is `[tmp{j}]`; the LAST overlay writes
 /// `[vout]`, the `-map` target -- with one overlay the fold is the
 /// single `[vbase][ov0]overlay=...[vout]` segment and there is no
-/// `[tmp]` label at all). Windows are per spec:
+/// `[tmp]` label at all, and with three overlay specs the fold is
+/// `[tmp0]` then `[tmp1]` then `[vout]`). Windows are per spec:
 /// `s = timeline_start`, `e = s + (out_sec - in_sec) / speed`.
 /// `eof_action=pass` keeps the base flowing past the end of each
 /// overlay stream. File-input indices count in slice order (base
@@ -3849,9 +3874,9 @@ pub fn build_concat_export_args(
 /// deviating segmented param is a named stage `'extract'` reject
 /// there -- never a silent drop here.
 ///
-/// Overlay specs (T2576): with joins inactive they delegate to
+/// Overlay specs (T2576/T2596): with joins inactive they delegate to
 /// [`build_concat_export_args`] like every other spec (the padded
-/// all-`None` joins the extractor emits for a two-track project
+/// all-`None` joins the extractor emits for a multi-track project
 /// keep this delegation honest); with any join active an overlay
 /// spec is a named `Err` -- the fold joins one stream and cannot
 /// composite a second track.
@@ -8719,7 +8744,7 @@ fn apply_xfade_audio_fades(
 /// (ranged xfade itself is unchanged: a transition whose window
 /// lies fully inside the clamped range still exports), and
 /// multi-track projects keep the legacy multi-track reject here
-/// (the two-track overlay composition remains the full-file
+/// (the multi-track overlay composition remains the full-file
 /// gap-filled entry only).
 ///
 /// Audio trimming: the mixdown clips come from the same delegation
@@ -8794,32 +8819,39 @@ pub fn export_specs_from_project(
 /// `color=c=black` sources), not to [`build_xfade_export_args`]
 /// with active joins.
 ///
-/// Two-track overlay (T2576): with exactly two visible visual
-/// tracks, the LAST stored track is the base (bottom /
-/// first-rendered -- the timeline stores the front-most track at
-/// index 0, so painter order walks last-to-first) and the FIRST
-/// stored track is the overlay. Base specs keep the single-track
-/// rules above verbatim (gap-fill included, marked
-/// [`ClipRole::Base`]); overlay specs follow them in the same vec
-/// marked [`ClipRole::Overlay`], with two relaxations: overlay
-/// clips may have leading/interior GAPS (no spec is emitted for a
-/// gap -- the builder's `enable` window leaves the base visible),
-/// while overlaps WITHIN the overlay track still reject by name.
-/// The returned joins stay parallel to the whole vec
+/// Multi-track overlay (T2576, generalized to any count `>= 2`
+/// in T2596): with two or more visible visual tracks, painter
+/// order walks last-to-first (web `getVisibleTrackRenderOrder`,
+/// `timeline-items.ts:57-69` -- the timeline stores the
+/// front-most track at index 0), so the LAST stored track is
+/// the base (bottom / first-rendered) and the tracks above it
+/// are overlays folding upward in stored order `len-2, len-3,
+/// ...` -- the FIRST stored track last, i.e. on top. Base specs
+/// keep the single-track rules above verbatim (gap-fill
+/// included, marked [`ClipRole::Base`]); overlay specs follow
+/// them in the same vec in that FOLD order (every upper track's
+/// specs, in fold order, marked [`ClipRole::Overlay`]), with
+/// two relaxations per overlay track: overlay clips may have
+/// leading/interior GAPS (no spec is emitted for a gap -- the
+/// builder's `enable` window leaves the composite below
+/// visible), while overlaps WITHIN one overlay track still
+/// reject by name, citing that track. For exactly two tracks
+/// the sole overlay is the first-stored track, byte-identical
+/// to T2576. The returned joins stay parallel to the whole vec
 /// (`specs.len() - 1`, all `None` here -- see the transition
 /// reject below), so queue tuple consumers need no shape change.
 /// Audio is the unchanged delegated extraction (see the core docs).
 ///
 /// Named rejects that remain in this mode (no silent flatten/drop):
-/// more than two visible visual tracks (the same
-/// `multi-track compositing not supported yet` error as the base
-/// extractor, count included); two tracks through the base/ranged
-/// entries (unchanged legacy reject -- overlay is full-file
-/// gap-filled only); any overlap between consecutive clips on a
-/// track (unchanged on the base, named on the overlay); any xfade
-/// track transition on the base track combined with an overlay
-/// track, or any transition on the overlay track at all (overlay
-/// compositing and xfade joins do not compose yet); a filled gap
+/// any multi-track project through the base/ranged entries
+/// (the same `multi-track compositing not supported yet` error
+/// as the base extractor, count included -- overlay is
+/// full-file gap-filled only); any overlap between consecutive
+/// clips on a track (unchanged on the base, named per overlay
+/// track, citing its track id); any xfade track transition on
+/// ANY track -- the base track combined with any overlay
+/// track, or any transition on any overlay track at all
+/// (overlay compositing and xfade joins do not compose yet); a filled gap
 /// combined with any xfade track transition on the track (the join
 /// fold has no slot for a black segment); and a filled gap when
 /// `project.settings.frame_rate` is non-finite/non-positive (the
@@ -8873,14 +8905,19 @@ pub fn export_specs_from_project_gapfilled(
 /// (visible tracks with clips whose type is not audio); a second one
 /// is `Err` ("multi-track compositing not supported yet"), hidden
 /// tracks are skipped wholesale, and empty tracks do not count.
-/// Sole exception (T2576): the full-file gap-filled entry
-/// (`gap_fill` with no range) accepts exactly TWO visible visual
-/// tracks -- the last stored is the base (bottom/first-rendered;
-/// the timeline stores front-most at index 0) and the first stored
-/// is the overlay -- mapping the overlay through the same per-clip
-/// rules with gaps allowed and overlaps rejected, specs appended
-/// after the base specs with `role: ClipRole::Overlay`, and any
-/// track transition rejecting by name. That
+/// Sole exception (T2576, generalized in T2596): the full-file
+/// gap-filled entry (`gap_fill` with no range) accepts ANY count
+/// `>= 2` of visible visual tracks -- the last stored is the base
+/// (bottom/first-rendered; the timeline stores front-most at
+/// index 0, so painter order walks last-to-first, web
+/// `getVisibleTrackRenderOrder` in `timeline-items.ts:57-69`) and
+/// every track above it is an overlay folding upward in stored
+/// order `len-2, len-3, ...`, first-stored last/on-top -- mapping
+/// each overlay track through the same per-clip rules with gaps
+/// allowed and overlaps within that track rejected by name,
+/// specs appended after the base specs in fold order with
+/// `role: ClipRole::Overlay`, and any transition on any selected
+/// track rejecting by name. That
 /// track must be a video track (an image/text/graphics-only timeline
 /// names the unsupported kind). Its clips are sorted by `start_time`
 /// and must be contiguous from 0: the first clip starts at 0 (±1e-3)
@@ -9065,17 +9102,24 @@ fn export_specs_from_project_core(
                 && !track.clips.is_empty()
         })
         .collect();
-    // T2576 two-track overlay (gap-filled full-file entry only --
-    // the ranged entry also passes `gap_fill` since T2591, so the
-    // no-range condition is what keeps the legacy multi-track
-    // reject on ranged exports unchanged): exactly two visible
-    // visual tracks split into base = LAST stored (bottom /
-    // first-rendered -- the timeline stores the front-most track
-    // at index 0, so painter order walks last-to-first) and
-    // overlay = FIRST stored. Every other multi-track shape keeps
-    // the legacy named reject verbatim.
+    // T2576 two-track overlay, generalized to any count >= 2 in
+    // T2596 (gap-filled full-file entry only -- the ranged entry
+    // also passes `gap_fill` since T2591, so the no-range
+    // condition is what keeps the legacy multi-track reject on
+    // ranged exports unchanged): visible visual tracks split
+    // into base = LAST stored (bottom / first-rendered -- the
+    // timeline stores the front-most track at index 0, so
+    // painter order walks last-to-first; web
+    // `getVisibleTrackRenderOrder`, `timeline-items.ts:57-69`)
+    // and overlays = every track above the base, in FOLD order
+    // (stored[len-2] first, then len-3, ..., first-stored last /
+    // on-top). Empty tracks do not count (the filter above
+    // requires clips), so the base is the last stored track WITH
+    // clips and an all-empty project keeps the no-eligible-clips
+    // reject below verbatim. Every other multi-track shape
+    // (base/ranged entries) keeps the legacy named reject.
     let overlay_enabled =
-        gap_fill && sanitized_range.is_none() && visual_tracks.len() == 2;
+        gap_fill && sanitized_range.is_none() && visual_tracks.len() >= 2;
     if visual_tracks.len() > 1 && !overlay_enabled {
         let ids: Vec<&str> = visual_tracks.iter().map(|track| track.id.as_str()).collect();
         return Err(format!(
@@ -9092,15 +9136,24 @@ fn export_specs_from_project_core(
         );
     };
     let track = *track;
-    let overlay_track: Option<&model::Track> = if overlay_enabled {
-        visual_tracks.first().copied()
+    // Overlay tracks in fold order (see the gate above); empty
+    // when overlay compositing is not enabled (a single track --
+    // a rejected multi-track shape already returned). For
+    // exactly two tracks this is just the first-stored track, so
+    // the emitted specs stay byte-identical to T2576.
+    let overlay_tracks: Vec<&model::Track> = if overlay_enabled {
+        visual_tracks[..visual_tracks.len() - 1]
+            .iter()
+            .rev()
+            .copied()
+            .collect()
     } else {
-        None
+        Vec::new()
     };
-    // Both selected tracks must be video tracks (the base always;
-    // the overlay when present) -- the legacy per-kind rejects,
+    // Every selected track must be a video track (the base always;
+    // each overlay when present) -- the legacy per-kind rejects,
     // applied per selected track.
-    for selected_track in std::iter::once(track).chain(overlay_track) {
+    for selected_track in std::iter::once(track).chain(overlay_tracks.iter().copied()) {
         match selected_track.track_type {
             model::TrackType::Video => {}
             model::TrackType::Image => {
@@ -9177,19 +9230,24 @@ fn export_specs_from_project_core(
     }
 
     // Per-clip validation and mapping, in stored track order; the
-    // timeline sort and contiguity pass run afterwards. T2576: the
-    // loop runs once per selected track (base first, then the
-    // overlay when present) with the identical per-clip rules; the
-    // per-track sort below keeps each track's segments generated-
-    // order, and `mapped` stays the BASE track's specs (every
-    // downstream pass is base-only) while `overlay_mapped` is
-    // appended after the contiguity passes.
+    // timeline sort and contiguity pass run afterwards. T2576/
+    // T2596: the loop runs once per selected track (base first,
+    // then each overlay track in fold order) with the identical
+    // per-clip rules; the per-track sort below keeps each track's
+    // segments generated-order, and `mapped` stays the BASE
+    // track's specs (every downstream pass is base-only) while
+    // `overlays_mapped[i]` parks overlay_tracks[i]'s specs,
+    // appended after the contiguity passes in fold order.
     let mut mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
-    let mut overlay_mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
-    let selected_tracks: Vec<(&model::Track, ClipRole)> = match overlay_track {
-        Some(overlay) => vec![(track, ClipRole::Base), (overlay, ClipRole::Overlay)],
-        None => vec![(track, ClipRole::Base)],
-    };
+    let mut overlays_mapped: Vec<Vec<(&model::Clip, ExportClipSpec)>> = Vec::new();
+    let selected_tracks: Vec<(&model::Track, ClipRole)> =
+        std::iter::once((track, ClipRole::Base))
+            .chain(
+                overlay_tracks
+                    .iter()
+                    .map(|overlay| (*overlay, ClipRole::Overlay)),
+            )
+            .collect();
     for (selected_track, selected_role) in selected_tracks {
         let mut track_mapped: Vec<(&model::Clip, ExportClipSpec)> =
             Vec::with_capacity(selected_track.clips.len());
@@ -9473,7 +9531,7 @@ fn export_specs_from_project_core(
         if selected_role == ClipRole::Base {
             mapped = track_mapped;
         } else {
-            overlay_mapped = track_mapped;
+            overlays_mapped.push(track_mapped);
         }
     }
 
@@ -9485,28 +9543,31 @@ fn export_specs_from_project_core(
     // the legacy path is untouched.
     let xfade_plans = validate_track_xfade_transitions(project, track, &mapped)?;
 
-    // T2576: transitions and overlay compositing do not compose --
-    // the join fold joins the ONE base stream, and an overlay-track
-    // transition has no join geometry at all. Reject by name on
-    // either track (joins are computed from the base track only,
-    // and with an overlay present they must all stay `None`).
-    if let Some(overlay) = overlay_track {
-        if !overlay.transitions.is_empty() {
-            return Err(format!(
-                "stage 'extract': track {}: xfade track transitions on the \
-                 overlay track are not supported yet ({} transition(s)); \
-                 overlay compositing cannot be combined with xfade joins \
-                 (remove the transition or the overlay track)",
-                overlay.id,
-                overlay.transitions.len()
-            ));
+    // T2576/T2596: transitions and overlay compositing do not
+    // compose -- the join fold joins the ONE base stream, and an
+    // overlay-track transition has no join geometry at all.
+    // Reject by name on ANY selected track (joins are computed
+    // from the base track only, and with any overlay present
+    // they must all stay `None`).
+    if !overlay_tracks.is_empty() {
+        for overlay in &overlay_tracks {
+            if !overlay.transitions.is_empty() {
+                return Err(format!(
+                    "stage 'extract': track {}: xfade track transitions on the \
+                     overlay track are not supported yet ({} transition(s)); \
+                     overlay compositing cannot be combined with xfade joins \
+                     (remove the transition or the overlay track)",
+                    overlay.id,
+                    overlay.transitions.len()
+                ));
+            }
         }
         if !xfade_plans.is_empty() {
             return Err(format!(
                 "stage 'extract': track {}: xfade track transitions cannot be \
-                 combined with two-track overlay compositing yet ({} \
+                 combined with multi-track overlay compositing yet ({} \
                  transition(s) on the base track); remove the transition or \
-                 the overlay track, then export again",
+                 the overlay track(s), then export again",
                 track.id,
                 xfade_plans.len()
             ));
@@ -9916,18 +9977,20 @@ fn export_specs_from_project_core(
     // fully inside the clamped range, by name.
     let mut video_clips = video_clips;
 
-    // T2576 overlay append: judge the overlay track's OWN
-    // contiguity now -- gaps between overlay clips are allowed
-    // (absent specs; the builder's enable windows leave the base
-    // showing through), overlaps within the overlay reject by
-    // name, mirroring the base pass's tolerance and negative-start
-    // rule. The specs then append AFTER the base specs (the
-    // carrier order the concat builder partitions on), before the
-    // joins vec is sized, so `joins` stays parallel to the whole
-    // vec (`video.len() - 1`, all `None` -- transitions with an
-    // overlay already rejected above, so the extension pass below
-    // never sees these indices).
-    if let Some(overlay) = overlay_track {
+    // T2576/T2596 overlay append: judge EACH overlay track's OWN
+    // contiguity now -- gaps between overlay clips on that track
+    // are allowed (absent specs; the builder's enable windows
+    // leave the composite below showing through), overlaps
+    // within that overlay track reject by name citing its track
+    // id, mirroring the base pass's tolerance and negative-start
+    // rule. The specs then append AFTER the base specs in fold
+    // order (`overlay_tracks` order; the carrier order the
+    // concat builder partitions on, folding in vec order),
+    // before the joins vec is sized, so `joins` stays parallel
+    // to the whole vec (`video.len() - 1`, all `None` --
+    // transitions with any overlay already rejected above, so
+    // the extension pass below never sees these indices).
+    for (overlay, overlay_mapped) in overlay_tracks.iter().copied().zip(overlays_mapped) {
         for (index, (clip, spec)) in overlay_mapped.iter().enumerate() {
             if index == 0 {
                 if clip.start_time < -TOL_SEC {
@@ -14501,6 +14564,69 @@ mod tests {
     }
 
     #[test]
+    fn build_concat_export_args_overlay_three_track_golden_tmp0_tmp1() {
+        // T2596 builder golden: one base spec plus THREE overlay
+        // specs in vec (fold) order -- the shape a three-visible-
+        // track project extracts to when its middle track carries
+        // two clips and its top track one (extractor: base specs,
+        // then middle-track specs, then first-stored/top specs).
+        // The builder knows no track boundaries: it folds every
+        // overlay spec in vec order through `[tmp0]`, `[tmp1]`,
+        // and finally `[vout]`, each gated by its own absolute
+        // `timeline_start` window. No `[v]` label is emitted.
+        let mut mid1 = concat_clip("mid1.mp4", 0.0, 1.0, 0.0, 640, 360);
+        mid1.role = ClipRole::Overlay;
+        let mut mid2 = concat_clip("mid2.mp4", 0.0, 1.0, 2.0, 640, 360);
+        mid2.role = ClipRole::Overlay;
+        let mut top = concat_clip("top.mp4", 0.0, 1.0, 1.0, 640, 360);
+        top.role = ClipRole::Overlay;
+        let clips = [
+            concat_clip("base.mp4", 0.0, 4.0, 0.0, 1280, 720),
+            mid1,
+            mid2,
+            top,
+        ];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("overlay builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "base.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "mid1.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "mid2.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "top.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=4,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0/TB[ov0];[2:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+2/TB[ov1];[3:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+1/TB[ov2];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0,1)'[tmp0];[tmp0][ov1]overlay=eof_action=pass:enable='between(t,2,3)'[tmp1];[tmp1][ov2]overlay=eof_action=pass:enable='between(t,1,2)'[vout]",
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(str_args(&args), expected);
+    }
+
+    #[test]
     fn build_concat_export_args_overlay_role_partition_rejects_named() {
         let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
         overlay.role = ClipRole::Overlay;
@@ -14710,7 +14836,7 @@ mod tests {
     #[test]
     fn build_xfade_export_args_with_lut_burnin_overlay_inactive_delegates_active_rejects() {
         // T2587: with joins inactive (the padded all-`None` shape a
-        // two-track project carries) the xfade LUT/burn-in builders
+        // multi-track project carries) the xfade LUT/burn-in builders
         // delegate through the concat overlay graph, so their argv
         // is exactly the concat builders' `[vout] -> [vfinal]`
         // composition. With a join active the plain builder's
@@ -18116,7 +18242,7 @@ mod tests {
     }
 
     #[test]
-    fn export_specs_gapfilled_overlap_rejects_two_track_overlay_and_three_track_rejects()
+    fn export_specs_gapfilled_overlap_rejects_and_two_track_overlay_extracts()
     {
         // Overlap: clip-b starts at 2.0, inside clip-a's [0, 2.5).
         let mut value = export_spec_fx_base();
@@ -18174,7 +18300,12 @@ mod tests {
         assert!(graph.contains("between(t,0,1)"), "{graph}");
         assert!(graph.contains("[vout]"), "{graph}");
 
-        // A third visible visual track still rejects by name.
+        // T2596: a third visible visual track no longer rejects --
+        // three tracks extract base + overlays in fold order. This
+        // fixture's stored tracks are [v2, v1, a1, v3], so the
+        // visible stored order is [v2, v1, v3]: v3 (last stored,
+        // pushed after the audio track) is the base, v1 folds over
+        // it first, and v2 (first stored) folds last/on-top.
         let mut value = export_spec_fx_base();
         let tracks = value["timeline"]["tracks"].as_array_mut().expect("tracks");
         tracks.insert(
@@ -18191,17 +18322,46 @@ mod tests {
             vec![export_spec_fx_clip("clip-d", "m-d", "v3", 0.0, 1.0, 0.0)],
         ));
         let project = export_spec_fx_parse(value);
-        let err = export_specs_from_project_gapfilled(
+        let (video, _, _, joins) = export_specs_from_project_gapfilled(
             &project,
             &export_spec_fx_paths,
             1280,
             720,
         )
-        .expect_err("three video tracks must still fail gap-filled");
+        .expect("three video tracks extract base + overlays in fold order");
+        let sources: Vec<PathBuf> = video.iter().map(|spec| spec.source.clone()).collect();
+        assert_eq!(
+            sources,
+            vec![
+                PathBuf::from("media/m-d.mp4"),
+                PathBuf::from("media/m-a.mp4"),
+                PathBuf::from("media/m-b.mp4"),
+                PathBuf::from("media/m-c.mp4"),
+            ],
+            "{video:?}"
+        );
+        let roles: Vec<ClipRole> = video.iter().map(|spec| spec.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ClipRole::Base,
+                ClipRole::Overlay,
+                ClipRole::Overlay,
+                ClipRole::Overlay,
+            ]
+        );
+        assert_eq!(joins, vec![None, None, None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("three-track specs must build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
         assert!(
-            err.contains("multi-track compositing not supported yet")
-                && err.contains("3 visible"),
-            "{err}"
+            graph.contains(
+                "[vbase][ov0]overlay=eof_action=pass:enable='between(t,0,2.5)'[tmp0];\
+                 [tmp0][ov1]overlay=eof_action=pass:enable='between(t,2.5,4)'[tmp1];\
+                 [tmp1][ov2]overlay=eof_action=pass:enable='between(t,0,1)'[vout]"
+            ),
+            "{graph}"
         );
     }
 
@@ -18358,6 +18518,259 @@ mod tests {
         .expect_err("overlay transition must fail by name");
         assert!(
             err.contains("overlay track") && err.contains("xfade"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_gapfilled_three_visible_tracks_extracts_in_fold_order() {
+        // T2596: three visible visual tracks extract as base + two
+        // overlay tracks. Stored order (front-most at index 0) is
+        // [vtop, vmid, v1, a1] -- visible stored order
+        // [vtop, vmid, v1] -- so painter order last-to-first
+        // (web `getVisibleTrackRenderOrder`,
+        // `timeline-items.ts:57-69`) makes v1 (clip-a/clip-b) the
+        // base, vmid folds over it FIRST, and vtop (first stored)
+        // folds LAST/on-top. Specs therefore append base first,
+        // then mid, then top -- NOT stored order (top before mid).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "vtop",
+                "video",
+                vec![export_spec_fx_clip("clip-top", "m-top", "vtop", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            1,
+            export_spec_fx_track(
+                "vmid",
+                "video",
+                vec![export_spec_fx_clip("clip-mid", "m-mid", "vmid", 0.0, 1.0, 0.0)],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let (video, audio, duration, joins) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("three-track project must extract base + two overlays");
+        let sources: Vec<PathBuf> = video.iter().map(|spec| spec.source.clone()).collect();
+        assert_eq!(
+            sources,
+            vec![
+                PathBuf::from("media/m-a.mp4"),
+                PathBuf::from("media/m-b.mp4"),
+                PathBuf::from("media/m-mid.mp4"),
+                PathBuf::from("media/m-top.mp4"),
+            ],
+            "spec order is base, then fold order (mid before top): {video:?}"
+        );
+        let roles: Vec<ClipRole> = video.iter().map(|spec| spec.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ClipRole::Base,
+                ClipRole::Base,
+                ClipRole::Overlay,
+                ClipRole::Overlay,
+            ]
+        );
+        let starts: Vec<f64> = video.iter().map(|spec| spec.timeline_start).collect();
+        assert_eq!(starts, vec![0.0, 2.5, 0.0, 0.0]);
+        assert!(!video.iter().any(export_spec_is_black_gap), "{video:?}");
+        assert_eq!(joins, vec![None, None, None], "joins stay parallel to the vec");
+        assert_eq!(duration, 6.0);
+        assert_eq!(audio.len(), 1, "audio delegation unchanged");
+        // The builder folds in vec order: mid (ov0) over [vbase]
+        // into [tmp0], then top (ov1) into [vout].
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("three-track specs must build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.contains(
+                "[vbase][ov0]overlay=eof_action=pass:enable='between(t,0,1)'[tmp0];\
+                 [tmp0][ov1]overlay=eof_action=pass:enable='between(t,0,1)'[vout]"
+            ),
+            "{graph}"
+        );
+
+        // The base/ranged entries keep the legacy multi-track
+        // reject for any count >= 2 (overlay remains the
+        // full-file gap-filled entry only).
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("base entry must still reject three tracks");
+        assert!(
+            err.contains("multi-track compositing not supported yet") && err.contains("3 visible"),
+            "{err}"
+        );
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 4.0)),
+        )
+        .expect_err("ranged entry must still reject three tracks");
+        assert!(
+            err.contains("multi-track compositing not supported yet") && err.contains("3 visible"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_gapfilled_three_tracks_middle_overlay_gap_absent_spec() {
+        // T2596: a gap on the MIDDLE overlay track (between its
+        // two clips, [1, 3)) emits NO spec for that track -- no
+        // black segment in the overlay region -- while the base
+        // and the top track extract untouched. Stored order is
+        // [vtop, vmid, v1, a1] as in the fold-order test above.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "vtop",
+                "video",
+                vec![export_spec_fx_clip("clip-top", "m-top", "vtop", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            1,
+            export_spec_fx_track(
+                "vmid",
+                "video",
+                vec![
+                    export_spec_fx_clip("clip-mid1", "m-mid1", "vmid", 0.0, 1.0, 0.0),
+                    export_spec_fx_clip("clip-mid2", "m-mid2", "vmid", 3.0, 1.0, 0.0),
+                ],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, joins) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("gapped middle overlay track must extract");
+        let sources: Vec<PathBuf> = video.iter().map(|spec| spec.source.clone()).collect();
+        assert_eq!(
+            sources,
+            vec![
+                PathBuf::from("media/m-a.mp4"),
+                PathBuf::from("media/m-b.mp4"),
+                PathBuf::from("media/m-mid1.mp4"),
+                PathBuf::from("media/m-mid2.mp4"),
+                PathBuf::from("media/m-top.mp4"),
+            ],
+            "{video:?}"
+        );
+        let roles: Vec<ClipRole> = video.iter().map(|spec| spec.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ClipRole::Base,
+                ClipRole::Base,
+                ClipRole::Overlay,
+                ClipRole::Overlay,
+                ClipRole::Overlay,
+            ]
+        );
+        let starts: Vec<f64> = video.iter().map(|spec| spec.timeline_start).collect();
+        assert_eq!(starts, vec![0.0, 2.5, 0.0, 3.0, 0.0]);
+        assert!(
+            !video.iter().any(export_spec_is_black_gap),
+            "overlay gaps are absent specs, never black segments: {video:?}"
+        );
+        assert_eq!(joins, vec![None, None, None, None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(!graph.contains("color=c=black"), "{graph}");
+        assert!(
+            graph.contains(
+                "[vbase][ov0]overlay=eof_action=pass:enable='between(t,0,1)'[tmp0];\
+                 [tmp0][ov1]overlay=eof_action=pass:enable='between(t,3,4)'[tmp1];\
+                 [tmp1][ov2]overlay=eof_action=pass:enable='between(t,0,1)'[vout]"
+            ),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn export_specs_gapfilled_three_tracks_middle_overlap_and_transition_reject_named() {
+        // T2596 per-track rejects: an overlap WITHIN the middle
+        // overlay track rejects citing that track, and a
+        // transition on ANY overlay track (here the middle one,
+        // not just the first-stored/top one) rejects by name.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "vtop",
+                "video",
+                vec![export_spec_fx_clip("clip-top", "m-top", "vtop", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            1,
+            export_spec_fx_track(
+                "vmid",
+                "video",
+                vec![
+                    export_spec_fx_clip("clip-mid1", "m-mid1", "vmid", 0.0, 2.0, 0.0),
+                    export_spec_fx_clip("clip-mid2", "m-mid2", "vmid", 1.0, 1.0, 0.0),
+                ],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("middle-track overlap must fail by name");
+        assert!(
+            err.contains("overlay track vmid") && err.contains("overlap"),
+            "{err}"
+        );
+
+        // Transition on the middle overlay track: stored tracks
+        // are [vtop, vmid, v1, a1], so index 1 is vmid.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "vtop",
+                "video",
+                vec![export_spec_fx_clip("clip-top", "m-top", "vtop", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            1,
+            export_spec_fx_track(
+                "vmid",
+                "video",
+                vec![export_spec_fx_clip("clip-mid1", "m-mid1", "vmid", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"][1]["transitions"] = serde_json::json!([
+            export_spec_fx_transition(
+                "t-mid",
+                "clip-mid1",
+                "clip-x",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("middle-track transition must fail by name");
+        assert!(
+            err.contains("track vmid") && err.contains("overlay track") && err.contains("xfade"),
             "{err}"
         );
     }
