@@ -464,6 +464,45 @@
 //! tail in `reframe.rs`). Detection is heuristic-only (skin-tone
 //! fallback; no person matte exists natively).
 //!
+//! HSL-by-color sector section (T2784, migration 3.5.4):
+//! [`render_hsl_sectors_section`] mounts in [`render_inspector`]
+//! after Blending for visual kinds whenever the view carries a
+//! [`ClipPropsView::hsl_sectors`] snapshot, hosting the lib editor
+//! (`crate::color::render_hsl_sectors_section`, T2714: eight sector
+//! tabs with hue / saturation / luminance sliders) inside a
+//! `"Color"` collapsing section. Read-first audit (T2784): this
+//! file has NO inspector colour section and NO scalar-HSL row to
+//! slot the editor after — the scalar HSL controls live in the
+//! app Color window (`crate::color::render_color_grade_section`
+//! over `ColorGradeState`, seeded via
+//! `color_grade_state_from_color_grading`, whose absent-grading
+//! identity seed this snapshot mirrors). The section is therefore
+//! new here, gated like the other visual-effect snapshots
+//! (Crop / Green Screen / Blending: visual kind + `Some`
+//! snapshot), and — like Motion Tracking / Auto-reframe — it has
+//! no [`INSPECTOR_SECTION_TITLES`] tab entry, so the tab count
+//! and numbering are unchanged. Seeding is clip-local and
+//! resolved: `from_model_clip*` seeds via
+//! [`hsl_sectors_props_from_model_clip`] from
+//! `clip.color_grading` (present ->
+//! `crate::color::hsl_sectors_from_color_grading`, absent ->
+//! the resolved identity sectors, the scalar/crop identity-seed
+//! precedent — identity stays `Some` under sanitize; the
+//! identity-to-`None` "nothing to apply" resolution happens
+//! downstream in preview/export, see [`ClipPropsView::hsl_sectors`]).
+//! [`ClipPropsView::apply_to_model_clip`] deliberately does not
+//! write the snapshot back and neither `changed_fields` list
+//! reports it (the crop/blend app-boundary seam): the app host
+//! (STOP-reported hunk) diffs with
+//! [`hsl_sectors_differ_from_model`] and writes
+//! `crate::color::with_hsl_sectors` into `clip.color_grading`.
+//! Preview (T2725) and export (T2741/T2748) already consume the
+//! sectors from the persisted model grading, so an applied edit
+//! is live in both with no further feed wiring. Multi-clip
+//! merge: [`merge_hsl_sectors`] is the unanimity helper (T2709);
+//! the app host's merge call site / clear is STOP-reported (see
+//! the field docs).
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -944,6 +983,17 @@ pub const WARP_NO_ANALYSIS_LABEL: &str = "No warp analysis stored";
 /// shape check (T2689) — the raw counts are still read out.
 pub const WARP_ANALYSIS_INVALID_LABEL: &str =
     "Stored warp analysis is not a valid v4 analysis";
+/// Honest scope note shown in the HSL-by-Color section (T2784):
+/// the per-sector adjustments live on this clip
+/// (`clip.color_grading.hsl` arrays), but this section only edits
+/// the view snapshot — persistence is the app host's apply-time
+/// merge via [`hsl_sectors_differ_from_model`] /
+/// `crate::color::with_hsl_sectors` (see
+/// [`ClipPropsView::hsl_sectors`]); `apply_to_model_clip` never
+/// writes it. Once applied, preview and export already consume
+/// the persisted sectors.
+pub const HSL_SECTORS_APPLY_NOTE: &str =
+    "Per-color HSL lives on this clip's color grading — edits save via the app's inspector apply (the model adapter preserves the stored grading untouched)";
 /// Empty-state heading shown when no clip is selected (T2694): the
 /// web inspector's `EmptyState` heading verbatim
 /// (`InspectorPanel.tsx`: "Nothing selected").
@@ -1660,7 +1710,8 @@ pub fn merged_volume_db(values: &[f32]) -> Option<f32> {
 /// Multi-clip snapshot merges (T2709, migration 3.5.1 remainder):
 /// pure unanimity helpers for the per-clip snapshot fields of
 /// [`ClipPropsView`] (`transition` / `multicam` / `crop` / `loudness`
-/// / `masks` / `greenscreen` / `blend` / `anchor` / `warp`), used by
+/// / `masks` / `greenscreen` / `blend` / `anchor` / `warp` /
+/// `hsl_sectors` (T2784)), used by
 /// the app host to build the multi-selection seed view instead of
 /// blanket-clearing every snapshot to `None` (which hid unanimous
 /// sections) or leaking the first clip's snapshot (which showed
@@ -2094,6 +2145,43 @@ pub fn merge_warp_props(views: &[ClipPropsView]) -> Option<WarpProps> {
                         sanitize_warp_props(&mut clean);
                         clean
                     })
+            })
+            .collect(),
+    )
+}
+
+/// Merge the HSL-by-color sector snapshot (T2784, the T2709
+/// unanimity pattern): `Some` the first view's sanitized
+/// [`crate::color::HslSectors`] when every view carries a
+/// snapshot and all sanitized sector arrays compare equal
+/// (exact `==` after [`sanitize_hsl_sectors_props`] — the
+/// [`hsl_sectors_differ_from_model`] compare), else `None`.
+/// There is no `resolved` flag to gate on (every seeded
+/// snapshot is resolved; see [`ClipPropsView::hsl_sectors`]),
+/// so presence must simply be unanimous: a mixed presence or
+/// mixed sectors clears to `None`, which hides the Color
+/// section in [`render_inspector`]. An identity snapshot is a
+/// real unanimous value here (it merges to `Some(identity)`),
+/// exactly as it seeds single-clip. Pure.
+///
+/// App wiring (STOP-reported, `app.rs`
+/// `merge_inspector_seed_views`): either assign
+/// `merged.hsl_sectors = inspector::merge_hsl_sectors(views);`
+/// beside the other `merged.*` snapshot merges (after
+/// `merged.warp = ...`), or clear unconditionally with
+/// `merged.hsl_sectors = None;` beside the speed-ramp clear —
+/// until one of those lands, a merged multi view keeps the
+/// first view's clone untouched.
+pub fn merge_hsl_sectors(views: &[ClipPropsView]) -> Option<crate::color::HslSectors> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| {
+                view.hsl_sectors.as_ref().map(|sectors| {
+                    let mut clean = *sectors;
+                    sanitize_hsl_sectors_props(&mut clean);
+                    clean
+                })
             })
             .collect(),
     )
@@ -3183,6 +3271,77 @@ pub struct ClipPropsView {
     /// [`sanitize`](Self::sanitize) via [`sanitize_reframe_props`]
     /// (padding `0..=1`; the request flag is preserved).
     pub reframe: Option<ReframeProps>,
+    /// HSL-by-color sector snapshot for the Color section
+    /// (T2784, migration 3.5.4): this clip's per-hue-sector HSL
+    /// adjustments as a [`crate::color::HslSectors`] clone (eight
+    /// sectors; hue degrees, saturation / luminance fractions —
+    /// the stored `HslValues` scales); `None` only on unseeded
+    /// views ([`ClipPropsView::new`] — no clip to read). Only
+    /// shown for visual kinds when `Some` (see
+    /// [`render_inspector`], after Blending — like Motion
+    /// Tracking it has no tab-bar title of its own; the
+    /// `"Color"` collapsing header is not a tab entry).
+    ///
+    /// Seeding verdict (read-first, T2784): the data is
+    /// clip-local — `clip.color_grading.hsl` arrays of
+    /// `model::ClipColorGrading` — so `from_model_clip*` seeds
+    /// it *resolved* via [`hsl_sectors_props_from_model_clip`]:
+    /// a present grading reads through
+    /// `crate::color::hsl_sectors_from_color_grading` (per
+    /// sector, sanitized; absent `hsl` inside a present
+    /// grading reads as identity), and an absent grading
+    /// (`color_grading == None`) seeds the resolved identity
+    /// sectors. That absent case mirrors the scalar-HSL seed
+    /// exactly: the app Color window seeds its scalar
+    /// `ColorGradeState` from `color_grade_state_from_color_grading`
+    /// over `unwrap_or_default()` (absent -> identity default,
+    /// still a resolved panel state), and the inspector's own
+    /// clip-local snapshots do the same (crop identity, T2549;
+    /// blend Normal/100, T2624), so a grade can be created
+    /// where none existed.
+    ///
+    /// Identity resolution: [`sanitize`](Self::sanitize) keeps
+    /// an identity snapshot as `Some` — the scalar/crop
+    /// precedent above (identity is a meaningful resolved,
+    /// editable state here), NOT the preview/export effective
+    /// semantics (`preview.rs` `effective_hsl_sectors` /
+    /// `export.rs` `extracted_hsl_sectors` map identity to
+    /// `None` = "nothing to apply"). The two resolutions are
+    /// exact inverses at their own boundaries: the view keeps
+    /// `Some(identity)` so the section always shows for a
+    /// seeded visual clip, while the model-fed preview/export
+    /// paths read the persisted grading and apply nothing for
+    /// identity. [`hsl_sectors_differ_from_model`] bridges
+    /// them (identity snapshot vs absent/identity model == no
+    /// diff).
+    ///
+    /// App-boundary seam (like [`crop`](Self::crop)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere —
+    /// `clip.color_grading` is preserved untouched — and
+    /// neither `changed_fields` list reports it, so edits
+    /// never dirty the view; `refreshed_from_model` likewise
+    /// preserves it untouched. Persistence is the app host's
+    /// job at apply time (STOP-reported hunk, beside the
+    /// scalar-HSL apply in `app.rs`): when
+    /// [`hsl_sectors_differ_from_model`] reports a diff, write
+    /// `clip.color_grading = Some(crate::color::with_hsl_sectors(
+    /// existing_or_default, sectors))` plus the dirty tail
+    /// (`mark_dirty`). Sequencing warning for that hunk (from
+    /// `crate::color::with_hsl_sectors`): the scalar merge
+    /// (`with_color_grade_state`) broadcasts the scalar HSL
+    /// over all eight sectors, so when both merges run for one
+    /// edit the sector merge must land LAST for `hsl` to
+    /// preserve per-sector variation. Once persisted, no
+    /// further feed wiring is needed: preview already reads
+    /// the sectors from the model grading (T2725,
+    /// `current_preview_hsl_sectors` in `app.rs`) and export
+    /// derives its LUT stage from the same carrier
+    /// (T2741/T2748). Sanitized by [`sanitize`](Self::sanitize)
+    /// via [`sanitize_hsl_sectors_props`] (`HslSectors::sanitize`:
+    /// hue `-180..=180`, saturation / luminance `-1..=1`,
+    /// non-finite -> neutral `0`).
+    pub hsl_sectors: Option<crate::color::HslSectors>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -3342,6 +3501,7 @@ impl ClipPropsView {
             anchor: None,
             warp: None,
             reframe: None,
+            hsl_sectors: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -3477,6 +3637,15 @@ impl ClipPropsView {
         // click (see `reframe`).
         if let Some(reframe) = self.reframe.as_mut() {
             sanitize_reframe_props(reframe);
+        }
+        // HSL-by-color sectors snapshot (T2784): sector ranges
+        // via `sanitize_hsl_sectors_props` (`HslSectors::sanitize`).
+        // `Some` stays `Some` even at identity — the scalar/crop
+        // resolved-identity precedent (see `hsl_sectors`); the
+        // preview/export identity-to-`None` resolution happens
+        // on the model side, downstream of this snapshot.
+        if let Some(sectors) = self.hsl_sectors.as_mut() {
+            sanitize_hsl_sectors_props(sectors);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -3887,6 +4056,14 @@ impl ClipPropsView {
             // `transform.fitMode` is read at apply time by the
             // app host, not seeded into the snapshot.
             reframe: reframe_props_from_model_clip(clip),
+            // HSL-by-color sectors snapshot (T2784): seeded
+            // *resolved* from the clip's own `color_grading.hsl`
+            // arrays via `hsl_sectors_props_from_model_clip`
+            // (present grading -> per-sector read, absent ->
+            // resolved identity — the scalar/crop identity-seed
+            // precedent; see `hsl_sectors`). Clip-local data, so
+            // no app-host resolution is needed.
+            hsl_sectors: hsl_sectors_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -4074,7 +4251,12 @@ impl ClipPropsView {
     /// `Point::extra` keys are preserved untouched; the app host
     /// diffs with [`anchor_props_differ_from_model`] and assigns
     /// [`AnchorProps::to_model_anchor_pair`] components at its
-    /// boundary (see that field). All other
+    /// boundary (see that field). [`hsl_sectors`](Self::hsl_sectors)
+    /// is likewise not written (T2784 seam, crop-shaped):
+    /// `clip.color_grading` is preserved untouched; the app host
+    /// diffs with [`hsl_sectors_differ_from_model`] and writes
+    /// `crate::color::with_hsl_sectors` at its boundary (see
+    /// that field). All other
     /// model fields (identity, in/out points, other
     /// effects, ...) are left untouched.
     ///
@@ -4174,6 +4356,11 @@ impl ClipPropsView {
         // (components and `Point::extra` alike) is preserved
         // untouched — the app host assigns the snapshot's pair
         // on an `anchor_props_differ_from_model` diff.
+        // `hsl_sectors` is likewise deliberately not written
+        // (T2784 seam, see the doc comment): `clip.color_grading`
+        // is preserved untouched — the app host writes it via
+        // `crate::color::with_hsl_sectors` on an
+        // `hsl_sectors_differ_from_model` diff.
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -4277,7 +4464,11 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// `anchor` (the Transform section's anchor snapshot, T2624 —
 /// likewise not written back here although it lives at
 /// `transform.anchor`; the host diffs it via
-/// [`anchor_props_differ_from_model`]), and
+/// [`anchor_props_differ_from_model`]),
+/// `hsl_sectors` (the Color section's sector snapshot, T2784 —
+/// likewise not written back here although the sectors live at
+/// `color_grading.hsl`; the host diffs it via
+/// [`hsl_sectors_differ_from_model`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -4449,6 +4640,9 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// never reported here — they are diffed against the model clip
 /// by the app host via [`blend_props_differ_from_model`] /
 /// [`anchor_props_differ_from_model`], not view-vs-view. The
+/// `hsl_sectors` snapshot (T2784) is likewise never reported
+/// here — it is diffed against the model clip by the app host
+/// via [`hsl_sectors_differ_from_model`], not view-vs-view. The
 /// `planar` snapshot (T2674) is likewise never reported by
 /// either list — it has no model counterpart at all (its
 /// Track-button flag is consumed by the app host, not diffed —
@@ -4573,7 +4767,8 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
 /// `preserve_end`, `muted`, text fields, the transition snapshot,
 /// the greenscreen snapshot, the blend snapshot, the anchor
-/// snapshot, the warp snapshot (T2689), the planar snapshot)
+/// snapshot, the warp snapshot (T2689), the planar snapshot, the
+/// hsl_sectors snapshot (T2784))
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), and the base speed rate
@@ -7981,6 +8176,112 @@ fn show_anchor_controls(ui: &mut egui::Ui, props: &mut AnchorProps) {
     anchor_row(ui, &mut props.y, "Anchor Y");
     sanitize_anchor_props(props);
     ui.label(egui::RichText::new(ANCHOR_APPLY_NOTE).small().weak());
+}
+
+/// Sanitize an HSL-by-color sector snapshot in place (T2784):
+/// delegate to [`crate::color::HslSectors::sanitize`] — hue
+/// clamped to `-180..=180` degrees, saturation / luminance to
+/// `-1..=1`, non-finite entries neutral `0.0`. An identity
+/// snapshot stays a valid snapshot (the scalar/crop
+/// resolved-identity precedent — see
+/// [`ClipPropsView::hsl_sectors`]); there is no drop-to-`None`
+/// rule here, unlike the multicam blank-id drop.
+pub fn sanitize_hsl_sectors_props(sectors: &mut crate::color::HslSectors) {
+    sectors.sanitize();
+}
+
+/// Resolved HSL-by-color sector snapshot from a model clip
+/// (T2784) — the seeding entry point for `from_model_clip*`:
+/// always `Some`, because the sectors are clip-local data
+/// (`clip.color_grading.hsl`) fully readable here. A present
+/// grading reads per sector through
+/// `crate::color::hsl_sectors_from_color_grading` (missing /
+/// short carrier arrays read as neutral per sector, entries
+/// past the sector count ignored, everything sanitized); an
+/// absent grading — or a present grading with no `hsl` —
+/// seeds the resolved identity sectors. That absent case
+/// mirrors the scalar-HSL seed: the scalar panel state comes
+/// from `crate::color::color_grade_state_from_color_grading`
+/// over an absent grading read as the identity default (the
+/// app host's `unwrap_or_default()` in `reconcile_inspector`),
+/// so — exactly like the crop identity seed (T2549) — a
+/// sector grade can be created where none existed, and
+/// [`hsl_sectors_differ_from_model`] reports no diff for the
+/// untouched identity snapshot against an absent grading.
+/// Pure: reads `clip` only.
+pub fn hsl_sectors_props_from_model_clip(clip: &model::Clip) -> Option<crate::color::HslSectors> {
+    Some(match clip.color_grading.as_ref() {
+        Some(grading) => crate::color::hsl_sectors_from_color_grading(grading),
+        None => crate::color::HslSectors::default(),
+    })
+}
+
+/// Whether an HSL-by-color sector snapshot differs from the
+/// model clip's sectors (T2784) — the app host's apply-time
+/// diff (the crop snapshot's [`crop_props_differ_from_model`]
+/// precedent; here the comparison target is the clip itself,
+/// since the sectors are clip-local in `color_grading.hsl`):
+/// the snapshot is pushed through the carrier round-trip
+/// `crate::color::with_hsl_sectors` (over the clip's existing
+/// grading, or the default grading when absent) and re-read
+/// with `crate::color::hsl_sectors_from_color_grading`, then
+/// compared (exact `==`, the file's no-epsilon convention)
+/// against the resolved seed from
+/// [`hsl_sectors_props_from_model_clip`] — both sides
+/// sanitized, so a snapshot that only differs by an
+/// out-of-range / non-finite spelling of the stored sectors
+/// (or by `-0.0`) never differs, and writing the snapshot
+/// through `with_hsl_sectors` makes the differ report `false`
+/// (the round-trip test). Carrier-only spelling (stored
+/// arrays longer than the sector count, `HslValues::extra`,
+/// every other grading field) has no snapshot counterpart
+/// and is never compared. Identity semantics mirror the
+/// scalar seed: an identity snapshot against an
+/// absent/identity model never differs; against a
+/// non-identity stored grade it does (applying it writes
+/// explicit zero arrays via `with_hsl_sectors`, the
+/// web-neutral shape — the reset-all path). Pure: reads both
+/// inputs only, never mutates either.
+pub fn hsl_sectors_differ_from_model(
+    sectors: &crate::color::HslSectors,
+    clip: &model::Clip,
+) -> bool {
+    let seeded =
+        hsl_sectors_props_from_model_clip(clip).expect("hsl_sectors seed is always Some");
+    let existing = clip.color_grading.clone().unwrap_or_default();
+    let written = crate::color::with_hsl_sectors(&existing, sectors);
+    let round_tripped = crate::color::hsl_sectors_from_color_grading(&written);
+    round_tripped != seeded
+}
+
+/// Render the Color section's HSL-by-color editor (T2784,
+/// migration 3.5.4): a `"Color"` collapsing section hosting the
+/// lib sector editor
+/// (`crate::color::render_hsl_sectors_section`, T2714 — eight
+/// sector tabs, hue / saturation / luminance sliders, per-colour
+/// and reset-all buttons, sanitized after the controls) over a
+/// [`crate::color::HslSectors`] snapshot, plus
+/// [`HSL_SECTORS_APPLY_NOTE`]. Sanitizes first (idempotent).
+///
+/// Honest scope: this fn only edits view state — persistence
+/// is the app host's apply (see [`ClipPropsView::hsl_sectors`]).
+/// Read-first audit: there is no scalar-HSL row in this file to
+/// host the editor *after* (the scalar controls live in the
+/// app Color window over `ColorGradeState`), so the lib label
+/// `"HSL by Color"` renders as the subsection heading under
+/// this section's `"Color"` header. [`render_inspector`] calls
+/// this for visual kinds carrying a snapshot, after Blending
+/// (no tab-bar title — the Motion Tracking precedent); also
+/// callable standalone.
+pub fn render_hsl_sectors_section(ui: &mut egui::Ui, sectors: &mut crate::color::HslSectors) {
+    sanitize_hsl_sectors_props(sectors);
+    let _ = egui::CollapsingHeader::new("Color")
+        .default_open(true)
+        .show(ui, |ui| {
+            crate::color::render_hsl_sectors_section(ui, sectors);
+            ui.label(egui::RichText::new(HSL_SECTORS_APPLY_NOTE).small().weak());
+        });
+    sanitize_hsl_sectors_props(sectors);
 }
 
 /// Clamp a loudness target into `-40..=-5` LUFS (T2582): finite input
@@ -11517,6 +11818,33 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     }
                     if let Some(blend) = clip.blend.as_mut() {
                         render_blending_section(ui, blend);
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Color / HSL by color (T2784, migration 3.5.4):
+            // placed after Blending (its visual-effect
+            // neighbour), before Linked, and shown for visual
+            // kinds when the view carries an hsl_sectors
+            // snapshot (seeded resolved by `from_model_clip*`
+            // from `color_grading.hsl` — identity when the clip
+            // carries no grading yet; see
+            // `ClipPropsView::hsl_sectors`). There is no
+            // scalar-HSL row in this file to host it after (the
+            // scalar controls live in the app Color window), so
+            // this is a new `"Color"` section hosting only the
+            // sector editor. The section edits the snapshot
+            // only; persistence is the app host's apply, and
+            // its own `HSL_SECTORS_APPLY_NOTE` says as much
+            // in-panel. Like Motion Tracking it has no tab-bar
+            // title (no `pending_inspector_tab_scroll` and no
+            // `INSPECTOR_SECTION_TITLES` entry).
+            if clip.kind.is_visual() {
+                let hsl_sectors_is_some = clip.hsl_sectors.is_some();
+                if hsl_sectors_is_some {
+                    if let Some(sectors) = clip.hsl_sectors.as_mut() {
+                        render_hsl_sectors_section(ui, sectors);
                     }
                     ui.add_space(8.0);
                 }
@@ -17837,6 +18165,364 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.crop, None);
+    }
+
+    // --- hsl-by-color sector snapshot (T2784, migration 3.5.4) ---
+
+    /// The sectors carried by [`graded_model_clip`].
+    fn graded_sectors() -> crate::color::HslSectors {
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[0] = 30.0;
+        sectors.saturation[1] = 0.25;
+        sectors.luminance[2] = -0.125;
+        sectors.hue[7] = -45.0;
+        sectors
+    }
+
+    /// Model clip carrying a stored `color_grading.hsl` grade
+    /// (written through the lib carrier merge, plus an unknown
+    /// top-level grading key the sector snapshot never reads).
+    fn graded_model_clip() -> crate::model::Clip {
+        let mut clip = sample_model_clip();
+        let mut grading = crate::color::with_hsl_sectors(
+            &crate::model::ClipColorGrading::default(),
+            &graded_sectors(),
+        );
+        grading.extra.insert(
+            "futureGradingField".to_string(),
+            serde_json::json!("kept"),
+        );
+        clip.color_grading = Some(grading);
+        clip
+    }
+
+    #[test]
+    fn hsl_sectors_seed_from_model_and_defaults() {
+        // Absent grading: resolved identity seed (the scalar /
+        // crop identity-seed precedent), in the free helper and
+        // in `from_model_clip*`; `new()` (no clip) stays `None`.
+        let plain = sample_model_clip();
+        assert_eq!(plain.color_grading, None);
+        let seeded = hsl_sectors_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(seeded, crate::color::HslSectors::default());
+        assert!(seeded.is_identity());
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).hsl_sectors,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").hsl_sectors, None);
+
+        // Present grading with no `hsl` sub-object: identity too.
+        let mut no_hsl = sample_model_clip();
+        no_hsl.color_grading = Some(crate::model::ClipColorGrading::default());
+        assert_eq!(
+            hsl_sectors_props_from_model_clip(&no_hsl),
+            Some(crate::color::HslSectors::default())
+        );
+
+        // Stored grade: per-sector read through the lib carrier
+        // conversion, in the free helper and in `from_model_clip*`.
+        let graded = graded_model_clip();
+        let expected = graded_sectors();
+        assert_eq!(
+            crate::color::hsl_sectors_from_color_grading(
+                graded.color_grading.as_ref().expect("grading")
+            ),
+            expected
+        );
+        let seeded = hsl_sectors_props_from_model_clip(&graded).expect("stored seeds");
+        assert_eq!(seeded, expected);
+        assert_eq!(seeded.hue[0], 30.0);
+        assert_eq!(seeded.saturation[1], 0.25);
+        assert_eq!(seeded.luminance[2], -0.125);
+        assert_eq!(seeded.hue[7], -45.0);
+        assert!(!seeded.is_identity());
+        assert_eq!(
+            ClipPropsView::from_model_clip(&graded).hsl_sectors,
+            Some(seeded)
+        );
+
+        // Wild stored spellings sanitize on seed: out-of-range
+        // clamps, non-finite neutralizes, short arrays read as
+        // neutral past their end.
+        let mut wild = sample_model_clip();
+        wild.color_grading = Some(crate::model::ClipColorGrading {
+            hsl: Some(crate::model::HslValues {
+                hue: vec![999.0, f64::NAN],
+                saturation: vec![2.0],
+                luminance: vec![-2.0, 0.5, 9.0],
+                extra: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        let seeded = hsl_sectors_props_from_model_clip(&wild).expect("wild seeds");
+        assert_eq!(seeded.hue[0], 180.0);
+        assert_eq!(seeded.hue[1], 0.0);
+        assert_eq!(seeded.hue[2], 0.0);
+        assert_eq!(seeded.saturation[0], 1.0);
+        assert_eq!(seeded.saturation[1], 0.0);
+        assert_eq!(seeded.luminance[0], -1.0);
+        assert_eq!(seeded.luminance[1], 0.5);
+        assert_eq!(seeded.luminance[2], 1.0);
+    }
+
+    #[test]
+    fn hsl_sectors_sanitize_clamps_and_keeps_identity_some() {
+        // Out-of-range clamps; non-finite neutralizes (hue is
+        // degrees `-180..=180`, saturation/luminance `-1..=1`).
+        let mut wild = crate::color::HslSectors::default();
+        wild.hue[0] = 999.0;
+        wild.hue[1] = -999.0;
+        wild.hue[2] = f64::NAN;
+        wild.saturation[0] = 2.0;
+        wild.saturation[1] = -2.0;
+        wild.saturation[2] = f64::INFINITY;
+        wild.luminance[0] = -5.0;
+        wild.luminance[1] = 5.0;
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.hsl_sectors = Some(wild);
+        view.sanitize();
+        let sectors = view.hsl_sectors.expect("snapshot stays Some");
+        assert_eq!(sectors.hue[0], 180.0);
+        assert_eq!(sectors.hue[1], -180.0);
+        assert_eq!(sectors.hue[2], 0.0);
+        assert_eq!(sectors.saturation[0], 1.0);
+        assert_eq!(sectors.saturation[1], -1.0);
+        assert_eq!(sectors.saturation[2], 0.0);
+        assert_eq!(sectors.luminance[0], -1.0);
+        assert_eq!(sectors.luminance[1], 1.0);
+
+        // Identity stays `Some` (the documented scalar/crop
+        // precedent — NOT the preview/export identity-to-`None`
+        // effective resolution), and `None` stays `None`.
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        let mut neutral = crate::color::HslSectors::default();
+        neutral.saturation[0] = f64::NAN;
+        view.hsl_sectors = Some(neutral);
+        view.sanitize();
+        assert_eq!(view.hsl_sectors, Some(crate::color::HslSectors::default()));
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.sanitize();
+        assert_eq!(view.hsl_sectors, None);
+
+        // In-range sectors are kept verbatim (idempotent) via
+        // the free helper.
+        let mut clean = graded_sectors();
+        let before = clean;
+        sanitize_hsl_sectors_props(&mut clean);
+        assert_eq!(clean, before);
+    }
+
+    #[test]
+    fn hsl_sectors_differ_round_trip_through_carrier() {
+        // Freshly seeded snapshots never differ (stored grade
+        // and absent grading alike).
+        let graded = graded_model_clip();
+        let seeded = hsl_sectors_props_from_model_clip(&graded).expect("seeded");
+        assert!(!hsl_sectors_differ_from_model(&seeded, &graded));
+
+        let plain = sample_model_clip();
+        let identity = hsl_sectors_props_from_model_clip(&plain).expect("seeded identity");
+        assert!(!hsl_sectors_differ_from_model(&identity, &plain));
+
+        // An edited sector differs...
+        let mut edited = seeded.clone();
+        edited.hue[3] = 15.0;
+        edited.saturation[3] = 0.5;
+        assert!(hsl_sectors_differ_from_model(&edited, &graded));
+        assert!(hsl_sectors_differ_from_model(&edited, &plain));
+
+        // ...and writing it through the carrier merge makes the
+        // differ report no diff (and reseeds to the edit).
+        let mut written = graded.clone();
+        let existing = written.color_grading.clone().expect("grading");
+        written.color_grading = Some(crate::color::with_hsl_sectors(&existing, &edited));
+        assert!(!hsl_sectors_differ_from_model(&edited, &written));
+        assert_eq!(hsl_sectors_props_from_model_clip(&written), Some(edited.clone()));
+
+        // Identity against a stored grade differs (reset-all
+        // writes explicit zero arrays); the stored seed against
+        // an ungraded clip differs (cross-clip).
+        assert!(hsl_sectors_differ_from_model(&identity, &graded));
+        assert!(hsl_sectors_differ_from_model(&seeded, &plain));
+
+        // Sanitized-equal spellings never differ: a wild hue
+        // that clamps to the stored sector compares equal after
+        // the carrier round-trip.
+        let mut capped = seeded.clone();
+        capped.hue[0] = 180.0;
+        let mut capped_clip = plain.clone();
+        capped_clip.color_grading = Some(crate::color::with_hsl_sectors(
+            &crate::model::ClipColorGrading::default(),
+            &capped,
+        ));
+        let mut wild_spelling = capped.clone();
+        wild_spelling.hue[0] = 999.0;
+        assert!(!hsl_sectors_differ_from_model(&wild_spelling, &capped_clip));
+        wild_spelling.hue[0] = 179.0;
+        assert!(hsl_sectors_differ_from_model(&wild_spelling, &capped_clip));
+
+        // Pure: the differ mutates neither input.
+        let clip_before = graded.clone();
+        let sectors_before = edited.clone();
+        let _ = hsl_sectors_differ_from_model(&edited, &graded);
+        assert_eq!(graded, clip_before);
+        assert_eq!(edited, sectors_before);
+    }
+
+    #[test]
+    fn hsl_sectors_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2784): `apply_to_model_clip` preserves
+        // `color_grading` untouched, neither changed-fields
+        // list reports a sector edit, and `refreshed_from_model`
+        // preserves the snapshot — the app host diffs via
+        // `hsl_sectors_differ_from_model`.
+        let mut clip = graded_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        let mut edited = graded_sectors();
+        edited.saturation[3] = 0.5;
+        edited.hue[4] = 10.0;
+        view.hsl_sectors = Some(edited.clone());
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        // A clean refresh canonicalizes the model-backed fields
+        // but preserves the sector snapshot untouched.
+        assert!(refreshed_from_model(&mut view, &clip));
+        assert_eq!(view.hsl_sectors, Some(edited.clone()));
+
+        let grading_before = clip.color_grading.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.color_grading, grading_before);
+
+        let mut baseline_clip = graded_model_clip();
+        ClipPropsView::from_model_clip(&graded_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn merge_hsl_sectors_table() {
+        let with_sectors = |sectors: crate::color::HslSectors| {
+            let mut view = merge_view();
+            view.hsl_sectors = Some(sectors);
+            view
+        };
+        assert_eq!(merge_hsl_sectors(&[]), None);
+        // Unanimous sectors merge, identity included.
+        assert_eq!(
+            merge_hsl_sectors(&[
+                with_sectors(graded_sectors()),
+                with_sectors(graded_sectors()),
+            ]),
+            Some(graded_sectors())
+        );
+        assert_eq!(
+            merge_hsl_sectors(&[
+                with_sectors(crate::color::HslSectors::default()),
+                with_sectors(crate::color::HslSectors::default()),
+            ]),
+            Some(crate::color::HslSectors::default())
+        );
+        // Sanitized-equal sectors merge (999 clamps to 180).
+        let mut wild = graded_sectors();
+        wild.hue[0] = 999.0;
+        let mut capped = graded_sectors();
+        capped.hue[0] = 180.0;
+        assert_eq!(
+            merge_hsl_sectors(&[with_sectors(wild), with_sectors(capped.clone())]),
+            Some(capped)
+        );
+        // Mixed sectors / mixed presence: clear.
+        let mut other = graded_sectors();
+        other.luminance[5] = 0.25;
+        assert_eq!(
+            merge_hsl_sectors(&[with_sectors(graded_sectors()), with_sectors(other)]),
+            None
+        );
+        assert_eq!(
+            merge_hsl_sectors(&[with_sectors(graded_sectors()), merge_view()]),
+            None
+        );
+        assert_eq!(merge_hsl_sectors(&[merge_view(), merge_view()]), None);
+    }
+
+    #[test]
+    fn hsl_sectors_section_and_inspector_render_headless() {
+        // Standalone section over a populated snapshot:
+        // rendering alone mutates nothing.
+        let expected = graded_sectors();
+        let mut sectors = expected;
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_hsl_sectors_section(ui, &mut sectors);
+                });
+            });
+        }
+        assert_eq!(sectors, expected);
+
+        // Full inspector, video kind carrying a snapshot
+        // (seeded by hand on a `new` view): survives render.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.hsl_sectors = Some(expected);
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.hsl_sectors, Some(expected));
+
+        // Full inspector from_model_clip* (resolved seed from
+        // the stored grading): survives render untouched.
+        let clip = graded_model_clip();
+        let seeded = hsl_sectors_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.hsl_sectors, seeded);
+
+        // Non-visual gate: an audio view carrying a snapshot
+        // renders the inspector without the Color section and
+        // keeps the snapshot untouched.
+        let mut view = ClipPropsView::new(ClipKind::Audio, "clip");
+        view.hsl_sectors = Some(expected);
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.hsl_sectors, Some(expected));
+
+        // None case: an unseeded `new` view renders the
+        // inspector without a Color section and keeps
+        // `hsl_sectors == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.hsl_sectors, None);
     }
 
     // --- green screen snapshot (T2615, migration 3.5.6) ---

@@ -6653,4 +6653,383 @@ mod tests {
         assert_eq!(empty["frameCount"].as_u64(), Some(0));
         assert!(!crate::inspector::warp_analysis_is_valid(&empty));
     }
+
+    /* ------------------- T2783 golden warp chain (T2762 STOP5) -------------------
+     * Full LK -> RANSAC -> decompose chain on synthetic frames with
+     * known motion, mirroring the app warp worker's per-pair estimate
+     * (`warp_pair_estimate` in app.rs, T2768 — private to that module,
+     * so the gate order and constants are mirrored here, not called):
+     * Shi-Tomasi detection over the whole previous frame
+     * (`PlanarTrackingConfig::default()`, avoid radius 6), pyramidal LK
+     * survivors, survivors >= `min_points` (8), quadrant coverage
+     * (>= 3 of 4 quadrants with >= 2 points each, app
+     * `WARP_COVERAGE_MIN_QUADRANTS`/`_PER_QUADRANT`), seeded RANSAC at
+     * the planar first-pass tuning, coverage again on the inliers,
+     * then `decompose_homography_motion`.
+     *
+     * Asserted tolerances (bounds the tests enforce, chosen from the
+     * chain's own gates: per-point FB tolerance 1.2 px and RANSAC
+     * threshold 1.6 px, averaged over >= 20 inlier correspondences):
+     * centre displacement dx/dy within 1.5 px of truth, rotation and
+     * logScale within 0.01 (rad / natural-log units, i.e. ~0.57 deg
+     * and ~1% scale), perspective components within 0.01, and fitted
+     * homography reprojection within 2.0 px on an interior grid.
+     */
+
+    const WARP_GOLDEN_SEED: u32 = 2_783;
+
+    /// Seeded LCG (Numerical Recipes constants) driving the synthetic
+    /// dot texture deterministically: same seed, identical frame.
+    struct WarpGoldenLcg(u32);
+
+    impl WarpGoldenLcg {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            self.0
+        }
+
+        fn next_f64(&mut self) -> f64 {
+            f64::from(self.next_u32()) / 4_294_967_296.0
+        }
+    }
+
+    /// Synthetic luma frame for the golden chain: the existing
+    /// multi-octave value-noise `texture` (cells 3/9/24, aperiodic so
+    /// coarse pyramid levels keep a unique LK basin) overlaid with
+    /// 320 seeded-LCG discs (radius 2-3 px, bright or dark) kept
+    /// 14 px from the border. The dots give Shi-Tomasi detection
+    /// strong corners; the smooth base keeps pyramidal LK honest.
+    fn warp_golden_textured_frame(width: u32, height: u32, seed: u32) -> GrayFrame {
+        let w = width as usize;
+        let mut data = Vec::with_capacity(w * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                data.push(texture(x as f64, y as f64));
+            }
+        }
+        let mut lcg = WarpGoldenLcg(seed);
+        for _ in 0..320u32 {
+            let cx = 14i64 + (lcg.next_f64() * f64::from(width.saturating_sub(28))).floor() as i64;
+            let cy = 14i64 + (lcg.next_f64() * f64::from(height.saturating_sub(28))).floor() as i64;
+            let radius: i64 = 2 + (lcg.next_f64() * 2.0).floor() as i64;
+            let value = if lcg.next_f64() < 0.5 {
+                205.0 + 50.0 * lcg.next_f64()
+            } else {
+                15.0 + 40.0 * lcg.next_f64()
+            };
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx * dx + dy * dy > radius * radius {
+                        continue;
+                    }
+                    let (px, py) = (cx + dx, cy + dy);
+                    if px >= 0 && py >= 0 && px < width as i64 && py < height as i64 {
+                        data[py as usize * w + px as usize] = value;
+                    }
+                }
+            }
+        }
+        GrayFrame { width, height, data }
+    }
+
+    /// Per-quadrant counts `[TL, TR, BL, BR]` split at the frame
+    /// centre; mirrors app `warp_quadrant_counts`.
+    fn warp_golden_quadrant_counts(points: &[Point2], width: u32, height: u32) -> [usize; 4] {
+        let mut counts = [0usize; 4];
+        if width == 0 || height == 0 {
+            return counts;
+        }
+        let half_x = width as f32 / 2.0;
+        let half_y = height as f32 / 2.0;
+        for point in points {
+            if !point.is_finite() {
+                continue;
+            }
+            let column = usize::from(point.x >= half_x);
+            let row = usize::from(point.y >= half_y);
+            counts[row * 2 + column] += 1;
+        }
+        counts
+    }
+
+    /// Coverage gate shape from app `warp_coverage_ok`: at least 3
+    /// quadrants carrying at least 2 points each.
+    fn warp_golden_coverage_ok(counts: &[usize; 4]) -> bool {
+        counts.iter().filter(|&&count| count >= 2).count() >= 3
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct WarpGoldenChainEstimate {
+        tuple: [f64; 8],
+        homography: [f64; 9],
+        inliers: usize,
+        inlier_quadrants: [usize; 4],
+        mean_ncc: f64,
+    }
+
+    /// Gate-by-gate outcome of the mirrored worker chain, so tests
+    /// can assert the refusal shape (detected / survivors / coverage)
+    /// and not just the final `estimate`.
+    #[derive(Debug, Clone, PartialEq)]
+    struct WarpGoldenChainOutcome {
+        detected: usize,
+        survivors: usize,
+        survivor_quadrants: [usize; 4],
+        survivor_coverage_ok: bool,
+        estimate: Option<WarpGoldenChainEstimate>,
+    }
+
+    /// Test mirror of app `warp_pair_estimate` (see section header):
+    /// every app early-return maps to `estimate: None` here, with the
+    /// counts recorded up to that gate.
+    fn warp_golden_chain(prev: &GrayFrame, curr: &GrayFrame, dest_index: u32) -> WarpGoldenChainOutcome {
+        let mut outcome = WarpGoldenChainOutcome {
+            detected: 0,
+            survivors: 0,
+            survivor_quadrants: [0; 4],
+            survivor_coverage_ok: false,
+            estimate: None,
+        };
+        if prev.width == 0
+            || prev.height == 0
+            || prev.width != curr.width
+            || prev.height != curr.height
+        {
+            return outcome;
+        }
+        let planar = PlanarTrackingConfig::default();
+        let quad: Quad = [
+            Point2::new(0.0, 0.0),
+            Point2::new(prev.width as f32, 0.0),
+            Point2::new(prev.width as f32, prev.height as f32),
+            Point2::new(0.0, prev.height as f32),
+        ];
+        let points = detect_planar_features(
+            prev,
+            &quad,
+            planar.max_detect_points,
+            planar.detect_quality,
+            &[],
+            6.0,
+        );
+        outcome.detected = points.len();
+        let results = track_points_pair_with_config(prev, curr, &points, &planar.track);
+        let mut pairs: Vec<PointPair> = Vec::new();
+        let mut qualities: Vec<f32> = Vec::new();
+        for (point, result) in points.iter().zip(results.iter()) {
+            if result.is_tracked() {
+                pairs.push(PointPair { from: *point, to: result.pos });
+                qualities.push(result.quality);
+            }
+        }
+        outcome.survivors = pairs.len();
+        let survivor_points: Vec<Point2> = pairs.iter().map(|pair| pair.from).collect();
+        outcome.survivor_quadrants =
+            warp_golden_quadrant_counts(&survivor_points, prev.width, prev.height);
+        outcome.survivor_coverage_ok = warp_golden_coverage_ok(&outcome.survivor_quadrants);
+        if pairs.len() < planar.min_points || !outcome.survivor_coverage_ok {
+            return outcome;
+        }
+        let Some(fit) = ransac_homography(
+            &pairs,
+            &RansacHomographyOptions {
+                threshold: PLANAR_RANSAC_THRESHOLD,
+                iterations: PLANAR_RANSAC_ITERATIONS,
+                seed: planar.seed.wrapping_add(dest_index),
+                min_inliers: planar.min_points,
+            },
+        ) else {
+            return outcome;
+        };
+        let inlier_points: Vec<Point2> = pairs
+            .iter()
+            .zip(fit.inliers.iter())
+            .filter(|(_, &ok)| ok)
+            .map(|(pair, _)| pair.from)
+            .collect();
+        let inlier_quadrants = warp_golden_quadrant_counts(&inlier_points, prev.width, prev.height);
+        if !warp_golden_coverage_ok(&inlier_quadrants) {
+            return outcome;
+        }
+        let Some(tuple) = decompose_homography_motion(fit.homography.0, prev.width, prev.height) else {
+            return outcome;
+        };
+        let mean_ncc = qualities
+            .iter()
+            .zip(fit.inliers.iter())
+            .filter(|(_, &ok)| ok)
+            .map(|(&quality, _)| f64::from(quality))
+            .sum::<f64>()
+            / inlier_points.len().max(1) as f64;
+        outcome.estimate = Some(WarpGoldenChainEstimate {
+            tuple,
+            homography: fit.homography.0,
+            inliers: fit.inlier_count,
+            inlier_quadrants,
+            mean_ncc,
+        });
+        outcome
+    }
+
+    /// Common support assertions for a successful golden chain:
+    /// detection/survivor counts comfortably above the worker gates
+    /// (>= 20 survivors vs the min-points gate of 8), coverage on
+    /// both survivors and inliers, inliers at least half the
+    /// survivors, mean inlier NCC at the per-point LK gate (0.65),
+    /// and zero shear (decomposition alone never invents shear).
+    fn warp_golden_assert_estimate(outcome: &WarpGoldenChainOutcome) -> WarpGoldenChainEstimate {
+        assert!(outcome.detected >= 20, "detected {} features", outcome.detected);
+        assert!(
+            outcome.survivors >= 20,
+            "survivors {} of detected {}",
+            outcome.survivors,
+            outcome.detected
+        );
+        assert!(outcome.survivor_coverage_ok, "survivor quadrants {:?}", outcome.survivor_quadrants);
+        let estimate = outcome
+            .estimate
+            .clone()
+            .expect("golden chain must yield an estimate");
+        assert!(
+            estimate.inliers >= PLANAR_MIN_POINTS && estimate.inliers * 2 >= outcome.survivors,
+            "inliers {} of survivors {}",
+            estimate.inliers,
+            outcome.survivors
+        );
+        assert!(
+            warp_golden_coverage_ok(&estimate.inlier_quadrants),
+            "inlier quadrants {:?}",
+            estimate.inlier_quadrants
+        );
+        assert!(estimate.mean_ncc >= 0.64, "mean inlier NCC {}", estimate.mean_ncc);
+        assert_eq!([estimate.tuple[6], estimate.tuple[7]], [0.0, 0.0], "shear stays zero");
+        estimate
+    }
+
+    /// Max reprojection gap between the fitted and truth homographies
+    /// on an interior grid (kept off the borders the warp fills with
+    /// background).
+    fn warp_golden_max_point_error(fitted: &[f64; 9], truth: &Homography) -> f32 {
+        let fitted_h = Homography(*fitted);
+        let mut max_err = 0.0f32;
+        for &y in &[48.0f32, 96.0, 144.0, 192.0] {
+            for &x in &[48.0f32, 96.0, 144.0, 192.0] {
+                let p = Point2::new(x, y);
+                let err = apply_homography(&fitted_h, p).distance_to(apply_homography(truth, p));
+                max_err = max_err.max(err);
+            }
+        }
+        max_err
+    }
+
+    #[test]
+    fn warp_golden_chain_recovers_pure_translation_motion() {
+        let base = warp_golden_textured_frame(SIZE, SIZE, WARP_GOLDEN_SEED);
+        // Seeded generator: identical seed regenerates the frame,
+        // a different seed draws different dots.
+        assert_eq!(warp_golden_textured_frame(SIZE, SIZE, WARP_GOLDEN_SEED), base);
+        assert_ne!(warp_golden_textured_frame(SIZE, SIZE, WARP_GOLDEN_SEED + 1), base);
+
+        // Known motion: pure picture translation (+2, -1) px, prev ->
+        // curr by inverse bilinear resampling of the base frame.
+        let truth_h = Homography([1.0, 0.0, 2.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0]);
+        let curr = warped_frame_by_homography(&base, &truth_h);
+        let outcome = warp_golden_chain(&base, &curr, 1);
+        let estimate = warp_golden_assert_estimate(&outcome);
+        let tuple = estimate.tuple;
+        // dx/dy are centre displacements; for a pure translation they
+        // equal the (+2, -1) shift. Bounds: see section header.
+        assert!((tuple[0] - 2.0).abs() <= 1.5, "dx {} (tuple {tuple:?})", tuple[0]);
+        assert!((tuple[1] + 1.0).abs() <= 1.5, "dy {} (tuple {tuple:?})", tuple[1]);
+        assert!(tuple[2].abs() <= 0.01, "rotation {} rad", tuple[2]);
+        assert!(tuple[3].abs() <= 0.01, "logScale {}", tuple[3]);
+        assert!(tuple[4].abs() <= 0.01, "perspectiveX {}", tuple[4]);
+        assert!(tuple[5].abs() <= 0.01, "perspectiveY {}", tuple[5]);
+        let point_err = warp_golden_max_point_error(&estimate.homography, &truth_h);
+        assert!(point_err <= 2.0, "homography point error {point_err}px");
+    }
+
+    #[test]
+    fn warp_golden_chain_recovers_small_rotation_scale_motion() {
+        let base = warp_golden_textured_frame(SIZE, SIZE, WARP_GOLDEN_SEED);
+        // Known similarity about the estimator centre: centre
+        // displacement (+1.5, -0.5), rotation 0.03 rad, logScale 0.02
+        // (~2% scale-up). The truth homography is built with the web
+        // estimator's own point model, and decomposition of the
+        // truth itself is pinned first so the golden expectation is
+        // the tuple, not the decomposition's algebra.
+        let truth_tuple = [1.5, -0.5, 0.03, 0.02, 0.0, 0.0, 0.0, 0.0];
+        let truth_h = Homography(warp_test_homography_from_tuple(truth_tuple, SIZE, SIZE));
+        let expected =
+            decompose_homography_motion(truth_h.0, SIZE, SIZE).expect("truth decomposes");
+        warp_test_assert_tuple_close(expected, truth_tuple, 1e-9);
+
+        let curr = warped_frame_by_homography(&base, &truth_h);
+        let outcome = warp_golden_chain(&base, &curr, 1);
+        let estimate = warp_golden_assert_estimate(&outcome);
+        let tuple = estimate.tuple;
+        assert!((tuple[0] - 1.5).abs() <= 1.5, "dx {} (tuple {tuple:?})", tuple[0]);
+        assert!((tuple[1] + 0.5).abs() <= 1.5, "dy {} (tuple {tuple:?})", tuple[1]);
+        assert!(
+            (tuple[2] - 0.03).abs() <= 0.01,
+            "rotation {} rad, expected 0.03 (tuple {tuple:?})",
+            tuple[2]
+        );
+        assert!(
+            (tuple[3] - 0.02).abs() <= 0.01,
+            "logScale {}, expected 0.02 (tuple {tuple:?})",
+            tuple[3]
+        );
+        assert!(tuple[4].abs() <= 0.01, "perspectiveX {}", tuple[4]);
+        assert!(tuple[5].abs() <= 0.01, "perspectiveY {}", tuple[5]);
+        let point_err = warp_golden_max_point_error(&estimate.homography, &truth_h);
+        assert!(point_err <= 2.0, "homography point error {point_err}px");
+    }
+
+    #[test]
+    fn warp_golden_chain_no_texture_yields_no_estimate() {
+        // Shape of the worker refusal (app `warp_pair_estimate`):
+        // detection/survivors fall under `min_points` (8) and the
+        // survivor coverage gate fails, so the pair is omitted
+        // (`None`) before RANSAC ever runs.
+        let blank = blank_frame(128.0);
+        let outcome = warp_golden_chain(&blank, &blank, 1);
+        assert_eq!(outcome.detected, 0, "flat frame has no Shi-Tomasi peaks");
+        assert!(
+            outcome.survivors < PLANAR_MIN_POINTS,
+            "survivors {} below min-points gate {}",
+            outcome.survivors, PLANAR_MIN_POINTS
+        );
+        assert_eq!(outcome.survivor_quadrants, [0; 4]);
+        assert!(!outcome.survivor_coverage_ok, "no quadrant reaches 2 points");
+        assert!(outcome.estimate.is_none(), "no estimate from a flat pair");
+
+        // Textured prev -> blank curr: detection succeeds, but every
+        // LK point fails the NCC gate against the flat patch (score
+        // 0), so survivors stay under the gate and the chain still
+        // yields no estimate.
+        let textured = warp_golden_textured_frame(SIZE, SIZE, WARP_GOLDEN_SEED);
+        let outcome = warp_golden_chain(&textured, &blank_frame(90.0), 1);
+        assert!(
+            outcome.detected >= PLANAR_MIN_POINTS,
+            "detection on the textured frame: {} features",
+            outcome.detected
+        );
+        assert!(
+            outcome.survivors < PLANAR_MIN_POINTS,
+            "survivors {} below min-points gate {}",
+            outcome.survivors, PLANAR_MIN_POINTS
+        );
+        assert!(outcome.estimate.is_none(), "no estimate into a blank frame");
+
+        // Worker-path consequence of an omitted pair: with no series
+        // entry for a destination frame, `build_warp_motion_series`
+        // zero-fills that slot (the continuity rule), while a later
+        // accepted entry still lands in its own slot.
+        let series = build_warp_motion_series(&[(2, [1.0, 0.0, 2.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0])], SIZE, SIZE);
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0], WARP_ZERO_MOTION);
+        assert_eq!(series[1], WARP_ZERO_MOTION, "omitted pair must zero-fill");
+        warp_test_assert_tuple_close(series[2], [2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+    }
 }

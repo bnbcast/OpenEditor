@@ -60,8 +60,8 @@
 //!   a plan rebuilt from the current typed project + that job's
 //!   settings, or left `Queued` with a "needs re-export" status when
 //!   no plan can be rebuilt (see `drain_next_queued_export`).
-//! - Warp analysis (T2768): the inspector Warp Stabilizer section's
-//!   "Analyse warp" action is an app-side button row under
+//! - Warp analysis (T2768): the inspector Warp Stabilizer section's "Analyse warp"
+//!   action is an app-side button row under
 //!   `render_inspector` (latched in a local bool, consumed
 //!   post-render — `inspector.rs` carries no flag for it). It spawns
 //!   the single-flight [`WarpAnalysisJob`] worker (sequential gray
@@ -1204,8 +1204,8 @@ const COLLAB_PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// follower does not seek every frame for sub-threshold drift).
 /// Every other case is `None`: not following, peer absent from the
 /// snapshot, already mirrored within the epsilon, or non-finite
-/// input. Callers distinguish "peer gone" (clear the follow) from
-/// "within epsilon" (keep it) via the session roster — see
+/// input. Callers distinguish "peer gone" (clear the follow) from "within epsilon"
+/// (keep it) via the session roster — see
 /// `apply_collab_follow_peer`. The returned sec is raw; the caller
 /// passes it through `Transport::seek_clamped`, which clamps it.
 fn collab_follow_seek_target(
@@ -1634,8 +1634,8 @@ pub(crate) fn timeline_header_button_colors(
 /// fill (the soft-accent `hover_fill` while hovered/focused), the
 /// text takes the style's text colour, and an `Underline` indicator
 /// is painted inside the bottom of the rect. Hence a pressed tool
-/// radio (solid accent) can never read as an on toggle (accent text
-/// + underline, no fill).
+/// radio (solid accent) can never read as an on toggle (accent text +
+/// underline, no fill).
 fn timeline_header_button(
     ui: &mut egui::Ui,
     style: timeline::HeaderButtonStyle,
@@ -2823,7 +2823,7 @@ fn nest_clips_in_project(
                             && transition
                                 .clip_b_id
                                 .as_ref()
-                                .map_or(true, |b| moved_ids.contains(b))
+                                .is_none_or(|b| moved_ids.contains(b))
                     })
                     .cloned()
                     .collect();
@@ -4152,6 +4152,10 @@ fn nested_preview_span_contains(clip: &model::Clip, t: f64) -> bool {
         && t < clip.start_time + duration
 }
 
+/// Rich nest-preview resolution (T2614): `(media id, media time,
+/// source span)` returned by [`nested_preview_resolution`].
+type NestedPreviewResolution = (String, f64, f64);
+
 /// Rich nest-preview resolution (T2614): the innermost ordinary
 /// clip's media id, its media time at the canonical playhead, and its
 /// source span (`duration * rate`, the pane-duration fallback). The
@@ -4178,7 +4182,7 @@ fn nested_preview_span_contains(clip: &model::Clip, t: f64) -> bool {
 fn nested_preview_resolution(
     project: &model::Project,
     playhead_sec: f64,
-) -> Option<(String, f64, f64)> {
+) -> Option<NestedPreviewResolution> {
     if !playhead_sec.is_finite() {
         return None;
     }
@@ -6118,6 +6122,11 @@ fn warp_coverage_ok(
         >= WARP_COVERAGE_MIN_QUADRANTS
 }
 
+/// Sampled source frames for one warp analysis (T2768):
+/// `(frame indices, source times, source-time cadence)` returned
+/// by [`warp_analysis_samples`].
+type WarpAnalysisSamples = (Vec<u64>, Vec<f64>, f64);
+
 /// Sampled source frames for one warp analysis (T2768): the
 /// ascending absolute source-frame indices to feed, their source
 /// times (ascending, undeduplicated), and the stored source-time
@@ -6140,7 +6149,7 @@ fn warp_analysis_samples(
     speed: f64,
     reversed: bool,
     source_fps: f64,
-) -> (Vec<u64>, Vec<f64>, f64) {
+) -> WarpAnalysisSamples {
     let invalid = (Vec::new(), Vec::new(), 0.0);
     if !(in_point_sec.is_finite()
         && out_point_sec.is_finite()
@@ -7089,6 +7098,16 @@ pub(crate) fn multicam_marker_time_for(
     None
 }
 
+/// Outcome of one multicam audio-sync attempt (T2521):
+/// `(offsets, confidences, drift models)` per angle in path
+/// order (reference first), returned by
+/// [`run_multicam_audio_attempt`].
+pub(crate) type MulticamAudioAttemptOutcome = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Option<crate::multicam::MulticamDriftModel>>,
+);
+
 /// Shared T2521 audio-sync attempt for both create flows
 /// (create-from-selection and the T2525 dialog): decode each
 /// path from media time 0 (180 s cap, mono 8 kHz — see
@@ -7128,11 +7147,7 @@ pub(crate) fn multicam_marker_time_for(
 /// invisible enhancement — no status string changes either way.
 pub(crate) fn run_multicam_audio_attempt(
     paths: &[Option<PathBuf>],
-) -> Option<(
-    Vec<f64>,
-    Vec<f64>,
-    Vec<Option<crate::multicam::MulticamDriftModel>>,
-)> {
+) -> Option<MulticamAudioAttemptOutcome> {
     let reference_path = paths.first().and_then(|path| path.as_ref())?;
     let reference_samples = decode_mono_f32(
         reference_path,
@@ -7178,11 +7193,7 @@ pub(crate) fn run_multicam_audio_attempt(
 /// the confidence gate) is `None` on either path.
 pub(crate) fn multicam_audio_sync_attempt(
     paths: &[Option<PathBuf>],
-) -> Option<(
-    Vec<f64>,
-    Vec<f64>,
-    Vec<Option<crate::multicam::MulticamDriftModel>>,
-)> {
+) -> Option<MulticamAudioAttemptOutcome> {
     run_multicam_audio_attempt(paths)
 }
 
@@ -7275,6 +7286,10 @@ pub(crate) fn spawn_multicam_audio_analysis(
     }
 }
 
+/// One per-angle drift-model entry for [`apply_drift_models`]:
+/// the angle id and its optional drift model.
+pub(crate) type DriftModelEntry = (String, Option<crate::multicam::MulticamDriftModel>);
+
 /// Apply per-angle drift models to a freshly created source
 /// (T2536; the store half of T2524): each `Some` model is handed
 /// to `crate::multicam::apply_drift_analysis`, which negates the
@@ -7293,7 +7308,7 @@ pub(crate) fn spawn_multicam_audio_analysis(
 /// storing it in the project.
 pub(crate) fn apply_drift_models(
     source: &mut crate::multicam::MulticamSource,
-    models: &[(String, Option<crate::multicam::MulticamDriftModel>)],
+    models: &[DriftModelEntry],
 ) -> usize {
     let mut applied = 0;
     for (angle_id, model) in models {
@@ -7366,6 +7381,11 @@ pub(crate) struct MulticamDialogMedia {
     pub path: Option<PathBuf>,
 }
 
+/// Waveform-strip source for the preview tab (T2459):
+/// `(media path, media time, duration)` in
+/// [`strip_source_for_tab`].
+pub(crate) type StripSource = (PathBuf, f64, f64);
+
 /// Waveform-strip source for the preview tab (T2459, closing the
 /// T2452 deferral): `(media path, playhead sec, duration sec)` the
 /// central-preview strip paints its progress fraction over.
@@ -7386,9 +7406,9 @@ pub(crate) struct MulticamDialogMedia {
 /// `spawn_waveform` / `waveform_for`).
 pub(crate) fn strip_source_for_tab(
     tab: PreviewTab,
-    program: Option<(PathBuf, f64, f64)>,
+    program: Option<StripSource>,
     multicam_target: Option<&MulticamPaneTarget>,
-) -> Option<(PathBuf, f64, f64)> {
+) -> Option<StripSource> {
     match tab {
         PreviewTab::Program => program,
         PreviewTab::Multicam => multicam_target.map(|target| {
@@ -7793,7 +7813,7 @@ pub struct NativeEditorApp {
     inspector_seeded_for: Option<(usize, usize, String)>,
     /// Multi-clip inspector seed (T2540, MIGRATION 3.5.1): when the
     /// timeline selection (`selection_set` ∪ `selected`s) resolves to
-    /// >1 typed model clips, the sorted mirror indices plus the
+    /// \>1 typed model clips, the sorted mirror indices plus the
     /// merged baseline view `inspector_props` was seeded from
     /// (common values kept, mixed values cleared to neutral — see
     /// `merge_inspector_seed_views`). The baseline is what lets
@@ -8015,8 +8035,8 @@ pub struct NativeEditorApp {
     /// (T2768): `Some` while a job runs (single-flight, tracked
     /// SEPARATELY from the motion/planar jobs so none destabilizes
     /// another), spawned by
-    /// `start_warp_analysis_for_selected_clip` when the app-side
-    /// "Analyse warp" button row (under `render_inspector`) is
+    /// `start_warp_analysis_for_selected_clip` when the app-side "Analyse warp"
+    /// button row (under `render_inspector`) is
     /// clicked, drained by `poll_warp_analysis` in `update()` (the
     /// `poll_motion_tracking` pattern, T2666). The worker is
     /// detached; dropping this receiver on a project rebuild makes
@@ -8889,6 +8909,21 @@ fn model_automation_points_from_timeline(
         .collect()
 }
 
+/// Render-check programme plan (PREVIEW-AUDIO-P1 D1-D4):
+/// `(clips, skipped, hash)` returned by
+/// `NativeEditorApp::programme_plan_and_hash`.
+type ProgrammePlan = (Vec<crate::audio_mixdown::MixdownClip>, usize, u64);
+
+/// Stored transition snapshot for one model clip (T2465):
+/// `(track index, clip position, stored cut)` returned by
+/// `NativeEditorApp::transition_snapshot_for_model_clip`.
+type TransitionSnapshot = (usize, usize, Option<crate::transitions::CutTransition>);
+
+/// Inspector seed identity (T1817): `(mirror track, mirror
+/// index, id key)` returned by
+/// `NativeEditorApp::inspector_seed_identity`.
+type InspectorSeedIdentity = (usize, usize, String);
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -9619,9 +9654,9 @@ impl NativeEditorApp {
                         old_start
                     };
                     let inputs_valid = new_start
-                        .map_or(true, |v| v.is_finite() && (v as f32).is_finite())
+                        .is_none_or(|v| v.is_finite() && (v as f32).is_finite())
                         && new_duration
-                            .map_or(true, |v| v.is_finite() && (v as f32).is_finite());
+                            .is_none_or(|v| v.is_finite() && (v as f32).is_finite());
                     let applied = if !inputs_valid {
                         false
                     } else {
@@ -9856,7 +9891,7 @@ impl NativeEditorApp {
     /// immediate first-save sentinel) or the last snapshot is ≥250 ms old.
     fn autosave_snapshot_due(&self) -> bool {
         self.autosave_last_snapshot
-            .map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
     }
 
     /// Join the autosave worker (if any) and clear its slot/path state
@@ -13625,8 +13660,8 @@ impl NativeEditorApp {
     /// a weak "Beat markers need a project" label is shown instead —
     /// there is nowhere typed to persist beats.
     ///
-    /// T2732: below the beat section (typed projects only), a
-    /// "Detect beats" button starts
+    /// T2732: below the beat section (typed projects only), a "Detect beats"
+    /// button starts
     /// `start_beat_detection_for_selected_clip` for the selected
     /// clip (disabled while a job is in flight; a click only
     /// latches a flag consumed after the window render, so the
@@ -13739,7 +13774,7 @@ impl NativeEditorApp {
                 .project_file
                 .as_ref()
                 .and_then(|f| f.project.timeline.beat_markers.as_ref())
-                .map_or(false, |after| after != before);
+                .is_some_and(|after| after != before);
             if changed {
                 // T2625: beats were mutated directly on the typed
                 // model above, so flush the active sequence too
@@ -15670,13 +15705,13 @@ impl NativeEditorApp {
             p.metadata
                 .as_ref()
                 .and_then(crate::multicam::clip_multicam_audio_tag)
-                .map_or(false, |tag| affected.contains(&tag))
+                .is_some_and(|tag| affected.contains(&tag))
         };
         let is_picture_affected = |p: &crate::multicam::PlainClip| {
             p.metadata
                 .as_ref()
                 .and_then(crate::multicam::clip_multicam_tag)
-                .map_or(false, |tag| affected.contains(&tag.source_id))
+                .is_some_and(|tag| affected.contains(&tag.source_id))
         };
         // T2487 structural detection, extended with picture
         // volumes + derived metadata: derived tuples sorted by
@@ -15760,7 +15795,7 @@ impl NativeEditorApp {
                     clip.metadata
                         .as_ref()
                         .and_then(crate::multicam::clip_multicam_audio_tag)
-                        .map_or(true, |tag| !affected.contains(&tag))
+                        .is_none_or(|tag| !affected.contains(&tag))
                 });
                 for clip in &mut track.clips {
                     if let Some(p) = plains.iter().find(|p| p.id == clip.id) {
@@ -17624,11 +17659,7 @@ impl NativeEditorApp {
     fn complete_multicam_create_from_dialog(
         &mut self,
         pending: MulticamAnalysisPending,
-        attempt: Option<(
-            Vec<f64>,
-            Vec<f64>,
-            Vec<Option<crate::multicam::MulticamDriftModel>>,
-        )>,
+        attempt: Option<MulticamAudioAttemptOutcome>,
     ) -> bool {
         let MulticamAnalysisPending {
             angle_ids,
@@ -19147,7 +19178,7 @@ impl NativeEditorApp {
         let seek = (playhead - self.collab_last_sent_playhead).abs() >= 1.0;
         let due = self
             .collab_last_presence_at
-            .map_or(true, |t| t.elapsed() >= COLLAB_PRESENCE_MIN_INTERVAL);
+            .is_none_or(|t| t.elapsed() >= COLLAB_PRESENCE_MIN_INTERVAL);
         if seek || due {
             self.collab_session
                 .sync_from_state_with_playhead(playhead);
@@ -20791,12 +20822,7 @@ impl NativeEditorApp {
     /// no frame provider (the runner ignores both legacy inputs).
     fn start_native_export(
         &mut self,
-        tuple: (
-            Vec<crate::export::ExportClipSpec>,
-            Vec<crate::audio_mixdown::MixdownClip>,
-            f64,
-            Vec<Option<crate::export::XfadeJoin>>,
-        ),
+        tuple: crate::export::ExportProjectSpecs,
     ) {
         // Same settings gate as the legacy
         // `confirm_and_start_export`: invalid settings record the
@@ -23958,9 +23984,7 @@ impl NativeEditorApp {
     /// and fingerprint the plan (D3). Returns
     /// `(clips, skipped, hash)`; `None` without a typed project.
     /// Runs only at the play-edge render check (D4), never per frame.
-    fn programme_plan_and_hash(
-        &mut self,
-    ) -> Option<(Vec<crate::audio_mixdown::MixdownClip>, usize, u64)> {
+    fn programme_plan_and_hash(&mut self) -> Option<ProgrammePlan> {
         if self.project_file.is_none() {
             return None;
         }
@@ -24294,7 +24318,7 @@ impl NativeEditorApp {
         };
         let cur_audibly_playing =
             cur.playing && crate::audio_preview::clamp_rate_preview(cur.rate) > 0.0;
-        let prev_audibly_playing = self.audio_snapshot.map_or(false, |prev| {
+        let prev_audibly_playing = self.audio_snapshot.is_some_and(|prev| {
             prev.playing && crate::audio_preview::clamp_rate_preview(prev.rate) > 0.0
         });
         let play_edge = cur_audibly_playing && !prev_audibly_playing;
@@ -27714,7 +27738,7 @@ impl NativeEditorApp {
             self.clip_media
                 .get(i)
                 .and_then(|m| m.model_clip_id.as_deref())
-                .map_or(false, |cid| {
+                .is_some_and(|cid| {
                     f.project
                         .timeline
                         .tracks
@@ -27823,6 +27847,7 @@ impl NativeEditorApp {
         merged.blend = inspector::merge_blend_props(views);
         merged.anchor = inspector::merge_anchor_props(views);
         merged.warp = inspector::merge_warp_props(views);
+        merged.hsl_sectors = inspector::merge_hsl_sectors(views);
         merged.masks = inspector::merge_mask_props(views);
         merged.greenscreen = inspector::merge_greenscreen_props(views);
         merged.loudness = inspector::merge_loudness_props(views);
@@ -28533,7 +28558,7 @@ impl NativeEditorApp {
     /// source left, and model-backed edits were already applied
     /// post-render by `apply_inspector_to_model_clip`). `None` only
     /// for out-of-range indices (callers bounds-check first).
-    fn inspector_seed_identity(&self, idx: usize) -> Option<(usize, usize, String)> {
+    fn inspector_seed_identity(&self, idx: usize) -> Option<InspectorSeedIdentity> {
         let mirror = self.timeline_clips.get(idx)?;
         let id_key = self
             .clip_media
@@ -28559,7 +28584,7 @@ impl NativeEditorApp {
     fn transition_snapshot_for_model_clip(
         &self,
         cid: &str,
-    ) -> Option<(usize, usize, Option<crate::transitions::CutTransition>)> {
+    ) -> Option<TransitionSnapshot> {
         let f = self.project_file.as_ref()?;
         for (track_idx, track) in f.project.timeline.tracks.iter().enumerate() {
             if let Some(pos) = track.clips.iter().position(|c| c.id == cid) {
@@ -28691,6 +28716,7 @@ impl NativeEditorApp {
         let mut clip_changed = false;
         let mut crop_applied = false;
         let mut warp_applied = false;
+        let mut hsl_sectors_applied = false;
         let mut greenscreen_applied = false;
         let mut blend_applied = false;
         {
@@ -28767,6 +28793,17 @@ impl NativeEditorApp {
                         p,
                     ));
                     warp_applied = true;
+                }
+            }
+            // T2784: per-sector HSL write-back (after Warp, last
+            // in the mut block — sector merge must land after any
+            // scalar grade merge this apply, since scalar
+            // broadcasting would overwrite sectors).
+            if let Some(p) = &view.hsl_sectors {
+                if inspector::hsl_sectors_differ_from_model(p, clip) {
+                    let existing = clip.color_grading.clone().unwrap_or_default();
+                    clip.color_grading = Some(crate::color::with_hsl_sectors(&existing, p));
+                    hsl_sectors_applied = true;
                 }
             }
         }
@@ -28915,7 +28952,7 @@ impl NativeEditorApp {
         // sync undo + dirty here; when either fired above their
         // autosave snapshots already include the crop write (it ran
         // inside the mut block, before both).
-        if (crop_applied || greenscreen_applied || blend_applied || warp_applied)
+        if (crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied)
             && !clip_changed
             && !transition_applied
             && !multicam_applied
@@ -28923,7 +28960,7 @@ impl NativeEditorApp {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -33086,7 +33123,7 @@ impl NativeEditorApp {
                     let params_changed = self
                         .wb_applied_params
                         .as_ref()
-                        .map_or(false, |applied| *applied != params)
+                        .is_some_and(|applied| *applied != params)
                         && self.wb_applied_source_fp.is_some();
                     if lut_should_apply(
                         fp,
@@ -33204,7 +33241,7 @@ impl NativeEditorApp {
                     let params_changed = self
                         .grade_applied_params
                         .as_ref()
-                        .map_or(false, |applied| *applied != params)
+                        .is_some_and(|applied| *applied != params)
                         && self.grade_applied_source_fp.is_some();
                     if lut_should_apply(
                         fp,
@@ -33300,7 +33337,7 @@ impl NativeEditorApp {
                     let params_changed = self
                         .lut_applied_params
                         .as_ref()
-                        .map_or(false, |applied| *applied != params)
+                        .is_some_and(|applied| *applied != params)
                         && self.lut_applied_source_fp.is_some();
                     if lut_should_apply(
                         fp,
@@ -46601,19 +46638,36 @@ mod tests {
         let default = crate::color::ColorGradeState::default();
         assert!(!color_grade_preview_should_apply(&default));
 
-        let mut lift_only = crate::color::ColorGradeState::default();
-        lift_only.wheels.lift[0] = 0.25;
+        let lift_only = crate::color::ColorGradeState {
+            wheels: crate::color::ColorWheels {
+                lift: [0.25, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(color_grade_preview_should_apply(&lift_only));
 
-        let mut saturated = crate::color::ColorGradeState::default();
-        saturated.hsl.saturation = 0.5;
+        let saturated = crate::color::ColorGradeState {
+            hsl: crate::color::HslAdjustment {
+                saturation: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(color_grade_preview_should_apply(&saturated));
 
-        let mut non_finite = crate::color::ColorGradeState::default();
-        non_finite.wheels.lift = [f32::NAN; 3];
-        non_finite.wheels.gamma = [f32::INFINITY; 3];
-        non_finite.wheels.gain = [f32::NAN; 3];
-        non_finite.hsl.saturation = f64::NAN;
+        let non_finite = crate::color::ColorGradeState {
+            wheels: crate::color::ColorWheels {
+                lift: [f32::NAN; 3],
+                gamma: [f32::INFINITY; 3],
+                gain: [f32::NAN; 3],
+            },
+            hsl: crate::color::HslAdjustment {
+                saturation: f64::NAN,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(!color_grade_preview_should_apply(&non_finite));
     }
 
@@ -46630,17 +46684,35 @@ mod tests {
         assert_eq!(base, default);
         assert_eq!(base, color_grade_params(&default));
 
-        let mut lift_only = crate::color::ColorGradeState::default();
-        lift_only.wheels.lift[1] = 0.1;
+        let lift_only = crate::color::ColorGradeState {
+            wheels: crate::color::ColorWheels {
+                lift: [0.0, 0.1, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert_ne!(base, color_grade_params(&lift_only));
 
-        let mut non_finite = crate::color::ColorGradeState::default();
-        non_finite.wheels.lift[0] = f32::NAN;
-        non_finite.hsl.lightness = f64::INFINITY;
+        let non_finite = crate::color::ColorGradeState {
+            wheels: crate::color::ColorWheels {
+                lift: [f32::NAN, 0.0, 0.0],
+                ..Default::default()
+            },
+            hsl: crate::color::HslAdjustment {
+                lightness: f64::INFINITY,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert_eq!(base, color_grade_params(&non_finite));
 
-        let mut wild = crate::color::ColorGradeState::default();
-        wild.wheels.lift[0] = 5.0;
+        let wild = crate::color::ColorGradeState {
+            wheels: crate::color::ColorWheels {
+                lift: [5.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert_eq!(color_grade_params(&wild).wheels.lift[0], 1.0);
     }
 
