@@ -8993,6 +8993,17 @@ pub struct NativeEditorApp {
     mixer_state: crate::mixer::MixerState,
     mixer_bindings: Vec<crate::mixer::TrackMixerBinding>,
     mixer_open: bool,
+    /// Held master-bus meter level (T2846): assigned DIRECTLY from
+    /// the preview callback tap (`crate::audio_preview`, T2841) on a
+    /// fresh playing poll, decayed (mixer tau) on stale/paused polls
+    /// — see `poll_mixer_meters`. `MixerState` stores no master meter
+    /// of its own (its master peak is derived from the per-track
+    /// meters in `crate::mixer::master_peak_dbfs`, which is what the
+    /// panel paints today), so this app-held level is the tap's
+    /// master reading until `mixer.rs` gains a master-meter slot the
+    /// panel can paint from. Per-track rows are unaffected: the tap
+    /// is stereo programme and cannot attribute level per track.
+    mixer_master_meter_level: f32,
     /// Captions / transcript / markers panel states (T757), seeded
     /// from the typed project's subtitles/markers in
     /// `rebuild_from_project`. Caption/marker edits write back to the
@@ -10418,6 +10429,18 @@ fn render_linked_master_editor(
     }
 }
 
+/// Source for the master meter level on one `poll_mixer_meters` tick
+/// (T2846) — see `NativeEditorApp::mixer_master_meter_source`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixerMasterMeterSource {
+    /// Fresh callback tap while playing: assign the snapshot peak
+    /// directly (it already decays inside the tap — no second decay).
+    TapDirect,
+    /// No fresh tap (paused, idle, or already consumed): decay the
+    /// held level like the per-track tick path.
+    DecayHeld,
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -10608,6 +10631,7 @@ impl NativeEditorApp {
             mixer_state: crate::mixer::MixerState::default(),
             mixer_bindings: Vec::new(),
             mixer_open: false,
+            mixer_master_meter_level: 0.0,
             captions_panel: crate::captions::CaptionsPanelState::default(),
             captions_open: false,
             captions_export_format: crate::captions::CaptionFileFormat::Srt,
@@ -13474,6 +13498,60 @@ impl NativeEditorApp {
         levels
     }
 
+    /// Which source feeds the master meter this poll (T2846):
+    /// [`MixerMasterMeterSource::TapDirect`] only while playing with
+    /// a fresh tap window (`frames_since_snapshot > 0` — the callback
+    /// published rendered blocks since the last take); every other
+    /// combination (paused, idle, or the window already consumed
+    /// this poll) is [`MixerMasterMeterSource::DecayHeld`], so a
+    /// paused poll never consumes the tap's undecayed held peak.
+    /// Pure.
+    fn mixer_master_meter_source(
+        playing: bool,
+        frames_since_snapshot: u64,
+    ) -> MixerMasterMeterSource {
+        if playing && frames_since_snapshot > 0 {
+            MixerMasterMeterSource::TapDirect
+        } else {
+            MixerMasterMeterSource::DecayHeld
+        }
+    }
+
+    /// Master meter level from one tap snapshot's channel peaks
+    /// (T2846): the larger channel, clamped into `0..=1` (tap peaks
+    /// are post-gain and may exceed full scale; clamp for display).
+    /// Sanitizing mirrors `mixer.rs`'s meter clamp: `NaN` reads as
+    /// silence (a `NaN` channel loses to a finite one via `max`, and
+    /// both-`NaN` reads `0.0`), `+inf`/over-scale saturates at `1.0`,
+    /// negative/`-inf`/`-0.0` reads `0.0`. Pure.
+    fn mixer_master_tap_level(peak_l: f32, peak_r: f32) -> f32 {
+        let peak = peak_l.max(peak_r);
+        if peak.is_nan() || peak <= 0.0 {
+            0.0
+        } else if peak >= 1.0 {
+            1.0
+        } else {
+            peak
+        }
+    }
+
+    /// Decay the held master meter one tick step (T2846 stale/paused
+    /// path): mirrors the decay branch of
+    /// `crate::mixer::TrackMixerState::tick_meter` (held level
+    /// sanitized into `0..=1`, `dt_sec` invalid unless finite and
+    /// `> 0.0`, then `level * exp(-dt / METER_DECAY_TAU_SEC)`),
+    /// reusing [`Self::mixer_master_tap_level`] as the clamp. Pure.
+    fn decay_mixer_master_meter(level: f32, dt_sec: f32) -> f32 {
+        let current = Self::mixer_master_tap_level(level, level);
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec
+        } else {
+            0.0
+        };
+        let decayed = current * (-dt / crate::mixer::METER_DECAY_TAU_SEC).exp();
+        Self::mixer_master_tap_level(decayed, decayed)
+    }
+
     /// Feed the mixer peak meters for this frame (T2284, finding
     /// T2277): sync `mixer_state.playhead_sec` from the transport
     /// (the automation lanes read it per row) and tick every row's
@@ -13492,6 +13570,24 @@ impl NativeEditorApp {
     /// `levels` slice decays all rows in `tick_all_meters`), so the
     /// meters fall instead of freezing on the last frame.
     ///
+    /// Master row (T2846): `MixerState` has no master meter slot —
+    /// `tick_all_meters` ticks every track row and the panel's
+    /// master peak is derived from those rows — so the preview
+    /// callback tap (T2841, stereo programme; it cannot attribute
+    /// level per track) feeds the app-held
+    /// `mixer_master_meter_level` only, and per-track rows keep the
+    /// waveform-peak levels above exactly as before. While playing
+    /// with a fresh tap window (peeked via
+    /// `preview_meter_frames_since_snapshot`, never guessed), the
+    /// snapshot is taken once per poll and the master level is
+    /// ASSIGNED directly from it (`mixer_master_tap_level`): the tap
+    /// peak already decays by added-audio time
+    /// (`PREVIEW_METER_PEAK_DECAY_TAU_SEC`), so feeding it through a
+    /// tick would decay it twice. On a stale/paused poll the tap is
+    /// not taken at all (its held peak would read undecayed) and the
+    /// held master level decays via `decay_mixer_master_meter`, the
+    /// same tau path as the track rows.
+    ///
     /// Ordering contract: callers must tick BEFORE any
     /// snapshot-compare of `mixer_state` (see `mixer_window`), so
     /// meter motion and the playhead sync never count as a panel
@@ -13499,11 +13595,18 @@ impl NativeEditorApp {
     /// dirty itself.
     fn poll_mixer_meters(&mut self, dt_sec: f32) {
         if self.mixer_state.tracks.is_empty() {
+            // No rows to tick (existing early-out); the held master
+            // level still decays so it cannot freeze hot (T2846).
+            self.mixer_master_meter_level = Self::decay_mixer_master_meter(
+                self.mixer_master_meter_level,
+                dt_sec,
+            );
             return;
         }
         let playhead_sec = self.transport.playhead_sec;
         self.mixer_state.set_playhead_sec(playhead_sec);
-        let levels = if self.transport.playing {
+        let playing = self.transport.playing;
+        let levels = if playing {
             let any_solo = self.mixer_state.any_soloed();
             let audible_rows: Vec<bool> = self
                 .mixer_state
@@ -13526,6 +13629,28 @@ impl NativeEditorApp {
             Vec::new()
         };
         self.mixer_state.tick_all_meters(&levels, dt_sec);
+        // T2846 master row: peek freshness first (a peek consumes
+        // nothing); take the snapshot at most once per poll, and
+        // only on the fresh-playing path — see the doc above.
+        let frames_since_snapshot = if playing {
+            self.audio_preview.preview_meter_frames_since_snapshot()
+        } else {
+            0
+        };
+        match Self::mixer_master_meter_source(playing, frames_since_snapshot) {
+            MixerMasterMeterSource::TapDirect => {
+                let (peak_l, peak_r, _rms_l, _rms_r) =
+                    self.audio_preview.take_preview_meter_snapshot();
+                self.mixer_master_meter_level =
+                    Self::mixer_master_tap_level(peak_l, peak_r);
+            }
+            MixerMasterMeterSource::DecayHeld => {
+                self.mixer_master_meter_level = Self::decay_mixer_master_meter(
+                    self.mixer_master_meter_level,
+                    dt_sec,
+                );
+            }
+        }
     }
 
     /// Mixer panel (T727/T757): toggled window (View menu) hosting
@@ -46278,6 +46403,117 @@ mod tests {
             app.mixer_state.tracks[0].meter_level, 0.0,
             "solo-suppressed row silent"
         );
+    }
+
+    #[test]
+    fn mixer_master_meter_source_decision_table() {
+        // T2846: TapDirect only for playing + fresh tap window;
+        // paused never consumes, stale/idle decays the held level.
+        use MixerMasterMeterSource::{DecayHeld, TapDirect};
+        let table = [
+            ((true, 1_u64), TapDirect),
+            ((true, 960), TapDirect),
+            ((true, 0), DecayHeld),
+            ((false, 960), DecayHeld),
+            ((false, 0), DecayHeld),
+        ];
+        for ((playing, frames), expected) in table {
+            assert_eq!(
+                NativeEditorApp::mixer_master_meter_source(playing, frames),
+                expected,
+                "playing={playing} frames_since_snapshot={frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixer_master_tap_level_takes_larger_channel_and_clamps() {
+        // T2846: post-gain tap peaks may exceed 1.0 (gain ceiling
+        // 4.0) — clamped for display; NaN never attacks.
+        assert_eq!(NativeEditorApp::mixer_master_tap_level(0.3, 0.7), 0.7);
+        assert_eq!(NativeEditorApp::mixer_master_tap_level(0.7, 0.3), 0.7);
+        assert_eq!(NativeEditorApp::mixer_master_tap_level(0.0, 0.0), 0.0);
+        assert_eq!(NativeEditorApp::mixer_master_tap_level(1.4, 0.2), 1.0);
+        assert_eq!(
+            NativeEditorApp::mixer_master_tap_level(f32::INFINITY, 0.2),
+            1.0
+        );
+        assert_eq!(
+            NativeEditorApp::mixer_master_tap_level(f32::NAN, 0.4),
+            0.4,
+            "a NaN channel loses to the finite one"
+        );
+        assert_eq!(
+            NativeEditorApp::mixer_master_tap_level(f32::NAN, f32::NAN),
+            0.0
+        );
+        assert_eq!(NativeEditorApp::mixer_master_tap_level(-0.5, -1.0), 0.0);
+        assert_eq!(
+            NativeEditorApp::mixer_master_tap_level(-0.0, -0.0).to_bits(),
+            0.0f32.to_bits(),
+            "-0.0 normalised to +0.0"
+        );
+    }
+
+    #[test]
+    fn decay_mixer_master_meter_mirrors_tick_decay() {
+        // T2846 stale path: same tau/sanitizing as tick_meter's
+        // decay branch (mixer.rs): 0.25s = one tau -> ~e^-1.
+        let decayed = NativeEditorApp::decay_mixer_master_meter(0.8, 0.25);
+        assert!(
+            (decayed - 0.294_303_6).abs() < 1e-6,
+            "0.8 * e^-1, got {decayed}"
+        );
+        // Invalid dt freezes the decay (level held, still clamped).
+        for bad_dt in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                NativeEditorApp::decay_mixer_master_meter(0.8, bad_dt),
+                0.8,
+                "dt {bad_dt} holds"
+            );
+        }
+        // Dirty held levels sanitize before decaying.
+        assert_eq!(NativeEditorApp::decay_mixer_master_meter(f32::NAN, 0.25), 0.0);
+        assert_eq!(
+            NativeEditorApp::decay_mixer_master_meter(f32::INFINITY, 0.0),
+            1.0
+        );
+        assert_eq!(NativeEditorApp::decay_mixer_master_meter(-3.0, 0.25), 0.0);
+    }
+
+    #[test]
+    fn mixer_master_meter_decays_on_stale_polls_while_tracks_tick_peaks() {
+        // T2846 headless poll: the default preview handle has no
+        // callback blocks, so frames_since_snapshot == 0 (stale) even
+        // while playing — per-track rows tick from peaks exactly as
+        // before, and the held master level decays (never frozen,
+        // never fed a second decay from a tap take). The fresh-tap
+        // branch itself is covered by the pure-fn tests above (a mock
+        // handle cannot be injected headlessly).
+        let mut app = app_with_mixer_meter_clips();
+        app.mixer_master_meter_level = 0.8;
+        app.transport.playing = true;
+        app.transport.playhead_sec = 3.5; // bucket 1 = 0.5 on row 0
+        app.poll_mixer_meters(0.25);
+        assert_eq!(
+            app.mixer_state.tracks[0].meter_level, 0.5,
+            "per-track waveform peaks unchanged by the master tap path"
+        );
+        let after_stale = app.mixer_master_meter_level;
+        assert!(
+            (after_stale - 0.294_303_6).abs() < 1e-6,
+            "stale poll decays held master 0.8 * e^-1, got {after_stale}"
+        );
+
+        // Paused: same decay path (no tap take), tracks decay too.
+        app.transport.playing = false;
+        app.poll_mixer_meters(0.25);
+        let after_paused = app.mixer_master_meter_level;
+        assert!(
+            (after_paused - 0.108_268_2).abs() < 1e-6,
+            "paused poll decays again 0.8 * e^-2, got {after_paused}"
+        );
+        assert!(!app.dirty, "master meter decay never dirties the project");
     }
 
     #[test]

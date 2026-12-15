@@ -5446,7 +5446,7 @@ mod tests {
 
         // Inbound: the same values in a `peers` frame parse onto
         // the peer and back to the identical presence update.
-        let peers_frame = r#"{"type":"peers","peers":[{"clientId":"c-ada","user":{"name":"Ada Lovelace","color":"#e5484d"},"presence":{"playhead":12.5,"selection":["clip-1","clip-2"],"sequenceId":"seq-9"}}]}"#;
+        let peers_frame = r##"{"type":"peers","peers":[{"clientId":"c-ada","user":{"name":"Ada Lovelace","color":"#e5484d"},"presence":{"playhead":12.5,"selection":["clip-1","clip-2"],"sequenceId":"seq-9"}}]}"##;
         match parse_wire_message(peers_frame) {
             CollabWireEvent::Peers { peers } => {
                 assert_eq!(peers.len(), 1);
@@ -5474,25 +5474,25 @@ mod tests {
         // sequence keys -> empty/`None`; the snake_case alias for
         // the sequence also parses.
         let old: PresenceUpdate =
-            serde_json::from_str(r#"{"name":"Ada","color":"#e5484d","playhead_sec":2.5}"#)
+            serde_json::from_str(r##"{"name":"Ada","color":"#e5484d","playhead_sec":2.5}"##)
                 .expect("old shape parses");
         let expected_old = PresenceUpdate::new("Ada", "#e5484d", 2.5);
         assert_eq!(old, expected_old);
         let alias: PresenceUpdate = serde_json::from_str(
-            r#"{"name":"Ada","color":"#e5484d","playhead_sec":2.5,"selection":["clip-1"],"sequence_id":"seq-1"}"#,
+            r##"{"name":"Ada","color":"#e5484d","playhead_sec":2.5,"selection":["clip-1"],"sequence_id":"seq-1"}"##,
         )
         .expect("alias shape parses");
         assert_eq!(alias.selection, vec!["clip-1".to_string()]);
         assert_eq!(alias.sequence_id.as_deref(), Some("seq-1"));
         let old_peer: WirePeer = serde_json::from_str(
-            r#"{"client_id":"c-ada","name":"Ada","color":"#e5484d","playhead_sec":1.0}"#,
+            r##"{"client_id":"c-ada","name":"Ada","color":"#e5484d","playhead_sec":1.0}"##,
         )
         .expect("old peer shape parses");
         assert_eq!(old_peer, WirePeer::new("c-ada", "Ada", "#e5484d", 1.0));
 
         // Old-frame compatibility (wire): a peer whose presence
         // has no selection/sequence keys parses empty/`None`.
-        let old_frame = r#"{"type":"peers","peers":[{"clientId":"c-old","user":{"name":"Old Peer","color":"#30a46c"},"presence":{"playhead":3.0}}]}"#;
+        let old_frame = r##"{"type":"peers","peers":[{"clientId":"c-old","user":{"name":"Old Peer","color":"#30a46c"},"presence":{"playhead":3.0}}]}"##;
         match parse_wire_message(old_frame) {
             CollabWireEvent::Peers { peers } => {
                 assert_eq!(peers, vec![wire_peer("c-old", "Old Peer", "#30a46c", 3.0)]);
@@ -5505,7 +5505,7 @@ mod tests {
         // Malformed selection/sequence values are tolerated entry
         // by entry (non-array -> empty, non-string entries
         // skipped, non-string sequence -> `None`), never fatal.
-        let weird = r#"{"type":"peers","peers":[{"clientId":"c-w","user":{"name":"W","color":"#000000"},"presence":{"playhead":0.5,"selection":"clip-1","sequenceId":42}},{"clientId":"c-m","user":{"name":"M","color":"#000000"},"presence":{"playhead":0.5,"selection":[7,"clip-9",null],"sequenceId":"seq-2"}}]}"#;
+        let weird = r##"{"type":"peers","peers":[{"clientId":"c-w","user":{"name":"W","color":"#000000"},"presence":{"playhead":0.5,"selection":"clip-1","sequenceId":42}},{"clientId":"c-m","user":{"name":"M","color":"#000000"},"presence":{"playhead":0.5,"selection":[7,"clip-9",null],"sequenceId":"seq-2"}}]}"##;
         match parse_wire_message(weird) {
             CollabWireEvent::Peers { peers } => {
                 assert_eq!(peers.len(), 2);
