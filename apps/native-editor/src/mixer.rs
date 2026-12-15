@@ -111,6 +111,17 @@
 //! remains the single owner of tap capture/decay and merely mirrors
 //! its held level here each poll — this module never decays it.
 //!
+//! Loudness readouts (T2857): [`render_mixer_panel`] takes an
+//! app-supplied [`crate::loudness_meter::LoudnessSnapshot`] and
+//! paints its M (momentary) / S (short-term) / I (integrated)
+//! labels under the master meter line via [`loudness_labels`]
+//! (a `None` snapshot or a non-finite/`None` value per readout
+//! paints `—` for that readout only). A "Reset loudness" button on
+//! the same line only *requests* a reset by setting the caller's
+//! `loudness_reset_requested` flag — this module owns no meter, so
+//! the app consumes the flag after the render and resets its own
+//! meter on the next poll (see that flag's docs on the panel fn).
+//!
 //! Master limiter meter math (T1780): the pure helpers
 //! [`limiter_reduction_db`] / [`limiter_gain_reduction_linear`] /
 //! [`master_peak_after_gain`] quantify how far a master peak sits
@@ -182,7 +193,13 @@
 //!
 //! ```ignore
 //! egui::SidePanel::right("mixer_panel").show(ctx, |ui| {
-//!     mixer::render_mixer_panel(ui, &mut self.mixer);
+//!     let mut loudness_reset_requested = false;
+//!     mixer::render_mixer_panel(
+//!         ui,
+//!         &mut self.mixer,
+//!         self.loudness_snapshot,
+//!         &mut loudness_reset_requested,
+//!     );
 //! });
 //! ```
 //!
@@ -658,6 +675,46 @@ pub fn master_limiter_state_label(state: &MixerState) -> &'static str {
     } else {
         "Limiter off"
     }
+}
+
+/// Format one loudness readout for [`loudness_labels`] (T2857):
+/// `"{prefix} {value:.1} LUFS"` for a finite value, otherwise
+/// `"{prefix} —"`. A missing (`None`) or non-finite value — the
+/// `-inf` a silent/unstarted meter reports, but equally `NaN` or
+/// `+inf` from a dirty snapshot — never paints a number. Pure.
+fn format_loudness_value(prefix: &str, value: Option<f64>) -> String {
+    match value {
+        Some(value) if value.is_finite() => format!("{prefix} {value:.1} LUFS"),
+        _ => format!("{prefix} —"),
+    }
+}
+
+/// The three loudness readout labels `[M, S, I]` for the mixer
+/// panel's loudness line (T2857): M = momentary (400 ms), S =
+/// short-term (3 s), I = gated integrated, formatted by
+/// [`format_loudness_value`] from the app-supplied
+/// [`crate::loudness_meter::LoudnessSnapshot`]. Each readout is
+/// judged independently: a `None` snapshot paints all three as
+/// `—`, and a snapshot whose integrated is still `None` (no block
+/// has passed both gates) while momentary is finite paints e.g.
+/// `["M -14.0 LUFS", "S —", "I —"]`. Pure: `loudness` is not
+/// mutated.
+pub fn loudness_labels(
+    loudness: Option<crate::loudness_meter::LoudnessSnapshot>,
+) -> [String; 3] {
+    let (momentary, short_term, integrated) = match loudness {
+        Some(snapshot) => (
+            Some(snapshot.momentary),
+            Some(snapshot.short_term),
+            snapshot.integrated,
+        ),
+        None => (None, None, None),
+    };
+    [
+        format_loudness_value("M", momentary),
+        format_loudness_value("S", short_term),
+        format_loudness_value("I", integrated),
+    ]
 }
 
 /// Mixer state for one track: fader gain, pan, plus mute/solo toggles.
@@ -2540,9 +2597,25 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// `No audio tracks` placeholder row but still renders the master
 /// slider and limiter checkbox.
 ///
-/// Mutates `state` in place (state only, no side effects); all gains
+/// Loudness line (T2857): directly under the master meter line,
+/// the panel paints [`loudness_labels`] for the app-supplied
+/// `loudness` snapshot (M/S/I; a `None` snapshot or a non-finite/
+/// `None` readout paints `—`) followed by a "Reset loudness"
+/// button. Clicking it sets `*loudness_reset_requested = true`;
+/// the flag is otherwise left untouched (never cleared here), so
+/// the caller owns initialization and consumption — this module
+/// owns no meter and resets nothing itself (the app resets its
+/// meter on the next poll after seeing the flag).
+///
+/// Mutates `state` in place (state only, no side effects beyond
+/// the `loudness_reset_requested` latch above); all gains
 /// and track pans are sanitized before and after the widgets run.
-pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
+pub fn render_mixer_panel(
+    ui: &mut Ui,
+    state: &mut MixerState,
+    loudness: Option<crate::loudness_meter::LoudnessSnapshot>,
+    loudness_reset_requested: &mut bool,
+) {
     state.sanitize();
 
     ui.heading("Mixer");
@@ -2622,6 +2695,23 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     ui.horizontal(|ui| {
         ui.label(master_peak);
         render_meter_bar(ui, master_level, master_level);
+    });
+
+    // Loudness line (T2857): M/S/I readouts under the master line,
+    // then the reset request. Paint only — the meter lives in the
+    // app, so the button latches the caller's flag and the app
+    // resets on its next poll (see the fn docs).
+    ui.horizontal(|ui| {
+        for label in loudness_labels(loudness) {
+            ui.label(label);
+        }
+        if ui
+            .button("Reset loudness")
+            .on_hover_text("Reset the loudness meter")
+            .clicked()
+        {
+            *loudness_reset_requested = true;
+        }
     });
 
     state.sanitize();
@@ -5831,12 +5921,18 @@ mod tests {
         use egui::{Context, RawInput};
 
         let ctx = Context::default();
+        let mut loudness_reset_requested = false;
 
         // Collapsed (default): rendering creates no lane entries.
         let mut collapsed = MixerState::new(vec![track(0.0, false, false)]);
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut collapsed);
+                render_mixer_panel(
+                    ui,
+                    &mut collapsed,
+                    None,
+                    &mut loudness_reset_requested,
+                );
             });
         });
         assert!(
@@ -5855,7 +5951,7 @@ mod tests {
         mixer.set_automation_expanded(0, true);
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut mixer);
+                render_mixer_panel(ui, &mut mixer, None, &mut loudness_reset_requested);
             });
         });
         assert_eq!(mixer.automation.len(), 1, "only the expanded row got a lane");
@@ -5869,7 +5965,7 @@ mod tests {
         // Re-rendering reuses the ensured lane (no duplicates).
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut mixer);
+                render_mixer_panel(ui, &mut mixer, None, &mut loudness_reset_requested);
             });
         });
         assert_eq!(mixer.automation.len(), 1);
@@ -5885,7 +5981,7 @@ mod tests {
         ]);
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut seeded);
+                render_mixer_panel(ui, &mut seeded, None, &mut loudness_reset_requested);
             });
         });
         assert_eq!(seeded.automation.len(), 1);
@@ -5962,9 +6058,10 @@ mod tests {
         assert_eq!(mixer.track_display_name(1), "Track 2");
         assert_eq!(mixer.track_display_name(2), "Track 3");
         let ctx = Context::default();
+        let mut loudness_reset_requested = false;
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut mixer);
+                render_mixer_panel(ui, &mut mixer, None, &mut loudness_reset_requested);
             });
         });
         assert_eq!(mixer.tracks[0].gain_db, MAX_GAIN_DB);
@@ -6001,7 +6098,7 @@ mod tests {
         };
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_mixer_panel(ui, &mut empty);
+                render_mixer_panel(ui, &mut empty, None, &mut loudness_reset_requested);
             });
         });
         assert_eq!(empty.master_gain_db, 0.0);
@@ -6072,5 +6169,109 @@ mod tests {
                 });
             });
         });
+    }
+
+    // --- loudness labels + panel line (T2857) ---------------------------
+
+    #[test]
+    fn loudness_labels_format_finite_and_dash_nonfinite_or_missing() {
+        // Finite readouts paint numbers; each readout is judged
+        // independently (integrated can lag momentary).
+        assert_eq!(
+            loudness_labels(Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: -14.0,
+                short_term: -23.5,
+                integrated: Some(-16.0),
+            })),
+            [
+                "M -14.0 LUFS".to_string(),
+                "S -23.5 LUFS".to_string(),
+                "I -16.0 LUFS".to_string(),
+            ]
+        );
+        // No snapshot yet: every readout dashes.
+        assert_eq!(
+            loudness_labels(None),
+            ["M —".to_string(), "S —".to_string(), "I —".to_string()]
+        );
+        // A fresh/silent meter (-inf + integrated None) dashes all.
+        assert_eq!(
+            loudness_labels(Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: f64::NEG_INFINITY,
+                short_term: f64::NEG_INFINITY,
+                integrated: None,
+            })),
+            ["M —".to_string(), "S —".to_string(), "I —".to_string()]
+        );
+        // Dirty non-finite values dash per readout; finite ones paint.
+        assert_eq!(
+            loudness_labels(Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: f64::NAN,
+                short_term: -20.0,
+                integrated: Some(f64::INFINITY),
+            })),
+            [
+                "M —".to_string(),
+                "S -20.0 LUFS".to_string(),
+                "I —".to_string(),
+            ]
+        );
+        // Integrated still gated out while momentary is live.
+        assert_eq!(
+            loudness_labels(Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: -14.0,
+                short_term: f64::NEG_INFINITY,
+                integrated: None,
+            })),
+            [
+                "M -14.0 LUFS".to_string(),
+                "S —".to_string(),
+                "I —".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_panel_loudness_smoke_some_none_and_nonfinite_never_requests_reset() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let mut loudness_reset_requested = false;
+        // Finite snapshot, no snapshot, and a dirty non-finite one
+        // all paint the loudness line (incl. the Reset button)
+        // without panicking; with no input events fed the button
+        // is never clicked, so the flag stays clear for the app to
+        // consume after the render.
+        let snapshots = [
+            Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: -14.0,
+                short_term: -23.5,
+                integrated: Some(-16.0),
+            }),
+            None,
+            Some(crate::loudness_meter::LoudnessSnapshot {
+                momentary: f64::NAN,
+                short_term: f64::INFINITY,
+                integrated: Some(f64::NEG_INFINITY),
+            }),
+        ];
+        for loudness in snapshots {
+            let mut mixer = MixerState::new(vec![track(0.0, false, false)]);
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_mixer_panel(
+                        ui,
+                        &mut mixer,
+                        loudness,
+                        &mut loudness_reset_requested,
+                    );
+                });
+            });
+            assert!(
+                !loudness_reset_requested,
+                "no click fed headlessly -> no reset request"
+            );
+            assert_eq!(mixer.tracks[0].gain_db, 0.0, "paint stays pure");
+        }
     }
 }

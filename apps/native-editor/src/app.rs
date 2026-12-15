@@ -9004,6 +9004,29 @@ pub struct NativeEditorApp {
     /// panel can paint from. Per-track rows are unaffected: the tap
     /// is stereo programme and cannot attribute level per track.
     mixer_master_meter_level: f32,
+    /// App-owned BS.1770 loudness meter (T2857, fed by the T2854
+    /// callback tap): drained at ~10 Hz in `poll_loudness_meter`
+    /// via `push_energies` only — never `push_block` (mixing the
+    /// two entry points on one instance would double-filter).
+    /// Constructed in `blank` at `0` Hz, which
+    /// `LoudnessMeter::new` falls back to 48 kHz (T2851), and
+    /// silently recreated when the device rate from
+    /// `audio_preview.loudness_sample_rate_hz()` changes on a due
+    /// poll. Reset on play/seek/stop/load anchors and on project
+    /// rebuild (see `reset_loudness_meter` call sites).
+    loudness_meter: crate::loudness_meter::LoudnessMeter,
+    /// Seconds accumulated toward the next loudness poll (T2857);
+    /// see `loudness_poll_decision` for the gating rules.
+    loudness_poll_accum: f32,
+    /// Latest loudness snapshot for the mixer panel (T2857):
+    /// refreshed on every due poll and on every reset; `None`
+    /// until the first due poll (painted as `—` readouts).
+    loudness_snapshot: Option<crate::loudness_meter::LoudnessSnapshot>,
+    /// Mixer-panel Reset latch (T2857): set from the panel's
+    /// `loudness_reset_requested` flag after `mixer_window`
+    /// renders, then consumed at the top of the next loudness
+    /// poll (`poll_loudness_meter` calls `reset_loudness_meter`).
+    loudness_reset_pending: bool,
     /// Captions / transcript / markers panel states (T757), seeded
     /// from the typed project's subtitles/markers in
     /// `rebuild_from_project`. Caption/marker edits write back to the
@@ -10429,6 +10452,22 @@ fn render_linked_master_editor(
     }
 }
 
+/// One loudness poll tick's decision (T2857) — see
+/// `NativeEditorApp::loudness_poll_decision`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LoudnessPollDecision {
+    /// The poll interval elapsed and a device rate is known: drain
+    /// the tap, feed the meter, refresh the snapshot.
+    due: bool,
+    /// Due *and* the tap rate differs from the meter's rate: the
+    /// caller recreates `loudness_meter` at the tap rate before
+    /// feeding it.
+    recreate: bool,
+    /// Accumulator to store for the next tick (`0.0` when due;
+    /// capped at the poll interval while no rate is known yet).
+    next_accum_sec: f32,
+}
+
 /// Source for the master meter level on one `poll_mixer_meters` tick
 /// (T2846) — see `NativeEditorApp::mixer_master_meter_source`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10632,6 +10671,14 @@ impl NativeEditorApp {
             mixer_bindings: Vec::new(),
             mixer_open: false,
             mixer_master_meter_level: 0.0,
+            // T2857: no stream is built at construction, so the
+            // tap rate is still 0; `new(0)` falls back to 48 kHz
+            // and the first due poll recreates the meter at the
+            // real device rate once one is reported.
+            loudness_meter: crate::loudness_meter::LoudnessMeter::new(0),
+            loudness_poll_accum: 0.0,
+            loudness_snapshot: None,
+            loudness_reset_pending: false,
             captions_panel: crate::captions::CaptionsPanelState::default(),
             captions_open: false,
             captions_export_format: crate::captions::CaptionFileFormat::Srt,
@@ -13552,6 +13599,108 @@ impl NativeEditorApp {
         Self::mixer_master_tap_level(decayed, decayed)
     }
 
+    /// Decide one loudness poll tick (T2857): accumulate `dt_sec`
+    /// onto `accum_sec`; the tick is *due* when the total reaches
+    /// the tap poll interval
+    /// (`audio_preview::LOUDNESS_POLL_INTERVAL_SEC`, 100 ms —
+    /// one sub-block per poll at UI cadence) *and* the handle
+    /// reports a device rate (`handle_rate_hz > 0`; it is `0`
+    /// until a stream has been built). A due tick whose rate
+    /// differs from the meter's (`meter_rate_hz`) also requests a
+    /// recreate; a rate change noticed mid-interval waits for the
+    /// due tick. Sanitizing mirrors `decay_mixer_master_meter`:
+    /// both times count only when finite and `> 0.0`, else `0.0`.
+    /// `next_accum_sec` is `0.0` when due (any excess over the
+    /// interval is discarded — sub-one-frame at UI cadence), and
+    /// otherwise the accumulated total capped at the interval, so
+    /// ticks spent waiting for a rate stay due-immediately-ready
+    /// without the accumulator growing unbounded. Pure.
+    fn loudness_poll_decision(
+        accum_sec: f32,
+        dt_sec: f32,
+        meter_rate_hz: u32,
+        handle_rate_hz: u32,
+    ) -> LoudnessPollDecision {
+        let interval = crate::audio_preview::LOUDNESS_POLL_INTERVAL_SEC as f32;
+        let sanitize = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        let accumulated = sanitize(accum_sec) + sanitize(dt_sec);
+        let due = handle_rate_hz > 0 && accumulated >= interval;
+        LoudnessPollDecision {
+            due,
+            recreate: due && handle_rate_hz != meter_rate_hz,
+            next_accum_sec: if due {
+                0.0
+            } else {
+                accumulated.min(interval)
+            },
+        }
+    }
+
+    /// Reset the app loudness meter and everything derived from it
+    /// (T2857): clears the meter's windows/integrated history,
+    /// refreshes the painted snapshot to the cleared readout
+    /// (all `—`), zeroes the poll accumulator, and drops any
+    /// pending panel-reset latch. Also drains-and-discards any
+    /// sub-blocks already queued in the tap mailbox, so energies
+    /// rendered before the reset cannot be pushed into the fresh
+    /// meter by the next due poll (the handle's own seek/load
+    /// flushes cover their anchors; this covers pause/stop and
+    /// the panel latch, which flush nothing). Single funnel for
+    /// the play/seek/stop/load anchors in `sync_preview_audio`,
+    /// the `rebuild_from_project` reset, and the panel Reset
+    /// latch consumed in `poll_loudness_meter`.
+    fn reset_loudness_meter(&mut self) {
+        self.loudness_meter.reset();
+        let _ = self.audio_preview.take_loudness_subblocks();
+        self.loudness_snapshot = Some(self.loudness_meter.snapshot());
+        self.loudness_poll_accum = 0.0;
+        self.loudness_reset_pending = false;
+    }
+
+    /// Poll the T2854 loudness tap into the app meter (T2857):
+    /// consume a pending panel Reset first (so the button lands
+    /// on the *next* poll even between due ticks), then apply
+    /// [`Self::loudness_poll_decision`] against the handle's
+    /// reported rate. On a due tick: silently recreate the meter
+    /// at the new rate when the device rate changed (no status
+    /// churn for a background stream rebuild — the cleared
+    /// readouts are the visible effect), drain every completed
+    /// sub-block, feed non-empty drains via `push_energies`, and
+    /// refresh `loudness_snapshot` (also on an empty drain, so a
+    /// paused meter still paints its held/cleared readout).
+    /// Never marks the project dirty.
+    fn poll_loudness_meter(&mut self, dt_sec: f32) {
+        if self.loudness_reset_pending {
+            self.reset_loudness_meter();
+        }
+        let handle_rate_hz = self.audio_preview.loudness_sample_rate_hz();
+        let decision = Self::loudness_poll_decision(
+            self.loudness_poll_accum,
+            dt_sec,
+            self.loudness_meter.sample_rate_hz(),
+            handle_rate_hz,
+        );
+        self.loudness_poll_accum = decision.next_accum_sec;
+        if !decision.due {
+            return;
+        }
+        if decision.recreate {
+            self.loudness_meter =
+                crate::loudness_meter::LoudnessMeter::new(handle_rate_hz);
+        }
+        let subblocks = self.audio_preview.take_loudness_subblocks();
+        if !subblocks.is_empty() {
+            self.loudness_meter.push_energies(&subblocks);
+        }
+        self.loudness_snapshot = Some(self.loudness_meter.snapshot());
+    }
+
     /// Feed the mixer peak meters for this frame (T2284, finding
     /// T2277): sync `mixer_state.playhead_sec` from the transport
     /// (the automation lanes read it per row) and tick every row's
@@ -13593,7 +13742,13 @@ impl NativeEditorApp {
     /// meter motion and the playhead sync never count as a panel
     /// edit (no write-back, no dirty). Never marks the project
     /// dirty itself.
+    ///
+    /// Loudness (T2857): [`Self::poll_loudness_meter`] runs FIRST,
+    /// before the empty-tracks early return below — the master
+    /// programme still plays (and its loudness still accumulates)
+    /// when the mixer has no rows, so the tap must drain regardless.
     fn poll_mixer_meters(&mut self, dt_sec: f32) {
+        self.poll_loudness_meter(dt_sec);
         if self.mixer_state.tracks.is_empty() {
             // No rows to tick (existing early-out); the held master
             // level still decays so it cannot freeze hot (T2846).
@@ -13686,14 +13841,28 @@ impl NativeEditorApp {
         let dt_sec = ctx.input(|i| i.predicted_dt);
         self.poll_mixer_meters(dt_sec);
         let before = self.mixer_state.clone();
+        // T2857: the snapshot was refreshed by the poll above;
+        // the panel-local reset latch is consumed right after the
+        // window (latched into `loudness_reset_pending`, applied
+        // by the next poll — see `poll_loudness_meter`).
+        let loudness_snapshot = self.loudness_snapshot;
+        let mut loudness_reset_requested = false;
         let mut open = self.mixer_open;
         egui::Window::new(self.i18n.t("Mixer", &[]))
             .id(egui::Id::new("openeditor.mixer"))
             .open(&mut open)
             .show(ctx, |ui| {
-                crate::mixer::render_mixer_panel(ui, &mut self.mixer_state);
+                crate::mixer::render_mixer_panel(
+                    ui,
+                    &mut self.mixer_state,
+                    loudness_snapshot,
+                    &mut loudness_reset_requested,
+                );
             });
         self.mixer_open = open;
+        if loudness_reset_requested {
+            self.loudness_reset_pending = true;
+        }
         if self.mixer_state != before {
             // T1248 §0.2 / T1250 §5: write back FIRST, `mark_dirty`
             // SECOND — the autosave snapshot inside `mark_dirty` must
@@ -24830,6 +24999,10 @@ impl NativeEditorApp {
         self.audio_snapshot = None;
         self.audio_source_key = None;
         self.audio_volume_bits = None;
+        // T2857: the loudness history belongs to the replaced
+        // project/programme — reset it with the preview audio
+        // unload above (snapshot readouts repaint as `—`).
+        self.reset_loudness_meter();
         // PREVIEW-AUDIO-P1 §4/D4: project switch resets the programme
         // state machine — bump the generation (late results for the
         // old project are discarded + their temp deleted), drop the
@@ -26728,13 +26901,33 @@ impl NativeEditorApp {
                 self.transport.duration_sec,
             ) {
                 AudioCommand::PlayAt(sec) => {
+                    // T2857: a fresh play segment starts a fresh
+                    // loudness history (accumulated energies belong
+                    // to the previous segment/source position).
+                    self.reset_loudness_meter();
                     self.audio_preview.set_rate(cur.rate);
                     if let Err(error) = self.audio_preview.play_at(sec) {
                         self.status_line = format!("Audio unavailable: {error}");
                     }
                 }
-                AudioCommand::Pause => self.audio_preview.pause(),
-                AudioCommand::Seek(sec) => self.audio_preview.seek(sec),
+                AudioCommand::Pause => {
+                    // T2857 stop anchor: there is no `Stop`
+                    // `AudioCommand` — `TransportState::stop` /
+                    // `shuttle_stop` (playing -> not playing, rate
+                    // reset to 1.0) reaches the sink as this Pause
+                    // diff, so the loudness segment ends here. An
+                    // ordinary pause takes the same arm and also
+                    // ends the segment (the next PlayAt resets
+                    // again, so nothing is double-counted).
+                    self.reset_loudness_meter();
+                    self.audio_preview.pause()
+                }
+                AudioCommand::Seek(sec) => {
+                    // T2857: a jump (seek/step/loop wrap) starts a
+                    // fresh loudness history at the new position.
+                    self.reset_loudness_meter();
+                    self.audio_preview.seek(sec)
+                }
                 AudioCommand::SetRate(rate) => self.audio_preview.set_rate(rate),
                 AudioCommand::None => {}
             }
@@ -26765,6 +26958,11 @@ impl NativeEditorApp {
                 PreviewAudioEvent::Loaded { .. } => {
                     if self.audio_programme_awaiting_load {
                         self.audio_programme_awaiting_load = false;
+                        // T2857 load anchor: the programme WAV just
+                        // replaced the sink source, so loudness
+                        // starts fresh with it (the late-start
+                        // play/seek below is not a transport diff).
+                        self.reset_loudness_meter();
                         self.audio_preview.set_rate(self.transport.rate);
                         if self.transport.playing {
                             if let Err(error) =
@@ -46549,6 +46747,93 @@ mod tests {
             "paused poll decays again 0.8 * e^-2, got {after_paused}"
         );
         assert!(!app.dirty, "master meter decay never dirties the project");
+    }
+
+    #[test]
+    fn loudness_poll_decision_table_due_gating_and_rate_recreate() {
+        // T2857 pure poll decision: due only at/after the 100 ms
+        // interval with a known device rate; recreate only on a
+        // due tick whose rate differs from the meter's; the
+        // accumulator resets on due and caps at the interval
+        // while waiting for a rate. Invalid times sanitize to 0.
+        let interval = crate::audio_preview::LOUDNESS_POLL_INTERVAL_SEC as f32;
+        // (accum, dt, meter_rate, handle_rate, due, recreate, next)
+        let table: &[(f32, f32, u32, u32, bool, bool, f32)] = &[
+            (0.0, 0.016, 48_000, 48_000, false, false, 0.016),
+            (0.06, 0.03, 48_000, 48_000, false, false, 0.09),
+            (0.0625, 0.0625, 48_000, 48_000, true, false, 0.0),
+            (interval, 0.0, 48_000, 48_000, true, false, 0.0),
+            (0.0, 0.125, 48_000, 44_100, true, true, 0.0),
+            (0.0, 0.016, 48_000, 44_100, false, false, 0.016),
+            (0.0, 0.125, 48_000, 0, false, false, interval),
+            (0.25, 0.25, 48_000, 0, false, false, interval),
+            (0.05, f32::NAN, 48_000, 48_000, false, false, 0.05),
+            (0.05, f32::INFINITY, 48_000, 48_000, false, false, 0.05),
+            (0.05, -1.0, 48_000, 48_000, false, false, 0.05),
+            (f32::NAN, 0.125, 48_000, 48_000, true, false, 0.0),
+            (f32::NEG_INFINITY, 0.125, 48_000, 44_100, true, true, 0.0),
+        ];
+        for &(accum, dt, meter_rate, handle_rate, want_due, want_recreate, want_next) in table {
+            let decision = NativeEditorApp::loudness_poll_decision(
+                accum,
+                dt,
+                meter_rate,
+                handle_rate,
+            );
+            assert_eq!(
+                (decision.due, decision.recreate),
+                (want_due, want_recreate),
+                "accum={accum} dt={dt} meter_rate={meter_rate} handle_rate={handle_rate}"
+            );
+            assert!(
+                (decision.next_accum_sec - want_next).abs() < 1e-6,
+                "accum={accum} dt={dt}: next {} want {want_next}",
+                decision.next_accum_sec
+            );
+        }
+    }
+
+    #[test]
+    fn loudness_reset_pending_is_consumed_on_next_poll_even_with_empty_tracks() {
+        // T2857 headless reset wiring (the `poll_mixer_meters`
+        // pattern above): the panel latch lands on the next poll,
+        // clearing meter + snapshot + accumulator — and it runs
+        // before the empty-tracks early return, so an empty mixer
+        // (blank seed: no rows) still resets. The default handle
+        // reports rate 0, so no recreate/drain interferes.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(
+            app.mixer_state.tracks.is_empty(),
+            "blank seed has no mixer rows (early-return path)"
+        );
+        // Seed a live history: 30 closed sub-blocks at energy 2.0
+        // give a finite momentary and a gated integrated.
+        for _ in 0..30 {
+            app.loudness_meter
+                .push_energies(&[(4800.0, 4800.0, 4800)]);
+        }
+        app.loudness_snapshot = Some(app.loudness_meter.snapshot());
+        let seeded = app.loudness_snapshot.expect("seeded snapshot");
+        assert!(seeded.momentary.is_finite(), "seeded momentary live");
+        assert!(seeded.integrated.is_some(), "seeded integrated gated in");
+
+        app.loudness_reset_pending = true;
+        app.loudness_poll_accum = 0.09;
+        app.poll_mixer_meters(0.016);
+        assert!(!app.loudness_reset_pending, "latch consumed by the poll");
+        let cleared = app.loudness_snapshot.expect("reset snapshot stored");
+        assert_eq!(cleared.momentary, f64::NEG_INFINITY, "momentary cleared");
+        assert_eq!(cleared.short_term, f64::NEG_INFINITY, "short-term cleared");
+        assert_eq!(cleared.integrated, None, "integrated cleared");
+        assert_eq!(app.loudness_meter.duration_sec(), 0.0, "meter history cleared");
+        // Reset zeroed the accumulator; this tick's dt then
+        // re-accumulated (0.016 < interval, and rate 0: not due).
+        assert!(
+            (app.loudness_poll_accum - 0.016).abs() < 1e-6,
+            "accumulator restarted from the reset, got {}",
+            app.loudness_poll_accum
+        );
+        assert!(!app.dirty, "loudness reset never dirties the project");
     }
 
     #[test]
