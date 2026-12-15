@@ -414,7 +414,10 @@
 //! clips, with the nested timeline's track/master gains), which
 //! are window-trimmed in nest-local time, then offset/scaled by
 //! the same placement (timeline start offset, speed multiplied,
-//! fades divided by the nest speed, gain folded with the nest
+//! fades divided by the nest speed, track-automation lane times
+//! remapped onto the outer timeline with values unchanged -- the
+//! nest volume folds into `gain` once and the builder multiplies
+//! `gain * lane(...)` -- gain folded with the nest
 //! clip's sanitized volume and its track's rack gain (a muted or
 //! solo-suppressed nest track contributes no nested audio), the
 //! nest clip's own fades applied at the window edges) and
@@ -9689,6 +9692,33 @@ fn presplit_ramped_clips_for_audio(project: &mut model::Project) {
     }
 }
 
+/// Map the point times of one track-automation lane in place
+/// (T2649): each `(time, value)` point keeps its value and order,
+/// its time is replaced by `map(time)`, and points the map drops
+/// (`None`) are removed. `None` stays `None` and `Some(empty)`
+/// stays `Some(empty)`, so lane-absent clips are unchanged.
+///
+/// Lane times are ABSOLUTE timeline seconds in the clip's current
+/// timeline domain (the [`crate::audio_mixdown::MixdownClip`]
+/// `automation_volume`/`automation_pan` field docs: the builder
+/// samples the lane at absolute timeline segment starts/ends and
+/// splits pan segments at absolute interior lane times; only the
+/// rendered volume expression's `t` is segment-relative, derived
+/// by the builder as `lane_time - seg_start`). Callers therefore
+/// supply absolute-to-absolute maps (range rebase / nest
+/// placement below), never clip-relative offsets.
+fn remap_automation_lane(
+    lane: &mut Option<Vec<(f64, f64)>>,
+    map: impl Fn(f64) -> Option<f64>,
+) {
+    if let Some(points) = lane {
+        *points = points
+            .iter()
+            .filter_map(|&(time, value)| map(time).map(|time| (time, value)))
+            .collect();
+    }
+}
+
 /// Trim extracted [`crate::audio_mixdown::MixdownClip`]s to the
 /// half-open timeline range `[range_start, range_end)` (range-aware
 /// extraction, T1723): the post-extraction counterpart of the video
@@ -9719,6 +9749,25 @@ fn presplit_ramped_clips_for_audio(project: &mut model::Project) {
 /// (relative clip offsets), keeping a trimmed clip's fades inside its
 /// new effective duration instead of leaving an over-long fade the
 /// mixdown builder would reject.
+///
+/// Track-automation lanes (T2649): lane times are absolute timeline
+/// seconds (see [`remap_automation_lane`]), so every lane point
+/// shifts by `-range_start` -- the same origin rebase as
+/// `timeline_start_sec = intersect_start - range_start` (for a clip
+/// wholly inside the range that is also its whole start delta; for a
+/// left-trimmed clip the absolute lane coordinates still move only
+/// by `-range_start`, and their clip-relative offsets shrink by the
+/// left trim automatically). Points that shift below `0` are
+/// dropped -- mirroring the retained clip span, whose pre-range part
+/// is gone, and the builder's own sanitizer, which drops negative
+/// lane times -- while a point landing exactly on `0` is kept. No
+/// point is clamped to the range edge and no sampled anchor is
+/// inserted at the intersect start: points at/after `range_start`
+/// are kept even when they precede the retained clip start (the
+/// builder samples/interpolates the lane there, and only splits pan
+/// at interior points), so an envelope sloping across the clip
+/// start is preserved from the first kept point, magnitudes and
+/// lane presence (`None` vs `Some`) unchanged.
 fn trim_mixdown_clips_to_range(
     clips: Vec<crate::audio_mixdown::MixdownClip>,
     range_start: f64,
@@ -9761,6 +9810,15 @@ fn trim_mixdown_clips_to_range(
             window_end_sec,
         );
         clip.timeline_start_sec = intersect_start - range_start;
+        // T2649: lanes live in the same absolute timeline domain as
+        // `timeline_start_sec`, so the range rebase shifts them by
+        // `-range_start`; points landing below 0 drop (see docs).
+        for lane in [&mut clip.automation_volume, &mut clip.automation_pan] {
+            remap_automation_lane(lane, |time| {
+                let shifted = time - range_start;
+                (shifted >= 0.0).then_some(shifted)
+            });
+        }
         trimmed.push(clip);
     }
     trimmed
@@ -10440,6 +10498,26 @@ fn transform_nested_video_specs(
 /// to its effective duration, longer existing inner fade wins),
 /// likewise the fade-out at the window end -- mirroring the
 /// ordinary per-clip fade carriage.
+///
+/// Track-automation lanes (T2649): the window trim above already
+/// rebased lane times into window-relative seconds
+/// (`t - window_start`, points below the window dropped -- see
+/// [`trim_mixdown_clips_to_range`]), so each remaining point maps
+/// with the same placement as `timeline_start_sec`:
+/// `nest_start + t / outer_rate` (`outer_rate` is the nest clip's
+/// speed -- the same rate the speed multiply and fade divisions
+/// use), i.e. `nest_start + (t_local - window_start) / outer_rate`
+/// in the nested timeline's original domain. Lane VALUES are
+/// unchanged: the nest clip's volume already folds into `gain`
+/// below exactly as it does for a lane-less clip, and the builder
+/// renders `gain * lane(timeline)`, so the nest factor applies
+/// once -- scaling lane values too would double-fold it. (The
+/// inner lane itself already excludes the inner track's rack
+/// fader when present, per the extractor's lane-replaces-fader
+/// rule; the nest volume is the separate outer stage.) Pan values
+/// are likewise unchanged: the nest clip's pan is not folded
+/// (existing behaviour), and a pan lane replaces the inner clip's
+/// flat pan in the builder regardless.
 fn transform_nested_audio_clips(
     local_audio: Vec<crate::audio_mixdown::MixdownClip>,
     clip: &model::Clip,
@@ -10479,6 +10557,16 @@ fn transform_nested_audio_clips(
         audio_clip.gain *= volume_factor;
         audio_clip.fade_in_sec /= outer_rate;
         audio_clip.fade_out_sec /= outer_rate;
+        // T2649: lane times ride the same placement (post-trim
+        // window domain -> outer timeline); values unchanged --
+        // the nest volume folded into `gain` above reaches the
+        // lane exactly once via the builder's `gain * lane(...)`.
+        for lane in [
+            &mut audio_clip.automation_volume,
+            &mut audio_clip.automation_pan,
+        ] {
+            remap_automation_lane(lane, |time| Some(nest_start + time / outer_rate));
+        }
         let effective_duration = audio_clip.effective_duration_sec();
         if local_start <= 1e-3 && nest_fade_in > 0.0 {
             let scaled = (nest_fade_in / outer_rate).min(effective_duration);
@@ -10709,7 +10797,9 @@ fn expand_nested_sequence_clip(
 /// clamped range on their speed-adjusted timeline spans, source
 /// times shifted by `timeline delta * speed`, timeline starts
 /// rebased by minus the range start, fades clipped to the retained
-/// window, and clips outside the range dropped. An all-dropped audio
+/// window, track-automation lane times rebased by minus the range
+/// start (points below 0 dropped, see that fn), and clips outside
+/// the range dropped. An all-dropped audio
 /// result is simply empty (video-only ranged export), never an
 /// error. The `sample_rate != 48000` project reject applies as in
 /// the base extractor.
@@ -10979,9 +11069,18 @@ pub fn export_specs_from_project_gapfilled(
 /// duplicating that gain math here. Deviations that follow from the
 /// delegation: the §4.3 builder-gap `Err`s that extractor documents
 /// as not-read (audio `reversed`, `pitch_correction == Some(false)`,
-/// `audio_track_index != 0`, fade origins, automation/rack effects)
-/// are not applied, and audio clips are not window-clamped to the
-/// returned duration (the reused extractor takes no window). The one
+/// `audio_track_index != 0`, fade origins, clip automation --
+/// `Clip.automation` lanes are still not read -- and rack effects
+/// other than the rack volume/pan stage) are not applied, and audio
+/// clips are not window-clamped to the returned duration (the reused
+/// extractor takes no window). Track
+/// automation IS applied (T2644): the extractor reads
+/// `Track.automation` volume/pan lanes (unless `automation_mode`
+/// is `"off"`) onto the mixdown clips' `automation_volume` /
+/// `automation_pan`, the builder renders them, and this module's
+/// range trim / nest transform rebase/remap their absolute
+/// timeline times (see [`trim_mixdown_clips_to_range`] /
+/// [`transform_nested_audio_clips`]). The one
 /// §4.3 project-level reject applied here is `sample_rate != 48000`
 /// (the mixdown builder pins 48 kHz). Ramped clips are pre-split
 /// into constant-speed segment clips on the clone before
@@ -20119,7 +20218,7 @@ mod tests {
             a[at - 2..at + 12].join(" "),
             format!(
                 "-protocol_whitelist file -stream_loop -1 -f rawvideo \
-                 -pix_fmt gray -s 1920:1080 -r 30 -i {mask_path}"
+                 -pix_fmt gray -s 1920x1080 -r 30 -i {mask_path}"
             )
         );
         // The plain builder refuses the same specs by name instead
@@ -23865,6 +23964,141 @@ mod tests {
         assert!(audio.is_empty(), "{audio:?}");
     }
 
+    // --- automation lanes under range trim / nesting (T2649) ----------
+    //
+    // Lane times are absolute timeline seconds (builder samples at
+    // absolute segment times / splits pan at absolute interior
+    // times; only the rendered expression `t` is segment-relative).
+    // These tests assert the stored remapped lanes AND the builder
+    // output domain (expression breakpoints / pan splits) on the
+    // trimmed/transformed clips.
+
+    fn automation_lane_fx_graph(
+        clips: &[crate::audio_mixdown::MixdownClip],
+    ) -> String {
+        let args = crate::audio_mixdown::build_timeline_mixdown_args(
+            clips,
+            Path::new("out.wav"),
+        )
+        .expect("remapped clips must build");
+        let a = str_args(&args);
+        a[a.iter()
+            .position(|x| x == "-filter_complex")
+            .expect("-filter_complex present")
+            + 1]
+            .clone()
+    }
+
+    #[test]
+    fn trim_mixdown_clips_to_range_shifts_volume_lane_into_builder_domain() {
+        // Clip spans timeline [0, 8); the volume lane is in absolute
+        // timeline seconds. Range (2, 6) rebases the absolute origin:
+        // the pre-range point (1.0) drops, the point exactly at the
+        // range start lands on 0 and is kept.
+        let mut clip = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("a.wav"),
+            0.0,
+            8.0,
+            0.0,
+        );
+        clip.automation_volume = Some(vec![
+            (1.0, 0.25),
+            (2.0, 1.0),
+            (4.0, 0.0),
+            (6.0, 1.0),
+        ]);
+        let trimmed = trim_mixdown_clips_to_range(vec![clip], 2.0, 6.0);
+        assert_eq!(trimmed.len(), 1, "{trimmed:?}");
+        assert_eq!(trimmed[0].timeline_start_sec, 0.0);
+        assert_eq!(trimmed[0].source_in_sec, 2.0);
+        assert_eq!(trimmed[0].source_out_sec, 6.0);
+        assert_eq!(
+            trimmed[0].automation_volume,
+            Some(vec![(0.0, 1.0), (2.0, 0.0), (4.0, 1.0)])
+        );
+        assert_eq!(trimmed[0].automation_pan, None);
+        // Builder domain: breakpoints are segment-relative `t`
+        // (lane_time - seg_start): (0,1) -> (2,0) -> (4,1) at gain 1.
+        let graph = automation_lane_fx_graph(&trimmed);
+        assert!(
+            graph.contains(
+                "volume='if(lt(t,2.000000),1-0.5*(t-0.000000),\
+                 if(lt(t,4.000000),0+0.5*(t-2.000000),1))':eval=frame"
+            ),
+            "{graph}"
+        );
+        assert!(!graph.contains("0.25"), "dropped point leaked: {graph}");
+    }
+
+    #[test]
+    fn trim_mixdown_clips_to_range_shifts_pan_lane_split_times() {
+        // Same rebase for pan: interior split times move with the
+        // lanes (the dropped 1.0 point would have landed at -1).
+        let mut clip = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("a.wav"),
+            0.0,
+            8.0,
+            0.0,
+        );
+        clip.automation_pan = Some(vec![
+            (1.0, -0.5),
+            (2.0, -1.0),
+            (4.0, 1.0),
+            (6.0, 0.0),
+        ]);
+        let trimmed = trim_mixdown_clips_to_range(vec![clip], 2.0, 6.0);
+        assert_eq!(trimmed.len(), 1, "{trimmed:?}");
+        assert_eq!(
+            trimmed[0].automation_pan,
+            Some(vec![(0.0, -1.0), (2.0, 1.0), (4.0, 0.0)])
+        );
+        let graph = automation_lane_fx_graph(&trimmed);
+        // Split at the (shifted) interior point t=2 only; segment
+        // constants are midpoint samples (t=1 -> centre, t=3 -> 0.5).
+        assert!(graph.contains("[0:a]asplit=2[sp0s0][sp0s1]"), "{graph}");
+        assert!(
+            graph.contains("pan=stereo|FL=1*FL|FR=1*FR,adelay=0|0[a0]"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("pan=stereo|FL=0.5*FL|FR=1*FR,adelay=2000|2000[a1]"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn trim_mixdown_clips_to_range_lane_absent_unchanged() {
+        // `None` stays `None`, `Some(empty)` stays `Some(empty)`:
+        // only the clip spans move, the builder stays lane-free.
+        let none_clip = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("a.wav"),
+            0.0,
+            4.0,
+            0.0,
+        );
+        let mut empty_clip = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("b.wav"),
+            0.0,
+            4.0,
+            0.0,
+        );
+        empty_clip.automation_volume = Some(Vec::new());
+        empty_clip.automation_pan = Some(Vec::new());
+        let trimmed = trim_mixdown_clips_to_range(vec![none_clip, empty_clip], 1.0, 3.0);
+        assert_eq!(trimmed.len(), 2, "{trimmed:?}");
+        assert_eq!(trimmed[0].automation_volume, None);
+        assert_eq!(trimmed[0].automation_pan, None);
+        assert_eq!(trimmed[1].automation_volume, Some(Vec::new()));
+        assert_eq!(trimmed[1].automation_pan, Some(Vec::new()));
+        assert_eq!(trimmed[0].timeline_start_sec, 0.0);
+        assert_eq!(trimmed[0].source_in_sec, 1.0);
+        assert_eq!(trimmed[0].source_out_sec, 3.0);
+        let graph = automation_lane_fx_graph(&trimmed);
+        assert!(!graph.contains("eval=frame"), "{graph}");
+        assert!(!graph.contains("asplit"), "{graph}");
+        assert!(graph.contains("volume=1,pan=stereo|FL=1*FL|FR=1*FR"), "{graph}");
+    }
+
     // --- temp lifecycle: TempExportDir (spec §5) -----------------------
     //
     // Every guard created here cleans up via Drop (also on unwind), so
@@ -24896,6 +25130,81 @@ mod tests {
         assert_eq!(nested_audio.speed, 2.0);
         assert_eq!(nested_audio.effective_duration_sec(), 2.0);
         assert_eq!(nested_audio.source_out_sec, 4.0);
+    }
+
+    #[test]
+    fn transform_nested_audio_clips_remaps_automation_lane_times() {
+        // Direct transform (T2649): nest placed at outer t=10 with
+        // volume 0.5, window [1, 5) in nest-local time, nest speed
+        // (`outer_rate`) 2. The window trim first rebases lanes by
+        // -1 (the 0.5 volume point drops), then each lane time maps
+        // t -> 10 + t/2: 1->10, 3->11, 5->12 (volume); 1->10,
+        // 4->11.5 (pan). Values are unchanged: the nest volume
+        // folds into `gain` (2.0 * 0.5 = 1.0) and the builder
+        // renders gain * lane, applying it exactly once.
+        let mut nest_value =
+            export_spec_fx_nest_clip("nest", "seq-inner", "v1", 10.0, 2.0, 1.0);
+        nest_value["volume"] = serde_json::json!(0.5);
+        let nest_clip: model::Clip =
+            serde_json::from_value(nest_value).expect("nest clip fixture parses");
+        let mut local = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("in.wav"),
+            0.0,
+            8.0,
+            0.0,
+        );
+        local.gain = 2.0;
+        local.automation_volume = Some(vec![
+            (0.5, 0.25),
+            (1.0, 0.5),
+            (3.0, 1.0),
+            (5.0, 1.5),
+        ]);
+        local.automation_pan = Some(vec![(1.0, -1.0), (4.0, 1.0)]);
+        let absent = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("absent.wav"),
+            0.0,
+            4.0,
+            0.0,
+        );
+        let out = transform_nested_audio_clips(vec![local, absent], &nest_clip, 1.0, 5.0, 2.0);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].timeline_start_sec, 10.0);
+        assert_eq!(out[0].speed, 2.0);
+        assert_eq!(out[0].effective_duration_sec(), 2.0);
+        assert_eq!(out[0].gain, 1.0);
+        assert_eq!(
+            out[0].automation_volume,
+            Some(vec![(10.0, 0.5), (11.0, 1.0), (12.0, 1.5)])
+        );
+        assert_eq!(
+            out[0].automation_pan,
+            Some(vec![(10.0, -1.0), (11.5, 1.0)])
+        );
+        // Lane-absent clips stay lane-absent through the transform.
+        assert_eq!(out[1].automation_volume, None);
+        assert_eq!(out[1].automation_pan, None);
+        assert_eq!(out[1].timeline_start_sec, 10.0);
+        // Builder domain on the placed clip (span [10, 12), pan
+        // split at 11.5): per-segment volume expressions are
+        // segment-relative `t` over gain*lane(absolute): seg0
+        // breakpoints (0,0.5),(1,1),(1.5,1.25); seg1 (0,1.25),(0.5,1.5).
+        let graph = automation_lane_fx_graph(&out[..1]);
+        assert!(graph.contains("[0:a]asplit=2[sp0s0][sp0s1]"), "{graph}");
+        assert!(
+            graph.contains(
+                "volume='if(lt(t,1.000000),0.5+0.5*(t-0.000000),\
+                 if(lt(t,1.500000),1+0.5*(t-1.000000),1.25))':eval=frame"
+            ),
+            "{graph}"
+        );
+        assert!(
+            graph.contains(
+                "volume='if(lt(t,0.500000),1.25+0.5*(t-0.000000),1.5)':eval=frame"
+            ),
+            "{graph}"
+        );
+        assert!(graph.contains("adelay=11500|11500[a1]"), "{graph}");
     }
 
     #[test]
