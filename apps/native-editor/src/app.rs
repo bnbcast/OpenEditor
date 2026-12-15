@@ -16097,6 +16097,7 @@ impl NativeEditorApp {
             start_time: num("startTime"),
             width: num("width"),
             height: num("height"),
+            solved: None,
             settings: crate::preview::WarpPreviewSettings {
                 result: match props.result {
                     inspector::WarpResultKind::SmoothMotion => {

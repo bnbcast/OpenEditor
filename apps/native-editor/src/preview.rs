@@ -87,9 +87,17 @@
 //! buffer, with the pure plan subset in [`warp_preview_transform`]
 //! (cumulative motion, `smoothMotion` Gaussian / `noMotion` midrange
 //! target, translation+rotation+scale affine — `stabilizeOnly` at
-//! zoom 1, crop framings with the T2795 per-frame crop-budget zoom
-//! solve, no perspective, no rolling-shutter rows, no synthesized
-//! edges; see that function's subset boundary and deviations)
+//! zoom 1, crop framings with a crop-budget zoom solve, no
+//! perspective, no rolling-shutter rows, no synthesized edges; see
+//! that function's subset boundary and deviations). The pane's
+//! effective analysis carries the T2831 plan-global solve (one
+//! constant `(strength, zoom)` for the whole analysis, as web —
+//! [`warp_plan_global_solve`]) and
+//! [`WarpAnalysisData::transform_at`] plans through
+//! [`warp_preview_transform_global`] when it is present, so the
+//! preview zoom never pulses; the bare per-frame
+//! [`warp_preview_transform`] (T2795 solve on one frame's delta) is
+//! retained verbatim for direct callers/tests.
 //! applied by
 //! [`apply_affine_warp_rgba`]. Pumped frames wider than
 //! [`WARP_PUMP_MAX_WIDTH`] are delivered unwarped (grabbed stills
@@ -2092,9 +2100,12 @@ pub(crate) fn apply_preview_hsl_stage_bounded(
 // (audit §4 Slice B): cumulative motion -> `smoothMotion` Gaussian
 // or `noMotion` midrange target -> centre-row delta -> one affine
 // (`stabilizeOnly`: `strength = 1`, `zoom = 1`, byte-identical to
-// the T2752 path; crop framings: the T2795 per-frame crop-budget
-// solve for strength/zoom — see [`warp_preview_transform`] for the
-// exact subset boundary and its deviations from the web plan),
+// the T2752 path; crop framings: a crop-budget solve for
+// strength/zoom — plan-global (one constant pair for the whole
+// analysis) on the pane's effective path since T2831, per-frame in
+// the bare [`warp_preview_transform`] — see that function's and
+// [`warp_plan_global_solve`]'s docs for the exact subset boundary
+// and deviations from the web plan),
 // rasterised by [`apply_affine_warp_rgba`] with an inverse map and
 // bilinear sampling (the web CPU reference rasterizer's sampling,
 // audit §1.4). Pixels landing outside the source are transparent
@@ -2288,13 +2299,16 @@ impl WarpPreviewMethod {
 /// Warp Framing choice for the preview subset (T2752, crop
 /// solve T2795): web `WarpFraming` (`types.ts:10`).
 /// `stabilizeOnly` draws at `strength = 1`, `zoom = 1` (uncovered
-/// borders transparent). The crop framings run the per-frame
-/// crop-budget solve (audit §1.2 step 5; see
-/// [`warp_preview_transform`] for the faithful web budget math
-/// and the two preview deviations: per-frame rather than
-/// plan-global, and `stabilizeCrop`'s web `cropFraction` mask
-/// approximated by the same matrix zoom as auto-scale because
-/// [`WarpAffine2d`] has no crop-rect channel).
+/// borders transparent). The crop framings run the crop-budget
+/// solve (audit §1.2 step 5; see [`warp_preview_transform`] /
+/// [`warp_plan_global_solve`] for the faithful web budget math and
+/// the remaining preview deviation: `stabilizeCrop`'s web
+/// `cropFraction` mask approximated by the same matrix zoom as
+/// auto-scale because [`WarpAffine2d`] has no crop-rect channel).
+/// The bare [`warp_preview_transform`] solves per frame (T2795,
+/// retained verbatim); the pane's effective path solves once
+/// plan-globally (T2831) — one constant `(strength, zoom)` sampled
+/// over every analysed frame, as web.
 /// [`WarpPreviewFraming::SynthesizeEdges`] needs neighbouring
 /// frames and is outside the subset (`None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2431,8 +2445,10 @@ pub struct WarpPreviewSettings {
     pub rolling_shutter: WarpPreviewRollingShutter,
     /// Crop Less / Smooth More percent `0..=100` (crop framings
     /// only, as web `cropLessSmoothMore`, `types.ts:43-44`):
-    /// sizes the crop budget in [`warp_preview_transform`]
-    /// (`0` = crop less, smoothing gives way; `100` = smooth
+    /// sizes the crop budget in the crop solves
+    /// ([`warp_preview_transform`]'s per-frame solve and
+    /// [`warp_plan_global_solve`]'s plan-global one;
+    /// `0` = crop less, smoothing gives way; `100` = smooth
     /// more, crop as much as the budget allows). Sanitised on
     /// read (`warp_crop_less_smooth_more_percent`); ignored
     /// by the solve under `stabilizeOnly`, as web.
@@ -2469,6 +2485,39 @@ impl WarpPreviewSettings {
     }
 }
 
+/// The plan-global crop-budget solve (T2831): web's one constant
+/// `(strength, zoom)` for a whole plan (`buildPlan`,
+/// `plan.ts:165-185` — `requiredZoom` is the max over every analysed
+/// frame, `plan.ts:321-327`, "so the picture never pulses").
+/// `strength` scales every frame's centre-row delta before the
+/// affine is built; `zoom` is the constant centre zoom applied in
+/// it. Produced by [`warp_plan_global_solve`] (binary search over
+/// strength against the crop-less/smooth-more budget, as web) and
+/// carried on [`WarpAnalysisData::solved`] by
+/// [`effective_warp_analysis`]. Pure value type; validity
+/// (finite fields, `strength >= 0`; `zoom` floored at 1) is
+/// enforced by [`warp_preview_transform_global`] on use. See
+/// that solve fn for
+/// the infinity/strength-to-zero semantics and deviations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarpPlanGlobal {
+    /// Correction fraction `0..=1` the plan applies (web
+    /// `WarpPlan.strength`).
+    pub strength: f64,
+    /// Constant auto-scale zoom `>= 1` (web `WarpPlan.zoom`; for
+    /// `stabilizeCrop` web stores `cropFraction = 1/zoom` instead —
+    /// the preview subset applies the zoom in the affine for both
+    /// crop framings, see [`WarpPreviewFraming`]).
+    pub zoom: f64,
+}
+
+impl WarpPlanGlobal {
+    /// Whether both fields are finite (the plan fn's first check).
+    pub fn is_finite(&self) -> bool {
+        self.strength.is_finite() && self.zoom.is_finite()
+    }
+}
+
 /// Stored warp analysis fed to the preview pane (T2752): the
 /// setting-independent half of the web Warp Stabilizer
 /// (`WarpAnalysis`, `types.ts:66-79`) parsed once at the app
@@ -2484,6 +2533,15 @@ impl WarpPreviewSettings {
 /// rescale, audit §1.2/§1.3); `confidence` is not carried (the
 /// web plan never reads it). Caller-owned like the pane's other
 /// feeds: `load_source`/`clear_source` do not reset it.
+///
+/// `solved` (T2831) is the derived plan-global crop solve for this
+/// exact motion/settings (see the field docs): [`Self::new`] leaves
+/// it `None` (unsolved — [`Self::transform_at`] then falls back to
+/// the per-frame T2795 solve in [`warp_preview_transform`]), and
+/// [`effective_warp_analysis`] always recomputes and stores it.
+/// Integration note: struct-literal construction outside this
+/// module (the `app.rs` preview feed) must spell `solved: None` —
+/// [`effective_warp_analysis`] overwrites it on the way in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarpAnalysisData {
     /// Stride-8 motion tuples, one per analysed frame.
@@ -2502,12 +2560,33 @@ pub struct WarpAnalysisData {
     pub height: f64,
     /// The settings subset the plan reads.
     pub settings: WarpPreviewSettings,
+    /// The plan-global crop solve for this data (T2831,
+    /// [`warp_plan_global_solve`]), or `None` when unsolved
+    /// ([`Self::new`] / a struct literal). `Some` is (re)written by
+    /// [`effective_warp_analysis`], which recomputes it from the
+    /// sanitised motion/settings on every call (an incoming value is
+    /// never trusted, so a direct field write cannot leave a stale
+    /// solve behind — the next effective/grab gate overwrites it).
+    /// It is solved in the *analysis* picture (source = analysis
+    /// dims, exactly web `frameZoom`'s `plan.width`/`plan.height`
+    /// evaluation, `plan.ts:298-299`), so it depends only on fields
+    /// [`warp_analysis_fingerprint_local`] already hashes — it is a
+    /// deterministic cache, never an independent input, and is
+    /// deliberately excluded from that fingerprint (see its docs).
+    /// `transform_at` uses it via [`warp_preview_transform_global`]
+    /// when present and falls back to the per-frame solve when
+    /// `None`; a hand-written `Some` that does not match this data
+    /// is a caller error the plan fn cannot detect (it validates
+    /// finiteness/sign only).
+    pub solved: Option<WarpPlanGlobal>,
 }
 
 impl WarpAnalysisData {
     /// Build from parsed parts; `frame_count` is taken from
-    /// `motion.len()`. No validity claim — [`effective_warp_analysis`]
-    /// (applied by [`PreviewPane::set_warp_analysis`]) is the gate.
+    /// `motion.len()` and `solved` starts `None` (unsolved). No
+    /// validity claim — [`effective_warp_analysis`] (applied by
+    /// [`PreviewPane::set_warp_analysis`]) is the gate, and it is
+    /// what computes `solved` (T2831).
     pub fn new(
         motion: Vec<WarpMotionSample>,
         fps: f64,
@@ -2517,17 +2596,24 @@ impl WarpAnalysisData {
         settings: WarpPreviewSettings,
     ) -> Self {
         let frame_count = motion.len();
-        Self { motion, fps, frame_count, start_time, width, height, settings }
+        Self { motion, fps, frame_count, start_time, width, height, settings, solved: None }
     }
 
     /// The single-affine plan transform for this analysis at
     /// `frame_time` (source/clip-media seconds, the clock
     /// `start_time` is in) on a `source_width`x`source_height`
-    /// picture: [`warp_preview_transform`] over this data's fields.
-    /// `None` when the data is inconsistent (`motion.len() !=
-    /// frame_count`) or the plan subset declines (see that
-    /// function). Does not re-validate finiteness beyond the plan
-    /// fn's own checks.
+    /// picture. When `solved` is present (the pane's effective
+    /// path, T2831) this plans through
+    /// [`warp_preview_transform_global`] with that one constant
+    /// `(strength, zoom)` — the preview zoom cannot pulse between
+    /// frames, as web. When `solved` is `None` (freshly
+    /// [`new`](Self::new) data that never went through
+    /// [`effective_warp_analysis`]) it falls back to
+    /// [`warp_preview_transform`]'s per-frame T2795 solve over this
+    /// data's fields. `None` when the data is inconsistent
+    /// (`motion.len() != frame_count`) or the plan subset declines
+    /// (see those functions). Does not re-validate finiteness
+    /// beyond the plan fn's own checks.
     pub fn transform_at(
         &self,
         source_width: u32,
@@ -2537,17 +2623,31 @@ impl WarpAnalysisData {
         if self.motion.len() != self.frame_count {
             return None;
         }
-        warp_preview_transform(
-            &self.motion,
-            &self.settings,
-            self.fps,
-            self.start_time,
-            self.width,
-            self.height,
-            source_width,
-            source_height,
-            frame_time,
-        )
+        match self.solved {
+            Some(solved) => warp_preview_transform_global(
+                &self.motion,
+                &self.settings,
+                self.fps,
+                self.start_time,
+                self.width,
+                self.height,
+                source_width,
+                source_height,
+                frame_time,
+                solved,
+            ),
+            None => warp_preview_transform(
+                &self.motion,
+                &self.settings,
+                self.fps,
+                self.start_time,
+                self.width,
+                self.height,
+                source_width,
+                source_height,
+                frame_time,
+            ),
+        }
     }
 }
 
@@ -2567,7 +2667,9 @@ impl WarpAnalysisData {
 /// `0.0`, smoothness goes through [`warp_smoothness_percent`]
 /// and cropLessSmoothMore through
 /// [`warp_crop_less_smooth_more_percent`] (T2795), so spellings
-/// that sanitize alike compare (and fingerprint) alike. `None` therefore means the
+/// that sanitize alike compare (and fingerprint) alike, and
+/// `solved` is recomputed from the sanitised data (T2831, see the
+/// fn-body note). `None` therefore means the
 /// exact unwarped baseline, mirroring [`effective_hsl_sectors`] /
 /// [`effective_chroma_key`]. Pure.
 /// Borrowed validity gate behind [`effective_warp_analysis`] /
@@ -2594,6 +2696,26 @@ fn warp_analysis_is_valid(analysis: &WarpAnalysisData) -> bool {
         })
 }
 
+/// T2831: on success this also (re)computes the plan-global crop
+/// solve [`WarpAnalysisData::solved`] from the sanitised
+/// motion/settings — always, never trusting an incoming value — in
+/// the analysis picture (shown dims = analysis dims, web
+/// `frameZoom`'s evaluation picture), via
+/// `warp_plan_global_solve_f64`. Cost, documented and accepted:
+/// the solve is O(frames × delta-cost) once plus 9 × O(frames)
+/// closed-form required-zoom probes (delta-cost is the Gaussian
+/// kernel per component under `smoothMotion`, an O(frames) midrange
+/// scan per component under `noMotion` — at web analysis densities
+/// (≤30 fps, typically a few hundred frames) this is ~10⁵–10⁶ ops
+/// per call). This fn already clones+sanitises per call and the app
+/// feed re-mirrors the analysis every frame (`set_warp_analysis`
+/// fingerprints only after this call), so the solve is paid per
+/// feed; grabbed stills pay it again in `grab_warp_analysis`, while
+/// pumped frames reuse the stored solve in `transform_at` for free.
+/// Fingerprint note: `solved` is a deterministic function of the
+/// already-hashed inputs (motion, fps, analysis size, settings —
+/// `start_time` does not enter the solve), so
+/// [`warp_analysis_fingerprint_local`] needs no new hash input.
 pub(crate) fn effective_warp_analysis(
     analysis: Option<WarpAnalysisData>,
 ) -> Option<WarpAnalysisData> {
@@ -2623,6 +2745,24 @@ pub(crate) fn effective_warp_analysis(
     clean.settings.smoothness = warp_smoothness_percent(clean.settings.smoothness);
     clean.settings.crop_less_smooth_more =
         warp_crop_less_smooth_more_percent(clean.settings.crop_less_smooth_more);
+    // T2831: recompute the plan-global solve from the sanitised
+    // data (never trust an incoming `solved` — see the fn docs for
+    // the cost/fingerprint reasoning). Solved in the analysis
+    // picture, as web `frameZoom` evaluates at plan.width/height;
+    // validity above guarantees this is `Some` (crop framings solve,
+    // stabilizeOnly is the unit plan), and a hypothetical `None`
+    // would simply leave the per-frame fallback in `transform_at`.
+    let solved = warp_plan_global_solve_f64(
+        &clean.motion,
+        &clean.settings,
+        clean.fps,
+        clean.start_time,
+        clean.width,
+        clean.height,
+        clean.width,
+        clean.height,
+    );
+    clean.solved = solved;
     Some(clean)
 }
 
@@ -2641,6 +2781,17 @@ pub(crate) fn effective_warp_analysis(
 /// the app feeder re-mirroring the analysis every frame pays one
 /// pass over the tuples per frame, like the masks fingerprint.
 /// Pure.
+///
+/// T2831: [`WarpAnalysisData::solved`] is deliberately NOT hashed.
+/// It is a deterministic cache recomputed by
+/// [`effective_warp_analysis`] from exactly the inputs hashed here
+/// (motion bits, fps, analysis size, sanitised settings — the
+/// solve is done in the analysis picture, so no shown-size input
+/// exists to miss; `start_time` is hashed but does not enter the
+/// solve). Equal fingerprints therefore imply equal solved plans
+/// for effective data, and a stale/hand-written `solved` cannot
+/// fork the fingerprint — `set_warp_analysis` dedupes on this hash
+/// before the stored clone's solve is ever consulted.
 pub(crate) fn warp_analysis_fingerprint_local(analysis: Option<&WarpAnalysisData>) -> u64 {
     let Some(analysis) = analysis else {
         return 0;
@@ -2749,6 +2900,79 @@ fn warp_gaussian_value_at(raw: &[[f64; 4]], index: usize, component: usize, sigm
     sum / total
 }
 
+/// Raw cumulative path, components 0..4 (dx, dy, rotation,
+/// logScale), factored out of [`warp_preview_transform`] for the
+/// global solve (T2831) — same values, same order: frame 0 stays
+/// zero (web seeds it that way and cumulates from tuple 1);
+/// components 4..8 never accumulate. Pure.
+fn warp_raw_path(analysis_motion: &[WarpMotionSample]) -> Vec<[f64; 4]> {
+    let n = analysis_motion.len();
+    let mut raw: Vec<[f64; 4]> = Vec::with_capacity(n);
+    if n == 0 {
+        return raw;
+    }
+    raw.push([0.0; 4]);
+    for i in 1..n {
+        let prev = raw[i - 1];
+        let m = &analysis_motion[i];
+        raw.push([prev[0] + m.0, prev[1] + m.1, prev[2] + m.2, prev[3] + m.3]);
+    }
+    raw
+}
+
+/// Centre-row correction delta (`target - raw`, method-masked) at
+/// fractional analysed frame `f` (T2831 factor-out of the delta
+/// loop in [`warp_preview_transform`], behaviour-identical — same
+/// operations in the same order): the `noMotion` midrange
+/// `(lo+hi)/2` per active component, or the `smoothMotion`
+/// Gaussian target (`sigma = max(0.5, smoothness/100 * 30 *
+/// (fps/30))`, interpolated between the two surrounding integer
+/// evaluations exactly as the per-frame fn did). Contract: `raw`
+/// is a [`warp_raw_path`] and `f` is clamped into `0..n-1` here
+/// (callers already clamp; the clamp is idempotent for them, and
+/// an empty path deltas to zero). Pure.
+fn warp_delta_at(raw: &[[f64; 4]], settings: &WarpPreviewSettings, fps: f64, f: f64) -> [f64; 4] {
+    let n = raw.len();
+    if n == 0 {
+        return [0.0; 4];
+    }
+    let f = f.clamp(0.0, (n - 1) as f64);
+    let rot_scale_active = settings.method == WarpPreviewMethod::PositionScaleRotation;
+    let active = [true, true, rot_scale_active, rot_scale_active];
+    let smoothness = warp_smoothness_percent(settings.smoothness);
+    let sigma = (smoothness / 100.0 * 30.0 * (fps / 30.0)).max(0.5);
+    let lo_index = f.floor() as usize;
+    let mut delta = [0.0f64; 4];
+    for component in 0..4 {
+        if !active[component] {
+            continue;
+        }
+        let target = match settings.result {
+            WarpPreviewResult::NoMotion => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for point in raw {
+                    lo = lo.min(point[component]);
+                    hi = hi.max(point[component]);
+                }
+                (lo + hi) / 2.0
+            }
+            WarpPreviewResult::SmoothMotion => {
+                let at_lo = warp_gaussian_value_at(raw, lo_index, component, sigma);
+                if lo_index + 1 < n && f > lo_index as f64 {
+                    let at_hi = warp_gaussian_value_at(raw, lo_index + 1, component, sigma);
+                    let t = f - lo_index as f64;
+                    at_lo * (1.0 - t) + at_hi * t
+                } else {
+                    at_lo
+                }
+            }
+        };
+        delta[component] = target - warp_interp_raw(raw, f, component);
+    }
+    delta
+}
+
 /// Minimal centre zoom covering the whole shown frame for one
 /// strength-scaled centre-row delta (T2795): the closed-form
 /// equivalent of web `frameZoom` (`plan.ts:296-319`) for this
@@ -2814,6 +3038,10 @@ fn warp_required_zoom(
 /// Crop-budget solve for one frame's delta (T2795): web
 /// `buildPlan`'s crop solve (`plan.ts:165-185`) adapted to this
 /// pure per-frame subset function, returning `(strength, zoom)`.
+/// Retained verbatim for the bare [`warp_preview_transform`]; the
+/// plan-global counterpart is [`warp_plan_global_solve`] (T2831),
+/// which maxes this same required-zoom closed form over all
+/// frames and binary-searches strength identically.
 ///
 /// Budget `budget = 1.05 + 0.45 * cropLessSmoothMore/100`
 /// (`plan.ts:168`; the percent is sanitised by
@@ -2869,6 +3097,195 @@ fn warp_crop_solve(
     (lo, required(lo).min(budget).max(1.0))
 }
 
+/// The plan-global crop-budget solve (T2831): web `buildPlan`'s
+/// solve (`plan.ts:165-185`) globalised over every analysed frame —
+/// one constant [`WarpPlanGlobal`] for the whole analysis, so the
+/// preview picture never pulses.
+///
+/// Algorithm (faithful to web, deltas via [`warp_delta_at`] at every
+/// integer analysed frame `0..n-1` — web `rowDelta(shown=captured=f)`
+/// at integer `f`, `plan.ts:199-215`):
+/// budget `1.05 + 0.45 * cropLessSmoothMore/100` (percent sanitised
+/// by [`warp_crop_less_smooth_more_percent`]). Define
+/// `required(strength) = max` over all frames of
+/// [`warp_required_zoom`] on that frame's strength-scaled delta
+/// (dx/dy rescaled analysis->shown by `sx`/`sy`, rotation/logScale
+/// dimensionless — the same scaling [`warp_crop_solve`] uses; web
+/// `requiredZoom`, `plan.ts:321-327`, is this max over frames of
+/// `frameZoom`). If `required(1) <= budget`: `(1, required(1))`.
+/// Otherwise binary-search the largest strength in `[0, 1]` with
+/// `required(strength) <= budget` (web's 9 iterations,
+/// `plan.ts:171-177`) and return `(lo, min(budget,
+/// required(lo)).max(1))` (`plan.ts:178,181-185`).
+///
+/// Infinity/strength-to-zero semantics (read off web, NOT a `None`
+/// path): a frame whose delta alone exceeds the half-extent has
+/// required zoom `f64::INFINITY` in the closed form (no finite zoom
+/// covers it — the zoom-magnified Back translation cancels the
+/// picture zoom, see [`warp_required_zoom`]). Web's probe form caps
+/// `frameZoom` at its search hi `4` (`plan.ts:311-312`) instead of
+/// infinity, but every budget is `<= 1.5 < 4`, so the cap never
+/// changes a `required <= budget` decision and the binary search
+/// lands identically. When even the smallest probed strengths
+/// overflow, web's `lo` stays `0`, `requiredZoom(0) = 1` (zero
+/// delta covers at zoom 1) and the plan is `(strength 0, zoom 1)` —
+/// no correction, no zoom. This fn mirrors that exactly: infinite
+/// required zoom at strength 1 searches strength down (possibly to
+/// `0`), it does not decline.
+///
+/// `stabilizeOnly` short-circuits to the unit plan `(1, 1)` after
+/// validation (web returns its base plan untouched,
+/// `plan.ts:166`). `None` is reserved for malformed inputs and the
+/// subset boundary, mirroring [`warp_preview_transform`]'s gates:
+/// empty motion, any non-finite motion component, `fps`
+/// non-finite/outside `(0, 1000]`, non-finite `start_time`
+/// (validated for clock parity although the indexed solve does not
+/// consume it), non-positive/non-finite analysis or shown sizes,
+/// zero shown dims (u32 wrapper), or settings outside the subset
+/// (`perspective` / rolling shutter on / `synthesizeEdges`).
+///
+/// Deviations from web, named:
+/// - *Every* frame is sampled (above), where web `requiredZoom`
+///   strides `ceil(frameCount/3000)` past 3000 frames
+///   (`plan.ts:323`). For `> 3000` analysed frames the native max
+///   is a superset of web's sampled max, so native strength can be
+///   at most web's and zoom at most the budget either way —
+///   conservative, never under-covering a sampled frame.
+/// - The required zoom is the closed-form [`warp_required_zoom`]
+///   (exact for this affine subset) instead of web's 8-probe
+///   `covers` binary search at the analysis size — the same
+///   substitution the per-frame T2795 solve already made, now
+///   max-ed plan-globally. [`effective_warp_analysis`] solves at
+///   `source = analysis` dims, matching web's evaluation picture;
+///   this public fn's shown dims usually differ only by a uniform
+///   scale, under which the required zoom is invariant.
+///
+/// Export parity (STOP-report, T2831 — not done here, confined to
+/// this file): segmented warp export still samples the *per-frame*
+/// plan per piece — `segment_warp_specs` (`export.rs:5151`) calls
+/// [`warp_preview_transform`] at each piece midpoint
+/// (`export.rs:5232-5242`), so export zoom can still step piece to
+/// piece where preview/web hold one constant. Parity needs an
+/// export-side globalised solve *per clip* there: solve once with
+/// this fn at the spec's target canvas (`spec.width`/`spec.height`
+/// at that call site) and bake each piece through
+/// [`warp_preview_transform_global`] with that pair.
+///
+/// Cost: deltas are computed once (O(n × delta-cost), see
+/// [`effective_warp_analysis`]), then 10 × O(n) closed-form probes
+/// (full-strength + 9 binary steps). Pure.
+pub fn warp_plan_global_solve(
+    analysis_motion: &[WarpMotionSample],
+    settings: &WarpPreviewSettings,
+    fps: f64,
+    start_time: f64,
+    analysis_width: f64,
+    analysis_height: f64,
+    source_width: u32,
+    source_height: u32,
+) -> Option<WarpPlanGlobal> {
+    if source_width == 0 || source_height == 0 {
+        return None;
+    }
+    warp_plan_global_solve_f64(
+        analysis_motion,
+        settings,
+        fps,
+        start_time,
+        analysis_width,
+        analysis_height,
+        source_width as f64,
+        source_height as f64,
+    )
+}
+
+/// [`warp_plan_global_solve`] with the shown picture spelled in
+/// `f64` pixels — the form [`effective_warp_analysis`] uses with
+/// `source = analysis` dims (web's evaluation picture), which a
+/// `u32` wrapper cannot spell exactly for a fractional analysis
+/// size. See that fn for the algorithm and gates.
+fn warp_plan_global_solve_f64(
+    analysis_motion: &[WarpMotionSample],
+    settings: &WarpPreviewSettings,
+    fps: f64,
+    start_time: f64,
+    analysis_width: f64,
+    analysis_height: f64,
+    source_width: f64,
+    source_height: f64,
+) -> Option<WarpPlanGlobal> {
+    if analysis_motion.is_empty()
+        || !fps.is_finite()
+        || fps <= 0.0
+        || fps > 1000.0
+        || !start_time.is_finite()
+        || !analysis_width.is_finite()
+        || analysis_width <= 0.0
+        || !analysis_height.is_finite()
+        || analysis_height <= 0.0
+        || !source_width.is_finite()
+        || source_width <= 0.0
+        || !source_height.is_finite()
+        || source_height <= 0.0
+    {
+        return None;
+    }
+    if !settings.is_subset_supported() {
+        return None;
+    }
+    if analysis_motion
+        .iter()
+        .any(|m| [m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7].iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    // stabilizeOnly: web's untouched base plan (plan.ts:166).
+    if settings.framing == WarpPreviewFraming::StabilizeOnly {
+        return Some(WarpPlanGlobal { strength: 1.0, zoom: 1.0 });
+    }
+    let raw = warp_raw_path(analysis_motion);
+    let deltas: Vec<[f64; 4]> = (0..raw.len())
+        .map(|i| warp_delta_at(&raw, settings, fps, i as f64))
+        .collect();
+    let sx = source_width / analysis_width;
+    let sy = source_height / analysis_height;
+    let budget =
+        1.05 + 0.45 * (warp_crop_less_smooth_more_percent(settings.crop_less_smooth_more) / 100.0);
+    let required = |strength: f64| {
+        deltas
+            .iter()
+            .map(|delta| {
+                warp_required_zoom(
+                    delta[0] * strength * sx,
+                    delta[1] * strength * sy,
+                    delta[2] * strength,
+                    delta[3] * strength,
+                    source_width,
+                    source_height,
+                )
+            })
+            .fold(1.0, f64::max)
+    };
+    let full = required(1.0);
+    if full <= budget {
+        return Some(WarpPlanGlobal { strength: 1.0, zoom: full.max(1.0) });
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    for _ in 0..9 {
+        let mid = (lo + hi) / 2.0;
+        if required(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(WarpPlanGlobal {
+        strength: lo,
+        zoom: required(lo).min(budget).max(1.0),
+    })
+}
+
 /// The preview warp plan transform (T2752): the single-affine
 /// subset of the web plan (audit §1.2-§1.3) for one frame.
 ///
@@ -2905,7 +3322,12 @@ fn warp_crop_solve(
 /// for the largest fitting strength and zoom clamped to the
 /// budget. Web's `cropLessSmoothMore` is that budget cap — it
 /// is *not* a multiplier on the solved zoom: past the budget,
-/// smoothing (strength) gives way, never an over-zoom.
+/// smoothing (strength) gives way, never an over-zoom. This bare
+/// fn deliberately keeps that per-frame solve (T2795 goldens pin
+/// it); the pane's effective path instead carries the T2831
+/// plan-global pair from [`warp_plan_global_solve`] and plans
+/// through [`warp_preview_transform_global`] (see
+/// [`WarpAnalysisData::transform_at`]).
 ///
 /// The forward affine is then `rowMatrix` (`plan.ts:240-257`)
 /// with perspective 0: `Back . Zoom . RotScale . ToCentre`
@@ -2933,15 +3355,20 @@ fn warp_crop_solve(
 ///
 /// Deviations from the web plan (named, not silent — the rest is
 /// the T2752 subset boundary above):
-/// - *Per-frame, not plan-global, solve.* Web solves one
-///   constant `(strength, zoom, cropFraction)` for the whole
-///   clip — `requiredZoom` is the max over every analysed frame
-///   (`plan.ts:321-327`) "so the picture never pulses". This
-///   pure function receives one `frame_time` and no plan cache
-///   (T2752 shape), so it solves on this frame's delta only:
-///   strength/zoom can drift frame-to-frame where web's are
-///   constant. A future plan-carrier slice can globalise the
-///   same helpers without changing their math.
+/// - *Per-frame solve in this bare fn; plan-global on the pane
+///   path.* Web solves one constant `(strength, zoom,
+///   cropFraction)` for the whole clip — `requiredZoom` is the
+///   max over every analysed frame (`plan.ts:321-327`) "so the
+///   picture never pulses". This pure function receives one
+///   `frame_time` and no plan cache (T2752 shape), so it solves
+///   on this frame's delta only: strength/zoom can drift
+///   frame-to-frame where web's are constant. Since T2831 the
+///   pane path globalises exactly this math:
+///   [`effective_warp_analysis`] stores
+///   [`warp_plan_global_solve`]'s constant pair on
+///   [`WarpAnalysisData::solved`] and `transform_at` plans via
+///   [`warp_preview_transform_global`] — same delta, same affine,
+///   only the `(strength, zoom)` source differs.
 /// - *`stabilizeCrop` zoom-approximated.* Web auto-scale
 ///   applies the solved zoom in the matrix, but crop sets
 ///   `zoom = 1` and `cropFraction = 1/zoom`, clearing everything
@@ -2973,6 +3400,88 @@ pub fn warp_preview_transform(
     source_height: u32,
     frame_time: f64,
 ) -> Option<WarpAffine2d> {
+    warp_preview_transform_inner(
+        analysis_motion,
+        settings,
+        fps,
+        start_time,
+        analysis_width,
+        analysis_height,
+        source_width,
+        source_height,
+        frame_time,
+        None,
+    )
+}
+
+/// The plan-global sibling of [`warp_preview_transform`] (T2831):
+/// identical inputs, delta and affine math, but the crop framings
+/// draw at the caller-supplied constant [`WarpPlanGlobal`] (one
+/// `(strength, zoom)` for every frame — no pulse) instead of
+/// solving on this frame's delta. `stabilizeOnly` ignores the pair
+/// and draws at `(1, 1)` exactly as the per-frame fn (web's base
+/// plan); its affine is therefore byte-identical to
+/// [`warp_preview_transform`]'s on the same inputs. All subset,
+/// coverage (`frameAt`) and malformed-input gates are the
+/// per-frame fn's.
+///
+/// `solved` contract: it must be the [`warp_plan_global_solve`]
+/// result for this motion/settings (the pane stores
+/// [`WarpAnalysisData::solved`] from [`effective_warp_analysis`],
+/// solved in the analysis picture — a uniform shown-picture scale
+/// keeps the same zoom, a non-uniform aspect change keeps web's
+/// constant anyway). A mismatched pair cannot be detected here;
+/// only its validity is checked: non-finite fields or a negative
+/// strength decline (`None`), and `zoom` is floored at `1` as web
+/// `withCrop` does (`plan.ts:182`). Pure.
+pub fn warp_preview_transform_global(
+    analysis_motion: &[WarpMotionSample],
+    settings: &WarpPreviewSettings,
+    fps: f64,
+    start_time: f64,
+    analysis_width: f64,
+    analysis_height: f64,
+    source_width: u32,
+    source_height: u32,
+    frame_time: f64,
+    solved: WarpPlanGlobal,
+) -> Option<WarpAffine2d> {
+    warp_preview_transform_inner(
+        analysis_motion,
+        settings,
+        fps,
+        start_time,
+        analysis_width,
+        analysis_height,
+        source_width,
+        source_height,
+        frame_time,
+        Some(solved),
+    )
+}
+
+/// Shared core behind [`warp_preview_transform`] (`global: None` —
+/// per-frame T2795 solve) and [`warp_preview_transform_global`]
+/// (`Some` — constant pair for the crop framings). One validation,
+/// delta and affine code path, so the two fns can never drift
+/// except in where `(strength, zoom)` comes from.
+fn warp_preview_transform_inner(
+    analysis_motion: &[WarpMotionSample],
+    settings: &WarpPreviewSettings,
+    fps: f64,
+    start_time: f64,
+    analysis_width: f64,
+    analysis_height: f64,
+    source_width: u32,
+    source_height: u32,
+    frame_time: f64,
+    global: Option<WarpPlanGlobal>,
+) -> Option<WarpAffine2d> {
+    if let Some(solved) = global {
+        if !solved.is_finite() || solved.strength < 0.0 {
+            return None;
+        }
+    }
     if analysis_motion.is_empty() || source_width == 0 || source_height == 0 {
         return None;
     }
@@ -3004,67 +3513,34 @@ pub fn warp_preview_transform(
     }
     let f = f_raw.clamp(0.0, (n - 1) as f64);
 
-    // Raw cumulative path, components 0..4 (dx, dy, rotation,
-    // logScale). Frame 0 stays zero (web seeds it that way and
-    // cumulates from tuple 1); components 4..8 never accumulate.
-    let mut raw: Vec<[f64; 4]> = Vec::with_capacity(n);
-    raw.push([0.0; 4]);
-    for i in 1..n {
-        let prev = raw[i - 1];
-        let m = &analysis_motion[i];
-        raw.push([prev[0] + m.0, prev[1] + m.1, prev[2] + m.2, prev[3] + m.3]);
-    }
-
-    let rot_scale_active = settings.method == WarpPreviewMethod::PositionScaleRotation;
-    let active = [true, true, rot_scale_active, rot_scale_active];
-    let smoothness = warp_smoothness_percent(settings.smoothness);
-    let sigma = (smoothness / 100.0 * 30.0 * (fps / 30.0)).max(0.5);
-    let lo_index = f.floor() as usize;
-    let mut delta = [0.0f64; 4];
-    for component in 0..4 {
-        if !active[component] {
-            continue;
-        }
-        let target = match settings.result {
-            WarpPreviewResult::NoMotion => {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for point in &raw {
-                    lo = lo.min(point[component]);
-                    hi = hi.max(point[component]);
-                }
-                (lo + hi) / 2.0
-            }
-            WarpPreviewResult::SmoothMotion => {
-                let at_lo = warp_gaussian_value_at(&raw, lo_index, component, sigma);
-                if lo_index + 1 < n && f > lo_index as f64 {
-                    let at_hi = warp_gaussian_value_at(&raw, lo_index + 1, component, sigma);
-                    let t = f - lo_index as f64;
-                    at_lo * (1.0 - t) + at_hi * t
-                } else {
-                    at_lo
-                }
-            }
-        };
-        delta[component] = target - warp_interp_raw(&raw, f, component);
-    }
+    // Raw cumulative path + this frame's delta via the T2831
+    // factored helpers — identical values/operations to the
+    // inline T2752/T2795 computation (see `warp_delta_at`).
+    let raw = warp_raw_path(analysis_motion);
+    let delta = warp_delta_at(&raw, settings, fps, f);
 
     let sx = source_width as f64 / analysis_width;
     let sy = source_height as f64 / analysis_height;
     let cx = source_width as f64 / 2.0;
     let cy = source_height as f64 / 2.0;
-    // T2795 crop-budget solve (crop framings only; stabilizeOnly
-    // keeps strength = zoom = 1 and the verbatim T2752 affine).
+    // Strength/zoom source (crop framings only; stabilizeOnly
+    // keeps strength = zoom = 1 and the verbatim T2752 affine):
+    // the T2795 per-frame solve (`global: None`, the bare fn), or
+    // the caller's T2831 plan-global pair (zoom floored at 1 as
+    // web `withCrop`, plan.ts:182).
     let (strength, zoom) = match settings.framing {
         WarpPreviewFraming::StabilizeCrop
-        | WarpPreviewFraming::StabilizeCropAutoScale => warp_crop_solve(
-            delta,
-            settings.crop_less_smooth_more,
-            sx,
-            sy,
-            source_width,
-            source_height,
-        ),
+        | WarpPreviewFraming::StabilizeCropAutoScale => match global {
+            Some(solved) => (solved.strength, solved.zoom.max(1.0)),
+            None => warp_crop_solve(
+                delta,
+                settings.crop_less_smooth_more,
+                sx,
+                sy,
+                source_width,
+                source_height,
+            ),
+        },
         _ => (1.0, 1.0),
     };
     let affine = if strength == 1.0 && zoom == 1.0 {
@@ -5825,9 +6301,12 @@ impl PreviewPane {
     /// analysis coverage plans to `None` and is delivered
     /// unwarped under the same fingerprint, exactly as the grab
     /// path plans it. Per-applied-frame CPU cost, bounded by the
-    /// width skip above; the plan itself is O(analysed frames) per
-    /// call (the pure fn recomputes the cumulative path — no cache
-    /// in v1, like the matte rasterize).
+    /// width skip above; the plan itself recomputes the cumulative
+    /// path + this frame's delta per call (no delta cache in v1,
+    /// like the matte rasterize), but the T2831 plan-global solve
+    /// is NOT repeated here — it rides on the stored effective
+    /// analysis's `solved` (paid in `set_warp_analysis` /
+    /// `effective_warp_analysis`, see its cost note).
     fn apply_pane_warp_at(&self, rgba: &mut [u8], width: u32, height: u32, time_sec: f64) -> u64 {
         let fingerprint = warp_analysis_fingerprint_local(self.warp_analysis.as_ref());
         if fingerprint == 0 {
@@ -12180,6 +12659,337 @@ mod tests {
     }
 
     #[test]
+    fn warp_plan_global_solve_constant_dx_golden_and_scale_invariance() {
+        // T2831: raw x [0, 2.5, 5, 7.5, 10], noMotion target 5, so
+        // integer-frame deltas are [5, 2.5, 0, -2.5, -5].
+        // required(s) = 50/(50-5s); at s=1 that is 10/9 <= the
+        // default budget 1.275, so the global plan is (1, 10/9) —
+        // the max over frames web takes (plan.ts:321-327).
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 2.5;
+        }
+        for framing in [
+            WarpPreviewFraming::StabilizeCrop,
+            WarpPreviewFraming::StabilizeCropAutoScale,
+        ] {
+            let settings = WarpPreviewSettings {
+                result: WarpPreviewResult::NoMotion,
+                framing,
+                ..Default::default()
+            };
+            let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+                .expect("constant-dx analysis solves globally");
+            assert_eq!(solved.strength, 1.0, "{framing:?} keeps full strength inside budget");
+            assert!((solved.zoom - 10.0 / 9.0).abs() < 1e-12, "global zoom 10/9: {solved:?}");
+            // Uniform shown-picture rescales are invariant: the
+            // rescaled delta and the half-extent scale together
+            // (200px shown, or a 50px analysis shown at 100px).
+            for (aw, ah, sw, sh) in [(100.0, 100.0, 200u32, 200u32), (50.0, 50.0, 100, 100)] {
+                let scaled = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, aw, ah, sw, sh)
+                    .expect("rescaled analysis solves globally");
+                assert_eq!(scaled.strength, 1.0);
+                assert!((scaled.zoom - 10.0 / 9.0).abs() < 1e-12, "uniform scale keeps 10/9: {scaled:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn warp_preview_transform_global_is_pulse_free_with_golden_affines() {
+        // T2831: same stream as the T2795 per-frame golden. The
+        // global plan holds zoom 10/9 on EVERY frame (web: "so the
+        // picture never pulses"); deltas [5, 2.5, 0, -2.5, -5]
+        // give tx = zoom*dx = [50, 25, 0, -25, -50]/9 and the
+        // constant ty = 50 - zoom*50 = -50/9.
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 2.5;
+        }
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..Default::default()
+        };
+        let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+            .expect("global solve");
+        let expected_tx = [50.0 / 9.0, 25.0 / 9.0, 0.0, -25.0 / 9.0, -50.0 / 9.0];
+        for (i, &tx) in expected_tx.iter().enumerate() {
+            let affine = warp_preview_transform_global(
+                &motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, i as f64 / 30.0, solved,
+            )
+            .expect("global frame plans");
+            assert_warp_affine_approx(
+                &affine,
+                &WarpAffine2d { a: 10.0 / 9.0, b: 0.0, c: 0.0, d: 10.0 / 9.0, tx, ty: -50.0 / 9.0 },
+                1e-9,
+            );
+            assert_warp_affine_covers_canvas(&affine, 100.0, 100.0);
+        }
+        // Contrast: the retained per-frame fn still pulses on this
+        // stream — identity at the middle frame (delta 0), zoomed
+        // 10/9 at the ends. That behaviour is pinned by the T2795
+        // tests and deliberately unchanged; the pane path no
+        // longer uses it once `solved` is present.
+        let mid = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 2.0 / 30.0)
+            .expect("per-frame middle plans");
+        assert_warp_affine_approx(&mid, &WarpAffine2d::identity(), 1e-9);
+        let first = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 0.0)
+            .expect("per-frame first plans");
+        assert!((first.a - 10.0 / 9.0).abs() < 1e-9, "per-frame end zoom: {first:?}");
+    }
+
+    #[test]
+    fn warp_plan_global_solve_budget_cap_binary_search_golden() {
+        // T2831: raw x [0, 5, 10, 15, 20], noMotion target 10,
+        // integer deltas [10, 5, 0, -5, -10]; required(s) =
+        // 50/(50-10s), so required(1) = 1.25 (the T2795 fixture).
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 5.0;
+        }
+        assert!((warp_required_zoom(-10.0, 0.0, 0.0, 0.0, 100.0, 100.0) - 1.25).abs() < 1e-12);
+        let base = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..Default::default()
+        };
+        // Crop-less budget 1.05: required(1) = 1.25 overflows, so
+        // web's 9-step search (plan.ts:171-177) lands on the dyadic
+        // lo = 0.236328125 (mids .5/.25 too big, .125 fits, then
+        // .1875/.21875/.234375 fit, .2421875/.23828125 too big,
+        // .236328125 fits) with zoom 50/(50-10*lo) <= 1.05.
+        let less = WarpPreviewSettings { crop_less_smooth_more: 0.0, ..base };
+        let solved_less = warp_plan_global_solve(&motion, &less, 30.0, 0.0, 100.0, 100.0, 100, 100)
+            .expect("crop-less global solve");
+        assert_eq!(solved_less.strength, 0.236_328_125, "9-step binary-search lo: {solved_less:?}");
+        assert!(
+            (solved_less.zoom - 1.049_610_496_104_961).abs() < 1e-12,
+            "zoom at lo held to the 1.05 budget: {solved_less:?}"
+        );
+        assert!(solved_less.zoom <= 1.05);
+        // Pulse-free AND covering under the cap: every frame draws
+        // at the same zoom (a == zoom for this pure translation),
+        // which is >= each frame's own required zoom at the
+        // solved strength (tight exactly at the extreme frames).
+        for i in 0..5 {
+            let affine = warp_preview_transform_global(
+                &motion, &less, 30.0, 0.0, 100.0, 100.0, 100, 100, i as f64 / 30.0, solved_less,
+            )
+            .expect("crop-less global frame plans");
+            assert!((affine.a - solved_less.zoom).abs() < 1e-12, "constant zoom frame {i}: {affine:?}");
+            assert_warp_affine_covers_canvas(&affine, 100.0, 100.0);
+        }
+        // Smooth-more budget 1.5 and the default 1.275 both fit
+        // the full required 1.25 at strength 1.
+        for crop_less_smooth_more in [50.0, 100.0] {
+            let settings = WarpPreviewSettings { crop_less_smooth_more, ..base };
+            let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+                .expect("smooth-more global solve");
+            assert_eq!(solved.strength, 1.0, "cropLessSmoothMore {crop_less_smooth_more}");
+            assert!((solved.zoom - 1.25).abs() < 1e-12, "full required zoom: {solved:?}");
+        }
+    }
+
+    #[test]
+    fn warp_plan_global_solve_infinite_required_searches_strength_down_per_web() {
+        // T2831 infinity semantics, read off web (plan.ts:296-327):
+        // a delta past the half-extent has NO finite covering zoom
+        // (closed form INFINITY; web `frameZoom` caps its probe
+        // search at hi=4, which never binds under a <=1.5 budget),
+        // so `buildPlan` binary-searches strength down instead of
+        // declining. Global None is reserved for malformed/subset
+        // inputs (next test), exactly as the per-frame T2795 solve.
+        //
+        // dx 60/step: raw [0, 60, 120, 180, 240], noMotion target
+        // 120, deltas [120, 60, 0, -60, -120]. required(1) is
+        // infinite; required(s) = 50/(50-120s) once finite. The
+        // 9-step search against the default budget 1.275 lands on
+        // lo = 0.08984375 (mids .5/.25/.125 too big, .0625 fits,
+        // .09375 too big, .078125/.0859375 fit, .08984375 fits,
+        // .091796875 too big; zoom 50/(50-120*lo)).
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 60.0;
+        }
+        assert!(warp_required_zoom(-120.0, 0.0, 0.0, 0.0, 100.0, 100.0).is_infinite());
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..Default::default()
+        };
+        let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+            .expect("infinite-at-strength-1 still solves (web semantics)");
+        assert_eq!(solved.strength, 0.089_843_75, "binary-search lo: {solved:?}");
+        assert!(
+            (solved.zoom - 1.274_900_398_406_374_5).abs() < 1e-12,
+            "zoom at lo: {solved:?}"
+        );
+        assert!(solved.zoom <= 1.275, "held to the default budget");
+        // Astronomical deltas (100000/step, max |delta| 200000):
+        // even the smallest probed strength 1/512 leaves
+        // 200000/512 = 390.625px past the 50px half-extent, so lo
+        // never leaves 0 and web's requiredZoom(0) = 1 gives the
+        // (0, 1) plan — strength to zero, not None.
+        let mut huge = test_warp_zero_motion(5);
+        for sample in huge.iter_mut().skip(1) {
+            sample.0 = 100_000.0;
+        }
+        let solved_huge = warp_plan_global_solve(&huge, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+            .expect("astronomical deltas solve to strength 0 per web");
+        assert_eq!(solved_huge, WarpPlanGlobal { strength: 0.0, zoom: 1.0 });
+        for i in 0..5 {
+            let affine = warp_preview_transform_global(
+                &huge, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, i as f64 / 30.0, solved_huge,
+            )
+            .expect("strength-0 global frame plans");
+            assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+        }
+    }
+
+    #[test]
+    fn warp_plan_global_solve_stabilize_only_unit_and_transform_byte_identical() {
+        // T2831: stabilizeOnly is web's untouched base plan
+        // (strength 1, zoom 1) and its global affine is
+        // byte-identical to the per-frame fn's — the T2752 goldens
+        // above (which call the per-frame fn directly) are
+        // unchanged by construction, pinned here frame-by-frame on
+        // the rotation stream of the T2752 golden.
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.2 = 0.1;
+        }
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeOnly,
+            ..Default::default()
+        };
+        let solved = warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100)
+            .expect("stabilizeOnly unit plan");
+        assert_eq!(solved, WarpPlanGlobal { strength: 1.0, zoom: 1.0 });
+        for i in 0..5 {
+            let t = i as f64 / 30.0;
+            let per_frame = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, t);
+            let global = warp_preview_transform_global(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, t, solved);
+            assert_eq!(global, per_frame, "stabilizeOnly frame {i} byte-identical");
+        }
+    }
+
+    #[test]
+    fn warp_analysis_effective_solve_wiring_transform_at_and_fallback() {
+        // T2831 wiring: `new` leaves `solved` None (per-frame
+        // fallback in transform_at); `effective_warp_analysis`
+        // stores the global solve and transform_at then plans
+        // globally (middle frame zoomed, where the per-frame fn
+        // pulses to identity on this stream).
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 2.5;
+        }
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..Default::default()
+        };
+        let data = test_warp_analysis(motion, settings);
+        assert_eq!(data.solved, None, "new() leaves the solve unset");
+        let unsolved_mid = data.transform_at(100, 100, 2.0 / 30.0).expect("unsolved plans per-frame");
+        assert_warp_affine_approx(&unsolved_mid, &WarpAffine2d::identity(), 1e-9);
+
+        let effective = effective_warp_analysis(Some(data.clone())).expect("valid analysis");
+        let solved = effective.solved.expect("effective stores the global solve");
+        assert_eq!(solved.strength, 1.0);
+        assert!((solved.zoom - 10.0 / 9.0).abs() < 1e-12, "stored solve: {solved:?}");
+        let global_mid = effective.transform_at(100, 100, 2.0 / 30.0).expect("solved plans globally");
+        assert!((global_mid.a - 10.0 / 9.0).abs() < 1e-12, "global zoom at mid frame: {global_mid:?}");
+
+        // Fingerprint: `solved` is a deterministic cache of the
+        // hashed inputs, so it adds no hash input — solved and
+        // unsolved spellings of the same analysis fingerprint alike.
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&effective)),
+            warp_analysis_fingerprint_local(Some(&data)),
+            "solved excluded from the fingerprint"
+        );
+        // A stale/hand-written solve is never trusted: effective
+        // always recomputes from the sanitised motion/settings.
+        let mut poisoned = effective.clone();
+        poisoned.solved = Some(WarpPlanGlobal { strength: 0.123, zoom: 1.4 });
+        let recomputed = effective_warp_analysis(Some(poisoned)).expect("valid analysis");
+        let recomputed_solved = recomputed.solved.expect("recomputed solve");
+        assert_eq!(recomputed_solved.strength, 1.0, "stale solve overwritten: {recomputed_solved:?}");
+        assert!((recomputed_solved.zoom - 10.0 / 9.0).abs() < 1e-12);
+        assert_eq!(recomputed, effective, "recompute is deterministic");
+    }
+
+    #[test]
+    fn warp_plan_global_solve_and_global_transform_none_cases() {
+        // T2831: None is for malformed inputs / the subset boundary
+        // only (infinite required zoom searches strength down —
+        // previous test). The global transform additionally
+        // declines a malformed caller-supplied pair.
+        let motion = test_warp_constant_dx_motion();
+        let base = WarpPreviewSettings::default();
+        assert_eq!(warp_plan_global_solve(&[], &base, 30.0, 0.0, 100.0, 100.0, 100, 100), None, "empty motion");
+        for settings in [
+            WarpPreviewSettings { method: WarpPreviewMethod::Perspective, ..base },
+            WarpPreviewSettings { rolling_shutter: WarpPreviewRollingShutter::Automatic, ..base },
+            WarpPreviewSettings { rolling_shutter: WarpPreviewRollingShutter::Enhanced, ..base },
+            WarpPreviewSettings { framing: WarpPreviewFraming::SynthesizeEdges, ..base },
+        ] {
+            assert_eq!(
+                warp_plan_global_solve(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100),
+                None,
+                "{settings:?} is outside the subset"
+            );
+        }
+        let mut nan_motion = test_warp_constant_dx_motion();
+        nan_motion[2].4 = f64::NAN;
+        assert_eq!(
+            warp_plan_global_solve(&nan_motion, &base, 30.0, 0.0, 100.0, 100.0, 100, 100),
+            None,
+            "non-finite component"
+        );
+        for fps in [0.0, -30.0, f64::NAN, f64::INFINITY, 1001.0] {
+            assert_eq!(
+                warp_plan_global_solve(&motion, &base, fps, 0.0, 100.0, 100.0, 100, 100),
+                None,
+                "fps {fps}"
+            );
+        }
+        assert_eq!(warp_plan_global_solve(&motion, &base, 30.0, 0.0, 0.0, 100.0, 100, 100), None, "zero analysis width");
+        assert_eq!(warp_plan_global_solve(&motion, &base, 30.0, 0.0, 100.0, 100.0, 0, 100), None, "zero shown width");
+        assert_eq!(warp_plan_global_solve(&motion, &base, 30.0, f64::NAN, 100.0, 100.0, 100, 100), None, "non-finite start_time");
+        // Malformed caller-supplied pairs decline in the transform;
+        // a sub-1 zoom floors to 1 (web `withCrop`) instead.
+        let crop_settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..base
+        };
+        for solved in [
+            WarpPlanGlobal { strength: f64::NAN, zoom: 1.0 },
+            WarpPlanGlobal { strength: 1.0, zoom: f64::INFINITY },
+            WarpPlanGlobal { strength: -0.5, zoom: 1.0 },
+        ] {
+            assert_eq!(
+                warp_preview_transform_global(&motion, &crop_settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0, solved),
+                None,
+                "malformed solved {solved:?}"
+            );
+        }
+        let floored = warp_preview_transform_global(
+            &motion, &crop_settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0,
+            WarpPlanGlobal { strength: 1.0, zoom: 0.5 },
+        );
+        let unit = warp_preview_transform_global(
+            &motion, &crop_settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0,
+            WarpPlanGlobal { strength: 1.0, zoom: 1.0 },
+        );
+        assert_eq!(floored, unit, "zoom < 1 floors to 1 (web withCrop)");
+        assert!(floored.is_some());
+    }
+
+    #[test]
     fn warp_preview_transform_subset_boundary_none_cases() {
         let motion = test_warp_constant_dx_motion();
         let base = WarpPreviewSettings::default();
@@ -12265,7 +13075,28 @@ mod tests {
         let fp = warp_analysis_fingerprint_local(Some(&analysis));
         assert_ne!(fp, 0, "valid analysis fingerprints nonzero");
         assert_eq!(warp_analysis_fingerprint_local(None), 0);
-        assert_eq!(effective_warp_analysis(Some(analysis.clone())), Some(analysis.clone()));
+        // T2831: effective now also stores the plan-global solve
+        // (recomputed from the sanitised data, in the analysis
+        // picture) — the expected value differs from the raw input
+        // clone exactly by `solved`. The solve's own constants are
+        // pinned in the global-solve tests above; here it is the
+        // sanitising/equality contract that is pinned.
+        let mut expected_effective = analysis.clone();
+        expected_effective.solved = warp_plan_global_solve(
+            &analysis.motion,
+            &analysis.settings,
+            analysis.fps,
+            analysis.start_time,
+            analysis.width,
+            analysis.height,
+            100,
+            100,
+        );
+        assert!(expected_effective.solved.is_some());
+        assert_eq!(
+            effective_warp_analysis(Some(analysis.clone())),
+            Some(expected_effective)
+        );
 
         // Malformed: frame_count disagrees with the tuples.
         let mut bad = analysis.clone();
@@ -12419,7 +13250,15 @@ mod tests {
 
         pane.last_grabbed_frame = Some(7);
         pane.set_warp_analysis(Some(analysis.clone()));
-        assert_eq!(pane.warp_analysis, Some(analysis.clone()), "analysis stored sanitised");
+        // T2831: the pane stores the effective analysis, which now
+        // carries the recomputed plan-global solve — expected is
+        // exactly `effective_warp_analysis(input)`, differing from
+        // the raw clone only by `solved`.
+        assert_eq!(
+            pane.warp_analysis,
+            effective_warp_analysis(Some(analysis.clone())),
+            "analysis stored sanitised (incl. T2831 solved plan)"
+        );
         assert_eq!(pane.last_grabbed_frame(), None, "warp change invalidates");
         assert!(pane.last_attempted_key.is_none());
 
