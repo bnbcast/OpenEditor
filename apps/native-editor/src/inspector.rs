@@ -9312,13 +9312,13 @@ mod tests {
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [10, 11, 100, usize::MAX] {
+        for tab in [11, 12, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 9, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 10, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
