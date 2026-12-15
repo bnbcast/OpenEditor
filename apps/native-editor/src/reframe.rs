@@ -1,9 +1,12 @@
 //! Pure auto-reframe core (T2727; audit T2690): subject boxes in,
 //! smoothed `position.x/.y` + `scale.x/.y` transform keyframes out.
-//! No detection, no spawn, no UI, no project mutation — the caller
-//! supplies one [`SubjectBox`] (or `None` for a missed detection) per
-//! sampled time and this module turns the series into web-shaped
-//! [`crate::model::Keyframe`]s.
+//! No spawn, no UI, no project mutation — the caller supplies one
+//! [`SubjectBox`] (or `None` for a missed detection) per sampled
+//! time and this module turns the series into web-shaped
+//! [`crate::model::Keyframe`]s. Skin-heuristic detection over
+//! caller-supplied RGBA grabs is included (T2742, the web fallback
+//! below); grabbing/decoding frames and committing keyframes stay
+//! in the app job (see STOP at the end of this header).
 //!
 //! Web references ported (read-only):
 //! - Live path (the section actually uses it):
@@ -17,6 +20,13 @@
 //!   `:474-482`), sample times (`:449-456`),
 //!   `resolveCanvasFitDimensions`
 //!   (`packages/core/src/video/canvas-fit.ts:12-58`).
+//! - Skin-heuristic fallback detector (the web section's secondary
+//!   source when the MediaPipe person matte is unavailable):
+//!   `detectSubjectHeuristic` (`auto-reframe-engine.ts:203-214`) ->
+//!   `detectSkinRegions` (`:383-410`) -> `isSkinColor` (`:412-423`)
+//!   over connected regions (`findConnectedRegions`/`floodFillRegion`,
+//!   `:425-508`), dominant pick by `pickDominantSubject`
+//!   (`subject-reframe.ts:159-171`).
 //! - Settings defaults: `DEFAULT_REFRAME_SETTINGS`
 //!   (`auto-reframe-engine.ts:156-165`): target `9:16`, motion
 //!   `default`, `followSubject: true`, `centerBias: 0.3`,
@@ -57,19 +67,31 @@
 //!   zeroes/NaNs. The legacy heuristic's fabricated centre box when
 //!   no skin is found (`auto-reframe-engine.ts:362-372`) is *not*
 //!   copied: a miss stays `None` and is held/centred by smoothing.
+//! - Skin detector (T2742): web flood-fills on an 8 px lattice
+//!   (`blockSize = 8`, `auto-reframe-engine.ts:437,494-497`) and
+//!   inflates each box by `+blockSize` (`:505-506`); the port flood-
+//!   fills at full resolution (same 4-connected component semantics
+//!   as the web matte path, `subject-reframe.ts:100-128`) so box
+//!   edges are exact at any grab size instead of shifted to the
+//!   lattice. Region confidence is the skin-pixel fill fraction of
+//!   the bounding box, not web's constant `0.7` (`:409`).
+//!   [`subject_box_from_frame`] adds a 1%-of-frame box-area gate
+//!   ([`SKIN_MIN_AREA_FRACTION`], mirroring the matte path's
+//!   `MIN_COMPONENT_FRACTION`, `subject-reframe.ts:50`) that the
+//!   web skin path does not have — stricter for tiny faces.
 //!
-//! STOP (app job, deferred — see the T2727 report): no native
-//! subject/face detector exists today (there is no `ai.rs`; no
-//! skin/person/segmentation API in `apps/native-editor/src`). The
-//! detection feed must be built either over
-//! `preview::grab_frame_rgba_with` stills (skin heuristic port) or
-//! over the deferred sequential LK decode in `tracking.rs`
-//! (`tracking_decode_args`, `run_sequential_tracking`), and the
-//! commit must follow the T2699 tracking-apply pattern in `app.rs`
-//! (`materialize_tracking_application` + `insert_tracking_application`
-//! + undo snapshot + dirty). Export already renders these lanes
-//! (T2677); native preview evaluation of transform keyframes is
-//! unverified (audit T2690 R1) — ship export-first with a notice.
+//! STOP (app job, deferred — see the T2742 report): the pure skin
+//! detector landed here, but no native grab loop exists yet. The
+//! app must grab stills at [`reframe_sample_times`] (mapped through
+//! [`clip_local_to_source_time`]) via `preview::grab_frame_rgba_with`
+//! on a worker thread, feed them to [`sample_subjects`], and commit
+//! via [`plan_reframe_transforms`] + [`build_reframe_keyframes`]
+//! following the T2699 tracking-apply pattern in `app.rs`
+//! (`apply_motion_tracking_for_selected_clip`: status refusals with
+//! no mutation, undo snapshot before the write, dirty + store sync
+//! after). Export already renders these lanes (T2677); native
+//! preview evaluation of transform keyframes is unverified (audit
+//! T2690 R1) — ship export-first with a notice.
 
 use crate::model::Keyframe;
 use serde::{Deserialize, Serialize};
@@ -469,6 +491,277 @@ impl ReframeSettings {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Skin-heuristic detection (web fallback port, T2742)
+// ---------------------------------------------------------------------------
+//
+// Web chain being ported: `detectSubjectHeuristic`
+// (`auto-reframe-engine.ts:203-214`) maps `detectSkinRegions`
+// (`:383-410`) pixel boxes to normalized centre boxes (area = bbox
+// fraction, `:211`) and returns `pickDominantSubject`
+// (`subject-reframe.ts:159-171`). The legacy `detectFacesSimple`
+// wrapper (`:352-381`) fabricates a centre box when no skin is found
+// (`:362-372`); that wart is deliberately not ported (a miss is
+// `None`, held/centred by smoothing). No MediaPipe/matte code lives
+// here — this is only the colour fallback, labelled heuristic by
+// web (`AutoReframeSection.tsx:421-429`, audit T2690 §1.1).
+
+/// Minimum region width/height as a fraction of the frame
+/// (web `detectSkinRegions` filters, `auto-reframe-engine.ts:403`):
+/// regions must be strictly larger than this on both axes.
+pub const SKIN_MIN_DIM_FRACTION: f64 = 0.05;
+/// Region box aspect limits, strict (web `:404-407`):
+/// `width / height` must lie in `(0.5, 2.0)`.
+pub const SKIN_MIN_ASPECT: f64 = 0.5;
+/// See [`SKIN_MIN_ASPECT`].
+pub const SKIN_MAX_ASPECT: f64 = 2.0;
+/// Max regions returned (web `.slice(0, 3)`, `:408`), in scan order.
+pub const SKIN_MAX_REGIONS: usize = 3;
+/// Minimum skin pixels per region (web `pixelCount < 10` reject,
+/// `:500`). Web counts block-lattice samples; the port counts real
+/// pixels (see the module-header deviation note).
+pub const SKIN_MIN_PIXELS: usize = 10;
+/// Minimum bounding-box area as a fraction of the frame for
+/// [`subject_box_from_frame`] to accept a region. Native gate with
+/// no skin-path web counterpart; mirrors the matte path's 1%
+/// component floor (`subject-reframe.ts:50`).
+pub const SKIN_MIN_AREA_FRACTION: f64 = 0.01;
+
+/// Web `isSkinColor` (`auto-reframe-engine.ts:412-423`), verbatim
+/// thresholds on 0..=255 channels (alpha ignored, as web):
+/// reject when `r <= 95 || g <= 40 || b <= 20`, when
+/// `max(r,g,b) - min(r,g,b) <= 15`, when `|r - g| <= 15`, when
+/// `r <= g || r <= b`, or on the bright wash-out
+/// `r > 220 && g > 210 && b > 170`.
+pub fn is_skin_rgb(r: u8, g: u8, b: u8) -> bool {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+
+    if r <= 95 || g <= 40 || b <= 20 {
+        return false;
+    }
+    if max - min <= 15 {
+        return false;
+    }
+    if (i16::from(r) - i16::from(g)).abs() <= 15 {
+        return false;
+    }
+    if r <= g || r <= b {
+        return false;
+    }
+    if r > 220 && g > 210 && b > 170 {
+        return false;
+    }
+
+    true
+}
+
+/// All skin regions in one RGBA frame (`width * height * 4` bytes,
+/// alpha ignored) as normalized top-left [`SubjectBox`]es, in
+/// row-major discovery order. Port of web `detectSkinRegions`
+/// (`auto-reframe-engine.ts:383-410`) + `findConnectedRegions`
+/// (`:425-460`): build the skin map with [`is_skin_rgb`], take
+/// 4-connected components, keep components with `>=`
+/// [`SKIN_MIN_PIXELS`] pixels whose box is strictly wider/taller
+/// than [`SKIN_MIN_DIM_FRACTION`] of the frame and whose aspect is
+/// strictly inside (`SKIN_MIN_ASPECT`, `SKIN_MAX_ASPECT`), capped
+/// at [`SKIN_MAX_REGIONS`]. Web does not merge separate blobs —
+/// each component is its own region.
+///
+/// Deviations (module header): full-resolution flood fill instead
+/// of web's 8 px block lattice (`:437,494-497`) with `+blockSize`
+/// box inflation (`:505-506`), so boxes are pixel-exact; and
+/// `confidence` is the skin fill fraction of the box
+/// (`count / box_pixels`, `0..=1`) instead of web's constant `0.7`
+/// (`:409`) — a solid skin rect scores `1.0`, sparse speckle blob
+/// scores near `0`.
+///
+/// Degenerate input (zero dims, checked size overflow, or a buffer
+/// shorter than `width * height * 4`) yields an empty vec, never a
+/// panic. Runs in O(width * height) time and memory (skin +
+/// visited maps); the caller owns grab sizing.
+pub fn detect_skin_regions(rgba: &[u8], width: u32, height: u32) -> Vec<SubjectBox> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let Some(pixel_count) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    let Some(required) = pixel_count.checked_mul(4) else {
+        return Vec::new();
+    };
+    if rgba.len() < required {
+        return Vec::new();
+    }
+
+    let mut skin = vec![0u8; pixel_count];
+    for i in 0..pixel_count {
+        let idx = i * 4;
+        if is_skin_rgb(rgba[idx], rgba[idx + 1], rgba[idx + 2]) {
+            skin[i] = 1;
+        }
+    }
+
+    let mut visited = vec![0u8; pixel_count];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut regions: Vec<SubjectBox> = Vec::new();
+
+    for start in 0..pixel_count {
+        if skin[start] == 0 || visited[start] != 0 {
+            continue;
+        }
+        // 4-connected flood fill, visited marked on push (the web
+        // matte labelling pattern, `subject-reframe.ts:100-128`).
+        let mut pixel_count_region = 0usize;
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        stack.clear();
+        stack.push(start);
+        visited[start] = 1;
+        while let Some(idx) = stack.pop() {
+            pixel_count_region += 1;
+            let x = idx % w;
+            let y = idx / w;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            if x > 0 {
+                let neighbour = idx - 1;
+                if skin[neighbour] != 0 && visited[neighbour] == 0 {
+                    visited[neighbour] = 1;
+                    stack.push(neighbour);
+                }
+            }
+            if x + 1 < w {
+                let neighbour = idx + 1;
+                if skin[neighbour] != 0 && visited[neighbour] == 0 {
+                    visited[neighbour] = 1;
+                    stack.push(neighbour);
+                }
+            }
+            if y > 0 {
+                let neighbour = idx - w;
+                if skin[neighbour] != 0 && visited[neighbour] == 0 {
+                    visited[neighbour] = 1;
+                    stack.push(neighbour);
+                }
+            }
+            if y + 1 < h {
+                let neighbour = idx + w;
+                if skin[neighbour] != 0 && visited[neighbour] == 0 {
+                    visited[neighbour] = 1;
+                    stack.push(neighbour);
+                }
+            }
+        }
+
+        if pixel_count_region < SKIN_MIN_PIXELS {
+            continue;
+        }
+        let box_w = max_x - min_x + 1;
+        let box_h = max_y - min_y + 1;
+        if (box_w as f64) <= width as f64 * SKIN_MIN_DIM_FRACTION
+            || (box_h as f64) <= height as f64 * SKIN_MIN_DIM_FRACTION
+        {
+            continue;
+        }
+        let aspect = box_w as f64 / box_h as f64;
+        if aspect <= SKIN_MIN_ASPECT || aspect >= SKIN_MAX_ASPECT {
+            continue;
+        }
+        regions.push(SubjectBox {
+            x: min_x as f64 / width as f64,
+            y: min_y as f64 / height as f64,
+            w: box_w as f64 / width as f64,
+            h: box_h as f64 / height as f64,
+            confidence: pixel_count_region as f64 / (box_w * box_h) as f64,
+        });
+        if regions.len() >= SKIN_MAX_REGIONS {
+            break;
+        }
+    }
+    regions
+}
+
+/// Dominant region by web `pickDominantSubject`
+/// (`subject-reframe.ts:159-171`): score = bbox area fraction times
+/// a centre-distance falloff, `area * (1 - 0.6 * min(1, dist /
+/// 0.7071))` with `dist` from the frame centre. Ties keep the
+/// earlier (scan-order) region, as web's strict `>` does.
+fn dominant_skin_box(regions: &[SubjectBox]) -> Option<SubjectBox> {
+    let mut best: Option<SubjectBox> = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for region in regions {
+        let dist =
+            ((region.center_x() - 0.5).powi(2) + (region.center_y() - 0.5).powi(2)).sqrt();
+        let score = region.box_area() * (1.0 - 0.6 * (dist / 0.7071).min(1.0));
+        if score > best_score {
+            best_score = score;
+            best = Some(*region);
+        }
+    }
+    best
+}
+
+/// Best subject box for one RGBA frame: the dominant skin region
+/// (web `detectSubjectHeuristic`, `auto-reframe-engine.ts:203-214`,
+/// via [`detect_skin_regions`] + the `pickDominantSubject` score),
+/// gated by [`SKIN_MIN_AREA_FRACTION`] on box area and by
+/// `settings.min_confidence` on the region's skin fill fraction
+/// (confidence; clamped to `0..=1`, non-finite falls back to `0`).
+/// `None` when no region passes — web's fabricated centre box
+/// (`:362-372`) is not copied.
+pub fn subject_box_from_frame(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: &ReframeSettings,
+) -> Option<SubjectBox> {
+    let regions: Vec<SubjectBox> = detect_skin_regions(rgba, width, height)
+        .into_iter()
+        .filter(|region| region.box_area() >= SKIN_MIN_AREA_FRACTION)
+        .collect();
+    let subject = dominant_skin_box(&regions)?;
+    let min_confidence = clamp_finite(settings.min_confidence, 0.0, 1.0, 0.0);
+    if subject.confidence < min_confidence {
+        return None;
+    }
+    Some(subject)
+}
+
+/// Map grabbed frames to [`SubjectSample`]s with default settings
+/// (`ReframeSettings::default`, whose `min_confidence` is `0.0`).
+/// The app supplies one `(clip-local time, RGBA, width, height)`
+/// per grab — grabs taken at [`reframe_sample_times`] via
+/// `preview::grab_frame_rgba_with` (see module STOP) — and this
+/// helper runs [`subject_box_from_frame`] per frame, preserving
+/// the given times verbatim (a short/empty buffer is a `None`
+/// miss at that time, never a dropped sample).
+pub fn sample_subjects(frames: &[(f64, &[u8], u32, u32)]) -> Vec<SubjectSample> {
+    sample_subjects_with_settings(frames, &ReframeSettings::default())
+}
+
+/// [`sample_subjects`] with explicit settings (only
+/// `min_confidence` affects detection; the rest is applied again
+/// downstream by the planning pipeline).
+pub fn sample_subjects_with_settings(
+    frames: &[(f64, &[u8], u32, u32)],
+    settings: &ReframeSettings,
+) -> Vec<SubjectSample> {
+    frames
+        .iter()
+        .map(|&(time, rgba, width, height)| SubjectSample {
+            time,
+            subject: subject_box_from_frame(rgba, width, height, settings),
+        })
+        .collect()
 }
 
 /// Normalized reframe result: centre of the visible rect in source
@@ -1797,5 +2090,160 @@ mod tests {
         assert!(plan_reframe_transforms(&decreasing, 9.0 / 16.0, &settings).is_err());
         let nan_time = vec![SubjectSample { time: f64::NAN, subject: None }];
         assert!(plan_reframe_transforms(&nan_time, 9.0 / 16.0, &settings).is_err());
+    }
+
+    // --- Skin-heuristic detector (T2742) ---
+
+    /// RGBA frame of non-skin background with one solid skin rect
+    /// filled in; `rect` is `(x, y, w, h)` in pixels.
+    fn frame_with_skin_rect(
+        width: u32,
+        height: u32,
+        rects: &[(u32, u32, u32, u32)],
+    ) -> Vec<u8> {
+        // (200,150,120) passes `isSkinColor`; (40,40,90) never does.
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for i in 0..(width * height) as usize {
+            rgba[i * 4] = 40;
+            rgba[i * 4 + 1] = 40;
+            rgba[i * 4 + 2] = 90;
+            rgba[i * 4 + 3] = 255;
+        }
+        for &(x, y, w, h) in rects {
+            for row in y..y + h {
+                for col in x..x + w {
+                    let idx = ((row * width + col) * 4) as usize;
+                    rgba[idx] = 200;
+                    rgba[idx + 1] = 150;
+                    rgba[idx + 2] = 120;
+                }
+            }
+        }
+        rgba
+    }
+
+    fn default_subject(rgba: &[u8], width: u32, height: u32) -> Option<SubjectBox> {
+        subject_box_from_frame(rgba, width, height, &ReframeSettings::default())
+    }
+
+    #[test]
+    fn skin_rule_table_matches_web_thresholds() {
+        // No web unit values exist for `isSkinColor` (grep: only a
+        // stub detector in subject-reframe.test.ts:98-121), so the
+        // table is derived condition by condition from
+        // auto-reframe-engine.ts:412-423.
+        let cases: &[(u8, u8, u8, bool)] = &[
+            // Ordinary skin tones.
+            (200, 150, 120, true),
+            (180, 120, 90, true),
+            (150, 100, 80, true),
+            // Floor boundaries: r<=95 / g<=40 / b<=20 reject.
+            (95, 70, 60, false),
+            (96, 60, 40, true),
+            (150, 40, 30, false),
+            (150, 80, 20, false),
+            (150, 80, 21, true),
+            // Saturation / spread guards.
+            (150, 140, 130, false), // |r-g| = 10 <= 15
+            (140, 135, 130, false), // max-min = 10 <= 15
+            // Ordering: r must exceed both g and b.
+            (120, 140, 100, false),
+            (120, 100, 140, false),
+            // Bright wash-out r>220 && g>210 && b>170 rejects;
+            // just under any one leg passes the other guards.
+            (230, 211, 180, false),
+            (220, 190, 180, true),
+            (230, 200, 180, true),
+            // Extremes.
+            (0, 0, 0, false),
+            (255, 255, 255, false),
+        ];
+        for &(r, g, b, expected) in cases {
+            assert_eq!(is_skin_rgb(r, g, b), expected, "skin({r},{g},{b})");
+        }
+    }
+
+    #[test]
+    fn skin_rect_frame_detects_box() {
+        let (w, h) = (100u32, 80u32);
+        let rgba = frame_with_skin_rect(w, h, &[(30, 20, 30, 30)]);
+        let regions = detect_skin_regions(&rgba, w, h);
+        assert_eq!(regions.len(), 1);
+        let region = regions[0];
+        // Full-res flood: exact box (web lattice would shift by <8px).
+        assert!((region.x - 0.30).abs() < 1e-9, "x {}", region.x);
+        assert!((region.y - 0.25).abs() < 1e-9, "y {}", region.y);
+        assert!((region.w - 0.30).abs() < 1e-9, "w {}", region.w);
+        assert!((region.h - 30.0 / 80.0).abs() < 1e-9, "h {}", region.h);
+        assert_eq!(region.confidence, 1.0, "solid rect fills its box");
+
+        let subject = default_subject(&rgba, w, h).unwrap();
+        assert_eq!(subject, region);
+        assert!(subject.is_usable(0.0));
+    }
+
+    #[test]
+    fn no_skin_frame_returns_none() {
+        let (w, h) = (100u32, 80u32);
+        let rgba = frame_with_skin_rect(w, h, &[]);
+        assert!(detect_skin_regions(&rgba, w, h).is_empty());
+        assert!(default_subject(&rgba, w, h).is_none());
+        // Degenerate buffers are misses, not panics.
+        assert!(detect_skin_regions(&[], 0, 0).is_empty());
+        assert!(detect_skin_regions(&[200, 150, 120, 255], w, h).is_empty());
+        assert!(default_subject(&[], w, h).is_none());
+    }
+
+    #[test]
+    fn small_skin_noise_is_rejected() {
+        // 3x3 speckles: below the 10-pixel and 5% gates (web :403,500).
+        let mut rgba = frame_with_skin_rect(100, 100, &[(10, 10, 3, 3), (80, 80, 3, 3)]);
+        assert!(detect_skin_regions(&rgba, 100, 100).is_empty());
+        assert!(default_subject(&rgba, 100, 100).is_none());
+
+        // 12x12 on 200x200 passes the web region gates (6% dims,
+        // aspect 1) but its box area 0.36% fails the native
+        // 1% min-area gate in subject_box_from_frame.
+        rgba = frame_with_skin_rect(200, 200, &[(20, 20, 12, 12)]);
+        assert_eq!(detect_skin_regions(&rgba, 200, 200).len(), 1);
+        assert!(default_subject(&rgba, 200, 200).is_none());
+    }
+
+    #[test]
+    fn dominant_pick_prefers_centre_weighted_web_score() {
+        // Smaller centred rect beats a larger corner rect under
+        // pickDominantSubject's centrality falloff
+        // (subject-reframe.ts:163-164): centre 50x50 area .0625
+        // scores .0625; corner 60x60 area .09 scores ~.052.
+        let rgba = frame_with_skin_rect(200, 200, &[(0, 0, 60, 60), (75, 75, 50, 50)]);
+        assert_eq!(detect_skin_regions(&rgba, 200, 200).len(), 2);
+        let subject = default_subject(&rgba, 200, 200).unwrap();
+        assert!((subject.x - 75.0 / 200.0).abs() < 1e-9, "picked x {}", subject.x);
+        assert!((subject.w - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sample_subjects_maps_frames_preserving_times() {
+        let skin = frame_with_skin_rect(100, 80, &[(30, 20, 30, 30)]);
+        let plain = frame_with_skin_rect(100, 80, &[]);
+        let frames: [(f64, &[u8], u32, u32); 3] = [
+            (0.0, &skin, 100, 80),
+            (0.5, &plain, 100, 80),
+            (1.0, &[], 100, 80),
+        ];
+        let samples = sample_subjects(&frames);
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].time, 0.0);
+        assert!(samples[0].subject.is_some());
+        assert_eq!(samples[1].time, 0.5);
+        assert!(samples[1].subject.is_none());
+        assert_eq!(samples[2].time, 1.0);
+        assert!(samples[2].subject.is_none(), "short buffer is a miss");
+
+        // The settings-aware variant gates on min_confidence; a
+        // solid rect's fill confidence is exactly 1.0.
+        let strict = ReframeSettings { min_confidence: 1.0, ..Default::default() };
+        let strict_samples = sample_subjects_with_settings(&frames[..1], &strict);
+        assert!(strict_samples[0].subject.is_some(), "confidence 1.0 meets floor 1.0");
     }
 }

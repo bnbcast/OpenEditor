@@ -1639,7 +1639,7 @@ fn timeline_header_button(
         .into_galley(ui, None, wrap_width, egui::TextStyle::Button);
 
     let mut desired_size = total_extra + galley.size();
-    desired_size.y = desired_size.y.at_least(ui.spacing().interact_size.y);
+    desired_size.y = desired_size.y.max(ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_at_least(desired_size, egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
