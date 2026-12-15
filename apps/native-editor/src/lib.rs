@@ -34,6 +34,7 @@ pub mod export;
 pub mod export_dialog;
 pub mod export_queue;
 pub mod fonts;
+pub mod graphic_instances;
 pub mod i18n;
 pub mod inspector;
 pub mod keyframes;

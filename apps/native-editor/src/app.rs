@@ -7779,6 +7779,11 @@ pub struct NativeEditorApp {
     /// Whether the toggled shapes window is showing (View menu,
     /// T1211 step 3).
     shapes_open: bool,
+    /// Whether the toggled Graphics window is showing (View/Window
+    /// menus, T2758 slice (a)): a read-only list of the project's
+    /// placed graphic instances (`crate::graphic_instances`); no
+    /// expansion/editing state lives here.
+    graphic_instances_open: bool,
     /// Shapes-panel selection (index into `shape_overlay_clips`),
     /// owned by the caller per `render_shapes_panel_with_zorder`;
     /// reset on project rebuild.
@@ -7851,6 +7856,7 @@ enum WindowToggle {
     Templates,
     History,
     Shapes,
+    Graphics,
     MulticamSource,
 }
 
@@ -7859,7 +7865,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 18] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 19] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -7877,6 +7883,8 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 18] = [
     ("Templates", WindowToggle::Templates),
     ("History", WindowToggle::History),
     ("Shapes", WindowToggle::Shapes),
+    // T2758: read-only Graphics list (T2753 slice (a)), beside Shapes.
+    ("Graphics", WindowToggle::Graphics),
     // T2525: multicam create-source dialog (MIGRATION 3.5.8),
     // appended so the original View-menu order is preserved.
     ("Multicam source", WindowToggle::MulticamSource),
@@ -8383,6 +8391,7 @@ impl NativeEditorApp {
             template_preview: crate::templates::TemplatePreviewState::default(),
             shape_overlay_clips: Vec::new(),
             shapes_open: false,
+            graphic_instances_open: false,
             shape_selected: None,
             surface_heal_mask: 0,
             surface_frame_count: 0,
@@ -9350,6 +9359,7 @@ impl NativeEditorApp {
             WindowToggle::Templates => &mut self.templates_open,
             WindowToggle::History => &mut self.history_open,
             WindowToggle::Shapes => &mut self.shapes_open,
+            WindowToggle::Graphics => &mut self.graphic_instances_open,
             WindowToggle::MulticamSource => &mut self.multicam_source_open,
         }
     }
@@ -18626,6 +18636,33 @@ impl NativeEditorApp {
             // Z-order edit only (Add already dirtied via `add_shape`).
             self.mark_dirty();
         }
+    }
+
+    /// Graphics panel (T2758, T2753 slice (a)): toggled
+    /// `egui::Window` (View/Window menus, beside Shapes) hosting the
+    /// read-only instance list from `crate::graphic_instances` over
+    /// the typed project's `graphic_instances`. Unlike
+    /// `shapes_window` there is no before/after clone diff and no
+    /// dirty marking: the panel never mutates anything (no
+    /// expansion/editing in this slice), so the rows are simply
+    /// re-derived from `project_file` each frame it is open, and
+    /// with no typed project the honest empty state renders.
+    fn graphic_instances_window(&mut self, ctx: &egui::Context) {
+        if !self.graphic_instances_open {
+            return;
+        }
+        let rows = match &self.project_file {
+            Some(file) => crate::graphic_instances::graphic_instance_rows(&file.project),
+            None => Vec::new(),
+        };
+        let mut open = self.graphic_instances_open;
+        egui::Window::new(self.i18n.t("Graphics", &[]))
+            .id(egui::Id::new("openeditor.graphics"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::graphic_instances::render_graphic_instances(ui, &rows);
+            });
+        self.graphic_instances_open = open;
     }
 
     /// Graphics track id for shape writes (T1211 step 4): the first
@@ -29447,6 +29484,8 @@ impl NativeEditorApp {
         self.templates_window(ctx);
         self.history_window(ctx);
         self.shapes_window(ctx);
+        // T2758: read-only Graphics list window (T2753 slice (a)).
+        self.graphic_instances_window(ctx);
         // T2525: multicam create-source dialog (MIGRATION 3.5.8).
         self.multicam_source_window(ctx);
 
@@ -33803,7 +33842,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 18] = [
+        let expected: [(&str, WindowToggle); 19] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -33821,6 +33860,7 @@ mod tests {
             ("Templates", WindowToggle::Templates),
             ("History", WindowToggle::History),
             ("Shapes", WindowToggle::Shapes),
+            ("Graphics", WindowToggle::Graphics),
             ("Multicam source", WindowToggle::MulticamSource),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
@@ -33874,6 +33914,7 @@ mod tests {
                 WindowToggle::Templates => assert!(app.templates_open),
                 WindowToggle::History => assert!(app.history_open),
                 WindowToggle::Shapes => assert!(app.shapes_open),
+                WindowToggle::Graphics => assert!(app.graphic_instances_open),
                 WindowToggle::MulticamSource => assert!(app.multicam_source_open),
             }
         }
@@ -39241,6 +39282,7 @@ mod tests {
             crate::templates::TemplatePreviewState::default()
         );
         assert!(!app.template_preview.is_open());
+        assert!(!app.graphic_instances_open);
         assert!(app.shape_overlay_clips.is_empty());
         // T1651: `blank()` spawns no font loader (only `new` does).
         assert!(app.font_rx.is_none());
