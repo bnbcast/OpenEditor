@@ -3530,8 +3530,13 @@ pub(crate) fn multicam_marker_time_for(
 /// refuses — callers then fall back to their manual inputs and
 /// say so. Accepted offsets are a-b (`audio-sync.ts:11-14`),
 /// exactly the `MulticamAngle::offset` convention, fed verbatim
-/// with no negation. Runs synchronously on the caller's thread,
-/// like the T2521 block it factors out of create-from-selection.
+/// with no negation. Runs on the caller's thread: the
+/// create-from-selection flow still calls it synchronously on the
+/// UI thread (T2594 remainder, documented there), while the dialog
+/// flow calls it on the detached worker spawned by
+/// [`spawn_multicam_audio_analysis`] (the decode is a process spawn,
+/// thread-safe; web likewise runs this in a Worker,
+/// `multicam-workflow.ts:179-208`).
 ///
 /// Drift (T2536, closing the T2515/T2524 app-caller gap): in the
 /// same per-angle loop that measures each constant offset, also
@@ -3550,7 +3555,7 @@ pub(crate) fn multicam_marker_time_for(
 /// Callers apply the models to the created source via
 /// [`apply_drift_models`] before storing it; drift is an
 /// invisible enhancement — no status string changes either way.
-pub(crate) fn multicam_audio_sync_attempt(
+pub(crate) fn run_multicam_audio_attempt(
     paths: &[Option<PathBuf>],
 ) -> Option<(
     Vec<f64>,
@@ -3591,6 +3596,112 @@ pub(crate) fn multicam_audio_sync_attempt(
     let offsets = audio_sync_offsets_or_fallback(&results)?;
     let confidences = results.iter().map(|(_, confidence)| *confidence).collect();
     Some((offsets, confidences, drift_models))
+}
+
+/// Synchronous spelling of [`run_multicam_audio_attempt`] (T2594
+/// refactor): kept for the create-from-selection flow, which still
+/// runs the attempt on the UI thread (its documented remainder),
+/// and for the pre-existing callers/tests that name it. The dialog
+/// flow uses the worker below instead; both paths run the exact
+/// same pure attempt, so a refusal (missing/undecodable media or
+/// the confidence gate) is `None` on either path.
+pub(crate) fn multicam_audio_sync_attempt(
+    paths: &[Option<PathBuf>],
+) -> Option<(
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Option<crate::multicam::MulticamDriftModel>>,
+)> {
+    run_multicam_audio_attempt(paths)
+}
+
+/// Result of one multicam dialog audio-analysis worker (T2594):
+/// the draft-snapshot token captured at spawn and the attempt
+/// outcome (`None` = decode/gate refusal, the manual-fallback
+/// case). Mirrors `LoudnessMeasureOutcome` (T2586).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamAnalysisResult {
+    pub token: u64,
+    pub attempt: Option<(
+        Vec<f64>,
+        Vec<f64>,
+        Vec<Option<crate::multicam::MulticamDriftModel>>,
+    )>,
+}
+
+/// In-flight dialog-create snapshot for one audio-analysis worker
+/// (T2594): everything the create tail needs to finish without
+/// re-reading the (possibly since-edited) dialog drafts or project
+/// — the media paths handed to the worker, the minted angle ids,
+/// the `PlainMedia` rows, the per-method sync inputs (manual row
+/// offsets for audio sync, overwritten by an accepted attempt at
+/// finish time), the existing sources at Create-click time, the
+/// requested name / fixed audio angle, and the draft-snapshot
+/// `token` the worker result must match to be applied. Later
+/// draft edits do not mutate this snapshot; finishing resets the
+/// drafts anyway, and cancelling drops it entirely.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamAnalysisPending {
+    pub token: u64,
+    pub paths: Vec<Option<PathBuf>>,
+    pub angle_ids: Vec<String>,
+    pub media: Vec<crate::multicam::PlainMedia>,
+    pub inputs: Vec<crate::multicam::AngleSyncInput>,
+    pub media_ids: Vec<String>,
+    pub existing_sources: Vec<crate::multicam::MulticamSource>,
+    pub name: String,
+    pub audio_angle: Option<String>,
+    pub requested_sync: MulticamCreateSync,
+}
+
+/// Next draft-snapshot token (T2594): wrapping increment, skipping
+/// 0 so a never-spawned `0` can never match a real request. Pure.
+pub(crate) fn next_multicam_analysis_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Whether a worker result still belongs to the pending request
+/// (T2594 stale-drop gate, mirroring the loudness poll's
+/// changed-while-measuring guard, T2586): current only when a
+/// request is pending and its token equals the result's. Pure.
+pub(crate) fn multicam_analysis_is_current(
+    pending_token: Option<u64>,
+    result_token: u64,
+) -> bool {
+    pending_token == Some(result_token)
+}
+
+/// Spawn the dialog audio-analysis worker (T2594, mirroring
+/// `consume_loudness_measure_request`'s spawn, T2586): a detached
+/// thread running [`run_multicam_audio_attempt`] over owned `paths`
+/// (decode + `find_audio_offset_with_options` + drift per angle,
+/// the same 8 kHz / 180 s decodes as the synchronous attempt) and
+/// sending one [`MulticamAnalysisResult`] tagged with `token`.
+/// `None` when the thread could not be spawned (the caller then
+/// finishes immediately with the manual fallback). Dropping the
+/// receiver (cancel / project rebuild) makes the send fail
+/// silently; the token gate in the poll discards any arrival that
+/// lands after invalidation.
+pub(crate) fn spawn_multicam_audio_analysis(
+    paths: Vec<Option<PathBuf>>,
+    token: u64,
+) -> Option<std::sync::mpsc::Receiver<MulticamAnalysisResult>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("multicam-audio-analysis".to_string())
+        .spawn(move || {
+            let attempt = run_multicam_audio_attempt(&paths);
+            let _ = tx.send(MulticamAnalysisResult { token, attempt });
+        });
+    match spawned {
+        Ok(_detached) => Some(rx), // handle dropped, pool-style
+        Err(_) => None,
+    }
 }
 
 /// Apply per-angle drift models to a freshly created source
@@ -3996,6 +4107,27 @@ pub struct NativeEditorApp {
     /// showing (View/Window menus, `WINDOW_TOGGLE_DEFS`); closed
     /// by default in `blank`, like `speed_open`.
     multicam_source_open: bool,
+    /// Result channel of the in-flight dialog audio-analysis
+    /// worker (T2594): `Some` while a job runs (single-flight),
+    /// spawned by `create_multicam_source_from_dialog` for the
+    /// Audio sync method and drained by
+    /// `poll_multicam_audio_analysis` in `update()` (the
+    /// `loudness_measure_rx` pattern, T2586). The worker is
+    /// detached; dropping this receiver on cancel
+    /// (`cancel_multicam_audio_analysis`) or a project rebuild
+    /// makes its send fail silently.
+    multicam_analysis_rx: Option<std::sync::mpsc::Receiver<MulticamAnalysisResult>>,
+    /// Draft-snapshot context of the in-flight analysis (T2594):
+    /// `Some` exactly while `multicam_analysis_rx` is `Some`; its
+    /// `token` gates the worker result (stale-drop) and its fields
+    /// feed the create tail when the result lands. Cleared on
+    /// completion, cancel, and `rebuild_from_project`.
+    multicam_analysis_pending: Option<MulticamAnalysisPending>,
+    /// Last issued draft-snapshot token (T2594): bumped by
+    /// [`next_multicam_analysis_token`] on every spawn and on
+    /// cancel (invalidation), so a late arrival can never match a
+    /// superseded request. Not persisted.
+    multicam_analysis_token: u64,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -4799,6 +4931,10 @@ impl NativeEditorApp {
             // rows, manual sync), window closed.
             multicam_create_dialog: MulticamCreateDialogState::default(),
             multicam_source_open: false,
+            // T2594: no dialog audio analysis in flight.
+            multicam_analysis_rx: None,
+            multicam_analysis_pending: None,
+            multicam_analysis_token: 0,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -11779,6 +11915,10 @@ impl NativeEditorApp {
     /// Honest async note: decode + correlation run synchronously on
     /// the UI thread here (web uses a Worker,
     /// `multicam-workflow.ts:179-208`); the 180 s cap bounds them.
+    /// T2594 moved the *dialog* create path to a worker thread with
+    /// progress/cancel; this from-selection path deliberately stays
+    /// synchronous (the documented remainder — the shared pure
+    /// [`run_multicam_audio_attempt`] is what both paths run).
     /// Known limit: still no timecode entry or offset nudging until
     /// a dialog lands.
     ///
@@ -12224,6 +12364,19 @@ impl NativeEditorApp {
     /// entry with no embedded fallback refuses verbatim from
     /// `compute_angle_offsets`.
     ///
+    /// T2594 async audio (dialog flow only): with Audio sync
+    /// selected this snapshots the create context
+    /// ([`MulticamAnalysisPending`]), spawns
+    /// [`spawn_multicam_audio_analysis`] (decode + correlate +
+    /// drift off the UI thread, web's Worker parity) and returns
+    /// `false` with `"Analyzing audio…"` pending; the poll
+    /// ([`Self::poll_multicam_audio_analysis`]) finishes the create
+    /// from the snapshot when the worker lands, and a worker
+    /// refusal finishes with the manual fallback + honest suffix
+    /// above. The from-selection flow stays synchronous (see its
+    /// doc). A second Create while pending is a no-op
+    /// (single-flight; the window also disables the button).
+    ///
     /// Commit (only after the op succeeds): append to
     /// `project.multicam_sources`, set `multicam_chosen_source`
     /// to the new id (the T2516 picker then resolves it, which
@@ -12233,8 +12386,17 @@ impl NativeEditorApp {
     /// or the create op — lands its message verbatim in
     /// `status_line`, writes nothing, dirties nothing, and
     /// leaves the dialog open with its drafts intact. Returns
-    /// whether a source was created.
+    /// whether a source was created *now*: the Audio path returns
+    /// `false` once the worker is spawned (completion lands via
+    /// the poll), all other paths return the tail's result.
     fn create_multicam_source_from_dialog(&mut self) -> bool {
+        // T2594 single-flight: a second Create while the audio
+        // worker runs changes nothing (the window disables the
+        // button too).
+        if self.multicam_analysis_pending.is_some() {
+            self.status_line = "Analyzing audio…".to_string();
+            return false;
+        }
         if let Some(message) = self.multicam_create_dialog.validation_error() {
             self.status_line = message;
             return false;
@@ -12322,16 +12484,80 @@ impl NativeEditorApp {
             media_ids.push(candidate.media_id.clone());
             media_paths.push(candidate.path.clone());
         }
-        // Audio only when the dialog selects it (shared T2521
-        // attempt); a refusal keeps the manual row offsets.
-        let requested_audio = self.multicam_create_dialog.sync == MulticamCreateSync::Audio;
+        // T2594: snapshot the create context. Non-audio methods
+        // finish synchronously through the shared tail; Audio
+        // spawns the worker and finishes from the poll (or right
+        // here, manually, if the thread cannot spawn).
+        let requested_audio = requested_sync == MulticamCreateSync::Audio;
+        let mut pending = MulticamAnalysisPending {
+            token: 0,
+            paths: media_paths.clone(),
+            angle_ids,
+            media,
+            inputs,
+            media_ids,
+            existing_sources,
+            name: self.multicam_create_dialog.name.clone(),
+            audio_angle: self.multicam_create_dialog.audio_angle.clone(),
+            requested_sync,
+        };
+        if !requested_audio {
+            return self.complete_multicam_create_from_dialog(pending, None);
+        }
+        self.multicam_analysis_token =
+            next_multicam_analysis_token(self.multicam_analysis_token);
+        let token = self.multicam_analysis_token;
+        pending.token = token;
+        match spawn_multicam_audio_analysis(pending.paths.clone(), token) {
+            Some(rx) => {
+                self.multicam_analysis_rx = Some(rx); // handle dropped, pool-style
+                self.multicam_analysis_pending = Some(pending);
+                self.status_line = "Analyzing audio…".to_string();
+                false
+            }
+            None => self.complete_multicam_create_from_dialog(pending, None),
+        }
+    }
+
+    /// Shared dialog create tail (T2525 body, T2594 split): apply
+    /// an accepted audio `attempt` over the snapshot's manual row
+    /// offsets (a `None` attempt — worker refusal, disconnect, or
+    /// a non-audio method — keeps them, with the honest suffix),
+    /// then `compute_angle_offsets` + `multicam_create_options` +
+    /// `create_multicam_source` + drift, committing exactly as the
+    /// pre-T2594 synchronous tail did. Reads only the snapshot
+    /// (never the live drafts), so a poll completion after draft
+    /// edits still creates what the user clicked Create on.
+    /// Returns whether a source was created.
+    fn complete_multicam_create_from_dialog(
+        &mut self,
+        pending: MulticamAnalysisPending,
+        attempt: Option<(
+            Vec<f64>,
+            Vec<f64>,
+            Vec<Option<crate::multicam::MulticamDriftModel>>,
+        )>,
+    ) -> bool {
+        let MulticamAnalysisPending {
+            angle_ids,
+            media,
+            mut inputs,
+            media_ids,
+            existing_sources,
+            name,
+            audio_angle,
+            requested_sync,
+            ..
+        } = pending;
+        // Audio only when the dialog selected it; an accepted
+        // attempt overwrites the manual row offsets, a refusal
+        // keeps them.
+        let requested_audio = requested_sync == MulticamCreateSync::Audio;
         let mut use_audio_sync = false;
         let mut audio_confidences: Option<Vec<f64>> = None;
         let mut drift_models: Vec<Option<crate::multicam::MulticamDriftModel>> = Vec::new();
         if requested_audio {
-            if let Some((audio_offsets, confidences, models)) =
-                multicam_audio_sync_attempt(&media_paths)
-            {
+            if let Some((audio_offsets, confidences, models)) = attempt {
                 for (input, offset) in inputs.iter_mut().zip(audio_offsets.iter()) {
                     input.audio_offset = Some(*offset);
                 }
@@ -12372,7 +12598,7 @@ impl NativeEditorApp {
             })
             .collect();
         let options = multicam_create_options(
-            Some(self.multicam_create_dialog.name.clone()),
+            Some(name),
             effective_sync.sync_method_str(),
             &media_ids,
             &angle_ids,
@@ -12382,7 +12608,7 @@ impl NativeEditorApp {
             } else {
                 None
             },
-            self.multicam_create_dialog.audio_angle.as_deref(),
+            audio_angle.as_deref(),
         );
         let mut source = match crate::multicam::create_multicam_source(
             &media,
@@ -12430,6 +12656,54 @@ impl NativeEditorApp {
         true
     }
 
+    /// Cancel the in-flight dialog audio analysis (T2594): drop
+    /// the receiver (the detached worker's send then fails
+    /// silently) and invalidate the token, so any arrival that
+    /// races the drop is stale-dropped by the poll. The dialog
+    /// drafts stay intact for a manual retry. No-op when nothing
+    /// is pending (the token bump is harmless).
+    fn cancel_multicam_audio_analysis(&mut self) {
+        self.multicam_analysis_token =
+            next_multicam_analysis_token(self.multicam_analysis_token);
+        self.multicam_analysis_rx = None;
+        self.multicam_analysis_pending = None;
+    }
+
+    /// Drain the dialog audio-analysis worker (T2594), following
+    /// the `poll_loudness_measure` pattern (T2586): `Empty` keeps
+    /// the receiver and schedules a repaint; a terminal arrival
+    /// clears it. A result whose token no longer matches the
+    /// pending snapshot is stale-dropped (cancel/rebuild races);
+    /// a current result completes the dialog create from the
+    /// snapshot — accepted attempt or manual fallback on refusal.
+    /// A disconnect (worker died without sending) likewise
+    /// completes with the manual fallback.
+    fn poll_multicam_audio_analysis(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.multicam_analysis_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let Some(pending) = self.multicam_analysis_pending.take() else {
+                    return; // stale: cancelled/rebuilt while in flight
+                };
+                if !multicam_analysis_is_current(Some(pending.token), outcome.token) {
+                    return; // stale-drop: superseded snapshot
+                }
+                self.complete_multicam_create_from_dialog(pending, outcome.attempt);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.multicam_analysis_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(pending) = self.multicam_analysis_pending.take() {
+                    self.complete_multicam_create_from_dialog(pending, None);
+                }
+            }
+        }
+    }
+
     /// Multicam create-source dialog window (T2525; MIGRATION
     /// 3.5.8): toggled `egui::Window` (View/Window "Multicam
     /// source") hosting `multicam_create_dialog` — the native
@@ -12448,7 +12722,11 @@ impl NativeEditorApp {
     /// source is created unplaced; T2516 Place inserts it —
     /// labelled in the window). Create/Cancel act after the
     /// render closure (the `templates_window` pattern), so the
-    /// create call never runs mid-UI.
+    /// create call never runs mid-UI. T2594: while an audio
+    /// analysis is pending the window shows "Analyzing audio…",
+    /// disables Create (single-flight), and its Cancel button
+    /// cancels the analysis (drafts intact) instead of closing;
+    /// closing the window itself cancels likewise.
     fn multicam_source_window(&mut self, ctx: &egui::Context) {
         if !self.multicam_source_open {
             return;
@@ -12461,6 +12739,7 @@ impl NativeEditorApp {
         let mut open = self.multicam_source_open;
         let mut create_requested = false;
         let mut cancel_requested = false;
+        let mut cancel_analysis_requested = false;
         egui::Window::new(self.i18n.t("Multicam source", &[]))
             .id(egui::Id::new("openeditor.multicam-source"))
             .open(&mut open)
@@ -12717,10 +12996,20 @@ impl NativeEditorApp {
                     .weak(),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    // T2594: while analyzing, Cancel cancels the
+                    // analysis (below) rather than closing, and
+                    // Create is disabled (single-flight).
+                    let analyzing = self.multicam_analysis_pending.is_some();
+                    if analyzing {
+                        ui.label("Analyzing audio…");
+                        if ui.button("Cancel").clicked() {
+                            cancel_analysis_requested = true;
+                        }
+                    } else if ui.button("Cancel").clicked() {
                         cancel_requested = true;
                     }
-                    let valid = self.multicam_create_dialog.validation_error().is_none();
+                    let valid = self.multicam_create_dialog.validation_error().is_none()
+                        && !analyzing;
                     if ui
                         .add_enabled(valid, egui::Button::new("Create source"))
                         .clicked()
@@ -12730,7 +13019,20 @@ impl NativeEditorApp {
                 });
             });
         self.multicam_source_open = open;
-        if cancel_requested {
+        if cancel_analysis_requested {
+            self.cancel_multicam_audio_analysis();
+            self.status_line = "Audio sync analysis cancelled".to_string();
+        } else if cancel_requested || !open {
+            // Button Cancel, or the window X (`!open`): closing
+            // while analyzing cancels the analysis too, so no
+            // source lands behind a closed dialog (toggling the
+            // window from the View menu merely hides it; the poll
+            // still completes in that case).
+            let was_analyzing = self.multicam_analysis_pending.is_some();
+            self.cancel_multicam_audio_analysis();
+            if was_analyzing {
+                self.status_line = "Audio sync analysis cancelled".to_string();
+            }
             self.multicam_source_open = false;
         } else if create_requested {
             // The create call closes the window + resets the
@@ -16338,6 +16640,13 @@ impl NativeEditorApp {
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
         self.loudness_measure_rx = None;
+        // T2594: likewise drop any in-flight dialog audio analysis
+        // and invalidate its token (the detached worker's send then
+        // fails silently; a racing arrival is stale-dropped).
+        self.multicam_analysis_rx = None;
+        self.multicam_analysis_pending = None;
+        self.multicam_analysis_token =
+            next_multicam_analysis_token(self.multicam_analysis_token);
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -24734,6 +25043,11 @@ impl eframe::App for NativeEditorApp {
         // inspector is closed too). The worker itself starts at
         // the inspector host's post-render consume site.
         self.poll_loudness_measure(ctx);
+        // T2594: dialog multicam audio-analysis results poll beside
+        // the loudness drain; a landed result finishes the dialog
+        // create from its snapshot even if the window was toggled
+        // closed meanwhile (window-X / Cancel invalidate instead).
+        self.poll_multicam_audio_analysis(ctx);
         // T1293: transcription results poll here (not inside
         // `transcript_window`) so they land while that window is
         // closed; the worker itself starts after the panel render.
@@ -36764,10 +37078,12 @@ mod tests {
 
     #[test]
     fn create_multicam_source_from_dialog_audio_falls_back_to_manual() {
-        // T2525/T2521: with audio sync selected but the fixture
-        // media files absent on disk, the shared attempt refuses
-        // and creation falls back to the manual row offsets with
-        // the honest suffix (sync_method stays "manual").
+        // T2525/T2521 + T2594: with audio sync selected but the
+        // fixture media files absent on disk, Create spawns the
+        // worker (`false`, nothing created yet, single-flight),
+        // the poll lands the refusal, and creation falls back to
+        // the manual row offsets with the honest suffix
+        // (sync_method stays "manual").
         let mut app = app_with_selection_clips();
         app.multicam_create_dialog.name = "Fallback Take".to_string();
         app.multicam_create_dialog.sync = MulticamCreateSync::Audio;
@@ -36776,7 +37092,42 @@ mod tests {
         app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
         app.multicam_create_dialog.angles[1].offset_sec = 0.75;
 
-        assert!(app.create_multicam_source_from_dialog());
+        assert!(
+            !app.create_multicam_source_from_dialog(),
+            "audio create defers completion to the worker poll"
+        );
+        assert!(app.multicam_analysis_pending.is_some(), "snapshot pending");
+        assert!(app.multicam_analysis_rx.is_some(), "worker receiver live");
+        assert_eq!(app.status_line, "Analyzing audio…");
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .multicam_sources
+                .is_empty(),
+            "nothing created before the result lands"
+        );
+        // Single-flight: a second Create while pending is a no-op
+        // keeping the same snapshot token.
+        let token = app.multicam_analysis_pending.as_ref().expect("pending").token;
+        assert!(!app.create_multicam_source_from_dialog());
+        assert_eq!(
+            app.multicam_analysis_pending.as_ref().expect("pending").token,
+            token,
+            "second Create kept the in-flight snapshot"
+        );
+        // Real worker, missing files: fast refusal drained by poll.
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            if app.multicam_analysis_rx.is_none() {
+                break;
+            }
+            app.poll_multicam_audio_analysis(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.multicam_analysis_rx.is_none(), "receiver drained");
+        assert!(app.multicam_analysis_pending.is_none(), "snapshot consumed");
 
         let source = &app
             .project_file
@@ -36792,6 +37143,154 @@ mod tests {
             app.status_line,
             "Created multicam source Fallback Take \
              (audio sync unavailable — manual offsets used)"
+        );
+    }
+
+    #[test]
+    fn run_multicam_audio_attempt_matches_sync_attempt_and_token_gate() {
+        // T2594: the factored pure attempt is exactly the sync
+        // spelling on refusal paths (missing files, `None` paths,
+        // no paths all refuse identically), and the token gate is
+        // current only for the pending snapshot's own token.
+        let missing = vec![
+            Some(PathBuf::from("cam1-does-not-exist-t2594.mov")),
+            Some(PathBuf::from("cam2-does-not-exist-t2594.mov")),
+        ];
+        assert_eq!(
+            run_multicam_audio_attempt(&missing),
+            multicam_audio_sync_attempt(&missing)
+        );
+        assert_eq!(run_multicam_audio_attempt(&missing), None);
+        assert_eq!(run_multicam_audio_attempt(&[]), multicam_audio_sync_attempt(&[]));
+        assert_eq!(
+            run_multicam_audio_attempt(&[None, None]),
+            multicam_audio_sync_attempt(&[None, None])
+        );
+        assert!(multicam_analysis_is_current(Some(7), 7));
+        assert!(!multicam_analysis_is_current(Some(7), 8));
+        assert!(!multicam_analysis_is_current(None, 7));
+        assert_eq!(next_multicam_analysis_token(0), 1);
+        assert_eq!(next_multicam_analysis_token(41), 42);
+        assert_eq!(next_multicam_analysis_token(u64::MAX), 1, "wraps past 0");
+    }
+
+    #[test]
+    fn poll_multicam_audio_analysis_applies_result_and_drops_stale() {
+        // T2594 (mirror of the T2586 loudness poll test): a worker
+        // arrival carrying the pending token completes the dialog
+        // create from the snapshot (accepted audio offsets +
+        // confidence, plain created status); an arrival with a
+        // superseded token is stale-dropped, writing nothing.
+        fn audio_take_app() -> NativeEditorApp {
+            let mut app = app_with_selection_clips();
+            app.multicam_create_dialog.name = "Worker Take".to_string();
+            app.multicam_create_dialog.sync = MulticamCreateSync::Audio;
+            app.multicam_create_dialog.angles[0].media_id =
+                Some("media-cam1".to_string());
+            app.multicam_create_dialog.angles[0].offset_sec = 0.25;
+            app.multicam_create_dialog.angles[1].media_id =
+                Some("media-cam2".to_string());
+            app.multicam_create_dialog.angles[1].offset_sec = 0.75;
+            assert!(!app.create_multicam_source_from_dialog(), "worker spawned");
+            app
+        }
+
+        let mut app = audio_take_app();
+        let token = app.multicam_analysis_pending.as_ref().expect("pending").token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.multicam_analysis_rx = Some(rx); // replaces the real worker's receiver
+        tx.send(MulticamAnalysisResult {
+            token,
+            attempt: Some((vec![0.0, 1.25], vec![1.0, 0.9], vec![None, None])),
+        })
+        .expect("send outcome");
+        app.poll_multicam_audio_analysis(&egui::Context::default());
+        let source = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .multicam_sources[0];
+        assert_eq!(source.sync_method, "audio");
+        assert!(source.confidence.is_some(), "accepted attempt carries confidence");
+        assert_eq!(source.angles[0].offset, 0.0);
+        assert_eq!(source.angles[1].offset, 1.25);
+        assert_eq!(app.status_line, "Created multicam source Worker Take");
+        assert!(app.multicam_analysis_rx.is_none(), "receiver drained");
+        assert!(app.multicam_analysis_pending.is_none(), "snapshot consumed");
+
+        // Stale arrival: token superseded while measuring.
+        let mut app = audio_take_app();
+        let token = app.multicam_analysis_pending.as_ref().expect("pending").token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.multicam_analysis_rx = Some(rx);
+        tx.send(MulticamAnalysisResult {
+            token: token.wrapping_add(1),
+            attempt: Some((vec![0.0, 1.25], vec![1.0, 0.9], vec![None, None])),
+        })
+        .expect("send stale outcome");
+        app.poll_multicam_audio_analysis(&egui::Context::default());
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .multicam_sources
+                .is_empty(),
+            "stale result dropped, nothing created"
+        );
+        assert!(!app.dirty, "stale drop never dirties");
+        assert!(app.multicam_analysis_rx.is_none(), "receiver drained");
+        assert!(app.multicam_analysis_pending.is_none(), "snapshot dropped");
+    }
+
+    #[test]
+    fn cancel_multicam_audio_analysis_invalidates_pending() {
+        // T2594: cancel drops receiver + snapshot and bumps the
+        // token, so a later poll (even if the detached worker
+        // finishes) creates nothing and the drafts stay intact
+        // for a manual retry.
+        let mut app = app_with_selection_clips();
+        app.multicam_create_dialog.name = "Cancel Take".to_string();
+        app.multicam_create_dialog.sync = MulticamCreateSync::Audio;
+        app.multicam_create_dialog.angles[0].media_id = Some("media-cam1".to_string());
+        app.multicam_create_dialog.angles[0].offset_sec = 0.25;
+        app.multicam_create_dialog.angles[1].media_id = Some("media-cam2".to_string());
+        app.multicam_create_dialog.angles[1].offset_sec = 0.75;
+        assert!(!app.create_multicam_source_from_dialog(), "worker spawned");
+        let token_before = app.multicam_analysis_token;
+        let pending_token =
+            app.multicam_analysis_pending.as_ref().expect("pending").token;
+        assert_eq!(pending_token, token_before);
+
+        app.cancel_multicam_audio_analysis();
+        assert!(app.multicam_analysis_rx.is_none(), "receiver dropped");
+        assert!(app.multicam_analysis_pending.is_none(), "snapshot dropped");
+        assert_ne!(app.multicam_analysis_token, token_before, "token invalidated");
+        assert!(
+            !multicam_analysis_is_current(
+                app.multicam_analysis_pending.as_ref().map(|pending| pending.token),
+                pending_token
+            ),
+            "the cancelled token can never match again"
+        );
+
+        app.poll_multicam_audio_analysis(&egui::Context::default());
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .multicam_sources
+                .is_empty(),
+            "cancelled analysis creates nothing"
+        );
+        assert!(!app.dirty);
+        assert_eq!(app.multicam_create_dialog.name, "Cancel Take", "drafts intact");
+        assert_eq!(
+            app.multicam_create_dialog.angles[1].offset_sec,
+            0.75,
+            "drafts intact for a manual retry"
         );
     }
 
