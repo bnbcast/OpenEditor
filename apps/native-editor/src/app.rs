@@ -5020,7 +5020,7 @@ pub(crate) fn beat_sync_eligible_track_indices(
                 Some(*index) != music_track && !track.clips.is_empty()
             }
         })
-        .map(|(index, _track)| *index)
+        .map(|(index, _track)| index)
         .collect()
 }
 
@@ -23661,6 +23661,64 @@ impl NativeEditorApp {
                         .count()
                         > 1;
                     if !shared_model_id {
+                        // Source-out repair (T2806, audit T2785 C2):
+                        // mirror snapshots carry only start/duration,
+                        // so restoring a trimmed duration (undo, load)
+                        // would leave the trimmed `out_point` in the
+                        // model — and consumers prefer the stored span
+                        // (`out_point - in_point`) over duration,
+                        // resurrecting the cut source on save/export.
+                        // Re-derive the source out from the duration
+                        // just written, for constant-rate clips only:
+                        // `out = in + duration * |speed|` (`speed`
+                        // absent = 1x; a negative speed reads as its
+                        // magnitude). Reversed clips use the SAME
+                        // formula: web always stores `out > in` and
+                        // plays the window backwards from `out` down
+                        // to `in` (core `clip-markers.ts` `speedOf`/
+                        // `isReversed`/`timelineToSourceTime`,
+                        // `timeline-trim-tools.ts` `moveEdge`, native
+                        // `freeze_frame_at_model` min/max endpoints),
+                        // so a mirrored `in - duration * speed` would
+                        // invert the span every consumer reads.
+                        // The mirror carries no source edge, so the
+                        // window stays anchored at `in_point` in both
+                        // directions (audit option (i); which edge a
+                        // trim touched is not recoverable from
+                        // duration alone). Skipped — documented — when
+                        // the rate is not constant: non-empty
+                        // `speed_keyframes` (rate varies over the
+                        // clip, so no single multiplier derives the
+                        // span) or non-empty `freeze_frames` (held
+                        // time inside `duration` plays no source; a
+                        // freeze clip's zero span must stay zero).
+                        // Also skipped unless in/duration/rate are
+                        // finite-positive (a zero/NaN/infinite rate
+                        // refuses rather than guesses 1x), and written
+                        // only when stale vs the stored out, so a
+                        // coherent clip is not churned.
+                        let rate_varying = mc
+                            .speed_keyframes
+                            .as_ref()
+                            .is_some_and(|frames| !frames.is_empty())
+                            || mc
+                                .freeze_frames
+                                .as_ref()
+                                .is_some_and(|frames| !frames.is_empty());
+                        if !rate_varying {
+                            let rate = mc.speed.unwrap_or(1.0).abs();
+                            if mc.in_point.is_finite()
+                                && mc.duration.is_finite()
+                                && mc.duration >= 0.0
+                                && rate.is_finite()
+                                && rate > 0.0
+                            {
+                                let derived_out = mc.in_point + mc.duration * rate;
+                                if derived_out.is_finite() && derived_out != mc.out_point {
+                                    mc.out_point = derived_out;
+                                }
+                            }
+                        }
                         let baseline_secs =
                             crate::keyframes::derived_keyframe_secs_from_model(&mc.keyframes);
                         let has_near = |secs: &[f32], sec: f32| {
@@ -43594,6 +43652,310 @@ mod tests {
     }
 
     #[test]
+    fn sync_typed_rederives_out_point_from_mirror_duration_table() {
+        // T2806 (audit T2785 C2): mirror sync writes start/duration
+        // only, so a stale (e.g. beat-trimmed, then undo-restored)
+        // `out_point` must be re-derived as
+        // `in_point + duration * |speed|` for constant-rate clips.
+        // Reversed uses the same formula (web stores `out > in` and
+        // plays out->in; never `in - duration * speed`). All values
+        // are binary-exact so f32 mirror durations convert cleanly.
+        // Row: (label, in, stale out, speed, reversed, speed_kf,
+        // freeze_frames, mirror duration secs, expected out).
+        let keyframed = Some(vec![model::SpeedKeyframe {
+            id: "sk1".to_string(),
+            time: 0.0,
+            speed: 0.5,
+            easing: "linear".to_string(),
+            extra: BTreeMap::new(),
+        }]);
+        let frozen = Some(vec![model::FreezeFrame {
+            id: "ff1".to_string(),
+            clip_id: "clip-kf".to_string(),
+            source_time: 2.5,
+            start_time: 0.0,
+            duration: 3.0,
+            extra: BTreeMap::new(),
+        }]);
+        let rows: [(
+            &str,
+            f64,
+            f64,
+            Option<f64>,
+            Option<bool>,
+            Option<Vec<model::SpeedKeyframe>>,
+            Option<Vec<model::FreezeFrame>>,
+            f32,
+            f64,
+        ); 10] = [
+            // Forward, speed absent reads as 1x: 2 + 3*1.
+            ("forward speed None", 2.0, 99.0, None, None, None, None, 3.0, 5.0),
+            // Forward 2x: 1 + 3*2.
+            (
+                "forward speed 2",
+                1.0,
+                99.0,
+                Some(2.0),
+                None,
+                None,
+                None,
+                3.0,
+                7.0,
+            ),
+            // Forward 0.5x: 1 + 4*0.5.
+            (
+                "forward speed 0.5",
+                1.0,
+                99.0,
+                Some(0.5),
+                Some(false),
+                None,
+                None,
+                4.0,
+                3.0,
+            ),
+            // Reversed flag, speed absent: same span math: 2 + 3*1
+            // (plays 5 -> 2 backwards; out stays > in).
+            (
+                "reversed flag speed None",
+                2.0,
+                4.0,
+                None,
+                Some(true),
+                None,
+                None,
+                3.0,
+                5.0,
+            ),
+            // Negative speed reads as magnitude (web `isReversed`):
+            // 1 + 3*2.
+            (
+                "reversed negative speed -2",
+                1.0,
+                99.0,
+                Some(-2.0),
+                None,
+                None,
+                None,
+                3.0,
+                7.0,
+            ),
+            // Speed-keyframed: rate varies, re-derive skipped.
+            (
+                "speed-keyframed skip",
+                1.0,
+                99.0,
+                Some(2.0),
+                None,
+                keyframed,
+                None,
+                3.0,
+                99.0,
+            ),
+            // Empty keyframe list is constant-rate: still derives.
+            (
+                "empty speed_keyframes derives",
+                1.0,
+                99.0,
+                Some(2.0),
+                None,
+                Some(Vec::new()),
+                None,
+                3.0,
+                7.0,
+            ),
+            // Freeze frames: held time plays no source, zero span
+            // (out == in) is preserved, never stretched by duration.
+            (
+                "freeze_frames skip zero span",
+                2.5,
+                2.5,
+                None,
+                None,
+                None,
+                frozen,
+                3.0,
+                2.5,
+            ),
+            // Already coherent: value unchanged (write-if-stale).
+            (
+                "already coherent",
+                1.0,
+                7.0,
+                Some(2.0),
+                None,
+                None,
+                None,
+                3.0,
+                7.0,
+            ),
+            // Non-finite speed: refused rather than guessed at 1x.
+            (
+                "NaN speed skip",
+                1.0,
+                99.0,
+                Some(f64::NAN),
+                None,
+                None,
+                None,
+                3.0,
+                99.0,
+            ),
+        ];
+        for (label, in_point, stale_out, speed, reversed, speed_kf, freezes, mirror_dur, expected) in
+            rows
+        {
+            let mut app = app_with_keyframed_clip(Vec::new());
+            {
+                let mc = &mut app
+                    .project_file
+                    .as_mut()
+                    .expect("typed project")
+                    .project
+                    .timeline
+                    .tracks[0].clips[0];
+                mc.in_point = in_point;
+                mc.out_point = stale_out;
+                mc.speed = speed;
+                mc.reversed = reversed;
+                mc.speed_keyframes = speed_kf;
+                mc.freeze_frames = freezes;
+            }
+            app.rebuild_from_project();
+            assert_eq!(app.timeline_clips.len(), 1, "{label}: one mirror clip");
+            app.timeline_clips[0].duration_sec = mirror_dur;
+            app.sync_typed_from_mirror();
+            let mc = &app
+                .project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            assert_eq!(mc.duration, f64::from(mirror_dur), "{label}: duration synced");
+            assert_eq!(mc.out_point, expected, "{label}: out_point");
+            assert_eq!(mc.in_point, in_point, "{label}: in_point anchored, untouched");
+        }
+    }
+
+    #[test]
+    fn sync_typed_skips_out_rederive_for_shared_model_id() {
+        // T2806: two mirror pieces sharing one model id are rebased
+        // pieces of the one model clip; deriving `out` from either
+        // piece's duration would overwrite the window with that
+        // piece's rebased span. The pre-existing unconditional
+        // start/duration write-back still applies (last piece wins);
+        // only the out re-derivation is skipped.
+        let mut app = app_with_keyframed_clip(Vec::new());
+        {
+            let mc = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            mc.in_point = 1.0;
+            mc.out_point = 99.0;
+            mc.speed = Some(2.0);
+        }
+        for mirror_dur in [3.0f32, 5.0] {
+            app.timeline_clips.push(
+                timeline::TimelineClip::new(0, 0.0, mirror_dur, "KF", egui::Color32::RED),
+            );
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: Some("clip-kf".to_string()),
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        }
+        app.sync_typed_from_mirror();
+        let mc = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(mc.out_point, 99.0, "shared model id: out_point left untouched");
+        assert_eq!(
+            mc.duration, 5.0,
+            "shared model id: pre-existing duration write-back unchanged (last piece)"
+        );
+    }
+
+    #[test]
+    fn undo_restoring_mirror_duration_then_sync_repairs_out_point() {
+        // T2806 undo->save coherence (audit T2785 C2): a beat trim
+        // shortens the mirror (and, via sync, the model span); undo
+        // restores only the mirror duration — the model `out_point`
+        // still holds the trimmed span until the next sync (the save
+        // path). That sync must repair `out_point` back, or the
+        // trimmed source window is what gets saved.
+        let mut app = app_with_keyframed_clip(Vec::new());
+        {
+            let mc = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            mc.in_point = 1.0;
+            mc.out_point = 7.0;
+            mc.speed = Some(2.0);
+            mc.duration = 3.0;
+        }
+        app.rebuild_from_project();
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0);
+        app.sync_undo_clips_from_timeline();
+        let before = app.timeline_clips.clone();
+
+        // Beat trim: mirror 3s -> 2s through a snapshot command,
+        // then sync (the trim-time write-back).
+        app.timeline_clips[0].duration_sec = 2.0;
+        let after = app.timeline_clips.clone();
+        app.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            app.undo_clips.clone(),
+            "Beat trim".to_string(),
+            &before,
+            &after,
+        )));
+        app.timeline_clips = app.undo_clips.borrow().clone();
+        app.sync_typed_from_mirror();
+        {
+            let mc = &app
+                .project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            assert_eq!((mc.duration, mc.out_point), (2.0, 5.0), "trimmed span: 1 + 2*2");
+        }
+
+        // Undo restores the mirror duration only; the model still
+        // holds the trimmed out_point until the save-path sync.
+        app.do_undo();
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0, "undo restores mirror duration");
+        app.sync_typed_from_mirror();
+        let mc = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(
+            (mc.duration, mc.out_point),
+            (3.0, 7.0),
+            "undo->sync repairs out_point: 1 + 3*2 (not the trimmed 5.0)"
+        );
+    }
+
+    #[test]
     fn rebuild_snapshots_shape_overlays_via_shapes_mapper() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
@@ -59922,4 +60284,6 @@ mod tests {
             app.transport.playhead_sec
         );
     }
+}
+}
 }
