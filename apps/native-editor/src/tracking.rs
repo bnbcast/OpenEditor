@@ -2107,7 +2107,7 @@ pub fn tracking_display_size(width: f64, height: f64, pixel_aspect: f64) -> (f64
     if !(pixel_aspect > 0.0) || (pixel_aspect - 1.0).abs() < 1e-9 {
         (width, height)
     } else {
-        (((width * pixel_aspect) / 2.0).round() * 2.0).max(2.0), height)
+        ((((width * pixel_aspect) / 2.0).round() * 2.0).max(2.0), height)
     }
 }
 
