@@ -9023,7 +9023,7 @@ mod tests {
         let fp = pane.apply_pane_masks_at(&mut rgba, 4, 4, 0.0);
         assert_ne!(fp, 0);
         assert_eq!(rgba[3], 255, "inside the triangle the alpha survives");
-        assert_eq!(rgba[(0 * 4 + 3) * 4 + 3], 0, "outside the triangle it is cut");
+        assert_eq!(rgba[15], 0, "outside the triangle it is cut (row 3, col 0 alpha)");
         assert_eq!(rgba[0], 200, "colour channels untouched");
     }
 

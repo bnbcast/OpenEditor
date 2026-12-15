@@ -257,7 +257,9 @@
 //! clones each clip's stored masks (`model::masks_for_clip`, in
 //! stored order) onto [`ExportClipSpec::masks`] (every speed
 //! segment / range-trimmed / nested-inner spec of the clip carries
-//! the same value), and the concat/xfade/overlay builders splice a
+//! the same value; keyframed masks instead carry a per-piece
+//! static snapshot after segmentation, T2650 -- see below), and
+//! the concat/xfade/overlay builders splice a
 //! per-input matte segment AFTER `scale=` (and after the xfade
 //! `fps=`/`format=` normalisation and any colour grade) -- trim ->
 //! setpts -> speed -> crop -> chroma -> scale -> fps/format ->
@@ -283,10 +285,42 @@
 //! chain's trailing `format=yuva420p` into the `overlay`
 //! composite. Invert/combine/feather/expansion/opacity
 //! are all handled by the shared preview rasterizer
-//! (`crate::preview::rasterize_mask_alpha`). Unsupported mask
+//! (`crate::preview::rasterize_mask_alpha`). Keyframed masks
+//! (T2650) export as stepped static mattes: the extractor core's
+//! post-pass ([`segment_keyframed_mask_specs`]) splits every spec
+//! carrying a keyframed mask at its interior keyframe times and
+//! snapshots each piece's masks at the piece midpoint
+//! (`crate::preview::mask_path_at_time` with `keyframes` cleared),
+//! so each piece rides the same one-frame carrier and motion
+//! inside a piece is frozen at that snapshot (the stepped
+//! approximation). Keyframe `time` is absolute timeline seconds
+//! in the timeline owning the clip (`MaskKeyframe.time` in
+//! `model.rs`; web writers stamp the timeline playhead and the
+//! web engine evaluates masks at absolute timeline time) -- NOT
+//! source-media time and NOT clip-local time: each spec's
+//! timeline span (`timeline_start + (out_sec - in_sec) / speed`,
+//! already encoding the speed-segment and in/out mapping, plus
+//! the export range offset when ranged) is the domain the
+//! boundaries are tested against, and source bounds follow by
+//! `in_sec + (t - span_start) * speed`. (The preview pane's
+//! media-clock evaluation per T2621 is a pane-supplied clock
+//! whose timeline mapping is the app feeder's documented job;
+//! the stored timeline domain above is what export reads.)
+//! Resulting specs per clip are capped at
+//! `MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP` (64), beyond which
+//! extraction rejects by name. Segmentation runs after the
+//! range trim and xfade extension, so ranged pieces snapshot at
+//! their retained midpoints and active joins move to the piece
+//! boundary; it also covers nested inner clips (in
+//! nested-timeline seconds, with snapshots riding the nest
+//! window trim -- a piece partially trimmed by that window keeps
+//! its pre-trim midpoint snapshot), while masks on a nest clip
+//! itself still reject as before. Hand-built specs the extractor
+//! never segmented snapshot once at their spec midpoint in
+//! [`write_clip_mask_raw_files`]. Remaining unsupported mask
 //! shapes reject by name at extract and in the builders -- see
-//! `mask_unsupported_reason` (effects masks, track mattes, unknown
-//! types, and keyframed masks). The plain builders keep rejecting
+//! `mask_unsupported_reason` (effects masks, track mattes, and
+//! unknown types). The plain builders keep rejecting
 //! masked specs by name: the matte carrier needs a temp directory,
 //! so masked argv comes from the `*_with_masks` builders/runners
 //! (the orchestrator threads [`TempExportDir`] into them when any
@@ -2706,9 +2740,13 @@ pub struct ExportClipSpec {
     /// `premultiply` on the single-stream path, plain
     /// `alphamerge` on overlay specs -- at
     /// canvas resolution via `crate::preview::rasterize_mask_alpha`.
-    /// Unsupported shapes (effects masks, track mattes, unknown
-    /// types, keyframed masks) reject by name at extract and in
-    /// `validate_concat_export_clips` (see
+    /// Keyframed masks (T2650) reach specs only as per-piece static
+    /// snapshots from the extractor's segmentation post-pass (see
+    /// the module docs); hand-built specs may still carry the
+    /// keyframed originals, which [`write_clip_mask_raw_files`]
+    /// snapshots at the spec midpoint. Unsupported shapes
+    /// (effects masks, track mattes, unknown types) reject by name
+    /// at extract and in `validate_concat_export_clips` (see
     /// `mask_unsupported_reason`); black gap segments always carry
     /// an empty vec.
     pub masks: Vec<model::ProjectMask>,
@@ -3455,12 +3493,14 @@ pub(crate) fn chroma_key_filter_segment(
 ///   pixels, which the per-clip raw carrier cannot supply;
 /// - unknown `mask_type` spellings (the inspector drops these at
 ///   seed time, but export reads the model raw, so a stored
-///   unknown type must not fall through silently);
-/// - keyframed masks (non-empty `keyframes`): the carrier is one
-///   static plane per spec, so an animated path cannot be honoured
-///   yet.
+///   unknown type must not fall through silently).
 ///
-/// Pure.
+/// Keyframed masks (non-empty `keyframes`, T2650) are NOT rejected
+/// here: the extractor's segmentation post-pass turns them into
+/// per-piece static snapshots (see
+/// [`segment_keyframed_mask_specs`]), and a hand-built spec that
+/// bypasses the extractor snapshots once at its spec midpoint in
+/// [`write_clip_mask_raw_files`]. Pure.
 fn mask_unsupported_reason(mask: &model::ProjectMask) -> Option<String> {
     if mask.applies_to.as_deref() == Some("effects") {
         return Some(
@@ -3489,11 +3529,6 @@ fn mask_unsupported_reason(mask: &model::ProjectMask) -> Option<String> {
             mask.mask_type
         ));
     }
-    if !mask.keyframes.is_empty() {
-        return Some(
-            "keyframed masks are not supported by the native exporter yet".to_string(),
-        );
-    }
     None
 }
 
@@ -3501,7 +3536,10 @@ fn mask_unsupported_reason(mask: &model::ProjectMask) -> Option<String> {
 /// (T2641): `model::masks_for_clip` in stored order, with every
 /// unsupported shape named at stage `'extract'` (see
 /// [`mask_unsupported_reason`]) instead of being carried and then
-/// silently unrendered by the builders.
+/// silently unrendered by the builders. Keyframed masks pass
+/// through here verbatim (T2650) and are segmented into static
+/// snapshots by [`segment_keyframed_mask_specs`] at the end of
+/// the extractor core.
 fn extractor_clip_masks(
     project: &model::Project,
     clip_id: &str,
@@ -3516,6 +3554,221 @@ fn extractor_clip_masks(
         }
     }
     Ok(masks.into_iter().cloned().collect())
+}
+
+/// Maximum resulting specs per clip from keyframed-mask
+/// segmentation (T2650): every spec with a keyframed mask is split
+/// at its interior keyframe times, and a clip whose pieces (summed
+/// over its speed segments) exceed this count rejects by name at
+/// stage `'extract'` rather than exploding the concat graph with
+/// hundreds of matte inputs for densely tracked masks (web object
+/// tracking emits one keyframe per frame, so an untracked-time
+/// segmentation of a long tracked clip could otherwise mint
+/// thousands of specs).
+const MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP: usize = 64;
+
+/// Sanitised mask keyframe time (T2650): the preview rasterizer's
+/// `sanitize_sec` rule (`crate::preview::mask_path_at_time` reads
+/// keyframe times through it), duplicated here so the segmentation
+/// boundaries and the snapshot interpolation agree exactly:
+/// finite and `> 0` kept, anything else reads as `0.0`. Pure.
+fn sanitized_mask_keyframe_time(time: f64) -> f64 {
+    if time.is_finite() && time > 0.0 {
+        time
+    } else {
+        0.0
+    }
+}
+
+/// Static snapshot of `mask` at timeline `time_sec` (T2650): the
+/// mask cloned with its path replaced by the eased path at that
+/// time (`crate::preview::mask_path_at_time`, which for a static
+/// mask returns its stored path verbatim) and `keyframes` cleared,
+/// so the one-frame static carrier in
+/// [`write_clip_mask_raw_files`] rasterises it identically at any
+/// evaluation time. Pure.
+fn mask_snapshot_at(mask: &model::ProjectMask, time_sec: f64) -> model::ProjectMask {
+    let mut snapshot = mask.clone();
+    snapshot.path = crate::preview::mask_path_at_time(mask, time_sec);
+    snapshot.keyframes = Vec::new();
+    snapshot
+}
+
+/// Segment the extractor's final specs at keyframed-mask keyframe
+/// times (T2650): every spec carrying at least one keyframed mask
+/// is split at the union of its masks' interior keyframe times
+/// and each piece's masks are replaced by static snapshots at the
+/// piece midpoint ([`mask_snapshot_at`]); specs without keyframed
+/// masks (including black gap segments, which never carry masks)
+/// pass through verbatim, so static-mask and unmasked output is
+/// byte-identical to before this slice.
+///
+/// Domain (see the module docs): keyframe `time` is absolute
+/// timeline seconds in the timeline owning the clip. A spec's
+/// timeline span is `[range_offset_sec + timeline_start,
+/// + (out_sec - in_sec) / speed]` -- `range_offset_sec` is the
+/// export range start (`0` un-ranged), added back because the
+/// ranged pass rebased `timeline_start`; the span already encodes
+/// the clip's speed segmentation and in/out mapping, so a
+/// boundary at timeline `t` splits the source window at
+/// `in_sec + (t - span_start) * speed` and the next piece's
+/// `timeline_start` advances by `t - span_start`. Keyframe times
+/// are sanitised with [`sanitized_mask_keyframe_time`] (the
+/// rasterizer's own rule); times at or outside the span do not
+/// split (mask paths hold/interpolate across the edges exactly
+/// as the rasterizer evaluates them). Duplicate times collapse.
+///
+/// Cap: the pieces summed per clip id (from `spec_clip_ids`,
+/// parallel to `specs`) must not exceed
+/// [`MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP`]; beyond it this is a
+/// named stage `'extract'` `Err` -- never a silently truncated
+/// segmentation.
+///
+/// Joins: `joins` is parallel to `specs` (one per boundary, as
+/// [`build_xfade_export_args`] consumes); the returned joins are
+/// parallel to the returned specs, interior piece joins are
+/// `None` (plain cuts, like speed-segment cuts) and an active
+/// join that bounded a split spec moves to the boundary between
+/// its last piece and the next spec's first piece, with its
+/// `cut_sec` unchanged (piece durations sum to the original
+/// spec's, so the fold's cumulative offsets do not move). The
+/// returned clip ids are parallel to the returned specs (each
+/// piece repeats its spec's id).
+///
+/// Placement: the extractor core calls this AFTER the contiguity,
+/// range-trim and xfade-extension passes, so ranged pieces
+/// snapshot at their retained midpoints and xfade geometry is
+/// validated/extended against the unsegmented specs (the
+/// phase-1 multi-segment edge restriction there still reads the
+/// speed segmentation only). Nested inner clips segment inside
+/// the recursive core call in nested-timeline seconds; their
+/// snapshots then ride [`transform_nested_video_specs`], where a
+/// piece partially trimmed by the nest window keeps its pre-trim
+/// midpoint snapshot (stepped-approximation caveat). Masks on a
+/// nest clip itself never reach here (they reject at extract, as
+/// before). Pure.
+fn segment_keyframed_mask_specs(
+    specs: Vec<ExportClipSpec>,
+    spec_clip_ids: &[String],
+    joins: Vec<Option<XfadeJoin>>,
+    range_offset_sec: f64,
+) -> Result<(Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>>), String> {
+    let range_offset = if range_offset_sec.is_finite() && range_offset_sec > 0.0 {
+        range_offset_sec
+    } else {
+        0.0
+    };
+    let mut new_specs: Vec<ExportClipSpec> = Vec::with_capacity(specs.len());
+    let mut new_ids: Vec<String> = Vec::with_capacity(specs.len());
+    let mut new_joins: Vec<Option<XfadeJoin>> = Vec::new();
+    let mut segments_per_clip: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, spec) in specs.into_iter().enumerate() {
+        let clip_id = spec_clip_ids.get(index).cloned().unwrap_or_default();
+        let has_keyframed_mask = spec
+            .masks
+            .iter()
+            .any(|mask| !mask.keyframes.is_empty());
+        let pieces: Vec<ExportClipSpec> = if !has_keyframed_mask {
+            vec![spec]
+        } else {
+            let duration = if spec.speed.is_finite() && spec.speed > 0.0 {
+                (spec.out_sec - spec.in_sec) / spec.speed
+            } else {
+                f64::NAN
+            };
+            if !duration.is_finite() || duration <= 0.0 {
+                // Defensive: extractor-produced specs always carry a
+                // finite positive span (the core validated them), so
+                // this only guards a hand-built spec routed through
+                // here -- snapshot once at the span start.
+                let mut piece = spec.clone();
+                piece.masks = spec
+                    .masks
+                    .iter()
+                    .map(|mask| mask_snapshot_at(mask, range_offset + spec.timeline_start))
+                    .collect();
+                let count = segments_per_clip.entry(clip_id.clone()).or_insert(0);
+                *count += 1;
+                if *count > MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP {
+                    return Err(format!(
+                        "stage 'extract': clip {clip_id}: keyframed masks segment \
+                         into more than {MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP} specs \
+                         per clip (the maximum supported segmentation); reduce the \
+                         mask keyframes on this clip, then export again"
+                    ));
+                }
+                vec![piece]
+            } else {
+                let span_start = range_offset + spec.timeline_start;
+                let span_end = span_start + duration;
+                let mut boundaries: Vec<f64> = Vec::new();
+                for mask in &spec.masks {
+                    for keyframe in &mask.keyframes {
+                        let time = sanitized_mask_keyframe_time(keyframe.time);
+                        if time > span_start && time < span_end {
+                            boundaries.push(time);
+                        }
+                    }
+                }
+                boundaries.sort_by(|a, b| a.total_cmp(b));
+                boundaries.dedup();
+                let count = segments_per_clip.entry(clip_id.clone()).or_insert(0);
+                *count += boundaries.len() + 1;
+                let segment_count = *count;
+                if segment_count > MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP {
+                    return Err(format!(
+                        "stage 'extract': clip {clip_id}: keyframed masks segment \
+                         into {segment_count} specs, exceeding the maximum of \
+                         {MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP} segments per clip; \
+                         reduce the mask keyframes on this clip, then export again"
+                    ));
+                }
+                let mut bounds: Vec<f64> = Vec::with_capacity(boundaries.len() + 2);
+                bounds.push(span_start);
+                bounds.extend(boundaries);
+                bounds.push(span_end);
+                bounds
+                    .windows(2)
+                    .map(|pair| {
+                        let (piece_start, piece_end) = (pair[0], pair[1]);
+                        let midpoint = (piece_start + piece_end) / 2.0;
+                        let mut piece = spec.clone();
+                        piece.in_sec = if piece_start == span_start {
+                            spec.in_sec
+                        } else {
+                            spec.in_sec + (piece_start - span_start) * spec.speed
+                        };
+                        piece.out_sec = if piece_end == span_end {
+                            spec.out_sec
+                        } else {
+                            spec.in_sec + (piece_end - span_start) * spec.speed
+                        };
+                        piece.timeline_start =
+                            spec.timeline_start + (piece_start - span_start);
+                        piece.masks = spec
+                            .masks
+                            .iter()
+                            .map(|mask| mask_snapshot_at(mask, midpoint))
+                            .collect();
+                        piece
+                    })
+                    .collect()
+            }
+        };
+        for (piece_index, piece) in pieces.into_iter().enumerate() {
+            if !new_specs.is_empty() {
+                let join = if piece_index == 0 && index > 0 {
+                    joins.get(index - 1).cloned().unwrap_or(None)
+                } else {
+                    None
+                };
+                new_joins.push(join);
+            }
+            new_ids.push(clip_id.clone());
+            new_specs.push(piece);
+        }
+    }
+    Ok((new_specs, new_ids, new_joins))
 }
 
 /// The first colour-grading sub-shape the export filter chain cannot
@@ -3774,13 +4027,16 @@ fn validate_concat_export_clips(
                 ));
             }
         }
-        // Static visibility masks (T2641): rendered per input after
+        // Visibility masks (T2641/T2650): rendered per input after
         // `scale=` from the rawvideo matte carrier; only the shapes
-        // with no static carrier reject here (the extractor names
-        // the same shapes at stage 'extract'). A masked clip also
-        // needs a usable `fps`: it becomes the matte input's
-        // rawvideo rate (`-r`), which a legacy `speed == 1.0` spec
-        // was never required to carry.
+        // with no matte carrier reject here (the extractor names
+        // the same shapes at stage 'extract'). Keyframed masks do
+        // not reject: extractor specs carry per-piece snapshots,
+        // and a hand-built keyframed spec snapshots once at its
+        // spec midpoint in `write_clip_mask_raw_files`. A masked
+        // clip also needs a usable `fps`: it becomes the matte
+        // input's rawvideo rate (`-r`), which a legacy
+        // `speed == 1.0` spec was never required to carry.
         for (mask_index, mask) in clip.masks.iter().enumerate() {
             if let Some(reason) = mask_unsupported_reason(mask) {
                 return Err(format!(
@@ -7481,15 +7737,41 @@ impl TempExportDir {
     }
 }
 
+/// The timeline time at which one spec's masks snapshot for the
+/// raw carrier (T2650): the spec's own midpoint,
+/// `timeline_start + ((out_sec - in_sec) / speed) / 2`, in the
+/// spec's `timeline_start` domain. Extractor-produced specs never
+/// need the interpretation -- keyframed masks arrive already
+/// segmented into static snapshots (whose rasterisation is
+/// time-invariant: `mask_path_at_time` returns the stored path
+/// when no keyframes remain) -- so this only governs hand-built
+/// specs carrying keyframed originals, which snapshot once here
+/// instead of segmenting (callers wanting the stepped matte use
+/// the extractor). A malformed span (non-finite/non-positive
+/// speed, empty source window, non-finite result) reads as `0.0`,
+/// the pre-T2650 evaluation time. Pure.
+fn spec_mask_snapshot_time_sec(clip: &ExportClipSpec) -> f64 {
+    if !clip.speed.is_finite() || clip.speed <= 0.0 || !(clip.out_sec > clip.in_sec) {
+        return 0.0;
+    }
+    let midpoint = clip.timeline_start + ((clip.out_sec - clip.in_sec) / clip.speed) / 2.0;
+    if midpoint.is_finite() {
+        midpoint
+    } else {
+        0.0
+    }
+}
+
 /// Write the static-matte raw files stage `'video'` consumes for
 /// the masked specs in `clips` (T2641): for every spec with a
 /// non-empty [`ExportClipSpec::masks`], rasterise its combined
 /// visibility matte at the scale target (the first spec's
 /// `width`x`height` -- the dimensions every per-input chain
 /// scales to before the post-scale matte splice) via
-/// `crate::preview::rasterize_mask_alpha` at time `0.0` (keyframed
-/// masks reject by name first, so the static path is the only
-/// path left to read) and write the single gray8 plane to
+/// `crate::preview::rasterize_mask_alpha` at the spec's snapshot
+/// time ([`spec_mask_snapshot_time_sec`] -- `0.0`-equivalent for
+/// the extractor's static snapshots, the spec midpoint for a
+/// hand-built keyframed spec) and write the single gray8 plane to
 /// `temp.mask_raw_path(spec_index)`. The builders loop that one
 /// frame with `-stream_loop -1` under each clip's trim window, so
 /// the file never holds more than one frame however long the clip
@@ -7536,8 +7818,12 @@ pub fn write_clip_mask_raw_files(
                 ));
             }
         }
-        let Some(alpha) =
-            crate::preview::rasterize_mask_alpha(&clip.masks, target_width, target_height, 0.0)
+        let Some(alpha) = crate::preview::rasterize_mask_alpha(
+            &clip.masks,
+            target_width,
+            target_height,
+            spec_mask_snapshot_time_sec(clip),
+        )
         else {
             return Err(format!(
                 "stage 'video': clips[{index}].masks rasterized to no alpha \
@@ -11518,11 +11804,13 @@ fn export_specs_from_project_core(
                 ));
             }
         }
-        // Static masks (T2641): the clip's stored visibility masks
+        // Visibility masks (T2641/T2650): the clip's stored masks
         // clone onto every spec below (like chroma) and render per
         // input after `scale=`; unsupported shapes (effects masks,
-        // track mattes, unknown types, keyframed masks) reject by
-        // name -- never a silent drop of the matte.
+        // track mattes, unknown types) reject by name -- never a
+        // silent drop of the matte. Keyframed masks clone verbatim
+        // here and are segmented into per-piece static snapshots
+        // by the core post-pass after the range/xfade passes.
         let masks = extractor_clip_masks(project, &clip.id)?;
         // Stabilization: accepted when ENABLED (the inspector
         // bridge's legacy `{enabled, strength}` subset is the one
@@ -12408,6 +12696,24 @@ fn export_specs_from_project_core(
             ));
         }
     }
+
+    // Keyframed-mask segmentation (T2650): split every spec still
+    // carrying a keyframed mask at its interior keyframe times and
+    // snapshot each piece at its midpoint. Runs LAST among the
+    // spec-shaping passes -- after contiguity, the range trim and
+    // the xfade extensions above -- so ranged pieces snapshot at
+    // their retained midpoints (the range offset is handed back
+    // because the trim rebased `timeline_start`) and active joins
+    // move to the piece boundaries with their cuts unchanged.
+    // Nested inner specs already segmented inside the recursive
+    // core call (nested-timeline domain) and pass through here
+    // verbatim. Static/unmasked specs are untouched.
+    let (video_clips, _segmented_clip_ids, xfade_joins) = segment_keyframed_mask_specs(
+        video_clips,
+        &spec_clip_ids,
+        xfade_joins,
+        effective_range.map(|(start, _)| start).unwrap_or(0.0),
+    )?;
 
     // The one project-level §4.3 reject applied here: the mixdown
     // builder pins 48 kHz, so a project at any other rate would be
@@ -20411,18 +20717,11 @@ mod tests {
         track_source.source_clip_id = Some("clip-9".to_string());
         let mut unknown = export_test_mask("clip-a", "mask-a");
         unknown.mask_type = "scribble".to_string();
-        let mut keyframed = export_test_mask("clip-a", "mask-a");
-        let kf = export_test_mask_keyframe(&keyframed.path.clone());
-        keyframed.keyframes = vec![kf];
         for (mask, needle) in [
             (effects, "appliesTo \"effects\""),
             (track_type, "track-matte masks (sourceClipId)"),
             (track_source, "track-matte masks (sourceClipId)"),
             (unknown, "unknown mask type \"scribble\""),
-            (
-                keyframed,
-                "keyframed masks are not supported by the native exporter yet",
-            ),
         ] {
             let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
             clip.masks = vec![mask];
@@ -20433,6 +20732,31 @@ mod tests {
                 "{err}"
             );
         }
+        // Keyframed masks (T2650) no longer reject by shape: the
+        // plain builder still refuses them for the generic
+        // masked-spec reason (no mask temp directory), and the
+        // masked builder accepts them (the writer snapshots a
+        // hand-built spec once at its midpoint).
+        let mut keyframed = export_test_mask("clip-a", "mask-a");
+        let kf = export_test_mask_keyframe(&keyframed.path.clone());
+        keyframed.keyframes = vec![kf];
+        let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        clip.masks = vec![keyframed];
+        let err = build_concat_export_args(&[clip.clone()], Path::new("joined.mp4"))
+            .expect_err("plain builder must refuse masked specs (no mask dir)");
+        assert!(
+            err.contains("requires a mask temp directory"),
+            "{err}"
+        );
+        assert!(
+            build_concat_export_args_with_masks(
+                &[clip],
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+            )
+            .is_ok(),
+            "keyframed hand-built spec builds through the masked builder"
+        );
         // Masks on a black gap segment: no source to matte.
         let mut gap = black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0);
         gap.masks = vec![export_test_mask("clip-a", "mask-a")];
@@ -20478,20 +20802,16 @@ mod tests {
         assert_eq!(ranged[0].masks, vec![expected]);
 
         // Unsupported shapes reject at extract, mask named.
+        // (Keyframed masks no longer reject here -- T2650 segments
+        // them into static snapshots; see the dedicated tests
+        // below.)
         let mut effects = export_test_mask("clip-a", "mask-a");
         effects.applies_to = Some("effects".to_string());
-        let mut keyframed = export_test_mask("clip-a", "mask-a");
-        let kf = export_test_mask_keyframe(&keyframed.path.clone());
-        keyframed.keyframes = vec![kf];
         let mut track = export_test_mask("clip-a", "mask-a");
         track.mask_type = "track-matte".to_string();
         track.source_clip_id = Some("clip-b".to_string());
         for (mask, needle) in [
             (effects, "appliesTo \"effects\""),
-            (
-                keyframed,
-                "keyframed masks are not supported by the native exporter yet",
-            ),
             (track, "track-matte masks (sourceClipId)"),
         ] {
             let mut project = export_spec_fx_parse(export_spec_fx_base());
@@ -20546,6 +20866,293 @@ mod tests {
             "{err}"
         );
         assert!(!temp.mask_raw_path(0).exists());
+    }
+
+    /// Keyframed test mask (T2650): a rect whose right edge sits
+    /// at `edge` fraction x, keyframed at each `(timeline time,
+    /// edge)` pair (linear easing). The moving edge makes snapshot
+    /// paths at different times distinguishable by
+    /// `path.points[1].x`.
+    fn export_test_keyframed_mask(
+        clip_id: &str,
+        mask_id: &str,
+        keyframes: &[(f64, f64)],
+    ) -> model::ProjectMask {
+        let mut mask = export_test_mask(clip_id, mask_id);
+        mask.keyframes = keyframes
+            .iter()
+            .enumerate()
+            .map(|(index, &(time, edge))| model::MaskKeyframe {
+                id: format!("kf-{index}"),
+                time,
+                path: model::BezierPath {
+                    points: [(0.0, 0.0), (edge, 0.0), (edge, 1.0), (0.0, 1.0)]
+                        .into_iter()
+                        .map(|(x, y)| model::BezierPoint {
+                            x,
+                            y,
+                            handle_in: None,
+                            handle_out: None,
+                            extra: Default::default(),
+                        })
+                        .collect(),
+                    closed: true,
+                    extra: Default::default(),
+                },
+                easing: "linear".to_string(),
+                extra: Default::default(),
+            })
+            .collect();
+        mask
+    }
+
+    /// The right-edge x of a test mask's (snapshot) path.
+    fn export_test_mask_right_edge(mask: &model::ProjectMask) -> f64 {
+        mask.path.points[1].x
+    }
+
+    #[test]
+    fn export_specs_keyframed_mask_splits_at_keyframes_and_snapshots_midpoints() {
+        // Fixture clip-a spans timeline [0, 2.5) at speed 1 from
+        // source in_point 0.5. Keyframes at timeline 0/1/2 split it
+        // into [0,1), [1,2), [2,2.5); each piece snapshots at its
+        // midpoint (0.5 / 1.5 / 2.25 -> edges 0.3 / 0.5 / 0.6).
+        let keyframed =
+            export_test_keyframed_mask("clip-a", "mask-a", &[(0.0, 0.2), (1.0, 0.4), (2.0, 0.6)]);
+        let static_b = export_test_mask("clip-b", "mask-b");
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        project.masks.push(keyframed.clone());
+        project.masks.push(static_b.clone());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("keyframed mask extracts segmented (T2650)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        let expected: [(f64, f64, f64, f64); 3] = [
+            // (in_sec, out_sec, timeline_start, snapshot edge)
+            (0.5, 1.5, 0.0, 0.3),
+            (1.5, 2.5, 1.0, 0.5),
+            (2.5, 3.0, 2.0, 0.6),
+        ];
+        for (piece, &(in_sec, out_sec, timeline_start, edge)) in
+            video[..3].iter().zip(expected.iter())
+        {
+            assert_eq!(piece.in_sec, in_sec, "{piece:?}");
+            assert_eq!(piece.out_sec, out_sec, "{piece:?}");
+            assert_eq!(piece.timeline_start, timeline_start, "{piece:?}");
+            assert_eq!(piece.masks.len(), 1, "{piece:?}");
+            assert!(
+                piece.masks[0].keyframes.is_empty(),
+                "piece carries a static snapshot: {piece:?}"
+            );
+            assert!(
+                (export_test_mask_right_edge(&piece.masks[0]) - edge).abs() < 1e-9,
+                "midpoint snapshot edge {edge}: {piece:?}"
+            );
+        }
+        // Segment 0's snapshot is exactly the rasterizer's path at
+        // its midpoint time.
+        assert_eq!(
+            video[0].masks[0].path,
+            crate::preview::mask_path_at_time(&keyframed, 0.5)
+        );
+        // The static mask on clip-b is carried verbatim (golden).
+        assert_eq!(video[3].masks, vec![static_b]);
+        assert_eq!(video[3].timeline_start, 2.5);
+        // The segmented specs build through the masked builder with
+        // one matte input per piece, and the writer emits three
+        // distinct planes matching the piece snapshots.
+        let args = build_concat_export_args_with_masks(
+            &video,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("segmented masked specs build");
+        let graph = str_args(&args).join(" ");
+        for index in 0..3 {
+            assert!(graph.contains(&format!("mask-{index}.raw")), "{graph}");
+        }
+        let temp = TempExportDir::create("mask-keyframed-segments").expect("temp dir");
+        write_clip_mask_raw_files(&video, &temp).expect("segmented mattes write");
+        let planes: Vec<Vec<u8>> = (0..3)
+            .map(|index| std::fs::read(temp.mask_raw_path(index)).expect("matte readable"))
+            .collect();
+        for (piece, plane) in video[..3].iter().zip(&planes) {
+            assert_eq!(
+                plane,
+                &crate::preview::rasterize_mask_alpha(&piece.masks, 1280, 720, 0.0)
+                    .expect("snapshot rasterises"),
+                "{piece:?}"
+            );
+        }
+        assert_ne!(planes[0], planes[1], "piece mattes differ per segment");
+        assert_ne!(planes[1], planes[2], "piece mattes differ per segment");
+    }
+
+    #[test]
+    fn export_specs_keyframed_mask_segment_cap_rejects_named() {
+        // Keyframes every 0.025s over clip-a's [0, 2.5) span mint
+        // ~99 interior boundaries -- past the 64-segment cap.
+        let dense: Vec<(f64, f64)> = (0..=100)
+            .map(|index| (f64::from(index) * 0.025, 0.2 + 0.004 * f64::from(index)))
+            .collect();
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        project
+            .masks
+            .push(export_test_keyframed_mask("clip-a", "mask-a", &dense));
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("over-cap segmentation must reject");
+        assert!(
+            err.starts_with("stage 'extract': clip clip-a:")
+                && err.contains("exceeding the maximum of 64"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_ranged_keyframed_mask_segments_retained_span() {
+        // Range [1.5, 4.0) retains clip-a's tail [1.5, 2.5): the
+        // keyframe at timeline 2.0 is its only interior boundary,
+        // snapshots at the retained midpoints 1.75 (edge 0.55) and
+        // 2.25 (edge 0.6), rebased to timeline starts 0 / 0.5.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        project.masks.push(export_test_keyframed_mask(
+            "clip-a",
+            "mask-a",
+            &[(0.0, 0.2), (1.0, 0.4), (2.0, 0.6)],
+        ));
+        let (video, _, duration, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.5, 4.0)),
+        )
+        .expect("ranged keyframed mask extracts (T2650)");
+        assert_eq!(duration, 2.5);
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!((video[0].in_sec, video[0].out_sec), (2.0, 2.5));
+        assert_eq!((video[1].in_sec, video[1].out_sec), (2.5, 3.0));
+        assert_eq!(video[0].timeline_start, 0.0);
+        assert_eq!(video[1].timeline_start, 0.5);
+        assert_eq!(video[2].timeline_start, 1.0);
+        for (piece, edge) in video[..2].iter().zip([0.55, 0.6]) {
+            assert!(piece.masks[0].keyframes.is_empty(), "{piece:?}");
+            assert!(
+                (export_test_mask_right_edge(&piece.masks[0]) - edge).abs() < 1e-9,
+                "retained-midpoint snapshot edge {edge}: {piece:?}"
+            );
+        }
+        assert!(video[2].masks.is_empty(), "clip-b stays unmasked");
+    }
+
+    #[test]
+    fn segment_keyframed_mask_specs_speed_mapping_and_join_preservation() {
+        // Direct post-pass under speed 2: the spec spans timeline
+        // [4, 6) over source [10, 14); the interior keyframe at
+        // timeline 5 splits the source window at 12. The active
+        // join after the split spec moves to the second piece
+        // boundary with its cut unchanged; the interior join is a
+        // plain cut.
+        let mut first = concat_clip("a.mp4", 10.0, 14.0, 4.0, 1280, 720);
+        first.speed = 2.0;
+        first.masks = vec![export_test_keyframed_mask(
+            "clip-a",
+            "mask-a",
+            &[(4.0, 0.2), (5.0, 0.4), (6.0, 0.6)],
+        )];
+        let second = concat_clip("b.mp4", 0.0, 2.0, 6.0, 1280, 720);
+        let join = XfadeJoin::at_cut(
+            6.0,
+            1.0,
+            crate::transitions::TransitionAlignment::Center,
+            "fade",
+        );
+        let (specs, ids, joins) = segment_keyframed_mask_specs(
+            vec![first, second],
+            &["clip-a".to_string(), "clip-b".to_string()],
+            vec![Some(join.clone())],
+            0.0,
+        )
+        .expect("speed-mapped segmentation applies");
+        assert_eq!(ids, vec!["clip-a", "clip-a", "clip-b"]);
+        assert_eq!(joins.len(), 2);
+        assert_eq!(joins[0], None, "interior piece boundary is a plain cut");
+        assert_eq!(joins[1], Some(join), "active join moves to the piece boundary");
+        assert_eq!((specs[0].in_sec, specs[0].out_sec), (10.0, 12.0));
+        assert_eq!((specs[1].in_sec, specs[1].out_sec), (12.0, 14.0));
+        assert_eq!(specs[0].timeline_start, 4.0);
+        assert_eq!(specs[1].timeline_start, 5.0);
+        assert_eq!(specs[1].speed, 2.0);
+        // Piece midpoints in timeline time: 4.5 (edge 0.3) and 5.5
+        // (edge 0.5).
+        assert!(
+            (export_test_mask_right_edge(&specs[0].masks[0]) - 0.3).abs() < 1e-9,
+            "{:?}",
+            specs[0].masks[0]
+        );
+        assert!(
+            (export_test_mask_right_edge(&specs[1].masks[0]) - 0.5).abs() < 1e-9,
+            "{:?}",
+            specs[1].masks[0]
+        );
+    }
+
+    #[test]
+    fn write_clip_mask_raw_files_handbuilt_keyframed_snapshots_at_spec_midpoint() {
+        // A hand-built (unsegmented) keyframed spec snapshots once
+        // at its spec midpoint in timeline time: timeline_start 0
+        // over source [0, 2) at speed 1 snapshots at t=1.0 (edge
+        // 0.4), not at 0.0 (edge 0.2).
+        let temp = TempExportDir::create("mask-writer-keyframed").expect("temp dir");
+        let mask =
+            export_test_keyframed_mask("clip-a", "mask-a", &[(0.0, 0.2), (2.0, 0.6)]);
+        let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 40, 20);
+        clip.masks = vec![mask.clone()];
+        write_clip_mask_raw_files(&[clip], &temp).expect("hand-built keyframed matte writes");
+        let plane = std::fs::read(temp.mask_raw_path(0)).expect("matte readable");
+        assert_eq!(
+            plane,
+            crate::preview::rasterize_mask_alpha(&[mask.clone()], 40, 20, 1.0)
+                .expect("midpoint rasterises"),
+            "hand-built keyframed spec snapshots at the spec midpoint"
+        );
+        assert_ne!(
+            plane,
+            crate::preview::rasterize_mask_alpha(&[mask], 40, 20, 0.0)
+                .expect("t0 rasterises"),
+            "midpoint snapshot differs from the t=0 matte"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_keyframed_mask_segments_inside_nest() {
+        // Inner clip in-a spans nested timeline [0, 2); its
+        // keyframes at nested-timeline 0/1/2 segment it inside the
+        // nest recursion, and the snapshots ride the nest placement
+        // (nest starts at outer 2.0, speed 1).
+        let mut project = export_spec_fx_simple_nested_project();
+        project.masks.push(export_test_keyframed_mask(
+            "in-a",
+            "mask-in-a",
+            &[(0.0, 0.2), (1.0, 0.4), (2.0, 0.6)],
+        ));
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("nested keyframed mask extracts (T2650)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        assert_eq!(video[1].timeline_start, 2.0);
+        assert_eq!(video[2].timeline_start, 3.0);
+        assert_eq!((video[1].in_sec, video[1].out_sec), (0.0, 1.0));
+        assert_eq!((video[2].in_sec, video[2].out_sec), (1.0, 2.0));
+        assert_eq!(video[3].timeline_start, 4.0);
+        for (piece, edge) in video[1..3].iter().zip([0.3, 0.5]) {
+            assert!(piece.masks[0].keyframes.is_empty(), "{piece:?}");
+            assert!(
+                (export_test_mask_right_edge(&piece.masks[0]) - edge).abs() < 1e-9,
+                "nested midpoint snapshot edge {edge}: {piece:?}"
+            );
+        }
+        assert!(video[0].masks.is_empty() && video[3].masks.is_empty());
     }
 
     #[test]
