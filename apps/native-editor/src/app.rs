@@ -29743,6 +29743,11 @@ impl NativeEditorApp {
         merged.anchor = inspector::merge_anchor_props(views);
         merged.warp = inspector::merge_warp_props(views);
         merged.hsl_sectors = inspector::merge_hsl_sectors(views);
+        // T2825: essential-sound tag is unanimous-only in multi
+        // (first-clip leak otherwise — merged starts as views[0]).
+        if views.iter().any(|v| v.audio_type != views[0].audio_type) {
+            merged.audio_type = inspector::AudioTypeKind::None;
+        }
         merged.masks = inspector::merge_mask_props(views);
         merged.greenscreen = inspector::merge_greenscreen_props(views);
         merged.loudness = inspector::merge_loudness_props(views);

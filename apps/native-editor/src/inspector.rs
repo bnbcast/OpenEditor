@@ -192,6 +192,31 @@
 //! model counterpart to write or diff); see
 //! [`LOUDNESS_APPLY_NOTE`].
 //!
+//! Essential Sound tag section (T2825, migration 3.5.11 slice C-tag):
+//! [`render_essential_sound_section`] mounts in [`render_inspector`]
+//! after Audio (before Loudness) for audio-carrying kinds, mirroring
+//! the web Essential Sound panel's type tag
+//! (`EssentialSoundSection.tsx`, web `AudioType` =
+//! `"dialogue" | "music" | "sfx" | "ambience"`,
+//! `types/timeline.ts:267-269`). Unlike the loudness snapshot this
+//! one is model-backed and inspector-internal: the model carries the
+//! tag clip-locally as `model::Clip::audio_type: Option<String>`
+//! (web `audioType`), so `from_model_clip*` seeds
+//! [`ClipPropsView::audio_type`] resolved via
+//! [`audio_type_kind_from_model_clip`] (lenient: absent/unknown
+//! spellings — including the track-role spelling `"effects"`, which
+//! web maps to `"sfx"` only via track-role inference — seed
+//! [`AudioTypeKind::None`]), and
+//! [`ClipPropsView::apply_to_model_clip`] writes it back differ-gated
+//! (the T2335 speed pattern, gated to audio-carrying kinds), with
+//! both `changed_fields` lists reporting `"audio_type"` on a diff.
+//! Tagging only: no loudness match, repair/clarity effects, ducking
+//! or meters, and `metadata.essentialSound` is neither read nor
+//! written in this slice (see [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`]).
+//! Like Motion Tracking / HSL sectors it has no
+//! [`INSPECTOR_SECTION_TITLES`] tab entry, so tab count and numbering
+//! are unchanged.
+//!
 //! Masking section (T2599, migration 3.5.7): [`render_mask_section`]
 //! mounts in [`render_inspector`] after Crop for visual kinds
 //! whenever the view carries a [`ClipPropsView::masks`] snapshot,
@@ -807,6 +832,13 @@ pub const LOUDNESS_NOT_MEASURED_LABEL: &str = "Not measured";
 /// applies no gain, and saves nothing.
 pub const LOUDNESS_APPLY_NOTE: &str =
     "Loudness target + readouts are view-only — not saved to the clip model; measuring decodes the clip's audio in the app (loudnorm) and seeds the readout here";
+/// Honest scope note shown in the Essential Sound section (T2825,
+/// migration 3.5.11 slice C-tag): this slice only tags the clip's
+/// audio type (`model::Clip::audio_type`); the web panel's loudness
+/// match, repair/clarity presets and ducking are later slices and
+/// no meter reads the tag yet.
+pub const ESSENTIAL_SOUND_TAG_ONLY_NOTE: &str =
+    "Tagging only in this slice — Essential Sound loudness presets, repair/clarity effects and ducking come in later slices; this only sets the clip's audio type tag";
 /// Honest scope note shown in the Masking section (T2599): masks
 /// are stored at project level (the typed `Project.masks`
 /// carrier — there is no mask field on `model::Clip`), and
@@ -2266,6 +2298,152 @@ impl From<model::TrackType> for ClipKind {
     }
 }
 
+/// Essential Sound audio type (T2825, migration 3.5.11 slice C-tag):
+/// the web `AudioType` union (`packages/core/src/types/timeline.ts:267`,
+/// `AUDIO_TYPES` `:269` — `"dialogue" | "music" | "sfx" | "ambience"`),
+/// plus the untagged state. Stored on the model clip as
+/// `model::Clip::audio_type: Option<String>` (web `audioType`,
+/// `types/timeline.ts:470`).
+///
+/// `"effects"` is deliberately not a variant: it is a *track role*
+/// spelling (web `ROLE_TO_TYPE` maps role `"effects"` to type
+/// `"sfx"`, `packages/core/src/audio/essential-sound.ts:54-59`),
+/// never a clip-tag spelling, so it does not parse as a tag here
+/// (track-role inference needs track context `from_model_clip*`
+/// never receives and is a later slice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioTypeKind {
+    /// Untagged: the absent model spelling (`audio_type == None`).
+    None,
+    /// `"dialogue"`.
+    Dialogue,
+    /// `"music"`.
+    Music,
+    /// `"sfx"` (web display label `"SFX"`).
+    Sfx,
+    /// `"ambience"`.
+    Ambience,
+}
+
+impl Default for AudioTypeKind {
+    /// The untagged state.
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl AudioTypeKind {
+    /// Every kind, untagged first, then the web `AUDIO_TYPES`
+    /// declaration order (`timeline.ts:269`).
+    pub const ALL: &'static [AudioTypeKind; 5] = &[
+        Self::None,
+        Self::Dialogue,
+        Self::Music,
+        Self::Sfx,
+        Self::Ambience,
+    ];
+
+    /// The stored web/model spelling, or `None` for the untagged
+    /// kind (the model stores an absent `audio_type` instead of a
+    /// spelling for it, `skip_serializing_if = "Option::is_none"`).
+    pub fn web_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Dialogue => Some("dialogue"),
+            Self::Music => Some("music"),
+            Self::Sfx => Some("sfx"),
+            Self::Ambience => Some("ambience"),
+        }
+    }
+
+    /// Parse a stored web spelling exactly (web `isAudioType`,
+    /// `essential-sound.ts:61-62`: exact membership, no case
+    /// folding or trimming); anything else — including `"effects"`,
+    /// `""`, and `"Dialogue"` — is `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.web_str() == Some(value))
+    }
+
+    /// Display label (web `AUDIO_TYPE_LABELS`,
+    /// `essential-sound.ts:32-37`, verbatim; the untagged kind has
+    /// no web label and reads `"None"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Dialogue => "Dialogue",
+            Self::Music => "Music",
+            Self::Sfx => "SFX",
+            Self::Ambience => "Ambience",
+        }
+    }
+
+    /// The model spelling: `Some(web_str)` for a tagged kind, or
+    /// `None` for [`None`](Self::None) — so callers store an absent
+    /// `Clip::audio_type` for untagged. Pure conversion; callers
+    /// must gate the write on [`audio_type_differs_from_model`] so
+    /// an unknown stored spelling (canonicalized to untagged on
+    /// both sides) is never churned by an unrelated apply.
+    pub fn to_model_option(self) -> Option<String> {
+        self.web_str().map(str::to_string)
+    }
+}
+
+/// Sanitize an [`AudioTypeKind`] (T2825): the enum is valid by
+/// construction (invalid states are unrepresentable, the blend-mode
+/// precedent), so this is the identity — named so
+/// [`ClipPropsView::sanitize`] has an explicit step for the field
+/// like every other snapshot.
+pub fn sanitize_audio_type_kind(kind: AudioTypeKind) -> AudioTypeKind {
+    match kind {
+        AudioTypeKind::None
+        | AudioTypeKind::Dialogue
+        | AudioTypeKind::Music
+        | AudioTypeKind::Sfx
+        | AudioTypeKind::Ambience => kind,
+    }
+}
+
+/// Read a clip's Essential Sound tag from its stored model
+/// spelling (T2825): a recognised web spelling maps to its
+/// [`AudioTypeKind`]; `None`, `""`, or any unknown spelling
+/// (including the track-role `"effects"`) reads leniently as
+/// [`AudioTypeKind::None`] — web's `isAudioType` fallback without
+/// the track-role inference this slice does not do. Pure.
+pub fn audio_type_kind_from_model_str(value: Option<&str>) -> AudioTypeKind {
+    value
+        .and_then(AudioTypeKind::from_web_str)
+        .unwrap_or(AudioTypeKind::None)
+}
+
+/// Essential Sound tag seeded from a model clip (T2825) — the
+/// seeding entry point for `from_model_clip*`: reads only
+/// `clip.audio_type` leniently (see
+/// [`audio_type_kind_from_model_str`]), so an untouched seeded view
+/// converts back to the canonical model spelling (absent for
+/// [`AudioTypeKind::None`]). Pure.
+pub fn audio_type_kind_from_model_clip(clip: &model::Clip) -> AudioTypeKind {
+    audio_type_kind_from_model_str(clip.audio_type.as_deref())
+}
+
+/// Whether an Essential Sound tag differs from the model clip's
+/// (T2825) — the differ gate for
+/// [`ClipPropsView::apply_to_model_clip`] and both `changed_fields`
+/// lists: both sides canonicalize through
+/// [`AudioTypeKind::to_model_option`] (the view kind's own, and the
+/// seeded kind's via [`audio_type_kind_from_model_clip`]), so a
+/// representation-only difference never materializes a write — an
+/// unknown stored spelling seeds untagged and compares equal to an
+/// untagged view, preserving the stored bytes untouched until the
+/// user picks a real tag (the T2335 speed / T2624 blend canonical
+/// compare). Pure: reads both inputs only.
+pub fn audio_type_differs_from_model(kind: AudioTypeKind, clip: &model::Clip) -> bool {
+    sanitize_audio_type_kind(kind).to_model_option()
+        != audio_type_kind_from_model_clip(clip).to_model_option()
+}
+
 /// Stabilization settings for a clip, as shown in the inspector.
 ///
 /// View state: mutating this struct runs no analysis or rendering
@@ -2680,6 +2858,28 @@ pub struct ClipPropsView {
     /// volume slider is disabled but the stored `volume` is preserved
     /// untouched.
     pub muted: bool,
+    /// Essential Sound audio-type tag (T2825, migration 3.5.11
+    /// slice C-tag); only meaningful for kinds that carry audio
+    /// (see [`ClipKind::has_audio`]) — the section, the differ and
+    /// the write-back are all gated to those kinds.
+    ///
+    /// Model-backed: seeded from `model::Clip::audio_type` by
+    /// `from_model_clip*` via [`audio_type_kind_from_model_clip`]
+    /// (lenient: absent/unknown -> [`AudioTypeKind::None`]) and
+    /// written back by
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// differ-gated via [`audio_type_differs_from_model`] /
+    /// [`AudioTypeKind::to_model_option`] (the T2335 speed pattern),
+    /// reported by both `changed_fields` lists as `"audio_type"`
+    /// when it differs, so a tag-only edit dirties the view
+    /// ([`has_unsynced_changes`]) until applied. Tagging only: no
+    /// loudness match, repair/clarity effects or ducking read or
+    /// write this tag yet, and `clip.metadata.essentialSound` is
+    /// preserved untouched (see [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`]).
+    /// Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_audio_type_kind`] (identity: enum states are
+    /// valid by construction).
+    pub audio_type: AudioTypeKind,
     /// Base playback-rate multiplier for the Speed section, clamped
     /// to `0.1..=4.0` by [`crate::speed::clamp_rate`] in
     /// [`sanitize`](Self::sanitize) (non-finite -> `1.0`); only shown
@@ -3486,6 +3686,7 @@ impl ClipPropsView {
             volume: 1.0,
             pan: DEFAULT_PAN,
             muted: false,
+            audio_type: AudioTypeKind::None,
             speed_rate: crate::speed::DEFAULT_RATE,
             speed_keyframes: Vec::new(),
             transition: None,
@@ -3543,6 +3744,10 @@ impl ClipPropsView {
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
         self.pan = clamp_pan(self.pan);
+        // Essential Sound tag (T2825): enum states are valid by
+        // construction, so sanitize is the identity
+        // (`sanitize_audio_type_kind`).
+        self.audio_type = sanitize_audio_type_kind(self.audio_type);
         self.speed_rate = crate::speed::clamp_rate(self.speed_rate);
         self.speed_keyframes = crate::speed::sanitize_speed_keys(&self.speed_keyframes);
         // Transition snapshot (T2331): per-kind duration clamp
@@ -3983,6 +4188,14 @@ impl ClipPropsView {
             // on write-back, never guessed at.
             pan: clip_pan_from_model(clip),
             muted: false,
+            // Essential Sound tag (T2825): seeded *resolved* from
+            // the clip's own `audio_type` here (absent/unknown ->
+            // untagged — see `audio_type_kind_from_model_clip`) —
+            // clip-local data, so no app-host resolution is needed.
+            // Model-backed: `apply_to_model_clip` writes it on a
+            // canonical diff for audio-carrying kinds (see
+            // `audio_type`).
+            audio_type: audio_type_kind_from_model_clip(clip),
             // Speed snapshot (T2285 seed, T2335 write-back): base
             // rate from `clip.speed` via the canonical read
             // (`None` -> neutral `1.0×`, clamped `0.1..=4.0`, as in
@@ -4256,7 +4469,18 @@ impl ClipPropsView {
     /// `clip.color_grading` is preserved untouched; the app host
     /// diffs with [`hsl_sectors_differ_from_model`] and writes
     /// `crate::color::with_hsl_sectors` at its boundary (see
-    /// that field). All other
+    /// that field).
+    /// [`audio_type`](Self::audio_type) *is* written here (T2825,
+    /// the T2233 pan / T2335 speed pattern): for audio-carrying
+    /// kinds only, when [`audio_type_differs_from_model`] reports a
+    /// canonical diff, `clip.audio_type =
+    /// kind.to_model_option()` (untagged -> absent); non-audio
+    /// kinds and canonical-equal tags (including an unknown stored
+    /// spelling seeded as untagged) leave the stored field
+    /// untouched. Both `changed_fields` lists report `"audio_type"`
+    /// on the same diff. `clip.metadata` (including any web
+    /// `essentialSound` state) is preserved untouched — tagging
+    /// only in this slice. All other
     /// model fields (identity, in/out points, other
     /// effects, ...) are left untouched.
     ///
@@ -4305,6 +4529,15 @@ impl ClipPropsView {
         let speed_rate = crate::speed::clamp_rate(self.speed_rate);
         if speed_rate != clip_speed_rate_from_model(clip) {
             clip.speed = Some(speed_rate);
+        }
+        // Essential Sound tag write-back (T2825, T2233/T2335
+        // pattern): audio-carrying kinds only, differ-gated on the
+        // canonical model spelling, so an untouched tag (or an
+        // unknown stored spelling seeded as untagged) is never
+        // churned by an unrelated apply, and a non-audio view can
+        // never stamp a tag. Untagged writes the absent spelling.
+        if self.kind.has_audio() && audio_type_differs_from_model(self.audio_type, clip) {
+            clip.audio_type = self.audio_type.to_model_option();
         }
         // Timing: plain trim of this clip only — neighbouring clips
         // (and this clip's in/out points) are never moved here.
@@ -4418,7 +4651,8 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// Scope is exactly the fields [`ClipPropsView::apply_to_model_clip`]
 /// writes, in this deterministic order: `start_sec`, `duration_sec`,
 /// `position_x`, `position_y`, `scale_x_percent`, `scale_y_percent`,
-/// `rotation_degrees`, `opacity`, `volume`, `pan`, `speed_rate`
+/// `rotation_degrees`, `opacity`, `volume`, `pan`, `audio_type`
+/// (T2825; audio-carrying kinds only), `speed_rate`
 /// (T2335), `stabilization_enabled`, `stabilization_smoothness`.
 /// View-only fields have no model value to compare against and are
 /// never reported: `name` / `kind` (media/track context), the legacy
@@ -4431,6 +4665,8 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// and not written back by [`ClipPropsView::apply_to_model_clip`],
 /// so it has no model-backed entry here; the base rate
 /// `speed_rate` *is* model-backed since T2335, see below),
+/// `audio_type` *is* model-backed since T2825 for audio-carrying
+/// kinds (see below; never reported for image/text kinds),
 /// `transition` / `transition_cut_index` (the Transition section's
 /// caller-seeded view-only snapshot, T2331 — not written back by
 /// [`ClipPropsView::apply_to_model_clip`], and `model::Clip` has no
@@ -4508,6 +4744,16 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// the list's convention (`start_sec`, `scale_x_percent`, ...) —
 /// not for the model field `speed`.
 ///
+/// Essential Sound tag (T2825): `audio_type` is reported only for
+/// audio-carrying kinds ([`ClipKind::has_audio`]), comparing
+/// [`AudioTypeKind::to_model_option`] of the view tag against the
+/// canonical seeded spelling ([`audio_type_kind_from_model_clip`]
+/// — see [`audio_type_differs_from_model`]), so a tag-only edit
+/// dirties the view until `apply_to_model_clip` writes
+/// `clip.audio_type`, a freshly seeded view is clean (including
+/// over an unknown stored spelling, which seeds untagged and is
+/// preserved), and image/text views never report it.
+///
 /// Stabilization (T2057): `stabilization_enabled` compares
 /// `view.stabilization.enabled` verbatim against the model-derived
 /// state from [`stabilization_from_model`] (the same derivation
@@ -4575,6 +4821,14 @@ pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static 
     if clamp_pan(view.pan) != clip_pan_from_model(clip) {
         changed.push("pan");
     }
+    // Essential Sound tag (T2825): audio-carrying kinds only,
+    // canonical model-spelling compare (see
+    // `audio_type_differs_from_model`), so a tag-only edit passes
+    // the app write-back gate and a freshly seeded view (unknown
+    // stored spelling included) is clean.
+    if view.kind.has_audio() && audio_type_differs_from_model(view.audio_type, clip) {
+        changed.push("audio_type");
+    }
     // Speed (T2335): compare the sanitized view rate against the
     // canonical model read (the derivation `from_model_clip*` seeds
     // from), so a preset-only edit passes the app write-back gate
@@ -4615,7 +4869,8 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// exact-`==` comparison of [`changed_fields`] — `start_sec`,
 /// `duration_sec`, `position_x`, `position_y`, `scale_x_percent`,
 /// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume`, `pan`
-/// (T2233), `speed_rate` (T2335), `stabilization_enabled`,
+/// (T2233), `audio_type` (T2825; audio-carrying kinds only),
+/// `speed_rate` (T2335), `stabilization_enabled`,
 /// `stabilization_smoothness` (T2057) —
 /// with `baseline` in place of the model clip (its stabilization
 /// fields in place of the model-derived state), plus one addition:
@@ -4691,6 +4946,15 @@ fn changed_fields_between_views(
     }
     if clamp_pan(current.pan) != clamp_pan(baseline.pan) {
         changed.push("pan");
+    }
+    // Essential Sound tag (T2825): same entry as `changed_fields`
+    // (audio-carrying kinds only), with the baseline view's tag in
+    // place of the canonical model read.
+    if current.kind.has_audio()
+        && sanitize_audio_type_kind(current.audio_type)
+            != sanitize_audio_type_kind(baseline.audio_type)
+    {
+        changed.push("audio_type");
     }
     // Speed (T2335): same entry as `changed_fields`, with the
     // baseline view's rate in place of the canonical model read.
@@ -4771,11 +5035,13 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// hsl_sectors snapshot (T2784))
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
-/// `"pan"` effect), stabilization (T2057), and the base speed rate
-/// (T2335, seeded via [`clip_speed_rate_from_model`]) are
+/// `"pan"` effect), stabilization (T2057), the base speed rate
+/// (T2335, seeded via [`clip_speed_rate_from_model`]), and the
+/// Essential Sound tag (T2825, audio kinds; seeded via
+/// [`audio_type_kind_from_model_clip`]) are
 /// model-backed, so they are canonicalized with the other
-/// model-backed fields above (a differing pan/stabilization/speed
-/// edit makes the view dirty and blocks the refresh); the
+/// model-backed fields above (a differing pan/stabilization/speed/
+/// tag edit makes the view dirty and blocks the refresh); the
 /// preview-only `speed_keyframes` snapshot is *not* canonicalized
 /// here — it is preserved like the other view-only state, since
 /// the Speed section never edits it. This fn is model-to-view only:
@@ -4808,6 +5074,11 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     // `from_model_clip*`. `speed_keyframes` stay preview-only and
     // are deliberately not copied (preserved, like view-only state).
     view.speed_rate = fresh.speed_rate;
+    // Essential Sound tag is model-backed since T2825 (in the
+    // `changed_fields` set for audio-carrying kinds, seeded via
+    // `audio_type_kind_from_model_clip`), so a clean refresh
+    // canonicalizes it like pan above.
+    view.audio_type = fresh.audio_type;
     // Stabilization is model-backed since T2057 (in the
     // `changed_fields` set), so a clean refresh canonicalizes it like
     // the other fields above instead of preserving the raw value.
@@ -9464,6 +9735,58 @@ fn show_loudness_controls(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
     ui.label(egui::RichText::new(LOUDNESS_APPLY_NOTE).small().weak());
 }
 
+/// Render the Essential Sound section (T2825, migration 3.5.11
+/// slice C-tag): an "Essential Sound" collapsing section over the
+/// view's [`AudioTypeKind`] tag, sanitized first. A type combo box
+/// (`"None"` / Dialogue / Music / SFX / Ambience — the web
+/// `AUDIO_TYPE_LABELS` spellings, `essential-sound.ts:32-37`; the
+/// stored spellings are the web `AudioType` values verbatim, see
+/// [`AudioTypeKind::web_str`]) and
+/// [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`].
+///
+/// Honest scope: this fn only edits the tag — no loudness match,
+/// repair/clarity effects or ducking run here (later slices), and
+/// the tag reaches the model through
+/// [`ClipPropsView::apply_to_model_clip`] like volume/pan
+/// (see [`ClipPropsView::audio_type`]). [`render_inspector`] calls
+/// this for audio-carrying kinds, after Audio and before
+/// Loudness; also callable standalone.
+pub fn render_essential_sound_section(ui: &mut egui::Ui, audio_type: &mut AudioTypeKind) {
+    *audio_type = sanitize_audio_type_kind(*audio_type);
+    let _ = egui::CollapsingHeader::new("Essential Sound")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_essential_sound_controls(ui, audio_type);
+        });
+}
+
+/// Essential Sound controls without the section heading (factored
+/// out of [`render_essential_sound_section`] like the
+/// loudness/crop controls): the type combo box and the tag-only
+/// note. Sanitizes first (idempotent) and after the editor.
+fn show_essential_sound_controls(ui: &mut egui::Ui, audio_type: &mut AudioTypeKind) {
+    *audio_type = sanitize_audio_type_kind(*audio_type);
+    // Type combo box (web `aria-label="Audio type"` radio grid,
+    // `EssentialSoundSection.tsx:202`): every kind by its web
+    // label; selection assigns the enum directly (invalid states
+    // are unrepresentable). There is no "Effects" entry: `"sfx"`
+    // is the web clip-tag spelling ("Effects" is only the hint
+    // text / track-role name).
+    egui::ComboBox::from_label("Audio type")
+        .selected_text(audio_type.label())
+        .show_ui(ui, |ui| {
+            for kind in AudioTypeKind::ALL {
+                ui.selectable_value(audio_type, *kind, kind.label());
+            }
+        });
+    *audio_type = sanitize_audio_type_kind(*audio_type);
+    ui.label(
+        egui::RichText::new(ESSENTIAL_SOUND_TAG_ONLY_NOTE)
+            .small()
+            .weak(),
+    );
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -9806,7 +10129,12 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 17. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
-/// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
+/// and the `"Name"`/`"Kind:"` rows above Timing. Also excluded
+/// (mounted in [`render_inspector`] but with no tab entry, the
+/// Motion Tracking / HSL-sector precedent — tab count and
+/// numbering unchanged): the `"Essential Sound"` section (T2825,
+/// between `"Audio"` and `"Loudness"` above; see
+/// [`ClipPropsView::audio_type`]). Conditional
 /// sections keep their existing `render_inspector` gating; a given
 /// clip renders only the subset in rows 1–17 that its kind/snapshots
 /// qualify for, in this relative order.
@@ -11970,6 +12298,20 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         );
                         ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
+                ui.add_space(8.0);
+            }
+
+            // Essential Sound (T2825, migration 3.5.11 C-tag):
+            // placed after Audio, beside Loudness (its audio
+            // neighbour), before it, and shown for audio-carrying
+            // kinds. The combo edits the model-backed
+            // `audio_type` tag only (see `ClipPropsView::audio_type`
+            // and the section's own tag-only note). Like Motion
+            // Tracking it has no tab-bar title (no
+            // `pending_inspector_tab_scroll` and no
+            // `INSPECTOR_SECTION_TITLES` entry).
+            if clip.kind.has_audio() {
+                render_essential_sound_section(ui, &mut clip.audio_type);
                 ui.add_space(8.0);
             }
 
@@ -19812,6 +20154,258 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.loudness, None);
+    }
+
+    // --- essential sound tag (T2825, migration 3.5.11 C-tag) ---
+
+    #[test]
+    fn audio_type_kind_seed_table_and_web_spellings() {
+        // Web `AudioType` values verbatim (`types/timeline.ts:267`):
+        // dialogue/music/sfx/ambience, labels per
+        // `essential-sound.ts:32-37`. Absent/unknown — including the
+        // track-role spelling "effects", the empty string, and a
+        // case-variant — seeds leniently untagged.
+        let cases: [(Option<&str>, AudioTypeKind, Option<&str>, &str); 9] = [
+            (Some("dialogue"), AudioTypeKind::Dialogue, Some("dialogue"), "Dialogue"),
+            (Some("music"), AudioTypeKind::Music, Some("music"), "Music"),
+            (Some("sfx"), AudioTypeKind::Sfx, Some("sfx"), "SFX"),
+            (Some("ambience"), AudioTypeKind::Ambience, Some("ambience"), "Ambience"),
+            (None, AudioTypeKind::None, None, "None"),
+            (Some("effects"), AudioTypeKind::None, None, "None"),
+            (Some("bogus"), AudioTypeKind::None, None, "None"),
+            (Some(""), AudioTypeKind::None, None, "None"),
+            (Some("Dialogue"), AudioTypeKind::None, None, "None"),
+        ];
+        assert_eq!(
+            *AudioTypeKind::ALL,
+            [
+                AudioTypeKind::None,
+                AudioTypeKind::Dialogue,
+                AudioTypeKind::Music,
+                AudioTypeKind::Sfx,
+                AudioTypeKind::Ambience,
+            ]
+        );
+        for (stored, expected, model, label) in cases {
+            let mut clip = sample_model_clip();
+            clip.audio_type = stored.map(str::to_string);
+            assert_eq!(
+                audio_type_kind_from_model_clip(&clip),
+                expected,
+                "stored = {stored:?}"
+            );
+            assert_eq!(
+                audio_type_kind_from_model_str(stored),
+                expected,
+                "stored = {stored:?}"
+            );
+            assert_eq!(expected.label(), label, "stored = {stored:?}");
+            assert_eq!(
+                expected.to_model_option().as_deref(),
+                model,
+                "stored = {stored:?}"
+            );
+            // Seeding through the view adapters agrees (any kind
+            // seeds the tag; the section/differ gate on audio).
+            assert_eq!(
+                ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio).audio_type,
+                expected,
+                "stored = {stored:?}"
+            );
+            assert_eq!(
+                sanitize_audio_type_kind(expected),
+                expected,
+                "sanitize is identity for stored = {stored:?}"
+            );
+        }
+        // A freshly seeded view is clean for every stored spelling.
+        for (stored, _, _, _) in cases {
+            let mut clip = sample_model_clip();
+            clip.audio_type = stored.map(str::to_string);
+            let view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+            assert_eq!(
+                changed_fields(&view, &clip),
+                Vec::<&'static str>::new(),
+                "stored = {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_type_edits_write_back_to_model_clip_and_dirty_until_applied() {
+        // T2825 (T2233 pan / T2335 speed pattern): the tag is
+        // model-backed inside `apply_to_model_clip` — a tag edit
+        // dirties the view via `changed_fields` (`"audio_type"`),
+        // apply writes `clip.audio_type`, and the view then reads
+        // clean.
+        let mut clip = sample_model_clip();
+        clip.audio_type = Some("dialogue".to_string());
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        let baseline = view.clone();
+        assert_eq!(view.audio_type, AudioTypeKind::Dialogue);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        view.audio_type = AudioTypeKind::Music;
+        assert_eq!(changed_fields(&view, &clip), vec!["audio_type"]);
+        assert!(has_unsynced_changes(&view, &clip));
+        assert_eq!(
+            changed_fields_between_views(&view, &baseline),
+            vec!["audio_type"]
+        );
+        assert!(inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 1);
+        assert!(audio_type_differs_from_model(view.audio_type, &clip));
+        // Nothing reaches the model before the apply.
+        assert_eq!(clip.audio_type.as_deref(), Some("dialogue"));
+
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_type.as_deref(), Some("music"));
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        // Model -> view again: the tag persists.
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio).audio_type,
+            AudioTypeKind::Music
+        );
+
+        // Clearing the tag writes the absent spelling (not "" or a
+        // placeholder string).
+        view.audio_type = AudioTypeKind::None;
+        assert_eq!(changed_fields(&view, &clip), vec!["audio_type"]);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_type, None);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Video clips carry audio too: same round-trip from a
+        // Video-kind view.
+        let mut video = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video);
+        assert_eq!(video.audio_type, AudioTypeKind::None);
+        video.audio_type = AudioTypeKind::Sfx;
+        assert_eq!(changed_fields(&video, &clip), vec!["audio_type"]);
+        video.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_type.as_deref(), Some("sfx"));
+        assert_eq!(changed_fields(&video, &clip), Vec::<&'static str>::new());
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video).audio_type,
+            AudioTypeKind::Sfx
+        );
+    }
+
+    #[test]
+    fn audio_type_unknown_stored_value_seeds_none_and_is_never_churned() {
+        // Canonical compare (T2335 speed / T2624 blend precedent):
+        // an unknown stored spelling seeds untagged, so a freshly
+        // seeded view is clean and an unrelated apply preserves the
+        // stored bytes verbatim; picking a real tag overwrites.
+        for stored in ["bogus", "effects", "Dialogue"] {
+            let mut clip = sample_model_clip();
+            clip.audio_type = Some(stored.to_string());
+            let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+            assert_eq!(view.audio_type, AudioTypeKind::None, "stored = {stored}");
+            assert!(!audio_type_differs_from_model(view.audio_type, &clip));
+            assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+            view.apply_to_model_clip(&mut clip);
+            assert_eq!(
+                clip.audio_type.as_deref(),
+                Some(stored),
+                "unrelated apply must not churn stored = {stored}"
+            );
+
+            view.audio_type = AudioTypeKind::Ambience;
+            assert_eq!(changed_fields(&view, &clip), vec!["audio_type"]);
+            view.apply_to_model_clip(&mut clip);
+            assert_eq!(clip.audio_type.as_deref(), Some("ambience"));
+        }
+        // Unseeded views default untagged.
+        assert_eq!(
+            ClipPropsView::new(ClipKind::Audio, "clip").audio_type,
+            AudioTypeKind::None
+        );
+        assert_eq!(
+            AudioTypeKind::default(),
+            AudioTypeKind::None
+        );
+    }
+
+    #[test]
+    fn audio_type_is_gated_to_audio_kinds_in_differs_and_apply() {
+        // Image/text views seed the tag like any kind, but neither
+        // differ list reports it and apply never stamps it: only
+        // audio-carrying kinds (Audio/Video, `has_audio`) do.
+        for kind in [ClipKind::Image, ClipKind::Text] {
+            let mut clip = sample_model_clip();
+            clip.audio_type = Some("music".to_string());
+            let mut view = ClipPropsView::from_model_clip_with_kind(&clip, kind);
+            let baseline = view.clone();
+            assert_eq!(view.audio_type, AudioTypeKind::Music);
+
+            view.audio_type = AudioTypeKind::Dialogue;
+            assert_eq!(
+                changed_fields(&view, &clip),
+                Vec::<&'static str>::new(),
+                "kind = {kind:?} must not report audio_type"
+            );
+            assert!(!has_unsynced_changes(&view, &clip));
+            assert_eq!(count_changed_fields(&view, &baseline), 0);
+            assert!(!inspector_view_is_modified(&view, &baseline));
+
+            view.apply_to_model_clip(&mut clip);
+            assert_eq!(
+                clip.audio_type.as_deref(),
+                Some("music"),
+                "kind = {kind:?} must not stamp a tag"
+            );
+        }
+    }
+
+    #[test]
+    fn essential_sound_section_and_inspector_render_headless_audio_only() {
+        // Standalone section over a tagged kind: rendering alone
+        // (no click simulated) mutates nothing.
+        let mut kind = AudioTypeKind::Dialogue;
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_essential_sound_section(ui, &mut kind);
+                });
+            });
+        }
+        assert_eq!(kind, AudioTypeKind::Dialogue);
+
+        // Full inspector, audio kind: the section mounts (beside
+        // Loudness) and the seeded tag survives the render.
+        let mut clip = sample_model_clip();
+        clip.audio_type = Some("sfx".to_string());
+        let mut selected =
+            Some(ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio));
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.audio_type, AudioTypeKind::Sfx);
+
+        // Non-audio gate: an image view renders the inspector
+        // (no Essential Sound section) and its hand-set tag is
+        // untouched by the render.
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Image);
+        view.audio_type = AudioTypeKind::Dialogue;
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.audio_type, AudioTypeKind::Dialogue);
     }
 
     // --- planar tracking snapshot (T2674, migration 3.5.7) ---
