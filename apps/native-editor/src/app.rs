@@ -1748,7 +1748,7 @@ pub(crate) fn switcher_rows(
 /// (the same gate `MediaPool::add_paths` applies), sorted by path
 /// for a deterministic import order. An unreadable/missing
 /// directory yields an empty vec (the caller reports that as
-/// "no supported media files found"); per-entry read errors are
+/// the "no supported media files found" message); per-entry read errors are
 /// skipped. No picker and no pool mutation here — both seams are
 /// unit-tested separately.
 #[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
@@ -2881,7 +2881,7 @@ pub(crate) fn selection_media_ids<'a>(media_ids: &[Option<&'a str>]) -> Vec<&'a 
 
 /// Web's audio-sync confidence floor (T2521; `multicam-workflow.ts:247`
 /// refuses `confidence < 0.2`, so exactly 0.2 passes — the shorthand
-/// ">0.2" differs only at that boundary).
+/// a ">0.2" gate differs only at that boundary).
 const MULTICAM_AUDIO_SYNC_MIN_CONFIDENCE: f64 = 0.2;
 
 /// Common decode rate for every angle's audio-sync decode (T2521):
@@ -4349,7 +4349,7 @@ pub struct NativeEditorApp {
     /// [`crate::fonts::poll_user_fonts_changed`] inside
     /// `poll_font_watch`. Seeded from the real snapshot in
     /// [`Self::new`] (so pre-existing user fonts are not reported
-    /// "added" on the first poll); empty in [`Self::blank`]
+    /// as "added" on the first poll); empty in [`Self::blank`]
     /// (disk-free headless construction — the first watch poll
     /// then reports current user fonts as added, which only
     /// respawns a loader when none is pending).
@@ -7240,9 +7240,9 @@ impl NativeEditorApp {
         Some(placement)
     }
 
-    /// "+ Track" header action (T2278): append one new empty Video
+    /// Add-track header action ("+ Track", T2278): append one new empty Video
     /// track to the typed project. Kind evidence (web): the plain
-    /// "Track" item in `Timeline.tsx`'s `addTrackItems` calls
+    /// Track item in `Timeline.tsx`'s `addTrackItems` calls
     /// `addTrack("video", undefined, { mode: "standard" })` (the
     /// other items are Dialogue/Music/Captions roles, likewise
     /// video-mode), so Video is the web default for a bare add-track.
@@ -7680,7 +7680,7 @@ impl NativeEditorApp {
     /// `restore_named_version` / `delete_named_version` exactly
     /// like the jump request. Web-only extras with no native
     /// carrier — kind badge, byte size, summary detail grid,
-    /// "Restore as copy", automatic versions — are NOT shown.
+    /// an action such as "Restore as copy", automatic versions — are NOT shown.
     fn history_window(&mut self, ctx: &egui::Context) {
         if !self.history_open {
             return;
@@ -13775,7 +13775,7 @@ impl NativeEditorApp {
     /// `TemplatesGalleryState` adds only a search query) and a
     /// gallery card click already means `UseTemplate(id)`, so the
     /// preview trigger is a toolbar row under the gallery — one
-    /// "Preview {name}" button per template in the active pill,
+    /// Preview button ("Preview {name}") per template in the active pill,
     /// arming `template_preview` for that spec. While armed, the
     /// preview modal renders via `show_template_preview`; its
     /// Use-template click returns the customized spec, applied
@@ -18375,7 +18375,7 @@ impl NativeEditorApp {
     /// so a fresh load invalidates the programme loaded hash + arms
     /// stale: back in Program, the existing D4 play-edge render
     /// check re-renders (or falls back to P0) instead of wrongly
-    /// "reusing" the Source file at the canonical playhead. There
+    /// reusing the Source file at the canonical playhead. There
     /// is no `(path, offset)` load entry —
     /// `load_source_with_device(ffmpeg, source, device)` /
     /// `load_wav_with_device(path, device)` carry no start offset —
@@ -20025,7 +20025,7 @@ impl NativeEditorApp {
                             .items()
                             .iter()
                             .find(|it| it.path == p)
-                            .map(|it| it.loudness.clone())
+                            .map(|it| it.loudness)
                     })
                     .flatten();
                 if let Some(stats) = stats {
