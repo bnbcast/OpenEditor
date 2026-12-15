@@ -777,7 +777,7 @@ impl Project {
 /// Masks stored for `clip_id` (T2599 STOP A): the free-function
 /// spelling of [`Project::masks_for_clip`] — exact `clipId` match
 /// (web `MaskSection.tsx:98`), in stored order. Pure.
-pub fn masks_for_clip(project: &Project, clip_id: &str) -> Vec<&ProjectMask> {
+pub fn masks_for_clip<'a>(project: &'a Project, clip_id: &str) -> Vec<&'a ProjectMask> {
     project.masks_for_clip(clip_id)
 }
 
