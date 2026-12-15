@@ -4384,8 +4384,10 @@ pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipProp
         cut.sanitize_per_kind();
     }
     let selected_cut = view.transition_cut_index.unwrap_or(0);
-    let mut state = crate::transitions::TransitionsState::default();
-    state.selected_cut = selected_cut;
+    let mut state = crate::transitions::TransitionsState {
+        selected_cut,
+        ..Default::default()
+    };
     if let Some(cut) = view.transition.clone() {
         state.set_cut(selected_cut, cut);
     }
@@ -7362,6 +7364,10 @@ impl PlanarMode {
     }
 }
 
+/// One planar anchor corner: `(x, y)` normalized frame
+/// fractions (see [`PlanarProps::anchor_corners`]).
+pub type PlanarAnchorCorner = (f32, f32);
+
 /// Default planar anchor corners (T2674): normalized frame
 /// fractions inset 10% on every side, TL TR BR BL — the fraction
 /// spelling of T2673's `planar_anchor_quad_default` (which
@@ -7370,7 +7376,7 @@ impl PlanarMode {
 /// default is tighter (`defaultPlanarCorners`, inset 30% in
 /// source pixels); the native job consumes fractions, so the
 /// T2673 inset is the matching default here.
-pub const DEFAULT_PLANAR_ANCHOR_CORNERS: [(f32, f32); 4] =
+pub const DEFAULT_PLANAR_ANCHOR_CORNERS: [PlanarAnchorCorner; 4] =
     [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)];
 
 /// Planar-tracking snapshot (T2674): the anchor-quad draft
@@ -7389,7 +7395,7 @@ pub struct PlanarProps {
     /// Anchor corners as `(x, y)` fractions of the frame
     /// (`0..=1` after sanitizing), TL TR BR BL — the surface the
     /// planar runner seeds on the anchor (first) frame.
-    pub anchor_corners: [(f32, f32); 4],
+    pub anchor_corners: [PlanarAnchorCorner; 4],
     /// One-shot Track request set by the section's
     /// "Track planar (mask)" button: the app host clears it
     /// after handling the click (stash
@@ -7513,7 +7519,7 @@ pub fn sanitize_planar_props(props: &mut PlanarProps) {
 /// quad fails the area test. Pure: reads `corners` only. (The
 /// job builder additionally requires `400 px^2` at analysis
 /// scale once the source geometry resolves — T2673.)
-pub fn planar_anchor_quad_is_valid(corners: &[(f32, f32); 4]) -> bool {
+pub fn planar_anchor_quad_is_valid(corners: &[PlanarAnchorCorner; 4]) -> bool {
     if !corners
         .iter()
         .all(|corner| corner.0.is_finite() && corner.1.is_finite())
@@ -8280,7 +8286,7 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///    [`ClipPropsView::blend`]). The anchor rows ride inside
 ///    Transform (item 5), not a section of their own.
 /// 10. `"Linked"` — only when the view carries a linked-group
-///    snapshot (via `show_linked_group`).
+///     snapshot (via `show_linked_group`).
 /// 11. `"Nested sequence"` — only when the view carries a nested-
 ///     sequence snapshot (via `show_nested_sequence`).
 /// 12. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
@@ -9564,6 +9570,11 @@ fn show_linked_group(ui: &mut egui::Ui, label: &str) {
         });
 }
 
+/// One `(id, name)` sequence pair supplied to
+/// [`render_nested_sequence_section`]: the sequence id and its
+/// display name.
+pub type NestedSequencePair = (String, String);
+
 /// Render the nested-sequence section for `clip` (T1728, migration
 /// 3.5.2 partial): when [`nested_sequence_info`] finds a nest
 /// reference, a "Nested sequence" collapsing section showing the
@@ -9579,7 +9590,7 @@ fn show_linked_group(ui: &mut egui::Ui, label: &str) {
 pub fn render_nested_sequence_section(
     ui: &mut egui::Ui,
     clip: &model::Clip,
-    sequences: &[(String, String)],
+    sequences: &[NestedSequencePair],
 ) {
     if let Some(info) = nested_sequence_info(clip) {
         show_nested_sequence(ui, &info, sequences);
@@ -9593,7 +9604,7 @@ pub fn render_nested_sequence_section(
 fn show_nested_sequence(
     ui: &mut egui::Ui,
     info: &NestedSequenceInfo,
-    sequences: &[(String, String)],
+    sequences: &[NestedSequencePair],
 ) {
     let _ = egui::CollapsingHeader::new("Nested sequence")
         .default_open(true)
@@ -10974,8 +10985,10 @@ mod tests {
         assert_eq!(stabilization_smoothness(&view), DEFAULT_SMOOTHNESS);
 
         // In-range values pass through verbatim.
-        let mut view = ClipPropsView::default();
-        view.stabilization = StabilizationState::new(true, 0.25);
+        let mut view = ClipPropsView {
+            stabilization: StabilizationState::new(true, 0.25),
+            ..Default::default()
+        };
         assert!(stabilization_is_enabled(&view));
         assert_eq!(stabilization_smoothness(&view), 0.25);
 
@@ -14043,8 +14056,10 @@ mod tests {
     #[test]
     fn speed_ramp_and_alignment_rows_render_headless() {
         let ctx = egui::Context::default();
-        let mut state = crate::speed::SpeedState::default();
-        state.rate = f64::NAN;
+        let mut state = crate::speed::SpeedState {
+            rate: f64::NAN,
+            ..Default::default()
+        };
         let keys = [
             crate::speed::SpeedKey {
                 time_sec: 0.0,
@@ -15767,8 +15782,10 @@ mod tests {
 
         // Unresolved placeholders never differ (nothing seeded to
         // persist), whatever their edges hold.
-        let mut placeholder = CropProps::default();
-        placeholder.left = 0.5;
+        let placeholder = CropProps {
+            left: 0.5,
+            ..Default::default()
+        };
         assert!(!placeholder.resolved);
         assert!(!crop_props_differ_from_model(&placeholder, &cropped));
         assert!(!crop_props_differ_from_model(&placeholder, &plain));
@@ -16163,9 +16180,11 @@ mod tests {
 
         // Unresolved placeholders never differ (nothing seeded to
         // persist), whatever their fields hold.
-        let mut placeholder = GreenScreenProps::default();
-        placeholder.enabled = true;
-        placeholder.tolerance = 0.9;
+        let placeholder = GreenScreenProps {
+            enabled: true,
+            tolerance: 0.9,
+            ..Default::default()
+        };
         assert!(!placeholder.resolved);
         assert!(!greenscreen_props_differ_from_model(&placeholder, &keyed));
         assert!(!greenscreen_props_differ_from_model(&placeholder, &plain));
@@ -16450,8 +16469,10 @@ mod tests {
         let mut opacity_edit = seeded.clone();
         opacity_edit.blend_opacity_percent = 75.0;
         assert!(blend_props_differ_from_model(&opacity_edit, &plain));
-        let mut unresolved = BlendProps::default();
-        unresolved.mode = BlendModeKind::Multiply;
+        let unresolved = BlendProps {
+            mode: BlendModeKind::Multiply,
+            ..Default::default()
+        };
         assert!(!blend_props_differ_from_model(&unresolved, &plain));
 
         // Sanitize: opacity clamps `0..=100`, non-finite ->
@@ -16565,8 +16586,10 @@ mod tests {
         let mut moved_y = seeded.clone();
         moved_y.y = 1.0;
         assert!(anchor_props_differ_from_model(&moved_y, &plain));
-        let mut unresolved = AnchorProps::default();
-        unresolved.x = 0.0;
+        let unresolved = AnchorProps {
+            x: 0.0,
+            ..Default::default()
+        };
         assert!(!anchor_props_differ_from_model(&unresolved, &plain));
 
         // Sanitize: fractions clamp `0..=1`, non-finite ->
@@ -16970,7 +16993,7 @@ mod tests {
         // (name, corners TL TR BR BL, valid): convex quads in
         // either winding pass; a bowtie, a concave quad, and
         // every degenerate shape fail.
-        let cases: [(&str, [(f32, f32); 4], bool); 9] = [
+        let cases: [(&str, [PlanarAnchorCorner; 4], bool); 9] = [
             (
                 "default inset",
                 [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)],
@@ -18028,20 +18051,22 @@ mod tests {
         assert_eq!(clamp_warp_percent(-0.0), 0.0);
         assert!(clamp_warp_percent(-0.0).is_sign_positive());
 
-        let mut props = WarpProps::default();
-        props.smoothness = f32::NAN;
-        props.crop_less_smooth_more = 250.0;
-        props.analysis = Some(WarpAnalysisProps {
-            version: 4,
-            fps: f32::INFINITY as f64,
-            start_time: -0.0,
-            frame_count: 2,
-            width: 1920.0,
-            height: 1080.0,
-            motion_value_count: 16,
-            confidence: Some(1.5),
-            valid: true,
-        });
+        let mut props = WarpProps {
+            smoothness: f32::NAN,
+            crop_less_smooth_more: 250.0,
+            analysis: Some(WarpAnalysisProps {
+                version: 4,
+                fps: f32::INFINITY as f64,
+                start_time: -0.0,
+                frame_count: 2,
+                width: 1920.0,
+                height: 1080.0,
+                motion_value_count: 16,
+                confidence: Some(1.5),
+                valid: true,
+            }),
+            ..Default::default()
+        };
         props.sanitize();
         assert_eq!(props.smoothness, DEFAULT_WARP_PERCENT);
         assert_eq!(props.crop_less_smooth_more, MAX_WARP_PERCENT);

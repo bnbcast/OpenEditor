@@ -1901,6 +1901,11 @@ pub fn toggle_header_button_style(on: bool) -> HeaderButtonStyle {
     header_button_style(HeaderButtonKind::Toggle, on)
 }
 
+/// One painted transition span: `(start_sec, end_sec, track)` —
+/// the triple stored in [`TimelineState::transition_spans`] and
+/// matched to its cut pair by [`resolve_transition_span`].
+pub type TransitionSpan = (f32, f32, usize);
+
 /// View-local timeline state, owned by the caller and passed to every
 /// [`timeline_ui`] call. This is distinct from the T498 placeholder
 /// `app::TimelineState` (see module docs).
@@ -1963,7 +1968,7 @@ pub struct TimelineState {
     /// grips, and drags report through
     /// [`TimelineOutcome::preview_transition_duration`] /
     /// [`TimelineOutcome::transition_duration_changed`].
-    pub transition_spans: Vec<(f32, f32, usize)>,
+    pub transition_spans: Vec<TransitionSpan>,
     /// Remote peers' playheads to paint on the timeline (T2383,
     /// struct form T2581): one [`PeerPlayhead`] per remote
     /// collaborator (the collab convention: `f64` seconds, e.g. the
@@ -7236,8 +7241,8 @@ pub fn transition_span_edge_color() -> Color32 {
 /// Paint rect for one transition span `(start_sec, end_sec)` on
 /// `track` (T2329): the span's time range mapped through
 /// [`x_at_sec`] at `origin_x`/`px_per_sec`, vertically the clip
-/// inset of that track's row (`track_row_top_y(canvas_min_y, track)
-/// + 3.0` down to `+ TRACK_HEIGHT - 3.0`, exactly the inset
+/// inset of that track's row (`track_row_top_y(canvas_min_y, track) +
+/// 3.0` down to `+ TRACK_HEIGHT - 3.0`, exactly the inset
 /// `clip_pixel_rect` paints clips at), intersected with `canvas`
 /// (the widget canvas rect, so a span hanging past either canvas
 /// edge is clipped to it). Pure.
@@ -7496,6 +7501,11 @@ pub struct ResolvedTransitionSpan {
     pub span_end_sec: f32,
 }
 
+/// Best-candidate row of [`resolve_transition_span`]:
+/// `(cut_index, before clip index, after clip index, cut sec,
+/// interval distance, anchor distance)`.
+type TransitionSpanCutCandidate = (usize, usize, usize, f32, f32, f32);
+
 /// Match a painted span `(span_start_sec, span_end_sec, track)` to
 /// the neighbouring clip pair whose cut it belongs to (T2507): the
 /// consecutive same-track clips (in slice order — the ordering the
@@ -7527,7 +7537,7 @@ pub fn resolve_transition_span(
     let midpoint_sec = span_start_sec + (span_end_sec - span_start_sec) / 2.0;
     // (cut_index, before index, after index, cut_sec, interval
     // distance, anchor distance) of the best pair so far.
-    let mut best: Option<(usize, usize, usize, f32, f32, f32)> = None;
+    let mut best: Option<TransitionSpanCutCandidate> = None;
     let mut previous_on_track: Option<usize> = None;
     let mut cut_index = 0usize;
     for (index, clip) in clips.iter().enumerate() {
@@ -9440,6 +9450,18 @@ pub fn timeline_ui_vec(
     outcome
 }
 
+/// Painted range of one clip for a frame: `(start_sec,
+/// duration_sec, track)` in the widget's paint pass.
+type PaintRange = (f32, f32, usize);
+
+/// Pool-drop ghost preview: `(sec, duration_sec, track, blocked)`
+/// for the clip a pool drag would insert on release.
+type PoolDropPreview = (f32, f32, usize, bool);
+
+/// One waveform-overview span: `(start_sec, duration_sec, peaks)`
+/// as fed to `crate::waveform::overview_peaks_from_spans`.
+type OverviewPeakSpan<'a> = (f32, f32, &'a [f32]);
+
 /// Show the timeline over a plain `&[TimelineClip]` slice (the spec'd
 /// signature): seeks and selection are written into `state`, drags are
 /// painted at their preview position/range and reported via
@@ -9721,7 +9743,7 @@ pub fn timeline_ui_readonly(
         // Painted ranges for this frame, after interaction. A drag
         // that ended this frame is recorded here so the release frame
         // still paints the clip at its final range.
-        let mut paint_ranges: Vec<Option<(f32, f32, usize)>> = vec![None; clips.len()];
+        let mut paint_ranges: Vec<Option<PaintRange>> = vec![None; clips.len()];
         for (index, clip) in clips.iter().enumerate() {
             let (rect_start, rect_duration) = match state.drag {
                 Some(drag) if drag.clip_index == index => {
@@ -10752,7 +10774,7 @@ pub fn timeline_ui_readonly(
         // locked ([`can_edit_track`], the same gate clip drags
         // use) — a blocked release is still reported so the caller
         // can reject it with an honest status instead of silence.
-        let mut pool_drop_preview: Option<(f32, f32, usize, bool)> = None;
+        let mut pool_drop_preview: Option<PoolDropPreview> = None;
         if let Some(payload) =
             egui::DragAndDrop::payload::<crate::media_pool::PoolDragPayload>(ui.ctx())
         {
@@ -11912,7 +11934,7 @@ pub fn timeline_ui_readonly(
             );
         }
         if content_duration.is_finite() && content_duration > 0.0 {
-            let spans: Vec<(f32, f32, &[f32])> = clips
+            let spans: Vec<OverviewPeakSpan<'_>> = clips
                 .iter()
                 .filter_map(|clip| {
                     clip.peaks
@@ -12535,10 +12557,12 @@ mod tests {
 
     #[test]
     fn apply_zoom_to_fit_stores_fit_zoom_and_resets_scroll() {
-        let mut state = TimelineState::default();
-        state.px_per_sec = 12.0;
-        state.duration_sec = 42.0;
-        state.playhead_sec = 3.5;
+        let mut state = TimelineState {
+            px_per_sec: 12.0,
+            duration_sec: 42.0,
+            playhead_sec: 3.5,
+            ..Default::default()
+        };
         state.select_clip_only(2);
         state.scroll_x_px = 345.0;
         state.request_scroll_x(999.0);
@@ -13108,8 +13132,10 @@ mod tests {
         // side effect of the painted row count: `ensure_track_headers`
         // grows the mixer vec to the effective row count.
         let clips = vec![clip(0, 0.0, 4.0)];
-        let mut state = TimelineState::default();
-        state.min_track_rows = 3;
+        let mut state = TimelineState {
+            min_track_rows: 3,
+            ..Default::default()
+        };
         let _ = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -13763,22 +13789,26 @@ mod tests {
     #[test]
     fn apply_move_and_trim_applies_fade_reports() {
         let mut clips = vec![clip(0, 0.0, 4.0)];
-        let mut outcome = TimelineOutcome::default();
-        outcome.preview_fade_changed = Some(ClipFadeDurationChanged {
-            clip_index: 0,
-            track: 0,
-            new_fade_in_sec: 1.0,
-            new_fade_out_sec: 0.5,
-        });
+        let outcome = TimelineOutcome {
+            preview_fade_changed: Some(ClipFadeDurationChanged {
+                clip_index: 0,
+                track: 0,
+                new_fade_in_sec: 1.0,
+                new_fade_out_sec: 0.5,
+            }),
+            ..Default::default()
+        };
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips[0].sanitized_fade_durations_sec(), (1.0, 0.5));
-        let mut outcome = TimelineOutcome::default();
-        outcome.fade_duration_changed = Some(ClipFadeDurationChanged {
-            clip_index: 0,
-            track: 0,
-            new_fade_in_sec: 2.0,
-            new_fade_out_sec: 0.0,
-        });
+        let outcome = TimelineOutcome {
+            fade_duration_changed: Some(ClipFadeDurationChanged {
+                clip_index: 0,
+                track: 0,
+                new_fade_in_sec: 2.0,
+                new_fade_out_sec: 0.0,
+            }),
+            ..Default::default()
+        };
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips[0].sanitized_fade_durations_sec(), (2.0, 0.0));
     }
@@ -13810,13 +13840,15 @@ mod tests {
         // panic: a NaN bound, an inverted span, and a span on a
         // track past the single painted row.
         let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
-        let mut state = TimelineState::default();
-        state.transition_spans = vec![
-            (3.5, 4.5, 0),
-            (f32::NAN, 1.0, 0),
-            (6.0, 5.0, 0),
-            (0.0, 1.0, 5),
-        ];
+        let mut state = TimelineState {
+            transition_spans: vec![
+                (3.5, 4.5, 0),
+                (f32::NAN, 1.0, 0),
+                (6.0, 5.0, 0),
+                (0.0, 1.0, 5),
+            ],
+            ..Default::default()
+        };
         let _ = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -13930,16 +13962,18 @@ mod tests {
         // long-label peer (flag truncation path) — the
         // out-of-range entries must be skipped, not panic.
         let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
-        let mut state = TimelineState::default();
-        state.playhead_sec = 2.0;
-        state.peer_playheads = vec![
-            PeerPlayhead::with_color_rgb(2.0, [56, 189, 248], "Ada Lovelace"),
-            PeerPlayhead::new(9_999.0, "Far Away"),
-            PeerPlayhead::new(f64::NAN, "No Time"),
-            PeerPlayhead::new(-3.0, "Backwards"),
-            PeerPlayhead::new(1.0, ""),
-            PeerPlayhead::new(1.5, "A Very Long Peer Name Indeed"),
-        ];
+        let mut state = TimelineState {
+            playhead_sec: 2.0,
+            peer_playheads: vec![
+                PeerPlayhead::with_color_rgb(2.0, [56, 189, 248], "Ada Lovelace"),
+                PeerPlayhead::new(9_999.0, "Far Away"),
+                PeerPlayhead::new(f64::NAN, "No Time"),
+                PeerPlayhead::new(-3.0, "Backwards"),
+                PeerPlayhead::new(1.0, ""),
+                PeerPlayhead::new(1.5, "A Very Long Peer Name Indeed"),
+            ],
+            ..Default::default()
+        };
         let _ = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -14267,14 +14301,16 @@ mod tests {
             extra: std::collections::BTreeMap::new(),
         };
         let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
-        let mut state = TimelineState::default();
-        state.beat_markers = vec![
-            beat(1.0, 0, true),
-            beat(2.0, 1, false),
-            beat(9_999.0, 2, false),
-            beat(f64::NAN, 3, false),
-            beat(-3.0, 4, true),
-        ];
+        let mut state = TimelineState {
+            beat_markers: vec![
+                beat(1.0, 0, true),
+                beat(2.0, 1, false),
+                beat(9_999.0, 2, false),
+                beat(f64::NAN, 3, false),
+                beat(-3.0, 4, true),
+            ],
+            ..Default::default()
+        };
         let _ = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -16965,8 +17001,10 @@ mod tests {
             (Some(99), &[99], &[], 0, false),
         ];
         for &(selected, set, linked, index, expected) in cases {
-            let mut state = TimelineState::default();
-            state.selected = selected;
+            let mut state = TimelineState {
+                selected,
+                ..Default::default()
+            };
             state.selection_set.indices = set.iter().copied().collect();
             assert_eq!(
                 clip_is_selection_outlined(&state, index, linked),
@@ -16984,8 +17022,10 @@ mod tests {
             clip(0, 3.0, 2.0),
             clip(1, 3.0, 2.0),
         ];
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         state.selection_set.indices = [0, 3].into_iter().collect();
         let linked = state.linked_indices(&clips);
         assert_eq!(linked, vec![0, 1]);
@@ -17543,8 +17583,10 @@ mod tests {
         // Drifted state (direct pub-field assignment): a primary
         // with no set members, and a set with no primary — either
         // way both fields end empty / `None` (invariant restored).
-        let mut drifted_primary_only = TimelineState::default();
-        drifted_primary_only.selected = Some(9);
+        let mut drifted_primary_only = TimelineState {
+            selected: Some(9),
+            ..Default::default()
+        };
         clear_clip_selection(&mut drifted_primary_only);
         assert_eq!(drifted_primary_only.selected, None);
         assert!(drifted_primary_only.selection_set.is_empty());
@@ -17568,9 +17610,11 @@ mod tests {
             (&[0, 1, 2, 3], true),
         ];
         for &(indices, expected) in cases {
-            let mut state = TimelineState::default();
-            state.selection_set = SelectionSet {
-                indices: indices.iter().copied().collect(),
+            let state = TimelineState {
+                selection_set: SelectionSet {
+                    indices: indices.iter().copied().collect(),
+                },
+                ..Default::default()
             };
             assert_eq!(
                 has_multi_selection(&state),
@@ -17600,8 +17644,10 @@ mod tests {
         // The primary alone does not count: drifted
         // `selected = Some(..)` with an empty set is not multi,
         // and a two-member set with no primary still is.
-        let mut drifted = TimelineState::default();
-        drifted.selected = Some(1);
+        let mut drifted = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         assert!(!has_multi_selection(&drifted));
         drifted.selection_set.extend_range(0, 1);
         drifted.selected = None;
@@ -17637,8 +17683,10 @@ mod tests {
 
         // The set is not consulted: drifted pub-field states
         // report the primary field verbatim.
-        let mut drifted_primary_only = TimelineState::default();
-        drifted_primary_only.selected = Some(9);
+        let mut drifted_primary_only = TimelineState {
+            selected: Some(9),
+            ..Default::default()
+        };
         assert_eq!(selection_anchor(&drifted_primary_only), Some(9));
         drifted_primary_only.selection_set.extend_range(0, 1);
         drifted_primary_only.selected = None;
@@ -17658,10 +17706,12 @@ mod tests {
             (Some(3), &[0, 1, 2, 3], None),
         ];
         for &(primary, indices, expected) in cases {
-            let mut state = TimelineState::default();
-            state.selected = primary;
-            state.selection_set = SelectionSet {
-                indices: indices.iter().copied().collect(),
+            let state = TimelineState {
+                selected: primary,
+                selection_set: SelectionSet {
+                    indices: indices.iter().copied().collect(),
+                },
+                ..Default::default()
             };
             assert_eq!(
                 single_selection(&state),
@@ -17699,8 +17749,10 @@ mod tests {
         // primary. Empty set + `Some` primary is not multi,
         // so the primary is kept; a singleton set with no
         // primary has no index to return.
-        let mut drifted = TimelineState::default();
-        drifted.selected = Some(9);
+        let mut drifted = TimelineState {
+            selected: Some(9),
+            ..Default::default()
+        };
         assert!(!has_multi_selection(&drifted));
         assert_eq!(single_selection(&drifted), Some(9));
         drifted.selection_set.select(3);
@@ -19887,8 +19939,10 @@ mod tests {
         // Preview only: untouched (the widget paints the ghost row).
         let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 10.0, 2.0)];
         let before = clips.clone();
-        let mut outcome = TimelineOutcome::default();
-        outcome.preview_move = Some(mv);
+        let mut outcome = TimelineOutcome {
+            preview_move: Some(mv),
+            ..Default::default()
+        };
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips, before);
         // Drop (preview + final same frame, as on release): applied.
@@ -19900,21 +19954,25 @@ mod tests {
         assert_eq!(clips[1], before[1]);
         // Same-track preview still writes the start live.
         let mut clips = vec![clip(0, 0.0, 4.0)];
-        let mut outcome = TimelineOutcome::default();
-        outcome.preview_move = Some(ClipMove {
-            clip_index: 0,
-            start_sec: 3.0,
-            track: 0,
-        });
+        let outcome = TimelineOutcome {
+            preview_move: Some(ClipMove {
+                clip_index: 0,
+                start_sec: 3.0,
+                track: 0,
+            }),
+            ..Default::default()
+        };
         apply_move_and_trim(&mut clips, &outcome);
         approx(clips[0].start_sec, 3.0);
         assert_eq!(clips[0].track, 0);
         // Overlapping cross-track drop: old track AND start kept.
         let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 2.0, 4.0)];
         let before = clips.clone();
-        let mut outcome = TimelineOutcome::default();
-        outcome.preview_move = Some(mv);
-        outcome.moved_clip = Some(mv);
+        let outcome = TimelineOutcome {
+            preview_move: Some(mv),
+            moved_clip: Some(mv),
+            ..Default::default()
+        };
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips, before);
     }
