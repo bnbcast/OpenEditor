@@ -66,6 +66,29 @@
 //! missing file loads as empty), sanitised per-kind on save/load
 //! and on apply.
 //!
+//! Transition cards + per-kind params (T2517, MIGRATION 3.6.4):
+//! the Transitions window kind grid is now a 3-column card grid
+//! (one card per kind: a decorative two-tone painted swatch, the
+//! display name, and the web card description from
+//! [`TransitionKindInfo::description`] — ported from
+//! `apps/web/src/bridges/transition-cards.ts` `TRANSITION_CARDS`);
+//! clicking a card writes through
+//! [`TransitionsState::set_selected_kind`]. Below the duration
+//! controls (window panel and inspector section alike), segmented
+//! Direction / Orientation / Axis / Corner rows appear ONLY for
+//! kinds whose web inspector controls read that param
+//! ([`param_support`], derived from
+//! `apps/web/.../TransitionInspector.tsx` `renderTypeParams` and
+//! `packages/core/src/video/transition-default-params.ts`); picks
+//! write the wire keys `params.direction` / `params.orientation` /
+//! `params.axis` / `params.corner` onto [`CutTransition::params`]
+//! via [`TransitionsState::set_selected_param`], merged into the
+//! map — never replacing it — so `params.alignment` handling in
+//! [`CutTransition::to_model`] cannot clobber them (and vice
+//! versa). The swatches are honest decoration (a two-tone diagonal
+//! blend by kind family), not live previews: web cards play the
+//! real transition over footage.
+//!
 //! Inspector transition section (T1835; kind picker + alignment
 //! radio T2498, MIGRATION 3.6.4):
 //! [`render_transition_section`] is the collapsible `"Transition"`
@@ -203,15 +226,17 @@
 //!   mirror [`crate::model::Transition`] has exactly those fields
 //!   (`transition_type` serialises as `"type"`); it has **no** `horizontal`
 //!   field — direction/orientation choices live inside `params` in the web
-//!   model (e.g. `wipe.direction`, `splitReveal.orientation`), which this
-//!   prototype does not model yet, so converted transitions carry empty
-//!   `params` — except `alignment` (T2413), carried on
-//!   [`CutTransition::alignment`] and written as `params.alignment`
-//!   for Start/End cuts (Center writes nothing, the web-canonical
-//!   absent spelling). (Web per-kind param defaults live in
-//!   `video/transition-default-params.ts` for the integrator to port when
-//!   param controls land; `CommonTransitionParams.alignment` in
-//!   `types/effects.ts` is the one shared param modelled here.)
+//!   model (e.g. `wipe.direction`, `splitReveal.orientation`). Since
+//!   T2517 [`CutTransition::params`] carries those entries (and, on
+//!   read, every other web param verbatim except `alignment`, which
+//!   lifts onto [`CutTransition::alignment`] and is written back as
+//!   `params.alignment` for Start/End cuts — Center writes nothing,
+//!   the web-canonical absent spelling — so Center cuts with no
+//!   other params keep the pre-T2413 empty `params` exactly). Web
+//!   per-kind param defaults live in
+//!   `video/transition-default-params.ts`; the direction /
+//!   orientation / axis / corner subset this panel edits is tabled
+//!   in [`param_support`] / [`param_default_for`].
 //! - `packages/core/src/video/transition-presets.ts` —
 //!   `FALLBACK_DEFAULT_TRANSITION` (`crossfade`, 1s): the default kind and
 //!   duration used here.
@@ -238,6 +263,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Button, Grid, Slider, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::model;
 
@@ -579,6 +605,15 @@ pub struct TransitionKindInfo {
     pub kind: TransitionKind,
     /// Human-readable display name (the [`TransitionKind::label`] string).
     pub display_name: &'static str,
+    /// One-line card description (T2517), ported verbatim from
+    /// `TRANSITION_CARDS` in
+    /// `apps/web/src/bridges/transition-cards.ts` (the web picker
+    /// card strings, e.g. `Crossfade` -> `"Smooth blend between
+    /// clips"`). Shown under the display name on each Transitions
+    /// window card; native `display_name` above stays the
+    /// [`TransitionKind::label`] spelling even where the web card
+    /// name differs (`Blur` vs web `"Blur Dissolve"`).
+    pub description: &'static str,
     /// Default duration in seconds offered for this kind.
     pub default_duration_sec: f64,
     /// Minimum duration in seconds offered for this kind.
@@ -613,6 +648,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Crossfade,
         display_name: "Crossfade",
+        description: "Smooth blend between clips",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -620,6 +656,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::DipToBlack,
         display_name: "Dip to Black",
+        description: "Fade through black",
         default_duration_sec: 0.5,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -627,6 +664,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::DipToWhite,
         display_name: "Dip to White",
+        description: "Fade through white",
         default_duration_sec: 0.5,
         min_duration_sec: 0.1,
         max_duration_sec: 1.5,
@@ -634,6 +672,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Wipe,
         display_name: "Wipe",
+        description: "Wipe from one clip to another",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -641,6 +680,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Slide,
         display_name: "Slide",
+        description: "Slide incoming clip over outgoing",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -648,6 +688,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Zoom,
         display_name: "Zoom",
+        description: "Zoom transition between clips",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -655,6 +696,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Push,
         display_name: "Push",
+        description: "Push outgoing clip with incoming",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -662,6 +704,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::CircleReveal,
         display_name: "Circle Reveal",
+        description: "Iris reveal from the center",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -669,6 +712,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Blur,
         display_name: "Blur",
+        description: "Blur out and back into the next clip",
         default_duration_sec: 0.75,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -676,6 +720,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::WhipPan,
         display_name: "Whip Pan",
+        description: "Fast motion-blurred pan",
         default_duration_sec: 0.5,
         min_duration_sec: 0.1,
         max_duration_sec: 1.5,
@@ -683,6 +728,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::RadialWipe,
         display_name: "Radial Wipe",
+        description: "Clock-style angular sweep",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -690,6 +736,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Pixelate,
         display_name: "Pixelate",
+        description: "Chunky pixel mosaic through the cut",
         default_duration_sec: 0.75,
         min_duration_sec: 0.1,
         max_duration_sec: 1.5,
@@ -697,6 +744,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Glitch,
         display_name: "Glitch",
+        description: "Digital slice displacement",
         default_duration_sec: 0.5,
         min_duration_sec: 0.1,
         max_duration_sec: 1.0,
@@ -704,6 +752,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Blinds,
         display_name: "Blinds",
+        description: "Repeating slat reveal",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -711,6 +760,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::DiamondReveal,
         display_name: "Diamond Reveal",
+        description: "Geometric center reveal",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -718,6 +768,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Spin,
         display_name: "Spin",
+        description: "Rotating scale handoff",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -725,6 +776,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Flip,
         display_name: "Flip",
+        description: "Card-style horizontal or vertical flip",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -732,6 +784,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::SplitReveal,
         display_name: "Split Reveal",
+        description: "Reveal outward from the center",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -739,6 +792,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Flash,
         display_name: "Flash",
+        description: "High-energy white flash edit",
         default_duration_sec: 0.3,
         min_duration_sec: 0.1,
         max_duration_sec: 1.0,
@@ -746,6 +800,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::FilmBurn,
         display_name: "Film Burn",
+        description: "Warm analog light leak through the edit",
         default_duration_sec: 1.5,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -753,6 +808,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Mosaic,
         display_name: "Mosaic",
+        description: "Shuffled tile reveal between shots",
         default_duration_sec: 0.75,
         min_duration_sec: 0.1,
         max_duration_sec: 1.5,
@@ -760,6 +816,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Ripple,
         display_name: "Ripple",
+        description: "Fluid horizontal wave distortion",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -767,6 +824,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::PageTurn,
         display_name: "Page Turn",
+        description: "Fold the outgoing shot away like a page",
         default_duration_sec: 1.25,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -774,6 +832,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::ColorSplit,
         display_name: "Color Split",
+        description: "Prismatic channel ghosts through the cut",
         default_duration_sec: 0.75,
         min_duration_sec: 0.1,
         max_duration_sec: 1.5,
@@ -781,6 +840,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::IrisRound,
         display_name: "Iris Round",
+        description: "Circular iris opens from a point",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -788,6 +848,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::IrisBox,
         display_name: "Iris Box",
+        description: "Rectangular iris opens from a point",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -795,6 +856,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::IrisCross,
         display_name: "Iris Cross",
+        description: "Plus-shaped iris opens from a point",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -802,6 +864,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::IrisDiamond,
         display_name: "Iris Diamond",
+        description: "Diamond iris with feather and border",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -809,6 +872,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::BandWipe,
         display_name: "Band Wipe",
+        description: "Alternating bands slide in from opposite sides",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -816,6 +880,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::BarnDoor,
         display_name: "Barn Door",
+        description: "Doors open from the centre line",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -823,6 +888,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::ClockWipe,
         display_name: "Clock Wipe",
+        description: "Sweep around a pivot with feather and border",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -830,6 +896,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::GradientWipe,
         display_name: "Gradient Wipe",
+        description: "Reveal by a gradient or your own luma image",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -837,6 +904,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::FilmDissolve,
         display_name: "Film Dissolve",
+        description: "Cross dissolve blended in linear light",
         default_duration_sec: 1.25,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -844,6 +912,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::AdditiveDissolve,
         display_name: "Additive Dissolve",
+        description: "Dissolve that brightens through the middle",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -851,6 +920,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::CubeSpin,
         display_name: "Cube Spin",
+        description: "Turn a cube from one shot to the next",
         default_duration_sec: 1.25,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -858,6 +928,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::CrossZoom,
         display_name: "Cross Zoom",
+        description: "Zoom into the outgoing shot, settle out of the next",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -865,6 +936,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::PagePeel,
         display_name: "Page Peel",
+        description: "Peel the outgoing page off from a corner",
         default_duration_sec: 1.25,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -872,6 +944,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Checkerboard,
         display_name: "Checkerboard",
+        description: "Squares of the next shot open in two waves",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -879,6 +952,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::CheckerWipe,
         display_name: "Checker Wipe",
+        description: "A grid of squares wipes in, alternating ways",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -886,6 +960,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Inset,
         display_name: "Inset",
+        description: "A rectangle grows from a corner",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -893,6 +968,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Split,
         display_name: "Split",
+        description: "The outgoing shot splits and slides apart",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -900,6 +976,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::WedgeWipe,
         display_name: "Wedge Wipe",
+        description: "A fan opens from the centre",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -907,6 +984,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::RandomBlocks,
         display_name: "Random Blocks",
+        description: "Blocks appear in a seeded random order",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -914,6 +992,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::RandomWipe,
         display_name: "Random Wipe",
+        description: "A wipe with a ragged, seeded edge",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -921,6 +1000,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::FlipOver,
         display_name: "Flip Over",
+        description: "Flip the shot over to the next in perspective",
         default_duration_sec: 1.0,
         min_duration_sec: 0.1,
         max_duration_sec: 2.0,
@@ -928,6 +1008,7 @@ pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::MorphCut,
         display_name: "Morph Cut",
+        description: "Hides a jump cut in one continuous shot: the two sides are matched and morphed. Analysed in the background (a cross dissolve until then, or if the shots differ too much)",
         default_duration_sec: 1.5,
         min_duration_sec: 0.25,
         max_duration_sec: 2.0,
@@ -997,6 +1078,180 @@ pub fn clamp_transition_duration_for_wire_str(kind_wire: &str, duration_sec: f64
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-kind segmented params (T2517)
+// ---------------------------------------------------------------------------
+//
+// Web evidence (read-only): `renderTypeParams` in
+// `apps/web/src/components/editor/inspector/TransitionInspector.tsx`
+// renders, per kind, a `DirectionSelector` / `CornerSelector` over
+// `params.<key>`:
+// - `params.direction` in `left|right|up|down` (default `"left"`):
+//   wipe, slide, push, whipPan, cubeSpin, flipOver, checkerWipe,
+//   randomWipe (each selector's `options` + the `(params.direction
+//   as string) || "left"` fallbacks);
+// - `params.direction` in `left|right` only: pageTurn;
+// - `params.direction` in `vertical|horizontal` (default
+//   `"vertical"`): blinds — orientation VALUES under the direction
+//   KEY (selector options `["vertical", "horizontal"]`);
+// - `params.orientation` in `horizontal|vertical` (default
+//   `"horizontal"`): splitReveal, bandWipe, barnDoor, split;
+// - `params.axis` in `horizontal|vertical` (default
+//   `"horizontal"`): flip;
+// - `params.corner` in `topLeft|topRight|bottomLeft|bottomRight`
+//   (the `CORNERS` table): pagePeel (default `"bottomRight"`),
+//   inset (default `"topLeft"`).
+// Defaults match `getDefaultTransitionParams` in
+// `packages/core/src/video/transition-default-params.ts` (e.g.
+// wipe `{direction: "left"}`, blinds `{direction: "vertical"}`,
+// pagePeel `{corner: "bottomRight"}`, inset (mask) `{corner:
+// "topLeft"}`). Every other kind's web controls are numeric/other
+// params (softness, intensity, center, tiles, …) — out of scope for
+// the segmented rows here; those params still round-trip verbatim
+// through [`CutTransition::params`] (T2517). Note the web cards
+// table (`transition-cards.ts`) flags `spin` `hasDirection: true`,
+// but the inspector's spin case renders only a `rotations` slider
+// and the engine reads only `params.rotations` — so spin supports
+// none of the four segmented keys here.
+
+/// Wire values for `params.direction` on the four-way kinds, in web
+/// selector order (first is the web default, `"left"`).
+pub const TRANSITION_DIRECTION_VALUES: &[&str] = &["left", "right", "up", "down"];
+/// Wire values for `params.direction` on `pageTurn` (web selector
+/// options `["left", "right"]`).
+pub const TRANSITION_DIRECTION_VALUES_LR: &[&str] = &["left", "right"];
+/// Wire values for `params.direction` on `blinds`: orientation
+/// values under the direction key, in web selector order (first is
+/// the web default, `"vertical"`).
+pub const TRANSITION_DIRECTION_VALUES_VH: &[&str] = &["vertical", "horizontal"];
+/// Wire values for `params.orientation` (and `params.axis` on
+/// `flip`), in web selector order (first is the web default,
+/// `"horizontal"`).
+pub const TRANSITION_ORIENTATION_VALUES: &[&str] = &["horizontal", "vertical"];
+/// Wire values for `params.axis` on `flip` (same set/order as
+/// [`TRANSITION_ORIENTATION_VALUES`], a different params key).
+pub const TRANSITION_AXIS_VALUES: &[&str] = &["horizontal", "vertical"];
+/// Wire values for `params.corner`, in the web `CORNERS` table
+/// order (`TransitionInspector.tsx`).
+pub const TRANSITION_CORNER_VALUES: &[&str] =
+    &["topLeft", "topRight", "bottomLeft", "bottomRight"];
+
+/// The segmented-param keys this panel edits, in row order:
+/// `params.direction`, `params.orientation`, `params.axis`,
+/// `params.corner` (T2517).
+pub const TRANSITION_PARAM_KEYS: [&str; 4] = ["direction", "orientation", "axis", "corner"];
+
+/// Which segmented params ([`param_support`]) one
+/// [`TransitionKind`] takes: the allowed wire values per
+/// `params` key, empty slices meaning "no control for that key".
+/// Pure data derived from the web inspector/defaults cited above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransitionParamSupport {
+    /// Allowed `params.direction` wire values ([] = unsupported).
+    pub direction_values: &'static [&'static str],
+    /// Allowed `params.orientation` wire values ([] = unsupported).
+    pub orientation_values: &'static [&'static str],
+    /// Allowed `params.axis` wire values (`flip` only; [] otherwise).
+    pub axis_values: &'static [&'static str],
+    /// Whether `params.corner` is supported (values:
+    /// [`TRANSITION_CORNER_VALUES`]).
+    pub corner: bool,
+}
+
+impl TransitionParamSupport {
+    /// Whether any segmented control should render for this kind.
+    pub fn has_any(self) -> bool {
+        !self.direction_values.is_empty()
+            || !self.orientation_values.is_empty()
+            || !self.axis_values.is_empty()
+            || self.corner
+    }
+
+    /// Whether `key` is a segmented param this kind supports.
+    pub fn supports(self, key: &str) -> bool {
+        self.values_for(key).is_some()
+    }
+
+    /// The allowed wire values for `key` (`"direction"` /
+    /// `"orientation"` / `"axis"` / `"corner"`), or `None` when the
+    /// kind does not take that key (or the key is not a segmented
+    /// param at all). Pure.
+    pub fn values_for(self, key: &str) -> Option<&'static [&'static str]> {
+        match key {
+            "direction" if !self.direction_values.is_empty() => Some(self.direction_values),
+            "orientation" if !self.orientation_values.is_empty() => {
+                Some(self.orientation_values)
+            }
+            "axis" if !self.axis_values.is_empty() => Some(self.axis_values),
+            "corner" if self.corner => Some(TRANSITION_CORNER_VALUES),
+            _ => None,
+        }
+    }
+}
+
+/// The segmented-param support for `kind` (T2517): pure table over
+/// the web evidence in the section docs above. Kinds absent from
+/// every arm below (crossfade, the dissolves/dips, zoom, blur,
+/// radial/pixelate/glitch reveals, iris family, clock/gradient
+/// wipes, checkerboard, wedge/random blocks, morphCut, …) support
+/// none of the four keys — their panel rows stay hidden.
+pub fn param_support(kind: TransitionKind) -> TransitionParamSupport {
+    match kind {
+        TransitionKind::Wipe
+        | TransitionKind::Slide
+        | TransitionKind::Push
+        | TransitionKind::WhipPan
+        | TransitionKind::CubeSpin
+        | TransitionKind::FlipOver
+        | TransitionKind::CheckerWipe
+        | TransitionKind::RandomWipe => TransitionParamSupport {
+            direction_values: TRANSITION_DIRECTION_VALUES,
+            ..TransitionParamSupport::default()
+        },
+        TransitionKind::PageTurn => TransitionParamSupport {
+            direction_values: TRANSITION_DIRECTION_VALUES_LR,
+            ..TransitionParamSupport::default()
+        },
+        TransitionKind::Blinds => TransitionParamSupport {
+            direction_values: TRANSITION_DIRECTION_VALUES_VH,
+            ..TransitionParamSupport::default()
+        },
+        TransitionKind::SplitReveal
+        | TransitionKind::BandWipe
+        | TransitionKind::BarnDoor
+        | TransitionKind::Split => TransitionParamSupport {
+            orientation_values: TRANSITION_ORIENTATION_VALUES,
+            ..TransitionParamSupport::default()
+        },
+        TransitionKind::Flip => TransitionParamSupport {
+            axis_values: TRANSITION_AXIS_VALUES,
+            ..TransitionParamSupport::default()
+        },
+        TransitionKind::PagePeel | TransitionKind::Inset => TransitionParamSupport {
+            corner: true,
+            ..TransitionParamSupport::default()
+        },
+        _ => TransitionParamSupport::default(),
+    }
+}
+
+/// The web-default wire value for segmented param `key` on `kind`
+/// (T2517), from `transition-default-params.ts` (see the section
+/// docs): direction defaults to the first allowed value (`"left"`,
+/// `"vertical"` for blinds), orientation/axis to `"horizontal"`,
+/// corner to `"bottomRight"` (pagePeel) / `"topLeft"` (inset).
+/// `None` when `kind` does not support `key`. Pure.
+pub fn param_default_for(kind: TransitionKind, key: &str) -> Option<&'static str> {
+    let support = param_support(kind);
+    match key {
+        "corner" if support.corner => Some(match kind {
+            TransitionKind::PagePeel => "bottomRight",
+            _ => "topLeft",
+        }),
+        _ => support.values_for(key).and_then(|values| values.first().copied()),
+    }
+}
+
 /// Kind-picker search (T1074): the [`TRANSITION_KIND_INFOS`] entries
 /// matching `query`, in table order.
 ///
@@ -1036,9 +1291,15 @@ pub fn filter_transition_kinds(query: &str) -> Vec<&'static TransitionKindInfo> 
 }
 
 /// The transition set on one cut: a kind plus a duration in seconds
-/// (`0.1..=2.0` in the panel). The project-file mirror is
+/// (`0.1..=2.0` in the panel), an alignment, and the web
+/// `params` entries (T2517). The project-file mirror is
 /// [`crate::model::Transition`]; convert with [`Self::to_model`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// NOTE (T2517): adding `params` dropped the derived `Copy` this
+/// struct used to have — callers that copied a `CutTransition` now
+/// clone it (`TransitionsState::selected` / `get` return clones).
+/// Struct literals must name `params` (or use `..Default::default()`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CutTransition {
     /// Transition kind; serialises as its core wire string.
@@ -1051,18 +1312,36 @@ pub struct CutTransition {
     /// `Center` (the default, and what pre-T2413 JSON without the
     /// key loads as) keeps the centred window; `Start`/`End` shift
     /// the whole window after/before the cut — see
-    /// [`transition_window_at_cut`].
+    /// [`transition_window_at_cut`]. This field is the ONLY home of
+    /// the alignment on the cut: `params` below never carries an
+    /// `"alignment"` key ([`Self::from_model`] lifts it out,
+    /// [`Self::to_model`] writes it back via
+    /// `model::Transition::set_alignment`).
     #[serde(default)]
     pub alignment: TransitionAlignment,
+    /// Web `Transition.params` entries other than `alignment`
+    /// (T2517): the segmented keys the panel edits
+    /// (`direction` / `orientation` / `axis` / `corner`, see
+    /// [`param_support`]) plus any other web params preserved
+    /// verbatim on read (e.g. wipe `softness`). Empty by default,
+    /// and skipped on serialise when empty so pre-T2517 JSON
+    /// shapes are unchanged. Writes go through
+    /// [`Self::set_param_str`] / [`Self::set_kind_param`] (merge
+    /// into this map; the `alignment` field is never touched by a
+    /// non-alignment write, and an `"alignment"` write is routed
+    /// onto the field instead of into the map).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
 }
 
 impl Default for CutTransition {
-    /// The web fallback default: `crossfade` for 1s, centred.
+    /// The web fallback default: `crossfade` for 1s, centred, no params.
     fn default() -> Self {
         Self {
             kind: TransitionKind::Crossfade,
             duration_sec: DEFAULT_DURATION_SEC,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         }
     }
 }
@@ -1079,6 +1358,7 @@ impl CutTransition {
             kind,
             duration_sec: clamp_duration_sec(duration_sec),
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         }
     }
 
@@ -1096,6 +1376,7 @@ impl CutTransition {
             kind,
             duration_sec: clamp_duration_sec(duration_sec),
             alignment,
+            params: BTreeMap::new(),
         }
     }
 
@@ -1110,6 +1391,99 @@ impl CutTransition {
             kind,
             duration_sec: default_duration_for(kind),
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
+        }
+    }
+
+    /// The stored string value of web param `key` (T2517), when the
+    /// entry exists and is a string. Pure read.
+    pub fn param_str(&self, key: &str) -> Option<&str> {
+        self.params.get(key).and_then(Value::as_str)
+    }
+
+    /// Merge one string param into [`Self::params`] (T2517): inserts
+    /// or replaces ONLY `key`'s entry — every other entry (and the
+    /// `alignment` field) is left untouched, so a direction write
+    /// can never clobber a stored alignment or vice versa. The
+    /// `"alignment"` key is special: the cut's alignment lives on
+    /// [`Self::alignment`], never in the map, so an alignment write
+    /// with a known wire value routes onto the field (and drops any
+    /// stray map entry), and an unknown alignment value is ignored.
+    pub fn set_param_str(&mut self, key: &str, value: &str) {
+        if key == "alignment" {
+            if let Some(alignment) = TransitionAlignment::from_wire_str(value) {
+                self.alignment = alignment;
+            }
+            self.params.remove("alignment");
+            return;
+        }
+        self.params
+            .insert(key.to_string(), Value::String(value.to_string()));
+    }
+
+    /// Merge one param into [`Self::params`] (T2517); string
+    /// `"alignment"` values route onto [`Self::alignment`] exactly
+    /// as in [`Self::set_param_str`]. Non-alignment keys of any
+    /// JSON value are stored verbatim.
+    pub fn set_param(&mut self, key: impl Into<String>, value: Value) {
+        let key = key.into();
+        if key == "alignment" {
+            if let Some(alignment) =
+                value.as_str().and_then(TransitionAlignment::from_wire_str)
+            {
+                self.alignment = alignment;
+            }
+            self.params.remove("alignment");
+            return;
+        }
+        self.params.insert(key, value);
+    }
+
+    /// Validated segmented-param write (T2517): sets `key` to
+    /// `value` in [`Self::params`] only when [`param_support`] says
+    /// this cut's kind takes `key` AND `value` is one of its allowed
+    /// wire values; returns whether the write happened. On `false`
+    /// nothing is mutated. For unvalidated writes (e.g. preserving
+    /// web params on read) use [`Self::set_param_str`].
+    pub fn set_kind_param(&mut self, key: &str, value: &str) -> bool {
+        let Some(values) = param_support(self.kind).values_for(key) else {
+            return false;
+        };
+        if !values.contains(&value) {
+            return false;
+        }
+        self.params
+            .insert(key.to_string(), Value::String(value.to_string()));
+        true
+    }
+
+    /// Drop segmented-param entries this cut's kind no longer takes
+    /// (T2517): for each of `direction` / `orientation` / `axis` /
+    /// `corner`, the entry is removed when [`param_support`] has no
+    /// values for that key on the CURRENT kind, or when its stored
+    /// value is not a string among the allowed wire values. All
+    /// other params (e.g. web `softness`) are preserved verbatim,
+    /// as is the `alignment` field (a stray `"alignment"` map entry,
+    /// impossible via the setters above, is also removed — the
+    /// field wins). Called by
+    /// [`TransitionsState::set_selected_kind`] so a kind switch
+    /// cannot strand a stale direction on a kind that ignores it
+    /// (cf. web `handleTypeChange`, which rebuilds params from the
+    /// new kind's defaults).
+    pub fn retain_supported_params(&mut self) {
+        let support = param_support(self.kind);
+        self.params.remove("alignment");
+        for key in TRANSITION_PARAM_KEYS {
+            let Some(values) = support.values_for(key) else {
+                self.params.remove(key);
+                continue;
+            };
+            let valid = self
+                .param_str(key)
+                .is_some_and(|value| values.contains(&value));
+            if self.params.contains_key(key) && !valid {
+                self.params.remove(key);
+            }
         }
     }
 
@@ -1134,22 +1508,25 @@ impl CutTransition {
     /// With `clip_b_id = Some(b)` the result is a pair transition
     /// (`clipAId`/`clipBId`, no `edge`). With `None` it mirrors the web
     /// `buildTransitionAtCut`: a single-clip edge transition on clip A
-    /// (`edge = "out"`, no `clipBId`). `params`/`extra` are empty —
-    /// except alignment (T2413): a Start/End cut writes
-    /// `params.alignment` (via `model::Transition::set_alignment`),
-    /// while Center writes nothing, keeping the pre-T2413 empty
-    /// `params` exactly. This prototype models no other per-kind
-    /// parameters, and `model::Transition` has no
-    /// `horizontal`/direction field to fill. Alignment is written
-    /// for edge models too so it round-trips; the clip-edge windows
-    /// themselves ignore it (web does the same).
+    /// (`edge = "out"`, no `clipBId`). `extra` is empty; `params`
+    /// starts as a clone of [`Self::params`] (T2517 — direction /
+    /// orientation / axis / corner and any preserved web params),
+    /// then alignment merges in (T2413): a Start/End cut writes
+    /// `params.alignment` (via `model::Transition::set_alignment`,
+    /// which touches only that key), while Center writes nothing,
+    /// keeping a params-less Center cut's `params` exactly empty as
+    /// before T2517. Neither write clobbers the other: the map clone
+    /// carries no `"alignment"` key by invariant (see the field
+    /// docs), and `set_alignment` removes/inserts only its own key.
+    /// Alignment is written for edge models too so it round-trips;
+    /// the clip-edge windows themselves ignore it (web does the same).
     pub fn to_model(
         &self,
         id: &str,
         clip_a_id: &str,
         clip_b_id: Option<&str>,
     ) -> model::Transition {
-        let mut clean = *self;
+        let mut clean = self.clone();
         clean.sanitize();
         let mut model_transition = model::Transition {
             id: id.to_string(),
@@ -1162,7 +1539,7 @@ impl CutTransition {
             },
             transition_type: clean.kind.as_str().to_string(),
             duration: clean.duration_sec,
-            params: BTreeMap::new(),
+            params: clean.params.clone(),
             extra: BTreeMap::new(),
         };
         model_transition.set_alignment(clean.alignment);
@@ -1194,14 +1571,25 @@ impl CutTransition {
     /// Alignment (T2413) is read from `params.alignment` via
     /// `model::Transition::alignment` (absent/unknown -> Center,
     /// the web else-branch), so web-authored Start/End cuts load
-    /// with their window intact. Still lossy elsewhere: clip ids,
-    /// `edge`, other `params` entries and `extra` have no
-    /// counterpart on [`CutTransition`] and are dropped, so use
+    /// with their window intact. Every OTHER `params` entry is
+    /// preserved verbatim on [`Self::params`] (T2517 — direction /
+    /// orientation / axis / corner plus web-only numeric params
+    /// such as `softness` now survive a read-modify-write cycle;
+    /// the `"alignment"` key itself is lifted onto the field and
+    /// NOT duplicated into the map). Still lossy elsewhere: clip
+    /// ids, `edge` and `extra` have no counterpart on
+    /// [`CutTransition`] and are dropped, so use
     /// [`transition_for_clip`] when the edge matters.
     pub fn from_model(transition: &model::Transition) -> Option<Self> {
         let kind = TransitionKind::from_wire_str(&transition.transition_type)?;
         let mut cut = Self::new(kind, transition.duration);
         cut.alignment = transition.alignment();
+        cut.params = transition
+            .params
+            .iter()
+            .filter(|(key, _)| key.as_str() != "alignment")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         Some(cut)
     }
 }
@@ -1228,8 +1616,9 @@ pub fn from_model(transition: &model::Transition) -> Option<CutTransition> {
 /// ffmpeg `xfade` transition names for the subset of [`TransitionKind`]s
 /// with a direct `xfade` equivalent, in core `TRANSITION_TYPES` order.
 ///
-/// [`CutTransition`] carries no per-kind params, so direction-dependent
-/// kinds use the web defaults from
+/// This builder is kind-only (it does not read
+/// [`CutTransition::params`]), so direction-dependent kinds use the
+/// web defaults from
 /// `packages/core/src/video/transition-default-params.ts` (`wipe` and
 /// `slide` default to `direction: "left"`), hence `wipeleft`/`slideleft`.
 /// `crossfade` maps to ffmpeg's `fade` (its plain crossfade) while
@@ -1306,7 +1695,7 @@ pub fn build_xfade_args(
     if !offset_sec.is_finite() || offset_sec < 0.0 {
         return None;
     }
-    let mut clean = *cut_transition;
+    let mut clean = cut_transition.clone();
     clean.sanitize();
     Some(vec![format!(
         "xfade=transition={transition}:duration={}:offset={}",
@@ -2151,7 +2540,7 @@ impl TransitionsState {
 
     /// The transition stored at `cut`, if any.
     pub fn get(&self, cut: usize) -> Option<CutTransition> {
-        self.cuts.get(&cut).copied()
+        self.cuts.get(&cut).cloned()
     }
 
     /// Store `cut` at `cut_index`, sanitising it first.
@@ -2177,11 +2566,18 @@ impl TransitionsState {
     /// Set the selected cut's kind, re-clamping the stored duration
     /// into the NEW kind's own range (T1743): switching a 2s
     /// `Crossfade` cut to `Flash` (max 1s) lands on 1s rather than
-    /// carrying an out-of-range duration.
+    /// carrying an out-of-range duration. Duration (when in the new
+    /// kind's range), alignment and still-supported params are
+    /// preserved (T2498/T2517 card-selection pattern); segmented
+    /// params the NEW kind does not take (or whose stored value it
+    /// does not allow) are pruned via
+    /// [`CutTransition::retain_supported_params`], mirroring web
+    /// `handleTypeChange` rebuilding params per kind.
     pub fn set_selected_kind(&mut self, kind: TransitionKind) {
         let cut = self.selected_mut();
         cut.kind = kind;
         cut.duration_sec = clamp_transition_duration(kind, cut.duration_sec);
+        cut.retain_supported_params();
     }
 
     /// Set the selected cut's duration, clamped into the selected
@@ -2207,6 +2603,65 @@ impl TransitionsState {
     /// [`handles_fit_aligned`] (T2413).
     pub fn set_selected_alignment(&mut self, alignment: TransitionAlignment) {
         self.selected_mut().alignment = alignment;
+    }
+
+    /// Set one segmented web param on the selected cut (T2517):
+    /// writes `params[key] = value` (wire values, see
+    /// [`param_support`]) merged into
+    /// [`CutTransition::params`] — only that key's entry changes;
+    /// kind, duration, alignment and every other param entry are
+    /// preserved, so this write never clobbers `params.alignment`
+    /// handling (and [`Self::set_selected_alignment`] never
+    /// clobbers this entry: alignment lives on the cut field and
+    /// merges into the model map only at `to_model` time).
+    ///
+    /// Returns `false` — mutating nothing, not even inserting the
+    /// selected cut — when the selected kind does not support
+    /// `key` or `value` is not an allowed wire value for it
+    /// (validation happens on the pure [`Self::selected`] read
+    /// BEFORE [`Self::selected_mut`]). On `true` the selected cut
+    /// is inserted when absent, like the other setters.
+    pub fn set_selected_param(&mut self, key: &str, value: &str) -> bool {
+        let kind = self.selected().kind;
+        let Some(values) = param_support(kind).values_for(key) else {
+            return false;
+        };
+        if !values.contains(&value) {
+            return false;
+        }
+        self.selected_mut()
+            .params
+            .insert(key.to_string(), Value::String(value.to_string()));
+        true
+    }
+
+    /// [`Self::set_selected_param`] for `params.direction` (T2517).
+    pub fn set_selected_direction(&mut self, value: &str) -> bool {
+        self.set_selected_param("direction", value)
+    }
+
+    /// [`Self::set_selected_param`] for `params.orientation` (T2517).
+    pub fn set_selected_orientation(&mut self, value: &str) -> bool {
+        self.set_selected_param("orientation", value)
+    }
+
+    /// [`Self::set_selected_param`] for `params.axis` (T2517, `flip`).
+    pub fn set_selected_axis(&mut self, value: &str) -> bool {
+        self.set_selected_param("axis", value)
+    }
+
+    /// [`Self::set_selected_param`] for `params.corner` (T2517).
+    pub fn set_selected_corner(&mut self, value: &str) -> bool {
+        self.set_selected_param("corner", value)
+    }
+
+    /// The selected cut's stored string value for segmented param
+    /// `key` (T2517), if any. Pure read — inserts nothing, and
+    /// reports the STORED value only (the web default for an unset
+    /// param is [`param_default_for`]; the panel's segmented rows
+    /// combine the two via `effective_param_value`).
+    pub fn selected_param_str(&self, key: &str) -> Option<String> {
+        self.selected().param_str(key).map(str::to_string)
     }
 
     /// Set the kind-picker search text, stored verbatim (the filter
@@ -2296,7 +2751,7 @@ impl TransitionsState {
         self.sync_cut_count(cut_count);
         let current = self.selected();
         for index in 0..cut_count {
-            self.cuts.insert(index, current);
+            self.cuts.insert(index, current.clone());
         }
     }
 
@@ -2800,15 +3255,15 @@ pub fn transition_pixel_rects(
 /// `track.clips[i + 1]`.
 ///
 /// `CutTransition` carries no clip ids (only kind + duration +
-/// alignment), so — unlike
+/// alignment + params), so — unlike
 /// [`TransitionsState::to_models`], which takes clip ids separately — the
 /// ids here are taken verbatim from `track.clips` in stored order (the
 /// clips are not re-sorted by start time). Internally the cuts are loaded
 /// into a throwaway [`TransitionsState`] and converted with the existing
 /// `to_models` mapping, so written transitions inherit its exact shape:
 /// id `"transition-{i}"`, `clipAId`/`clipBId` set, no `edge`, empty
-/// `params`/`extra` except a Start/End cut's `params.alignment`
-/// (T2413), and the duration panel-sanitised
+/// `extra`, `params` cloned from the cut (T2517) with a Start/End
+/// cut's `params.alignment` merged in (T2413), and the duration panel-sanitised
 /// ([`clamp_duration_sec`] via `CutTransition::to_model`) on a copy — the
 /// shared `cuts` slice is not mutated and no kind is changed.
 ///
@@ -2824,8 +3279,9 @@ pub fn transition_pixel_rects(
 /// represented in `cuts` — pre-existing entries with an unknown
 /// `transition_type` (no core wire string, see
 /// [`CutTransition::from_model`]), explicit edge transitions, and the
-/// `params`/`extra`/id of even known-kind entries (ids are regenerated as
-/// `"transition-{i}"`). There is deliberately no preserving-unknown
+/// `extra`/id of even known-kind entries (ids are regenerated as
+/// `"transition-{i}"`; `params` ARE carried on the cuts since
+/// T2517 and written back). There is deliberately no preserving-unknown
 /// variant: callers that must keep unknown entries should merge them
 /// into `track.transitions` themselves after calling this, or not use
 /// this helper. The same caveat applies to a read-modify-write round
@@ -2844,7 +3300,7 @@ pub fn transition_pixel_rects(
 pub fn apply_transitions_to_track(track: &mut model::Track, cuts: &[CutTransition]) {
     let mut state = TransitionsState::new();
     for (index, cut) in cuts.iter().enumerate() {
-        state.set_cut(index, *cut);
+        state.set_cut(index, cut.clone());
     }
     let models = {
         let clip_ids: Vec<&str> = track.clips.iter().map(|clip| clip.id.as_str()).collect();
@@ -2858,16 +3314,18 @@ pub fn apply_transitions_to_track(track: &mut model::Track, cuts: &[CutTransitio
 /// [`CutTransition::from_model`]. Pure read — `track` is not mutated.
 ///
 /// This is the read-side counterpart of [`apply_transitions_to_track`]:
-/// for known kinds it round-trips kind + (sanitised) duration.
+/// for known kinds it round-trips kind + (sanitised) duration +
+/// alignment + `params` (T2517; `alignment` lifted out of the map
+/// onto the field, every other entry verbatim).
 ///
 /// Filtering / lossy caveats (inherited from `from_model`): entries
 /// whose `transition_type` is not a known core wire string are dropped
 /// (filtered out, never coerced to a default kind), durations are
-/// panel-sanitised ([`clamp_duration_sec`]), and clip ids, `edge`,
-/// `params` and `extra` have no counterpart on [`CutTransition`] and
+/// panel-sanitised ([`clamp_duration_sec`]), and clip ids, `edge`
+/// and `extra` have no counterpart on [`CutTransition`] and
 /// are dropped. Consequently a read-modify-write cycle
 /// (`transitions_from_track` then [`sync_track_transitions`])
-/// permanently loses unknown-kind transitions and edge/param detail
+/// permanently loses unknown-kind transitions and edge/extra detail
 /// even for known kinds — see [`apply_transitions_to_track`] for the
 /// replace-all data-loss caveat. An empty `transitions` vec reads back
 /// as an empty vec.
@@ -3139,8 +3597,8 @@ pub fn seed_transitions_state(cuts: &[(usize, CutTransition)]) -> TransitionsSta
 /// left untouched. Pure data move: `cuts` is only read.
 pub fn load_cuts_into_state(state: &mut TransitionsState, cuts: &[(usize, CutTransition)]) {
     state.cuts.clear();
-    for &(index, cut) in cuts {
-        state.set_cut(index, cut);
+    for (index, cut) in cuts {
+        state.set_cut(*index, cut.clone());
     }
     if state.get(state.selected_cut).is_none() {
         state.selected_cut = state.cuts.keys().next().copied().unwrap_or(0);
@@ -3190,6 +3648,7 @@ pub fn load_track_cuts_into_state(
                     kind,
                     duration_sec: clamp_duration_for(kind, duration_sec),
                     alignment,
+                    params: BTreeMap::new(),
                 },
             )
         })
@@ -3311,6 +3770,7 @@ impl TransitionPreset {
             kind: clean.kind_or_default(),
             duration_sec: clean.duration_sec,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         }
     }
 }
@@ -3546,15 +4006,197 @@ fn alignment_label(alignment: TransitionAlignment) -> &'static str {
     }
 }
 
+/// Segmented-row heading for a wire param key (T2517):
+/// `"direction"` -> `"Direction"`, etc.
+fn param_key_label(key: &str) -> &str {
+    match key {
+        "direction" => "Direction",
+        "orientation" => "Orientation",
+        "axis" => "Axis",
+        "corner" => "Corner",
+        other => other,
+    }
+}
+
+/// Display label for one segmented wire value (T2517): corner
+/// values gain their space (`"topLeft"` -> `"Top Left"`, the web
+/// `CORNERS` labels); the rest are capitalised wire strings.
+fn param_value_label(key: &str, value: &str) -> String {
+    if key == "corner" {
+        return match value {
+            "topLeft" => "Top Left".to_string(),
+            "topRight" => "Top Right".to_string(),
+            "bottomLeft" => "Bottom Left".to_string(),
+            "bottomRight" => "Bottom Right".to_string(),
+            other => other.to_string(),
+        };
+    }
+    match value {
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "horizontal" => "Horizontal".to_string(),
+        "vertical" => "Vertical".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The segmented value a param row should show selected for `cut`
+/// (T2517): the stored string when it is a valid wire value for the
+/// cut's kind, else the web default ([`param_default_for`]) —
+/// mirroring the web inspector's `(params.x as string) || default`
+/// fallbacks. `None` when the kind does not take `key`. Pure.
+fn effective_param_value(cut: &CutTransition, key: &str) -> Option<String> {
+    let values = param_support(cut.kind).values_for(key)?;
+    if let Some(stored) = cut.param_str(key) {
+        if values.contains(&stored) {
+            return Some(stored.to_string());
+        }
+    }
+    param_default_for(cut.kind, key).map(str::to_string)
+}
+
+/// Render the segmented Direction / Orientation / Axis / Corner
+/// rows for the selected cut (T2517), one row per key in
+/// [`TRANSITION_PARAM_KEYS`] order that [`param_support`] says the
+/// selected kind takes — kinds with no segmented params render
+/// nothing at all. Each pick is collected inside its row and
+/// applied afterwards via [`TransitionsState::set_selected_param`]
+/// (which re-validates and merges into `params`), so a no-click
+/// frame inserts nothing. Shared by the Transitions window panel
+/// and the inspector section so the two surfaces cannot drift.
+/// The `selected` snapshot is taken once per call; rows edit
+/// independent keys, so a same-frame pick in an earlier row does
+/// not stale-date a later row's effective value.
+fn render_transition_param_controls(ui: &mut Ui, state: &mut TransitionsState) {
+    let selected = state.selected();
+    let support = param_support(selected.kind);
+    if !support.has_any() {
+        return;
+    }
+    for key in TRANSITION_PARAM_KEYS {
+        let Some(values) = support.values_for(key) else {
+            continue;
+        };
+        let effective = effective_param_value(&selected, key);
+        let mut clicked: Option<&'static str> = None;
+        ui.horizontal(|ui| {
+            ui.label(format!("{}:", param_key_label(key)));
+            for &value in values {
+                let is_selected = effective.as_deref() == Some(value);
+                if ui
+                    .selectable_label(is_selected, param_value_label(key, value))
+                    .clicked()
+                {
+                    clicked = Some(value);
+                }
+            }
+        });
+        if let Some(value) = clicked {
+            state.set_selected_param(key, value);
+        }
+    }
+}
+
+/// Decorative two-tone preview colours for a kind card (T2517),
+/// grouped by transition family (dissolves, wipes, reveals/iris,
+/// movement, distort/glitch). Pure data — the painter below is
+/// deliberately a simple diagonal split, NOT a live preview of the
+/// transition (web cards play the real engine over footage; these
+/// swatches only hint at the family).
+fn transition_preview_colors(kind: TransitionKind) -> ([u8; 3], [u8; 3]) {
+    match kind {
+        // Dissolves / dips / flashes.
+        TransitionKind::Crossfade
+        | TransitionKind::FilmDissolve
+        | TransitionKind::AdditiveDissolve => ([64, 96, 160], [128, 80, 180]),
+        TransitionKind::DipToBlack => ([40, 40, 48], [0, 0, 0]),
+        TransitionKind::DipToWhite => ([190, 190, 200], [255, 255, 255]),
+        TransitionKind::Flash => ([255, 220, 120], [255, 255, 255]),
+        TransitionKind::FilmBurn => ([160, 60, 20], [255, 160, 60]),
+        // Wipe family.
+        TransitionKind::Wipe
+        | TransitionKind::RadialWipe
+        | TransitionKind::BandWipe
+        | TransitionKind::BarnDoor
+        | TransitionKind::ClockWipe
+        | TransitionKind::GradientWipe
+        | TransitionKind::CheckerWipe
+        | TransitionKind::WedgeWipe
+        | TransitionKind::RandomWipe => ([20, 140, 150], [240, 140, 50]),
+        // Reveals / iris / page geometry.
+        TransitionKind::CircleReveal
+        | TransitionKind::DiamondReveal
+        | TransitionKind::IrisRound
+        | TransitionKind::IrisBox
+        | TransitionKind::IrisCross
+        | TransitionKind::IrisDiamond
+        | TransitionKind::SplitReveal
+        | TransitionKind::Inset
+        | TransitionKind::PagePeel
+        | TransitionKind::PageTurn => ([90, 60, 170], [60, 180, 200]),
+        // Movement / rotation family.
+        TransitionKind::Slide
+        | TransitionKind::Push
+        | TransitionKind::WhipPan
+        | TransitionKind::Zoom
+        | TransitionKind::Spin
+        | TransitionKind::Flip
+        | TransitionKind::FlipOver
+        | TransitionKind::CubeSpin
+        | TransitionKind::CrossZoom
+        | TransitionKind::Split => ([170, 70, 60], [240, 190, 70]),
+        // Distort / glitch family.
+        TransitionKind::Pixelate
+        | TransitionKind::Glitch
+        | TransitionKind::Blinds
+        | TransitionKind::Mosaic
+        | TransitionKind::Ripple
+        | TransitionKind::ColorSplit
+        | TransitionKind::Checkerboard
+        | TransitionKind::RandomBlocks
+        | TransitionKind::MorphCut
+        | TransitionKind::Blur => ([50, 160, 90], [170, 60, 140]),
+    }
+}
+
+/// Paint a transition card's mini preview swatch (T2517): a
+/// two-tone diagonal split of `rect` in the kind family's
+/// [`transition_preview_colors`] — from-colour filled, to-colour
+/// bottom-right triangle. Decorative only (see that fn).
+/// Degenerate rects paint nothing.
+fn paint_transition_preview(painter: &egui::Painter, rect: egui::Rect, kind: TransitionKind) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let (from, to) = transition_preview_colors(kind);
+    painter.rect_filled(
+        rect,
+        egui::Rounding::same(3.0),
+        egui::Color32::from_rgb(from[0], from[1], from[2]),
+    );
+    let triangle = vec![rect.left_bottom(), rect.right_bottom(), rect.right_top()];
+    painter.add(egui::Shape::convex_polygon(
+        triangle,
+        egui::Color32::from_rgb(to[0], to[1], to[2]),
+        egui::Stroke::NONE,
+    ));
+}
+
 /// Render the transitions panel into `ui`: a `"Track: {name}"` label
 /// at the top when [`track_label`] is non-empty (T1371 — set
 /// [`TransitionsState::track_name`] per selected track; `None`/blank
 /// renders no label), then the cut selector (prev/next buttons plus
 /// an index slider), a kind-search box (T1074, bound to
-/// [`TransitionsState::query`]) filtering a grid of kind buttons, a
+/// [`TransitionsState::query`]) filtering a 3-column grid of kind
+/// CARDS (T2517: painted swatch + display name + web description,
+/// click selects via [`TransitionsState::set_selected_kind`]), a
 /// duration slider + drag value bounded by the SELECTED kind's own
-/// `[min, max]` range (T1743, via [`clamp_transition_duration`]), a
-/// Start/Center/End alignment radio for the selected cut (T2421,
+/// `[min, max]` range (T1743, via [`clamp_transition_duration`]),
+/// segmented Direction/Orientation/Axis/Corner param rows for
+/// kinds that take them (T2517, [`render_transition_param_controls`]),
+/// a Start/Center/End alignment radio for the selected cut (T2421,
 /// via [`TransitionsState::set_selected_alignment`]; pair cuts
 /// only — see the radio at `cut_count > 0` below), and an "Apply
 /// to all cuts" button copying the selected cut's kind+duration
@@ -3623,15 +4265,24 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
         filter_transition_kinds(&query_string)
     };
 
-    // Kind buttons grid (3 columns) over the filtered kinds; collect the
-    // click and apply it after the grid closes so no borrow is held
-    // across the closure. A blank query filters nothing away, so the
-    // grid is the full 46-kind picker exactly as before T1074.
+    // Kind cards grid (3 columns, T2517 — replacing the T1074-era
+    // name-only buttons): one card per filtered kind with a painted
+    // preview swatch, the display name and the web description
+    // (`TransitionKindInfo::description`); the selected card's name
+    // is highlighted and its swatch outlined. Clicking the swatch
+    // or the name collects the kind and applies it after the grid
+    // closes via `set_selected_kind` (which re-clamps the duration
+    // into the new kind's range, preserving in-range duration,
+    // alignment and still-supported params — T2498/T2517), so no
+    // borrow is held across the closure. A blank query filters
+    // nothing away, so the grid is the full 46-kind picker exactly
+    // as before T1074.
     let current_kind = state.selected().kind;
     let mut clicked_kind: Option<TransitionKind> = None;
     if filtered_kinds.is_empty() {
         ui.label("No transitions match your search.");
     } else {
+        let card_width = ((ui.available_width() - 12.0) / 3.0).clamp(88.0, 200.0);
         Grid::new("transition_kinds")
             .num_columns(3)
             .spacing([6.0, 6.0])
@@ -3639,9 +4290,40 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
                 for (index, info) in filtered_kinds.iter().enumerate() {
                     let kind = info.kind;
                     let selected = kind == current_kind;
-                    if ui.selectable_label(selected, info.display_name).clicked() {
-                        clicked_kind = Some(kind);
-                    }
+                    ui.set_width(card_width);
+                    ui.vertical(|ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(card_width, 30.0),
+                            egui::Sense::click(),
+                        );
+                        paint_transition_preview(ui.painter(), rect, kind);
+                        if selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                egui::Rounding::same(3.0),
+                                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                            );
+                        }
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            clicked_kind = Some(kind);
+                        }
+                        if ui
+                            .selectable_label(selected, info.display_name)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            clicked_kind = Some(kind);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(info.description).weak().small(),
+                            )
+                            .wrap(),
+                        );
+                    });
                     if (index + 1) % 3 == 0 {
                         ui.end_row();
                     }
@@ -3681,6 +4363,12 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
         });
         cut.duration_sec = clamp_transition_duration(cut.kind, cut.duration_sec);
     }
+
+    // Per-kind segmented params (T2517): Direction / Orientation /
+    // Axis / Corner rows, rendered only for kinds that take them
+    // (`param_support`); writes merge into `params` via
+    // `set_selected_param` without touching alignment/duration.
+    render_transition_param_controls(ui, state);
 
     // Alignment radio (T2421, T2413 follow-up): Start/Center/End
     // selectable labels in web radio order
@@ -3741,6 +4429,10 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
 /// - a duration `DragValue` bounded by the SELECTED kind's own
 ///   `[min, max]` range from [`kind_info`] (T1743), mirroring the
 ///   panel's duration drag value (speed 0.01, `" s"` suffix);
+/// - segmented Direction/Orientation/Axis/Corner param rows when
+///   the selected kind takes them (T2517,
+///   [`render_transition_param_controls`], shared with the window
+///   panel);
 /// - a Start/Center/End alignment radio mirroring the window
 ///   panel (T2421): `alignment_label` over
 ///   [`TransitionAlignment::ALL`]. Pair cuts only — the selected
@@ -3751,8 +4443,9 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
 /// Selection label: [`TransitionsState`] has NO cut-time field —
 /// `selected_cut` is a cut INDEX (`usize`; cut `i` sits between
 /// clips `i` and `i + 1`) and [`CutTransition`] carries only
-/// kind + duration + alignment — so there is no timeline time to
-/// format. When a transition is stored at `selected_cut` the
+/// kind + duration + alignment + params — so there is no timeline
+/// time to format. When a transition is stored at `selected_cut`
+/// the
 /// section shows `"Cut {selected_cut + 1}"` (saturating add);
 /// when none is stored it shows the weak label
 /// `"No transition selected"` rather than presenting the
@@ -3770,7 +4463,8 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
 /// duration into the new kind's range, T1743),
 /// [`TransitionsState::set_selected_duration`] (explicit
 /// [`clamp_transition_duration`] here too; double-clamping is
-/// idempotent), or [`TransitionsState::set_selected_alignment`]
+/// idempotent), [`TransitionsState::set_selected_alignment`], or
+/// [`TransitionsState::set_selected_param`] (T2517 segmented rows)
 /// — which insert the selected cut when absent, exactly like
 /// the pre-T2498 duration drag did. A no-click frame therefore
 /// leaves `state` unchanged (see the headless smoke test).
@@ -3784,7 +4478,8 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
 /// `transition`/`transition_cut_index` snapshot, renders this
 /// section over it, and copies the selected cut back into the
 /// view — [`CutTransition`] already carries kind + duration +
-/// alignment, so kind/alignment edits need no new view fields.
+/// alignment + params, so kind/alignment/param edits need no new
+/// view fields.
 /// App-side, `transition_snapshot_for_model_clip` seeds that
 /// snapshot from the stored pair transition on the cut AFTER
 /// the selected clip, and `apply_inspector_to_model_clip`
@@ -3868,6 +4563,12 @@ pub fn render_transition_section(ui: &mut Ui, state: &mut TransitionsState) {
                     }
                 });
             }
+
+            // Per-kind segmented params (T2517): Direction /
+            // Orientation / Axis / Corner rows shared with the
+            // window panel — rendered only when the selected kind
+            // takes them; a no-click frame inserts nothing.
+            render_transition_param_controls(ui, state);
 
             // Alignment radio (T2498): Start/Center/End selectable
             // labels mirroring the window panel (T2421) — collect
@@ -4037,6 +4738,7 @@ mod tests {
             kind: TransitionKind::Glitch,
             duration_sec: 42.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         cut.sanitize();
         assert_eq!(cut.duration_sec, MAX_DURATION_SEC);
@@ -4187,6 +4889,336 @@ mod tests {
             Some(TransitionAlignment::Center),
             "centered model round-trips as Center"
         );
+    }
+
+    // --- transition cards + per-kind params (T2517) -------------------------
+
+    #[test]
+    fn kind_infos_carry_web_card_descriptions() {
+        // T2517: every info row carries its web card description
+        // (TRANSITION_CARDS in apps/web/src/bridges/transition-cards.ts).
+        assert_eq!(TRANSITION_KIND_INFOS.len(), 46);
+        for info in TRANSITION_KIND_INFOS {
+            assert!(!info.description.trim().is_empty(), "{:?}", info.kind);
+        }
+        let by_kind = |kind: TransitionKind| kind_info(kind).description;
+        assert_eq!(by_kind(TransitionKind::Crossfade), "Smooth blend between clips");
+        assert_eq!(by_kind(TransitionKind::Wipe), "Wipe from one clip to another");
+        assert_eq!(by_kind(TransitionKind::Blinds), "Repeating slat reveal");
+        assert_eq!(by_kind(TransitionKind::Inset), "A rectangle grows from a corner");
+        assert_eq!(
+            by_kind(TransitionKind::PagePeel),
+            "Peel the outgoing page off from a corner"
+        );
+        assert!(
+            by_kind(TransitionKind::MorphCut).starts_with("Hides a jump cut"),
+            "morphCut web description: {}",
+            by_kind(TransitionKind::MorphCut)
+        );
+        // Native display names stay the label spellings even where
+        // the web card NAME differs (Blur vs web "Blur Dissolve").
+        assert_eq!(kind_info(TransitionKind::Blur).display_name, "Blur");
+        assert_eq!(kind_info(TransitionKind::Blur).description, "Blur out and back into the next clip");
+    }
+
+    #[test]
+    fn param_support_table_matches_web_inspector_and_defaults() {
+        // Direction, four-way (TransitionInspector DirectionSelector
+        // default options) — web defaults all "left".
+        for kind in [
+            TransitionKind::Wipe,
+            TransitionKind::Slide,
+            TransitionKind::Push,
+            TransitionKind::WhipPan,
+            TransitionKind::CubeSpin,
+            TransitionKind::FlipOver,
+            TransitionKind::CheckerWipe,
+            TransitionKind::RandomWipe,
+        ] {
+            let support = param_support(kind);
+            assert_eq!(
+                support.values_for("direction"),
+                Some(&["left", "right", "up", "down"][..]),
+                "{kind:?}"
+            );
+            assert_eq!(support.values_for("orientation"), None, "{kind:?}");
+            assert_eq!(support.values_for("corner"), None, "{kind:?}");
+            assert_eq!(param_default_for(kind, "direction"), Some("left"), "{kind:?}");
+        }
+        // PageTurn: direction left/right only.
+        assert_eq!(
+            param_support(TransitionKind::PageTurn).values_for("direction"),
+            Some(&["left", "right"][..])
+        );
+        assert_eq!(param_default_for(TransitionKind::PageTurn, "direction"), Some("left"));
+        // Blinds: orientation VALUES under the direction KEY.
+        assert_eq!(
+            param_support(TransitionKind::Blinds).values_for("direction"),
+            Some(&["vertical", "horizontal"][..])
+        );
+        assert_eq!(param_support(TransitionKind::Blinds).values_for("orientation"), None);
+        assert_eq!(param_default_for(TransitionKind::Blinds, "direction"), Some("vertical"));
+        // Orientation kinds.
+        for kind in [
+            TransitionKind::SplitReveal,
+            TransitionKind::BandWipe,
+            TransitionKind::BarnDoor,
+            TransitionKind::Split,
+        ] {
+            let support = param_support(kind);
+            assert_eq!(
+                support.values_for("orientation"),
+                Some(&["horizontal", "vertical"][..]),
+                "{kind:?}"
+            );
+            assert_eq!(support.values_for("direction"), None, "{kind:?}");
+            assert_eq!(param_default_for(kind, "orientation"), Some("horizontal"), "{kind:?}");
+        }
+        // Corner kinds (pagePeel defaults bottomRight, inset topLeft).
+        for kind in [TransitionKind::PagePeel, TransitionKind::Inset] {
+            let support = param_support(kind);
+            assert!(support.corner, "{kind:?}");
+            assert_eq!(
+                support.values_for("corner"),
+                Some(&["topLeft", "topRight", "bottomLeft", "bottomRight"][..]),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(param_default_for(TransitionKind::PagePeel, "corner"), Some("bottomRight"));
+        assert_eq!(param_default_for(TransitionKind::Inset, "corner"), Some("topLeft"));
+        // Flip: params.axis (not orientation).
+        assert_eq!(
+            param_support(TransitionKind::Flip).values_for("axis"),
+            Some(&["horizontal", "vertical"][..])
+        );
+        assert_eq!(param_support(TransitionKind::Flip).values_for("orientation"), None);
+        assert_eq!(param_default_for(TransitionKind::Flip, "axis"), Some("horizontal"));
+        // Unsupported kinds (incl. spin — inspector renders only
+        // `rotations`, despite the web card's hasDirection flag):
+        // every segmented key hidden.
+        for kind in [
+            TransitionKind::Crossfade,
+            TransitionKind::FilmDissolve,
+            TransitionKind::AdditiveDissolve,
+            TransitionKind::Zoom,
+            TransitionKind::Blur,
+            TransitionKind::Spin,
+            TransitionKind::DipToBlack,
+            TransitionKind::MorphCut,
+        ] {
+            let support = param_support(kind);
+            assert!(!support.has_any(), "{kind:?} supports no segmented params");
+            for key in TRANSITION_PARAM_KEYS {
+                assert_eq!(support.values_for(key), None, "{kind:?} {key}");
+                assert_eq!(param_default_for(kind, key), None, "{kind:?} {key}");
+            }
+        }
+        // Every kind: supported keys have a default inside the
+        // allowed values; unsupported keys default to None.
+        for kind in TransitionKind::ALL.iter().copied() {
+            for key in TRANSITION_PARAM_KEYS {
+                match param_support(kind).values_for(key) {
+                    Some(values) => {
+                        let default = param_default_for(kind, key)
+                            .unwrap_or_else(|| panic!("{kind:?} {key} needs a default"));
+                        assert!(values.contains(&default), "{kind:?} {key}={default}");
+                    }
+                    None => assert_eq!(param_default_for(kind, key), None, "{kind:?} {key}"),
+                }
+            }
+        }
+        // Effective (displayed) value: stored-valid wins, else web default.
+        let mut wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        assert_eq!(effective_param_value(&wipe, "direction").as_deref(), Some("left"));
+        assert!(wipe.set_kind_param("direction", "right"));
+        assert_eq!(effective_param_value(&wipe, "direction").as_deref(), Some("right"));
+        // Invalid stored values are rejected by the validated setter.
+        assert!(!wipe.set_kind_param("direction", "diagonal"));
+        assert_eq!(wipe.param_str("direction"), Some("right"));
+        let peel = CutTransition::new(TransitionKind::PagePeel, 1.0);
+        assert_eq!(effective_param_value(&peel, "corner").as_deref(), Some("bottomRight"));
+        let fade = CutTransition::default();
+        assert_eq!(effective_param_value(&fade, "direction"), None);
+    }
+
+    #[test]
+    fn transition_preview_colors_differ_by_kind_family() {
+        for kind in TransitionKind::ALL.iter().copied() {
+            let (from, to) = transition_preview_colors(kind);
+            assert_ne!(from, to, "{kind:?} swatch is two-tone");
+        }
+        assert_ne!(
+            transition_preview_colors(TransitionKind::Wipe),
+            transition_preview_colors(TransitionKind::Crossfade)
+        );
+    }
+
+    #[test]
+    fn card_selection_setter_preserves_duration_alignment_and_supported_params() {
+        // T2517/T2498: clicking a card writes through
+        // `set_selected_kind`; an in-range duration, the stored
+        // alignment and still-supported params survive the switch.
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(TransitionKind::Wipe, 0.5, TransitionAlignment::End),
+        );
+        assert!(state.set_selected_direction("right"));
+        state.set_selected_kind(TransitionKind::Slide);
+        assert_eq!(state.selected().kind, TransitionKind::Slide);
+        assert_eq!(state.selected().duration_sec, 0.5, "in-range duration preserved");
+        assert_eq!(state.selected().alignment, TransitionAlignment::End);
+        assert_eq!(
+            state.selected_param_str("direction").as_deref(),
+            Some("right"),
+            "slide also takes direction, so the param carries over"
+        );
+        // Switching to a kind that takes no segmented params keeps
+        // duration/alignment but prunes the stale direction.
+        state.set_selected_kind(TransitionKind::Flash);
+        assert_eq!(state.selected().kind, TransitionKind::Flash);
+        assert_eq!(state.selected().duration_sec, 0.5);
+        assert_eq!(state.selected().alignment, TransitionAlignment::End);
+        assert_eq!(state.selected_param_str("direction"), None, "pruned for Flash");
+        let model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(model.transition_type, "flash");
+        assert_eq!(
+            model.params.get("alignment"),
+            Some(&serde_json::Value::String("end".to_string()))
+        );
+        assert!(!model.params.contains_key("direction"), "{model:?}");
+    }
+
+    #[test]
+    fn param_write_read_round_trip_via_model_mirror_preserves_alignment() {
+        // Write direction on a Start-aligned wipe: both keys land in
+        // the model params (merge — neither write clobbers the other).
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(TransitionKind::Wipe, 0.75, TransitionAlignment::Start),
+        );
+        assert!(state.set_selected_direction("right"));
+        assert!(!state.set_selected_direction("diagonal"), "off-list value rejected");
+        assert_eq!(state.selected_param_str("direction").as_deref(), Some("right"));
+        assert!(!state.set_selected_orientation("horizontal"), "wipe takes no orientation");
+        let model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(
+            model.params.get("direction"),
+            Some(&serde_json::Value::String("right".to_string()))
+        );
+        assert_eq!(
+            model.params.get("alignment"),
+            Some(&serde_json::Value::String("start".to_string())),
+            "alignment survives the direction write: {model:?}"
+        );
+        // Read back: equal cut (alignment lifted out of the map).
+        assert_eq!(
+            CutTransition::from_model(&model),
+            Some(state.selected().clone()),
+            "param + alignment round-trip"
+        );
+        // Switching alignment to Center clears only its own key.
+        state.set_selected_alignment(TransitionAlignment::Center);
+        let centered = state.selected().to_model("t", "a", Some("b"));
+        assert!(!centered.params.contains_key("alignment"), "{centered:?}");
+        assert_eq!(
+            centered.params.get("direction"),
+            Some(&serde_json::Value::String("right".to_string())),
+            "direction survives the alignment write"
+        );
+
+        // Corner kind: kind switch prunes direction, corner writes + reads.
+        state.set_selected_kind(TransitionKind::Inset);
+        assert_eq!(state.selected_param_str("direction"), None, "pruned for inset");
+        assert!(state.set_selected_corner("bottomLeft"));
+        let inset_model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(
+            inset_model.params.get("corner"),
+            Some(&serde_json::Value::String("bottomLeft".to_string()))
+        );
+        assert_eq!(
+            CutTransition::from_model(&inset_model).and_then(|cut| {
+                assert_eq!(cut.alignment, TransitionAlignment::Center);
+                cut.param_str("corner").map(str::to_string)
+            }),
+            Some("bottomLeft".to_string())
+        );
+
+        // Orientation kind round-trip.
+        state.set_selected_kind(TransitionKind::SplitReveal);
+        assert_eq!(state.selected_param_str("corner"), None, "pruned for splitReveal");
+        assert!(state.set_selected_orientation("vertical"));
+        let split_model = state.selected().to_model("t", "a", Some("b"));
+        assert_eq!(
+            CutTransition::from_model(&split_model)
+                .and_then(|cut| cut.param_str("orientation").map(str::to_string)),
+            Some("vertical".to_string())
+        );
+
+        // Non-segmented web params survive read-modify-write verbatim.
+        let mut src = model_transition("t2", "a", Some("b"), None, "wipe", 0.75);
+        src.params.insert(
+            "direction".to_string(),
+            serde_json::Value::String("up".to_string()),
+        );
+        src.params.insert(
+            "softness".to_string(),
+            serde_json::Value::Number(serde_json::Number::from_f64(0.25).expect("0.25 finite")),
+        );
+        let cut = CutTransition::from_model(&src).expect("wipe model converts");
+        assert_eq!(cut.param_str("direction"), Some("up"));
+        assert_eq!(cut.params.get("softness").and_then(serde_json::Value::as_f64), Some(0.25));
+        let back = cut.to_model("t2", "a", Some("b"));
+        assert_eq!(back.params.get("softness"), src.params.get("softness"));
+        assert_eq!(back.params.get("direction"), src.params.get("direction"));
+    }
+
+    #[test]
+    fn set_selected_param_rejects_unsupported_without_inserting() {
+        // Default selection is a crossfade (no segmented params):
+        // every write is rejected BEFORE any cut is inserted.
+        let mut state = TransitionsState::default();
+        assert!(!state.set_selected_direction("left"));
+        assert!(!state.set_selected_param("corner", "topLeft"));
+        assert!(!state.set_selected_param("orientation", "horizontal"));
+        assert!(!state.set_selected_param("axis", "horizontal"));
+        assert!(!state.set_selected_param("bogus", "left"));
+        assert!(state.is_empty(), "rejected writes insert nothing");
+        // Stored crossfade: still rejected, stored cut untouched.
+        state.set_cut(0, CutTransition::new(TransitionKind::Crossfade, 1.0));
+        assert!(!state.set_selected_corner("topLeft"));
+        assert!(state.selected().params.is_empty());
+    }
+
+    #[test]
+    fn render_param_rows_no_click_smoke_leaves_state_unchanged() {
+        // T2517: a stored direction-kind cut renders its segmented
+        // rows in both surfaces; with no pointer input nothing is
+        // applied (no params inserted/pruned, alignment kept).
+        let mut state = TransitionsState::default();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(TransitionKind::Wipe, 0.75, TransitionAlignment::Start),
+        );
+        assert!(state.set_selected_direction("right"));
+        let before = state.clone();
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_transitions_panel(ui, &mut state, 1);
+            });
+        });
+        assert_eq!(state, before, "no-click panel render must not mutate state");
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_transition_section(ui, &mut state);
+            });
+        });
+        assert_eq!(state, before, "no-click section render must not mutate state");
     }
 
     // --- state: track identity label (T1371) --------------------------------
@@ -4428,6 +5460,7 @@ mod tests {
             kind: TransitionKind::Zoom,
             duration_sec: 99.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         let model = cut.to_model("t3", "a", Some("b"));
         assert_eq!(model.duration, MAX_DURATION_SEC);
@@ -4437,6 +5470,7 @@ mod tests {
             kind: TransitionKind::Zoom,
             duration_sec: f64::NAN,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         assert_eq!(nan_cut.to_model("t4", "a", Some("b")).duration, DEFAULT_DURATION_SEC);
 
@@ -4581,6 +5615,7 @@ mod tests {
             kind: TransitionKind::Crossfade,
             duration_sec: 99.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         assert_eq!(
             build_xfade_args(&cut, 1.0),
@@ -4592,6 +5627,7 @@ mod tests {
             kind: TransitionKind::Crossfade,
             duration_sec: 0.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         assert_eq!(
             build_xfade_args(&low, 1.0),
@@ -4605,6 +5641,7 @@ mod tests {
                 kind: TransitionKind::Wipe,
                 duration_sec: bad,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             };
             assert_eq!(
                 build_xfade_args(&cut, 1.0),
@@ -4937,6 +5974,7 @@ mod tests {
             kind: TransitionKind::Wipe,
             duration_sec: 0.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         assert_eq!(
             transition_window_for_cut(10.0, 4.0, &raw_zero, TransitionEdge::In),
@@ -5015,7 +6053,7 @@ mod tests {
     fn from_model_round_trips_and_rejects_unknown_kinds() {
         let cut = CutTransition::new(TransitionKind::Wipe, 0.75);
         let model = cut.to_model("t1", "a", Some("b"));
-        assert_eq!(CutTransition::from_model(&model), Some(cut));
+        assert_eq!(CutTransition::from_model(&model), Some(cut.clone()));
         assert_eq!(from_model(&model), Some(cut));
 
         // Unknown wire strings are None, never coerced to a default.
@@ -5051,7 +6089,7 @@ mod tests {
         // Pair transition: out of clip A, in of clip B.
         assert_eq!(
             transition_for_clip("b", &transitions, TransitionEdge::In, 10.0),
-            Some(wipe)
+            Some(wipe.clone())
         );
         assert_eq!(
             transition_for_clip("a", &transitions, TransitionEdge::Out, 10.0),
@@ -5092,6 +6130,7 @@ mod tests {
                 kind: TransitionKind::Slide,
                 duration_sec: 0.5,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             })
         );
         assert_eq!(
@@ -6218,6 +7257,7 @@ mod tests {
             kind: TransitionKind::Zoom,
             duration_sec: 99.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         apply_transitions_to_track(&mut track, &[raw]);
 
@@ -6639,7 +7679,7 @@ mod tests {
         let zoom = CutTransition::new(TransitionKind::Zoom, 1.25);
         // Unsorted input on purpose: "first key" is the smallest cut
         // index (BTreeMap order), not the first input entry.
-        let state = seed_transitions_state(&[(5, zoom), (2, wipe)]);
+        let state = seed_transitions_state(&[(5, zoom.clone()), (2, wipe.clone())]);
         assert_eq!(state.len(), 2);
         assert_eq!(state.get(2), Some(wipe));
         assert_eq!(state.get(5), Some(zoom));
@@ -6659,13 +7699,15 @@ mod tests {
             kind: TransitionKind::Glitch,
             duration_sec: 99.0,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         let last = CutTransition {
             kind: TransitionKind::Zoom,
             duration_sec: f64::NAN,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
-        let state = seed_transitions_state(&[(1, raw), (1, last), (3, raw)]);
+        let state = seed_transitions_state(&[(1, raw.clone()), (1, last), (3, raw)]);
         assert_eq!(state.len(), 2, "duplicate index collapses");
         assert_eq!(
             state.get(1),
@@ -6691,7 +7733,7 @@ mod tests {
 
         let flash = CutTransition::new(TransitionKind::Flash, 0.3);
         let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
-        load_cuts_into_state(&mut state, &[(7, flash), (1, wipe)]);
+        load_cuts_into_state(&mut state, &[(7, flash.clone()), (1, wipe.clone())]);
 
         assert_eq!(state.len(), 2);
         assert_eq!(state.get(0), None, "stale cuts replaced, not merged");
@@ -6777,6 +7819,7 @@ mod tests {
                 kind: TransitionKind::Flash,
                 duration_sec: 1.0,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             }),
             "per-kind max preserved, not the global clamp"
         );
@@ -6805,6 +7848,7 @@ mod tests {
                 kind: TransitionKind::Flash,
                 duration_sec: 0.3,
                 alignment: TransitionAlignment::End,
+                params: BTreeMap::new(),
             }),
             "Flash default on non-finite input; End alignment carried (T2423)"
         );
@@ -6888,6 +7932,7 @@ mod tests {
                 kind: TransitionKind::FilmBurn,
                 duration_sec: 0.25,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             }
         );
     }
@@ -7238,6 +8283,7 @@ mod tests {
                 kind: TransitionKind::Crossfade,
                 duration_sec: 0.0,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             },
         );
         hand.cuts.insert(
@@ -7246,6 +8292,7 @@ mod tests {
                 kind: TransitionKind::Crossfade,
                 duration_sec: f64::NAN,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             },
         );
         hand.cuts.insert(
@@ -7254,6 +8301,7 @@ mod tests {
                 kind: TransitionKind::Crossfade,
                 duration_sec: -1.0,
                 alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
             },
         );
         hand.cuts.insert(
@@ -7383,6 +8431,7 @@ mod tests {
             kind: TransitionKind::Crossfade,
             duration_sec,
             alignment: TransitionAlignment::Center,
+            params: BTreeMap::new(),
         };
         // Base map/times: cut 0 -> 2.0s at 5s, cut 1 -> 1.0s at 10s,
         // cut 2 -> 0.5s at 20s. Every px/scroll/cut-time product
@@ -7704,6 +8753,7 @@ mod tests {
             kind: TransitionKind::Crossfade,
             duration_sec,
             alignment,
+            params: BTreeMap::new(),
         };
         let cuts: BTreeMap<usize, CutTransition> = [
             (0, aligned(2.0, TransitionAlignment::Start)),
@@ -7796,7 +8846,7 @@ mod tests {
         let model = centered.to_model("t", "a", Some("b"));
         assert!(model.params.is_empty(), "center writes no alignment param");
         assert_eq!(model.alignment(), TransitionAlignment::Center);
-        assert_eq!(CutTransition::from_model(&model), Some(centered));
+        assert_eq!(CutTransition::from_model(&model), Some(centered.clone()));
 
         // Start/End write params.alignment (never a top-level key).
         for (alignment, wire) in [
@@ -7815,7 +8865,7 @@ mod tests {
                 "{wire}"
             );
             assert_eq!(model.alignment(), alignment, "{wire}");
-            assert_eq!(CutTransition::from_model(&model), Some(cut), "{wire}");
+            assert_eq!(CutTransition::from_model(&model), Some(cut.clone()), "{wire}");
             let json = serde_json::to_string(&model).unwrap();
             assert!(json.contains(&format!("\"alignment\":\"{wire}\"")), "{json}");
             // Edge models carry it too (clip-edge windows ignore it).
@@ -7940,9 +8990,9 @@ mod tests {
         let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
         let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
         let zoom = CutTransition::new(TransitionKind::Zoom, 1.5);
-        state.set_cut(9, zoom);
-        state.set_cut(1, wipe);
-        state.set_cut(5, glitch);
+        state.set_cut(9, zoom.clone());
+        state.set_cut(1, wipe.clone());
+        state.set_cut(5, glitch.clone());
         state.selected_cut = 5;
         state.track_name = Some("V2".to_string());
         state.set_query("wi");
@@ -7985,8 +9035,8 @@ mod tests {
         let mut state = TransitionsState::default();
         let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
         let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
-        state.set_cut(1, wipe);
-        state.set_cut(5, glitch);
+        state.set_cut(1, wipe.clone());
+        state.set_cut(5, glitch.clone());
         state.selected_cut = 3;
 
         assert!(!remove_selected_transition(&mut state));
@@ -8006,9 +9056,9 @@ mod tests {
         let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
         let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
         let zoom = CutTransition::new(TransitionKind::Zoom, 1.5);
-        state.set_cut(1, wipe);
-        state.set_cut(5, glitch);
-        state.set_cut(9, zoom);
+        state.set_cut(1, wipe.clone());
+        state.set_cut(5, glitch.clone());
+        state.set_cut(9, zoom.clone());
         state.selected_cut = 9;
         state.track_name = Some("V2".to_string());
         state.set_query("wi");

@@ -41,6 +41,16 @@
 //!   are now, reusing prior derived clips by sorted index so their
 //!   ids/volume/metadata survive edits (web also keeps effects
 //!   there; see Deviations).
+//! - Audio analysis (T2515): [`find_audio_offset`] /
+//!   [`find_audio_offset_with_options`] (GCC-PHAT over decimated
+//!   signals, `packages/core/src/multicam/audio-sync.ts:57-142`)
+//!   and [`analyze_multicam_drift`] (per-block normalised
+//!   cross-correlation fitted to a linear clock model,
+//!   `packages/core/src/multicam/drift.ts:61-231`, the pure core
+//!   behind `apps/web/src/workers/multicam-analysis-worker.ts`).
+//!   These are the producers of the `audio_offset` values
+//!   [`compute_angle_offsets`]' Audio branch consumes; nothing
+//!   here decodes media (see below).
 //!
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
 //! the record/insert-time rebuild invocations
@@ -60,7 +70,16 @@
 //! no `model.rs` dependency on purpose: the typed
 //! `Project.multicam_sources` field lands separately (spec §3.1) and
 //! the app commit path (flush mirror -> apply -> reseed) is future
-//! integration work (§3.2 "Commit path").
+//! integration work (§3.2 "Commit path"). Audio *decode* is also
+//! app-side (T2515): the analysis fns take caller-supplied mono
+//! `f32` samples — e.g. an ffmpeg decode to mono `f32le` in the
+//! export/preview paths (`waveform.rs:decode_args` is the existing
+//! mono-8kHz precedent) — and no sample extraction is faked here.
+//! The worker message loop (`multicam-analysis-worker.ts:17-32`)
+//! and the chunk-streaming variant (`findAudioOffsetStreaming`,
+//! `audio-sync-stream.ts:185-230`, async `AudioChunkSource` IO with
+//! an envelope coarse pass) are likewise not ported; the in-memory
+//! estimator they refine/wrap is.
 //!
 //! # Deviations from web
 //!
@@ -215,6 +234,34 @@
 //!   unchanged runs leave prior derived clips untouched in place.
 //!   The unchanged comparison also drops web's retime-key check
 //!   (`:313`): native runs/clips carry no retime (T2484 subset).
+//! - Analysis deviations (T2515): the radix-2 FFT is web's
+//!   (`packages/core/src/audio/fft.ts:37-113`) in `f64` instead of
+//!   its `f32` tables, so peaks/confidences match web to rounding
+//!   rather than bit-for-bit; complexity is web's (no direct-
+//!   correlation fallback was needed). The task-prescribed
+//!   [`find_audio_offset`] wrapper assumes one shared sample rate
+//!   (web `findAudioOffset` takes two rates — see
+//!   [`find_audio_offset_with_options`]) and encodes web's refusal
+//!   as `None` exactly when the detailed confidence is 0 (too
+//!   short, silent, or non-finite: web returns
+//!   `{offsetSeconds: 0, confidence: 0}` / a zero-confidence peak
+//!   and its callers branch on `confidence > 0`,
+//!   `multicam-workflow.ts:214`; stricter web gates —
+//!   `sync-clips.ts` `MIN_SYNC_CONFIDENCE = 0.5`, the legacy
+//!   workflow's `< 0.2` refusal at `multicam-workflow.ts:247` —
+//!   stay the caller's). The two estimators' signs are NOT
+//!   unified, bug-for-bug with web: GCC-PHAT returns `a - b`
+//!   (reference media time minus target media time of one sound;
+//!   the [`MulticamAngle::offset`] / [`AngleSyncInput::audio_offset`]
+//!   convention, `audio-sync.ts:11-14`), while the drift block
+//!   lag returns `b - a` (`drift.ts:119-122`; its intercept is
+//!   consumed directly by the legacy `MultiCamGroup` workflow,
+//!   `multicam-workflow.ts:211-215`, whose `multicamSourceTime`
+//!   convention is `source_time - timeline_time`), so feeding a
+//!   drift intercept into `audio_offset` requires negation.
+//!   Non-positive/non-finite rates or windows, which JS turns
+//!   into NaN/Infinity-length loops, yield empty/zero/`None`
+//!   here instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2088,6 +2135,725 @@ pub fn reconcile_multicam_audio(
         }
         clips.extend(made);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audio analysis: sync offsets + clock drift (T2515;
+// `packages/core/src/multicam/audio-sync.ts`, `.../drift.ts`)
+// ---------------------------------------------------------------------------
+//
+// Pure math on caller-supplied mono `f32` samples; no decode, no
+// worker messaging, no IO (see module deviations). Web's two
+// estimators and their opposite lag signs are preserved verbatim:
+// [`correlate_decimated`] searches `c[d] = sum t[n + d] * r[n]` and
+// returns `-(d + delta) / rate` (`audio-sync.ts:141`), while
+// [`fft_block_offset`] searches the target start that contains the
+// reference block and returns `lag / rate` (`drift.ts:120`).
+
+/// `nextPow2` (`audio-sync.ts:31-35`, `drift.ts:26-30`): smallest
+/// power of two `>= n` (`n <= 1` yields 1, as web).
+pub fn next_pow2(n: usize) -> usize {
+    let mut p = 1usize;
+    while p < n {
+        p *= 2;
+    }
+    p
+}
+
+/// JS `Math.round` (half toward +infinity), which Rust `f64::round`
+/// (half away from zero) differs on for negative halves.
+fn js_round(value: f64) -> f64 {
+    if value.is_finite() {
+        (value + 0.5).floor()
+    } else {
+        value
+    }
+}
+
+fn bit_reversed_index(index: usize, bits: u32) -> usize {
+    let mut reversed = 0usize;
+    for shift in 0..bits {
+        reversed = (reversed << 1) | ((index >> shift) & 1);
+    }
+    reversed
+}
+
+/// Radix-2 butterflies exactly as web `FFT.forward`'s inner loops
+/// (`fft.ts:46-68`), on already bit-reversed inputs. `len` is a
+/// power of two (callers pad to [`next_pow2`]).
+fn fft_butterflies(real: &mut [f64], imag: &mut [f64]) {
+    let n = real.len();
+    if n <= 1 {
+        return;
+    }
+    let half_size = n / 2;
+    let mut cos_table = vec![0.0_f64; half_size];
+    let mut sin_table = vec![0.0_f64; half_size];
+    for (i, (cos, sin)) in cos_table.iter_mut().zip(sin_table.iter_mut()).enumerate() {
+        let angle = (-2.0 * std::f64::consts::PI * i as f64) / n as f64;
+        *cos = angle.cos();
+        *sin = angle.sin();
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half_len = len / 2;
+        let table_step = n / len;
+        let mut i = 0usize;
+        while i < n {
+            for j in 0..half_len {
+                let t_idx = j * table_step;
+                let cos = cos_table[t_idx];
+                let sin = sin_table[t_idx];
+                let even_idx = i + j;
+                let odd_idx = i + j + half_len;
+                let t_real = real[odd_idx] * cos - imag[odd_idx] * sin;
+                let t_imag = real[odd_idx] * sin + imag[odd_idx] * cos;
+                real[odd_idx] = real[even_idx] - t_real;
+                imag[odd_idx] = imag[even_idx] - t_imag;
+                real[even_idx] += t_real;
+                imag[even_idx] += t_imag;
+            }
+            i += len;
+        }
+        len *= 2;
+    }
+}
+
+/// Forward FFT of a power-of-two-length real input (`fft.ts:37-71`),
+/// in `f64` where web uses `f32` (see module deviations).
+fn fft_forward(input: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = input.len();
+    let mut real = vec![0.0_f64; n];
+    let mut imag = vec![0.0_f64; n];
+    if n == 0 {
+        return (real, imag);
+    }
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        real[bit_reversed_index(i, bits)] = input[i];
+    }
+    fft_butterflies(&mut real, &mut imag);
+    (real, imag)
+}
+
+/// Inverse FFT (`fft.ts:73-113`): conjugate, forward-transform,
+/// scale by `1 / n`; returns the real part.
+fn fft_inverse(real: &[f64], imag: &[f64]) -> Vec<f64> {
+    let n = real.len();
+    let mut out_real = vec![0.0_f64; n];
+    let mut out_imag = vec![0.0_f64; n];
+    if n == 0 {
+        return out_real;
+    }
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let reversed = bit_reversed_index(i, bits);
+        out_real[reversed] = real[i];
+        out_imag[reversed] = -imag[i];
+    }
+    fft_butterflies(&mut out_real, &mut out_imag);
+    for value in &mut out_real {
+        *value /= n as f64;
+    }
+    out_real
+}
+
+/// `AudioOffsetResult` (`audio-sync.ts:25-29`): a measured offset
+/// and its 0..1 confidence. Confidence 0 is web's refusal encoding
+/// (silence/short/unrelated inputs can still carry a nominal
+/// offset, which callers must not consume — see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOffsetResult {
+    /// Shared-timeline time of the target's media time 0 (seconds).
+    pub offset_seconds: f64,
+    /// 0..1 peak sharpness against the rest of the correlation.
+    pub confidence: f64,
+}
+
+/// `AudioOffsetOptions` (`audio-sync.ts:16-23`); `None` fields take
+/// web's defaults (4000 Hz analysis rate, 120 s search, 180 s window).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOffsetOptions {
+    /// Rate both signals are decimated to before correlating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_rate: Option<f64>,
+    /// Largest |offset| searched (seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_offset_seconds: Option<f64>,
+    /// Only the first this-many seconds of each signal are analysed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<f64>,
+}
+
+/// Box-average decimation (anti-aliased) of the first `seconds` of
+/// `samples` to `rate`, mean removed (`decimateForSync`,
+/// `audio-sync.ts:38-55`). This is the windowing web's GCC-PHAT
+/// path applies (no taper/Hann window is used on either analysis
+/// path); `resample_at` below is the drift path's linear variant.
+/// Non-positive/non-finite rates yield an empty vec.
+pub fn decimate_for_sync(
+    samples: &[f32],
+    sample_rate: f64,
+    rate: f64,
+    seconds: f64,
+) -> Vec<f32> {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 || !rate.is_finite() || rate <= 0.0 {
+        return Vec::new();
+    }
+    let available_f = (seconds * sample_rate).floor();
+    let available = if !(available_f > 0.0) {
+        0usize
+    } else if available_f >= samples.len() as f64 {
+        samples.len()
+    } else {
+        available_f as usize
+    };
+    let out_length_f = ((available as f64 / sample_rate) * rate).floor();
+    let out_length = if !(out_length_f > 0.0) {
+        0usize
+    } else {
+        out_length_f as usize
+    };
+    let ratio = sample_rate / rate;
+    if !ratio.is_finite() {
+        return vec![0.0_f32; out_length];
+    }
+    let mut out = vec![0.0_f32; out_length];
+    for i in 0..out_length {
+        let from = (i as f64 * ratio).floor() as i64;
+        let mut to = ((i + 1) as f64 * ratio).floor() as i64;
+        if to > available as i64 {
+            to = available as i64;
+        }
+        if to < from + 1 {
+            to = from + 1;
+        }
+        let mut sum = 0.0_f64;
+        let mut j = from;
+        while j < to {
+            sum += if j >= 0 {
+                samples.get(j as usize).copied().unwrap_or(0.0) as f64
+            } else {
+                0.0
+            };
+            j += 1;
+        }
+        out[i] = (sum / (to - from) as f64) as f32;
+    }
+    if out_length > 0 {
+        let mean =
+            out.iter().map(|sample| *sample as f64).sum::<f64>() / out_length as f64;
+        for sample in &mut out {
+            *sample = (*sample as f64 - mean) as f32;
+        }
+    }
+    out
+}
+
+/// GCC-PHAT of two signals already decimated to `rate` (mean
+/// removed), searching lags within `max_lag` samples of `rate`
+/// (`correlateDecimated`, `audio-sync.ts:75-142`). The returned
+/// offset is `a - b`: a sound at reference media time `a` and
+/// target media time `b` gives `offset_seconds = a - b`, i.e. the
+/// shared time of the target's media time 0 when the reference's
+/// media time 0 plays at shared time 0 — the
+/// [`MulticamAngle::offset`] convention. Silence is web-faithful
+/// at this layer: every correlation value is 0, the first lag
+/// wins, and confidence is 0 (use [`find_audio_offset`] for the
+/// refusing wrapper).
+pub fn correlate_decimated(
+    r: &[f32],
+    t: &[f32],
+    rate: f64,
+    max_lag: i64,
+) -> AudioOffsetResult {
+    let refused = AudioOffsetResult {
+        offset_seconds: 0.0,
+        confidence: 0.0,
+    };
+    if !rate.is_finite() || rate <= 0.0 {
+        return refused;
+    }
+    if (r.len() as f64) < rate / 10.0 || (t.len() as f64) < rate / 10.0 {
+        return refused;
+    }
+    let size = next_pow2(r.len() + t.len());
+    let mut r_padded = vec![0.0_f64; size];
+    for (index, sample) in r.iter().enumerate() {
+        r_padded[index] = *sample as f64;
+    }
+    let mut t_padded = vec![0.0_f64; size];
+    for (index, sample) in t.iter().enumerate() {
+        t_padded[index] = *sample as f64;
+    }
+    let (rs_real, rs_imag) = fft_forward(&r_padded);
+    let (ts_real, ts_imag) = fft_forward(&t_padded);
+    let mut real = vec![0.0_f64; size];
+    let mut imag = vec![0.0_f64; size];
+    let mut mags = vec![0.0_f64; size];
+    let mut peak_mag = 0.0_f64;
+    for i in 0..size {
+        // S = T * conj(R); the inverse transform is c[d] = sum_n t[n + d] r[n].
+        let re = ts_real[i] * rs_real[i] + ts_imag[i] * rs_imag[i];
+        let im = ts_imag[i] * rs_real[i] - ts_real[i] * rs_imag[i];
+        let mag = re.hypot(im);
+        mags[i] = mag;
+        if mag > peak_mag {
+            peak_mag = mag;
+        }
+        real[i] = re;
+        imag[i] = im;
+    }
+    // PHAT weighting, regularised so silent bins do not become noise.
+    let floor = peak_mag * 1e-4 + 1e-30;
+    for i in 0..size {
+        let w = 1.0 / (mags[i] + floor);
+        real[i] *= w;
+        imag[i] *= w;
+    }
+    let c = fft_inverse(&real, &imag);
+    let at = |d: i64| -> f64 {
+        let size_i = size as i64;
+        c[((d % size_i) + size_i).rem_euclid(size_i) as usize]
+    };
+    let lo = -max_lag.min(t.len() as i64 - 1);
+    let hi = max_lag.min(r.len() as i64 - 1);
+    if hi < lo {
+        return refused;
+    }
+    let mut best_d = 0_i64;
+    let mut best = f64::NEG_INFINITY;
+    let mut d = lo;
+    while d <= hi {
+        let value = at(d);
+        if value > best {
+            best = value;
+            best_d = d;
+        }
+        d += 1;
+    }
+    // Parabolic refinement around the peak.
+    let y0 = at(best_d - 1);
+    let y1 = at(best_d);
+    let y2 = at(best_d + 1);
+    let denom = y0 - 2.0 * y1 + y2;
+    let delta = if denom < 0.0 {
+        js_max(-0.5, js_min(0.5, (0.5 * (y0 - y2)) / denom))
+    } else {
+        0.0
+    };
+    // Peak-to-sidelobe ratio outside a small guard band around the peak.
+    let guard = js_round(rate * 0.01) as i64;
+    let stride = ((hi - lo) / 20000).max(1);
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0_usize;
+    let mut d = lo;
+    while d <= hi {
+        if (d - best_d).abs() > guard {
+            let value = at(d);
+            sum += value;
+            sum_sq += value * value;
+            count += 1;
+        }
+        d += stride;
+    }
+    let mean = if count > 0 {
+        sum / count as f64
+    } else {
+        0.0
+    };
+    let std = if count > 0 {
+        (sum_sq / count as f64 - mean * mean).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    let psr = if std > 0.0 { (best - mean) / std } else { 0.0 };
+    let confidence = (psr / 14.0).clamp(0.0, 1.0);
+    AudioOffsetResult {
+        offset_seconds: -(best_d as f64 + delta) / rate,
+        confidence,
+    }
+}
+
+/// Web `findAudioOffset` (`audio-sync.ts:57-69`): decimate each
+/// signal (possibly at different rates) to the analysis rate over
+/// the window, then GCC-PHAT correlate. Defaults: 4000 Hz, 180 s
+/// window, 120 s search. Returns web's refusal encoding
+/// (confidence 0) rather than `None` — see [`find_audio_offset`].
+pub fn find_audio_offset_with_options(
+    reference: &[f32],
+    reference_rate: f64,
+    target: &[f32],
+    target_rate: f64,
+    options: &AudioOffsetOptions,
+) -> AudioOffsetResult {
+    let rate = options.analysis_rate.unwrap_or(4000.0);
+    let window_seconds = options.window_seconds.unwrap_or(180.0);
+    let r = decimate_for_sync(reference, reference_rate, rate, window_seconds);
+    let t = decimate_for_sync(target, target_rate, rate, window_seconds);
+    let max_lag = js_round(options.max_offset_seconds.unwrap_or(120.0) * rate) as i64;
+    correlate_decimated(&r, &t, rate, max_lag)
+}
+
+/// Shared-rate convenience over web `findAudioOffset` (T2515
+/// prescribed signature): both signals are mono samples at
+/// `sample_rate`, searched within `+/-max_offset_sec`, at web's
+/// default window/analysis rate. The result is the target's
+/// media-0 offset (`a - b`, [`MulticamAngle::offset`] convention)
+/// suitable for [`AngleSyncInput::audio_offset`] (values are
+/// relative to the first angle, whose own offset is defined as 0
+/// by [`compute_angle_offsets`]). Returns `None` exactly when the
+/// detailed confidence is 0 — silences, sub-0.1 s analysis
+/// windows, and non-finite inputs (web's confidence-0 refusal;
+/// see module deviations for stricter caller-side gates).
+pub fn find_audio_offset(
+    reference: &[f32],
+    other: &[f32],
+    sample_rate: f64,
+    max_offset_sec: f64,
+) -> Option<f64> {
+    let result = find_audio_offset_with_options(
+        reference,
+        sample_rate,
+        other,
+        sample_rate,
+        &AudioOffsetOptions {
+            max_offset_seconds: Some(max_offset_sec),
+            ..AudioOffsetOptions::default()
+        },
+    );
+    if result.confidence > 0.0 && result.offset_seconds.is_finite() {
+        Some(result.offset_seconds)
+    } else {
+        None
+    }
+}
+
+/// Linear-interpolation resample of one window (`resampleAt`,
+/// `drift.ts:32-51`): `floor(duration * target_rate)` samples from
+/// `start_time`, positions outside the signal read as 0 and the
+/// final sample repeats (web `right = min(len - 1, left + 1)`).
+/// Non-positive/non-finite rates yield an empty vec.
+pub fn resample_at(
+    samples: &[f32],
+    sample_rate: f64,
+    start_time: f64,
+    duration: f64,
+    target_rate: f64,
+) -> Vec<f32> {
+    if !sample_rate.is_finite()
+        || sample_rate <= 0.0
+        || !target_rate.is_finite()
+        || target_rate <= 0.0
+    {
+        return Vec::new();
+    }
+    let length_f = (duration * target_rate).floor();
+    let length = if !(length_f > 0.0) {
+        0usize
+    } else {
+        length_f as usize
+    };
+    let mut result = vec![0.0_f32; length];
+    if samples.is_empty() {
+        return result;
+    }
+    for index in 0..length {
+        let position = (start_time + index as f64 / target_rate) * sample_rate;
+        if !position.is_finite() {
+            continue;
+        }
+        let left_f = position.floor();
+        if left_f < 0.0 || left_f >= samples.len() as f64 {
+            continue;
+        }
+        let left = left_f as usize;
+        let right = (left + 1).min(samples.len() - 1);
+        let fraction = position - left_f;
+        result[index] = (samples[left] as f64 * (1.0 - fraction)
+            + samples[right] as f64 * fraction) as f32;
+    }
+    result
+}
+
+/// `removeMean` (`drift.ts:53-59`).
+fn remove_mean(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mean =
+        samples.iter().map(|sample| *sample as f64).sum::<f64>() / samples.len() as f64;
+    samples
+        .iter()
+        .map(|sample| (*sample as f64 - mean) as f32)
+        .collect()
+}
+
+/// Normalised block cross-correlation via FFT convolution with the
+/// reversed, mean-removed reference (`fftBlockOffset`,
+/// `drift.ts:61-123`). The returned offset is the block lag in
+/// seconds (`b - a` for one sound: target media time minus
+/// reference media time — the opposite sign to
+/// [`correlate_decimated`], preserved bug-for-bug; see module
+/// deviations) and the confidence is the peak normalised score
+/// clamped to 0..1 (0 for silence, where every denominator is 0).
+fn fft_block_offset(
+    reference: &[f32],
+    target: &[f32],
+    max_offset_samples: i64,
+    sample_rate: f64,
+) -> AudioOffsetResult {
+    let refused = AudioOffsetResult {
+        offset_seconds: 0.0,
+        confidence: 0.0,
+    };
+    if reference.is_empty() || target.len() < reference.len() {
+        return refused;
+    }
+    if !sample_rate.is_finite() || sample_rate == 0.0 {
+        return refused;
+    }
+    let centered_reference = remove_mean(reference);
+    let centered_target = remove_mean(target);
+    let fft_size = next_pow2(centered_reference.len() + centered_target.len() - 1);
+    let mut reversed_reference = vec![0.0_f64; fft_size];
+    for index in 0..centered_reference.len() {
+        reversed_reference[index] =
+            centered_reference[centered_reference.len() - 1 - index] as f64;
+    }
+    let mut padded_target = vec![0.0_f64; fft_size];
+    for (index, sample) in centered_target.iter().enumerate() {
+        padded_target[index] = *sample as f64;
+    }
+    let (reference_real, reference_imag) = fft_forward(&reversed_reference);
+    let (target_real, target_imag) = fft_forward(&padded_target);
+    let mut real = vec![0.0_f64; fft_size];
+    let mut imag = vec![0.0_f64; fft_size];
+    for i in 0..fft_size {
+        real[i] = target_real[i] * reference_real[i] - target_imag[i] * reference_imag[i];
+        imag[i] = target_real[i] * reference_imag[i] + target_imag[i] * reference_real[i];
+    }
+    let correlation = fft_inverse(&real, &imag);
+    let reference_energy: f64 = centered_reference
+        .iter()
+        .map(|sample| {
+            let value = *sample as f64;
+            value * value
+        })
+        .sum();
+    let mut energy_prefix = vec![0.0_f64; centered_target.len() + 1];
+    for (index, sample) in centered_target.iter().enumerate() {
+        let value = *sample as f64;
+        energy_prefix[index + 1] = energy_prefix[index] + value * value;
+    }
+    let mut best_lag = 0_i64;
+    let mut best_score = -1.0_f64;
+    let mut lag = -max_offset_samples;
+    while lag <= max_offset_samples {
+        let target_start = max_offset_samples + lag;
+        let target_end = target_start + centered_reference.len() as i64;
+        if target_start >= 0 && target_end <= centered_target.len() as i64 {
+            let target_energy =
+                energy_prefix[target_end as usize] - energy_prefix[target_start as usize];
+            let denominator = (reference_energy * target_energy).sqrt();
+            let convolution_index =
+                (target_start + centered_reference.len() as i64 - 1) as usize;
+            let score = if denominator > 0.0 {
+                correlation[convolution_index] / denominator
+            } else {
+                0.0
+            };
+            if score > best_score {
+                best_score = score;
+                best_lag = lag;
+            }
+        }
+        lag += 1;
+    }
+    AudioOffsetResult {
+        offset_seconds: best_lag as f64 / sample_rate,
+        confidence: best_score.clamp(0.0, 1.0),
+    }
+}
+
+/// One block measurement (`MulticamDriftObservation`, `drift.ts:3-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticamDriftObservation {
+    /// Timeline time the measurement is centred at (seconds).
+    pub time_seconds: f64,
+    /// Block offset at that time (web drift sign: `b - a`).
+    pub offset_seconds: f64,
+    /// 0..1 normalised-correlation score of the block.
+    pub confidence: f64,
+}
+
+/// Linear drift model (`MulticamDriftModel`, `drift.ts:9-17`):
+/// `offset(t) = intercept + seconds_per_second * t`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticamDriftModel {
+    /// Offset at timeline time zero (seconds).
+    pub intercept_seconds: f64,
+    /// Additional source seconds accumulated per timeline second.
+    pub seconds_per_second: f64,
+    pub parts_per_million: f64,
+    /// Mean confidence of the valid observations, clamped to 0..1.
+    pub confidence: f64,
+    /// The observations that survived the fit's validity filter.
+    pub observations: Vec<MulticamDriftObservation>,
+}
+
+/// `MulticamDriftAnalysisOptions` (`drift.ts:19-24`); `None` fields
+/// take web's defaults (5 s blocks every 300 s, 2 s search,
+/// 400 Hz analysis rate).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticamDriftAnalysisOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_offset_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_sample_rate: Option<f64>,
+}
+
+/// Confidence-weighted linear fit of observations
+/// (`fitMulticamDriftModel`, `drift.ts:125-171`): non-finite or
+/// zero-confidence observations are dropped; with none left the
+/// model is all zeros with no observations (web's refusal shape —
+/// a caller must check `confidence > 0` before consuming the
+/// intercept, as `multicam-workflow.ts:214` does).
+pub fn fit_multicam_drift_model(
+    observations: &[MulticamDriftObservation],
+) -> MulticamDriftModel {
+    let valid: Vec<MulticamDriftObservation> = observations
+        .iter()
+        .copied()
+        .filter(|entry| {
+            entry.time_seconds.is_finite()
+                && entry.offset_seconds.is_finite()
+                && entry.confidence.is_finite()
+                && entry.confidence > 0.0
+        })
+        .collect();
+    if valid.is_empty() {
+        return MulticamDriftModel {
+            intercept_seconds: 0.0,
+            seconds_per_second: 0.0,
+            parts_per_million: 0.0,
+            confidence: 0.0,
+            observations: Vec::new(),
+        };
+    }
+    let mut weight = 0.0_f64;
+    let mut weighted_x = 0.0_f64;
+    let mut weighted_y = 0.0_f64;
+    for entry in &valid {
+        weight += entry.confidence;
+        weighted_x += entry.time_seconds * entry.confidence;
+        weighted_y += entry.offset_seconds * entry.confidence;
+    }
+    let mean_x = weighted_x / weight;
+    let mean_y = weighted_y / weight;
+    let mut covariance = 0.0_f64;
+    let mut variance = 0.0_f64;
+    for entry in &valid {
+        let x = entry.time_seconds - mean_x;
+        covariance += entry.confidence * x * (entry.offset_seconds - mean_y);
+        variance += entry.confidence * x * x;
+    }
+    let seconds_per_second = if variance > 0.0 {
+        covariance / variance
+    } else {
+        0.0
+    };
+    let intercept_seconds = mean_y - seconds_per_second * mean_x;
+    let confidence = weight / valid.len() as f64;
+    MulticamDriftModel {
+        intercept_seconds,
+        seconds_per_second,
+        parts_per_million: seconds_per_second * 1_000_000.0,
+        confidence: confidence.clamp(0.0, 1.0),
+        observations: valid,
+    }
+}
+
+/// Model offset at a timeline time (`multicamOffsetAt`,
+/// `drift.ts:173-178`).
+pub fn multicam_offset_at(model: &MulticamDriftModel, timeline_time: f64) -> f64 {
+    model.intercept_seconds + model.seconds_per_second * timeline_time
+}
+
+/// Source media time at a timeline time (`multicamSourceTime`,
+/// `drift.ts:180-185`): `timeline_time + offset(timeline_time)`.
+pub fn multicam_source_time(model: &MulticamDriftModel, timeline_time: f64) -> f64 {
+    timeline_time + multicam_offset_at(model, timeline_time)
+}
+
+/// Measures block offsets with FFT cross-correlation, then fits a
+/// linear clock-drift model (`analyzeMulticamDrift`,
+/// `drift.ts:188-231`) — the pure core the web worker wraps
+/// (`multicam-analysis-worker.ts:23`). Both signals must already
+/// share `sample_rate` (web's workflow prepares them to a common
+/// rate before posting to the worker,
+/// `multicam-workflow.ts:170-208`; differing rates belong to
+/// [`find_audio_offset_with_options`]). Option floors mirror web:
+/// block `>= 1` s, interval `>= block`, search `>= 0.05` s,
+/// analysis rate `>= 100` Hz. A non-positive/non-finite
+/// `sample_rate` yields the zero model instead of web's
+/// NaN/Infinity-duration loop (see module deviations).
+pub fn analyze_multicam_drift(
+    reference: &[f32],
+    target: &[f32],
+    sample_rate: f64,
+    options: &MulticamDriftAnalysisOptions,
+) -> MulticamDriftModel {
+    let block_seconds = js_max(1.0, options.block_seconds.unwrap_or(5.0));
+    let interval_seconds =
+        js_max(block_seconds, options.interval_seconds.unwrap_or(300.0));
+    let max_offset_seconds = js_max(0.05, options.max_offset_seconds.unwrap_or(2.0));
+    let analysis_sample_rate = js_max(100.0, options.analysis_sample_rate.unwrap_or(400.0));
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return fit_multicam_drift_model(&[]);
+    }
+    let duration = reference.len().min(target.len()) as f64 / sample_rate;
+    let mut observations: Vec<MulticamDriftObservation> = Vec::new();
+    let mut start_time = max_offset_seconds;
+    while start_time + block_seconds + max_offset_seconds <= duration {
+        let ref_block = resample_at(
+            reference,
+            sample_rate,
+            start_time,
+            block_seconds,
+            analysis_sample_rate,
+        );
+        let target_block = resample_at(
+            target,
+            sample_rate,
+            start_time - max_offset_seconds,
+            block_seconds + max_offset_seconds * 2.0,
+            analysis_sample_rate,
+        );
+        let measured = fft_block_offset(
+            &ref_block,
+            &target_block,
+            js_round(max_offset_seconds * analysis_sample_rate) as i64,
+            analysis_sample_rate,
+        );
+        observations.push(MulticamDriftObservation {
+            time_seconds: start_time + block_seconds / 2.0,
+            offset_seconds: measured.offset_seconds,
+            confidence: measured.confidence,
+        });
+        start_time += interval_seconds;
+    }
+    fit_multicam_drift_model(&observations)
 }
 
 #[cfg(test)]
@@ -4216,5 +4982,242 @@ mod tests {
         let once = clips.clone();
         reconcile_multicam_audio(&mut clips, &sources, None);
         assert_eq!(clips, once);
+    }
+
+    // --- audio analysis (T2515), ported from
+    // `packages/core/src/multicam/audio-sync.test.ts` and
+    // `.../drift.test.ts` ---
+
+    /// LCG noise exactly as the web test helper (`audio-sync.test.ts:4-12`).
+    fn sync_test_noise(length: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = vec![0.0_f32; length];
+        for sample in &mut out {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *sample = (((state as f64 / 4294967295.0) - 0.5) * 0.2) as f32;
+        }
+        out
+    }
+
+    /// Click train plus room noise (`audio-sync.test.ts:15-26`): the
+    /// click times are seconds on the media's own clock, and a
+    /// click starting before time 0 still consumes its LCG steps
+    /// while adding nothing in range (JS typed-array semantics).
+    fn sync_test_clips(rate: f64, seconds: f64, clicks: &[f64], seed: u32) -> Vec<f32> {
+        let mut out = sync_test_noise((seconds * rate).floor() as usize, seed);
+        for (index, at) in clicks.iter().enumerate() {
+            let start = (at * rate).round() as i64;
+            let mut x = (index as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(12345);
+            for i in 0..600_i64 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let idx = start + i;
+                if idx >= 0 && (idx as usize) < out.len() {
+                    out[idx as usize] += (((x as f64 / 4294967295.0) - 0.5) * 3.0
+                        * (-(i as f64) / 120.0).exp()) as f32;
+                }
+            }
+        }
+        out
+    }
+
+    fn drift_observation(
+        time_seconds: f64,
+        offset_seconds: f64,
+        confidence: f64,
+    ) -> MulticamDriftObservation {
+        MulticamDriftObservation {
+            time_seconds,
+            offset_seconds,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn decimate_and_resample_match_web_helpers() {
+        // Box average of pairs, mean removed (`audio-sync.ts:38-55`).
+        assert_eq!(
+            decimate_for_sync(&[1.0, 3.0, 5.0, 7.0], 4.0, 2.0, 1.0),
+            vec![-2.0, 2.0]
+        );
+        // The window limits the input to the first `seconds`.
+        assert_eq!(
+            decimate_for_sync(&[1.0, 3.0, 5.0, 7.0], 4.0, 2.0, 0.5),
+            vec![0.0]
+        );
+        // Linear interpolation; the last sample repeats at the edge
+        // (`drift.ts:39-49`).
+        assert_eq!(
+            resample_at(&[0.0, 10.0], 1.0, 0.0, 2.0, 2.0),
+            vec![0.0, 5.0, 10.0, 10.0]
+        );
+        assert_eq!(next_pow2(0), 1);
+        assert_eq!(next_pow2(5), 8);
+        assert_eq!(next_pow2(8), 8);
+    }
+
+    #[test]
+    fn find_audio_offset_recovers_web_click_vectors() {
+        // `audio-sync.test.ts:30-41`: clicks at 1.0/3.3/7.9 s on the
+        // reference; the target started `lead` seconds after it, so
+        // a sound at a - lead in the target gives offset `lead`.
+        let rate = 48000.0;
+        for lead in [0.8, -1.37, 2.04, -0.05] {
+            let events = [1.0, 3.3, 7.9];
+            let reference = sync_test_clips(rate, 10.0, &events, 1);
+            let shifted: Vec<f64> = events.iter().map(|event| event - lead).collect();
+            let target = sync_test_clips(rate, 10.0, &shifted, 2);
+            let result = find_audio_offset_with_options(
+                &reference,
+                rate,
+                &target,
+                rate,
+                &AudioOffsetOptions::default(),
+            );
+            assert!(
+                (result.offset_seconds - lead).abs() < 1.0 / 25.0,
+                "lead {lead}: got {result:?}"
+            );
+            assert!(result.confidence > 0.3, "lead {lead}: got {result:?}");
+        }
+    }
+
+    #[test]
+    fn find_audio_offset_works_across_sample_rates() {
+        // `audio-sync.test.ts:43-49`.
+        let events = [0.7, 2.2, 5.5];
+        let reference = sync_test_clips(48000.0, 8.0, &events, 3);
+        let shifted: Vec<f64> = events.iter().map(|event| event - 0.5).collect();
+        let target = sync_test_clips(44100.0, 8.0, &shifted, 4);
+        let result = find_audio_offset_with_options(
+            &reference,
+            48000.0,
+            &target,
+            44100.0,
+            &AudioOffsetOptions::default(),
+        );
+        assert!(
+            (result.offset_seconds - 0.5).abs() < 0.01,
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn find_audio_offset_wrapper_identical_delayed_and_silence() {
+        let reference = sync_test_noise(8000, 42);
+        // Identical signals sync at 0.
+        let identical = find_audio_offset(&reference, &reference, 8000.0, 2.0)
+            .expect("identical signals must be accepted");
+        assert!(identical.abs() < 0.001, "identical: {identical}");
+        // Target delayed by 400 samples (0.05 s): a sound at `a` in
+        // the reference is at `a + 0.05` in the target, so the
+        // GCC-PHAT offset `a - b` is -0.05.
+        let mut delayed = vec![0.0_f32; reference.len()];
+        delayed[400..].copy_from_slice(&reference[..reference.len() - 400]);
+        let offset = find_audio_offset(&reference, &delayed, 8000.0, 2.0)
+            .expect("delayed copy must be accepted");
+        assert!((offset + 0.05).abs() < 0.001, "delayed: {offset}");
+        // Target advanced by 0.05 s gives the opposite sign.
+        let mut advanced = vec![0.0_f32; reference.len()];
+        advanced[..reference.len() - 400].copy_from_slice(&reference[400..]);
+        let offset = find_audio_offset(&reference, &advanced, 8000.0, 2.0)
+            .expect("advanced copy must be accepted");
+        assert!((offset - 0.05).abs() < 0.001, "advanced: {offset}");
+        // Silence refuses at both layers (web confidence-0 encoding).
+        let silence = vec![0.0_f32; 48_000];
+        assert_eq!(
+            find_audio_offset(&silence, &silence, 48000.0, 120.0),
+            None
+        );
+        assert_eq!(
+            find_audio_offset_with_options(
+                &silence,
+                48000.0,
+                &silence,
+                48000.0,
+                &AudioOffsetOptions::default(),
+            )
+            .confidence,
+            0.0
+        );
+    }
+
+    #[test]
+    fn find_audio_offset_unrelated_noise_has_low_confidence() {
+        // `audio-sync.test.ts:51-55`.
+        let a = sync_test_noise(48000 * 4, 10);
+        let b = sync_test_noise(48000 * 4, 11);
+        let result = find_audio_offset_with_options(
+            &a,
+            48000.0,
+            &b,
+            48000.0,
+            &AudioOffsetOptions::default(),
+        );
+        assert!(
+            result.confidence < 0.5,
+            "unrelated noise: {result:?}"
+        );
+    }
+
+    #[test]
+    fn fit_multicam_drift_model_matches_web_fit() {
+        // `drift.test.ts:10-21`, plus the validity filter
+        // (`drift.ts:128-134`): NaN time and zero confidence drop out.
+        let model = fit_multicam_drift_model(&[
+            drift_observation(0.0, 0.1, 1.0),
+            drift_observation(1800.0, 0.19, 0.9),
+            drift_observation(3600.0, 0.28, 1.0),
+            drift_observation(f64::NAN, 99.0, 1.0),
+            drift_observation(3600.0, 99.0, 0.0),
+        ]);
+        assert_eq!(model.observations.len(), 3);
+        assert!((model.intercept_seconds - 0.1).abs() < 1e-5);
+        assert!((model.parts_per_million - 50.0).abs() < 0.005);
+        assert!((multicam_offset_at(&model, 3600.0) - 0.28).abs() < 1e-6);
+        assert!((multicam_source_time(&model, 100.0) - 100.105).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analyze_multicam_drift_measures_fixed_offset_like_web() {
+        // `drift.test.ts:23-46`: delaying the target by 0.2 s gives
+        // block lag +0.2 (web drift sign `b - a`; see module docs).
+        let sample_rate = 1000.0;
+        let reference: Vec<f32> = (0..12_000_usize)
+            .map(|index| {
+                ((index as f64 * 0.071).sin() * 0.6 + (index as f64 * 0.019).sin() * 0.3) as f32
+            })
+            .collect();
+        let mut target = vec![0.0_f32; reference.len()];
+        target[200..].copy_from_slice(&reference[..reference.len() - 200]);
+        let options = MulticamDriftAnalysisOptions {
+            block_seconds: Some(2.0),
+            interval_seconds: Some(3.0),
+            max_offset_seconds: Some(0.5),
+            analysis_sample_rate: Some(250.0),
+        };
+        let model = analyze_multicam_drift(&reference, &target, sample_rate, &options);
+        assert_eq!(model.observations.len(), 4);
+        assert!(
+            (model.intercept_seconds - 0.2).abs() < 0.005,
+            "got {model:?}"
+        );
+        assert!(model.confidence > 0.8, "got {model:?}");
+        // Identical signals: zero intercept at high confidence.
+        let identical =
+            analyze_multicam_drift(&reference, &reference, sample_rate, &options);
+        assert!(
+            identical.intercept_seconds.abs() < 0.005,
+            "got {identical:?}"
+        );
+        assert!(identical.confidence > 0.8, "got {identical:?}");
+        // Silence: every block scores 0 and the fit drops them all,
+        // leaving web's zero model with no observations.
+        let silence = vec![0.0_f32; reference.len()];
+        let silent = analyze_multicam_drift(&silence, &silence, sample_rate, &options);
+        assert_eq!(silent.confidence, 0.0);
+        assert_eq!(silent.intercept_seconds, 0.0);
+        assert!(silent.observations.is_empty());
     }
 }

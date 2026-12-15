@@ -2935,6 +2935,13 @@ pub struct NativeEditorApp {
     /// row clip's source changes, and on flatten/switch actions.
     /// Not persisted.
     multicam_delete_armed_for: Option<String>,
+    /// Chosen multicam source for the Multicam tab (T2516): the
+    /// header row source picker's selection (`Some(source_id)`);
+    /// `None` (blank seed) means no explicit choice, so resolution
+    /// falls through to the row clip's source. Cleared when the
+    /// chosen source is deleted and on `rebuild_from_project`.
+    /// Not persisted.
+    multicam_chosen_source: Option<String>,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -3605,6 +3612,8 @@ impl NativeEditorApp {
             multicam_tile_panes: Vec::new(),
             // T2508: no Delete-source confirm armed at construction.
             multicam_delete_armed_for: None,
+            // T2516: no chosen multicam source at construction.
+            multicam_chosen_source: None,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -9274,6 +9283,11 @@ impl NativeEditorApp {
         {
             self.multicam_recording = None;
         }
+        // T2516: deleting the chosen source clears the picker
+        // choice (resolution then falls back to the row clip).
+        if self.multicam_chosen_source.as_deref() == Some(source_id) {
+            self.multicam_chosen_source = None;
+        }
         self.sync_undo_clips_from_timeline();
         self.mark_dirty();
         self.status_line = format!("Deleted multicam source {source_name}");
@@ -9392,6 +9406,21 @@ impl NativeEditorApp {
             }
             Ok(plain) => plain,
         };
+        self.write_back_inserted_multicam_clip(&plain, &angle_name)
+    }
+
+    /// Write back one inserted multicam plain clip (T2499/T2516):
+    /// the plain becomes a model clip via `model_clip_for_pool`
+    /// (typed-library label, media-id fallback) with
+    /// in/out/volume/metadata overwritten from the plain, pushed
+    /// onto its track, then the mirror resyncs through
+    /// [`Self::rebuild_mirror_after_multicam_structural_change`].
+    /// Shared by the per-angle insert and place-from-empty.
+    fn write_back_inserted_multicam_clip(
+        &mut self,
+        plain: &crate::multicam::PlainClip,
+        angle_name: &str,
+    ) -> bool {
         let mut media_names: BTreeMap<String, String> = BTreeMap::new();
         if let Some(file) = self.project_file.as_ref() {
             for item in &file.project.media_library.items {
@@ -9438,6 +9467,82 @@ impl NativeEditorApp {
         true
     }
 
+    /// Place the resolved source at the playhead from empty
+    /// (T2516; [`crate::multicam::insert_multicam_clip`] with the
+    /// whole-common-range default): no row clip is needed. The
+    /// source is [`Self::resolved_multicam_source_id`] (recording >
+    /// chosen > row clip), the angle its first angle, the shared
+    /// range `None`/`None` (the op's whole common range), and the
+    /// target track the first video track of the model. Op
+    /// refusals (unknown source/angle, empty common range, locked
+    /// target track) go verbatim to `status_line` with no write.
+    /// Write-back shares the T2499 insert pattern.
+    fn place_multicam_clip_at_playhead(&mut self) -> bool {
+        let Some(source_id) = self.resolved_multicam_source_id() else {
+            self.status_line = "No multicam clip under the playhead".to_string();
+            return false;
+        };
+        let sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => {
+                self.status_line = "No multicam clip under the playhead".to_string();
+                return false;
+            }
+        };
+        let Some(first_angle) = sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .and_then(|s| s.angles.first())
+        else {
+            self.status_line = "That angle is not part of the source.".to_string();
+            return false;
+        };
+        let angle_id = first_angle.id.clone();
+        let angle_name = first_angle.name.clone();
+        // Target track = the first video track of the model
+        // (id/index/locked/kind/name per `InsertTargetTrack`).
+        let mut target_track: Option<crate::multicam::InsertTargetTrack> = None;
+        if let Some(file) = self.project_file.as_ref() {
+            for (track_index, track) in file.project.timeline.tracks.iter().enumerate() {
+                if track.track_type == crate::model::TrackType::Video {
+                    target_track = Some(crate::multicam::InsertTargetTrack {
+                        track_id: track.id.clone(),
+                        track_index,
+                        track_locked: track.locked,
+                        track_kind: "video".to_string(),
+                        track_name: track.name.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+        let Some(target_track) = target_track else {
+            self.status_line = "No video track to place the clip on.".to_string();
+            return false;
+        };
+        let options = crate::multicam::InsertMulticamClipOptions {
+            source_id,
+            start_time: self.transport.playhead_sec,
+            angle_id: Some(angle_id),
+            shared_start: None,
+            shared_end: None,
+        };
+        let plain = match crate::multicam::insert_multicam_clip(
+            &sources,
+            &options,
+            self.transport.frame_rate(),
+            &project_io::fresh_id("clip"),
+            &target_track,
+        ) {
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+            Ok(plain) => plain,
+        };
+        self.write_back_inserted_multicam_clip(&plain, &angle_name)
+    }
+
     /// Start a live multicam cut-recording pass (T2504; web
     /// `startRecording`, `multicam-controller.ts:203-227`): resolve
     /// the row clip (playhead clip, else selected multicam clip —
@@ -9448,8 +9553,9 @@ impl NativeEditorApp {
     /// number keys / angle clicks land as cuts in real time.
     /// Deviations: web also refuses on a playback lock (native has
     /// no such lock) and resolves the source from the monitor's
-    /// chosen source when the playhead is off-clip (native has no
-    /// chosen-source state). Refusals land on `status_line`.
+    /// chosen source when the playhead is off-clip (starting a
+    /// pass still needs a row clip's clip range here, T2516).
+    /// Refusals land on `status_line`.
     fn start_multicam_recording(&mut self) -> bool {
         if self.multicam_recording.is_some() {
             return false;
@@ -13588,6 +13694,9 @@ impl NativeEditorApp {
         // same-project structural resync during stop-commit works
         // from its cloned pass state, so clearing here is safe).
         self.multicam_recording = None;
+        // T2516: a rebuilt project drops the tab's chosen source
+        // (it belonged to the replaced project's source list).
+        self.multicam_chosen_source = None;
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
@@ -14370,6 +14479,116 @@ impl NativeEditorApp {
         self.multicam_clip_info(&clip_id)
     }
 
+    /// The explicit multicam source override (T2516): the
+    /// recording pass's source while one is open, else the tab's
+    /// chosen source — each only while it still exists in the
+    /// project. `None` when neither applies.
+    fn multicam_override_source_id(&self) -> Option<String> {
+        let file = self.project_file.as_ref()?;
+        let exists = |id: &str| {
+            file.project
+                .multicam_sources
+                .iter()
+                .any(|s| s.id == id)
+        };
+        if let Some(recording) = self.multicam_recording.as_ref() {
+            if exists(&recording.source_id) {
+                return Some(recording.source_id.clone());
+            }
+        }
+        if let Some(chosen) = self.multicam_chosen_source.as_ref() {
+            if exists(chosen) {
+                return Some(chosen.clone());
+            }
+        }
+        None
+    }
+
+    /// The Multicam tab's resolved source id (T2516), the single
+    /// resolution every tab control keys off — pane target, grid,
+    /// angle row, audio selector, Flatten, insert and Delete:
+    /// recording > chosen (if it still exists) > row-clip source
+    /// (playhead clip, else selected multicam clip).
+    fn resolved_multicam_source_id(&self) -> Option<String> {
+        if let Some(id) = self.multicam_override_source_id() {
+            return Some(id);
+        }
+        self.multicam_clip_under_playhead()
+            .or_else(|| self.multicam_selected_clip())
+            .map(|clip| clip.source.id)
+    }
+
+    /// The resolved source row (T2516), cloned from the project.
+    fn resolved_multicam_source(&self) -> Option<crate::multicam::MulticamSource> {
+        let id = self.resolved_multicam_source_id()?;
+        self.project_file
+            .as_ref()?
+            .project
+            .multicam_sources
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    }
+
+    /// The row clip for `source_id` (T2516): the playhead clip,
+    /// else the selected multicam clip, when either carries that
+    /// source. Switch/per-angle insert need such a real clip (for
+    /// its track and shared span); a chosen source with no row
+    /// clip has none.
+    fn multicam_row_clip_for_source(
+        &self,
+        source_id: &str,
+    ) -> Option<MulticamPaneClip> {
+        self.multicam_clip_under_playhead()
+            .or_else(|| self.multicam_selected_clip())
+            .filter(|clip| clip.source.id == source_id)
+    }
+
+    /// Preview-only clip snapshot for a source with no matching
+    /// row clip (T2516): the source's first angle, anchored so the
+    /// shared time at the canonical playhead is the playhead
+    /// itself (`in_point = playhead - offset`, `start = playhead`)
+    /// and tile media times map from that shared time. No model
+    /// clip backs it (`model_clip_id` empty, no mirror row), so
+    /// switch actions keyed on it stay disabled.
+    fn multicam_preview_clip_for_source(
+        &self,
+        source: &crate::multicam::MulticamSource,
+    ) -> Option<MulticamPaneClip> {
+        let angle = source.angles.first()?.clone();
+        let duration_sec = crate::multicam::multicam_common_range(&source.angles)
+            .map(|range| range.end - range.start)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(angle.duration);
+        Some(MulticamPaneClip {
+            model_clip_id: String::new(),
+            mirror_idx: None,
+            source: source.clone(),
+            in_point: self.transport.playhead_sec - angle.offset,
+            start_time: self.transport.playhead_sec,
+            duration_sec,
+            angle,
+            retimed: false,
+        })
+    }
+
+    /// The clip the Multicam tab's grid keys off (T2516): the
+    /// matching row clip for the resolved source when one exists,
+    /// else the preview-only snapshot for an explicit
+    /// (recording/chosen) override — so the grid follows the
+    /// picker even before any clip of that source is placed.
+    fn multicam_resolved_clip(&self) -> Option<MulticamPaneClip> {
+        let source_id = self.resolved_multicam_source_id()?;
+        if let Some(clip) = self.multicam_row_clip_for_source(&source_id) {
+            return Some(clip);
+        }
+        if self.multicam_override_source_id().as_deref() != Some(source_id.as_str()) {
+            return None;
+        }
+        let source = self.resolved_multicam_source()?;
+        self.multicam_preview_clip_for_source(&source)
+    }
+
     /// Whether the Multicam header tab is enabled (T2452, seam
     /// §3.4 gate, mirroring web `MonitorTabs`): a multicam clip is
     /// under the canonical playhead, or the project carries any
@@ -14394,35 +14613,65 @@ impl NativeEditorApp {
     /// canonical playhead (`sharedTime` via
     /// `multicam::shared_time_at_timeline`, then
     /// `multicam::media_time_at`). `None` when no multicam clip is
-    /// under the playhead, the clip is retimed (linear map only,
-    /// seam §3.3), or the active angle's media cannot be resolved —
-    /// the bridge then falls back to the Program copy-in.
+    /// under the playhead (and no recording/chosen override
+    /// previews its source, T2516), the clip is retimed (linear
+    /// map only, seam §3.3), or the active angle's media cannot
+    /// be resolved — the bridge then falls back to the Program
+    /// copy-in.
     fn multicam_pane_target(&self) -> Option<MulticamPaneTarget> {
-        let clip = self.multicam_clip_under_playhead()?;
-        if clip.retimed {
-            return None;
-        }
-        // T2504 live-cut recording: while a pass is recording this
-        // clip's source, the pane follows the pending cut at the
-        // playhead (web `activeAngleId(project, playhead, pending)`)
-        // instead of the clip's committed angle, so a preview-only
-        // cut is not reverted by the per-frame bridge. The returned
-        // `clip` snapshot still carries the committed angle.
-        let effective_angle = self
-            .multicam_recording
-            .as_ref()
-            .filter(|recording| recording.source_id == clip.source.id)
-            .and_then(|recording| {
-                multicam_recording_active_angle_id(recording, self.transport.playhead_sec)
-            })
-            .and_then(|angle_id| {
-                clip.source
-                    .angles
-                    .iter()
-                    .find(|a| a.id == angle_id)
-                    .cloned()
-            })
-            .unwrap_or_else(|| clip.angle.clone());
+        // T2516 resolution: recording > chosen > row clip (the
+        // one helper the tab's controls also key off). A matching
+        // playhead clip keeps the exact T2452 path below; an
+        // explicit override (recording/chosen) with no matching
+        // playhead clip previews that source's first angle (or
+        // the recording's pending angle) at the playhead as
+        // shared time via a preview-only clip snapshot.
+        let resolved_id = self.resolved_multicam_source_id()?;
+        let recording_angle_for = |source: &crate::multicam::MulticamSource| {
+            self.multicam_recording
+                .as_ref()
+                .filter(|recording| recording.source_id == source.id)
+                .and_then(|recording| {
+                    multicam_recording_active_angle_id(recording, self.transport.playhead_sec)
+                })
+                .and_then(|angle_id| source.angles.iter().find(|a| a.id == angle_id).cloned())
+        };
+        let (clip, effective_angle, shared_time) =
+            match self.multicam_clip_under_playhead().filter(|c| c.source.id == resolved_id) {
+                Some(clip) => {
+                    if clip.retimed {
+                        return None;
+                    }
+                    // T2504 live-cut recording: while a pass is
+                    // recording this clip's source, the pane
+                    // follows the pending cut at the playhead
+                    // (web `activeAngleId(project, playhead,
+                    // pending)`) instead of the clip's committed
+                    // angle, so a preview-only cut is not reverted
+                    // by the per-frame bridge. The returned `clip`
+                    // snapshot still carries the committed angle.
+                    let effective_angle =
+                        recording_angle_for(&clip.source).unwrap_or_else(|| clip.angle.clone());
+                    let shared_time = crate::multicam::shared_time_at_timeline(
+                        clip.in_point,
+                        clip.start_time,
+                        self.transport.playhead_sec,
+                        clip.angle.offset,
+                    );
+                    (clip, effective_angle, shared_time)
+                }
+                None => {
+                    if self.multicam_override_source_id().as_deref() != Some(resolved_id.as_str())
+                    {
+                        return None;
+                    }
+                    let source = self.resolved_multicam_source()?;
+                    let clip = self.multicam_preview_clip_for_source(&source)?;
+                    let effective_angle =
+                        recording_angle_for(&source).unwrap_or_else(|| clip.angle.clone());
+                    (clip, effective_angle, self.transport.playhead_sec)
+                }
+            };
         let file = self.project_file.as_ref()?;
         let mut target_path: Option<PathBuf> = None;
         let mut typed_duration_sec: Option<f64> = None;
@@ -14464,12 +14713,6 @@ impl NativeEditorApp {
             .or(typed_frame_rate);
         let (composition_w, composition_h) = self.composition_dims();
         let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
-        let shared_time = crate::multicam::shared_time_at_timeline(
-            clip.in_point,
-            clip.start_time,
-            self.transport.playhead_sec,
-            clip.angle.offset,
-        );
         let media_time_sec =
             crate::multicam::media_time_at(shared_time, effective_angle.offset).max(0.0);
         let clip_duration_sec = clip.duration_sec;
@@ -16162,6 +16405,7 @@ impl NativeEditorApp {
                     .find(|(index, _, _, _)| *index == pos)
                     .map(|(_, kind, duration_sec, alignment)| {
                         crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
                             kind,
                             duration_sec,
                             alignment,
@@ -17057,13 +17301,12 @@ impl NativeEditorApp {
         let Some(index) = index else {
             return;
         };
-        let Some(row_clip) = self
-            .multicam_clip_under_playhead()
-            .or_else(|| self.multicam_selected_clip())
-        else {
+        // T2516: digits key off the resolved source (recording >
+        // chosen > row clip), exactly like the angle row.
+        let Some(resolved_source) = self.resolved_multicam_source() else {
             return;
         };
-        let Some(angle) = row_clip.source.angles.get(index) else {
+        let Some(angle) = resolved_source.angles.get(index).cloned() else {
             return;
         };
         // T2504: while recording, a digit appends a cut (preview
@@ -17072,14 +17315,21 @@ impl NativeEditorApp {
         let recording_matches = self
             .multicam_recording
             .as_ref()
-            .is_some_and(|recording| recording.source_id == row_clip.source.id);
+            .is_some_and(|recording| recording.source_id == resolved_source.id);
         if self.multicam_recording.is_some() {
             if recording_matches {
-                let angle_id = angle.id.clone();
-                self.record_multicam_cut(&angle_id);
+                self.record_multicam_cut(&angle.id);
             }
             return;
         }
+        // A switch needs a real row clip of the resolved source;
+        // a chosen source with none is disabled honestly.
+        let Some(row_clip) = self.multicam_row_clip_for_source(&resolved_source.id) else {
+            self.status_line =
+                "Place a multicam clip for the chosen source before switching its angle."
+                    .to_string();
+            return;
+        };
         if angle.id == row_clip.angle.id {
             return;
         }
@@ -17087,8 +17337,7 @@ impl NativeEditorApp {
             return;
         };
         self.selected_clip = Some(idx);
-        let angle_id = angle.id.clone();
-        self.switch_selected_clip_angle(&angle_id);
+        self.switch_selected_clip_angle(&angle.id);
     }
 
     /// Re-assert the timeline focus lock for the currently focused
@@ -18450,11 +18699,45 @@ impl NativeEditorApp {
             // `delete_multicam_source_for_source` (the pure op
             // refuses while clips still use the source).
             if self.preview_tab == PreviewTab::Multicam {
-                let row_clip = self
-                    .multicam_clip_under_playhead()
-                    .or_else(|| self.multicam_selected_clip());
+                // T2516: the whole row keys off the one resolved
+                // source (recording > chosen > row clip); the
+                // picker lists every project source (shown only
+                // when at least one exists), and `row_clip` is
+                // the matching real clip switch/insert need.
+                let resolved_source_id = self.resolved_multicam_source_id();
+                let resolved_source = self.resolved_multicam_source();
+                let source_choices: Vec<crate::multicam::MulticamSource> =
+                    match self.project_file.as_ref() {
+                        Some(file) => file.project.multicam_sources.clone(),
+                        None => Vec::new(),
+                    };
+                let row_clip = resolved_source_id
+                    .as_deref()
+                    .and_then(|id| self.multicam_row_clip_for_source(id));
+                let chosen_before = self.multicam_chosen_source.clone();
+                let picker_text = chosen_before
+                    .as_ref()
+                    .and_then(|id| {
+                        source_choices
+                            .iter()
+                            .find(|s| &s.id == id)
+                            .map(|s| s.name.clone())
+                    })
+                    .or_else(|| resolved_source.as_ref().map(|s| s.name.clone()))
+                    .unwrap_or_else(|| "Select source".to_string());
+                let committed_angle_id = row_clip
+                    .as_ref()
+                    .map(|c| c.angle.id.clone())
+                    .or_else(|| {
+                        resolved_source
+                            .as_ref()
+                            .and_then(|s| s.angles.first())
+                            .map(|a| a.id.clone())
+                    });
                 let mut clicked_angle: Option<String> = None;
                 let mut clicked_insert_angle: Option<String> = None;
+                let mut place_clicked = false;
+                let mut chosen_source_pick: Option<String> = None;
                 let mut audio_mode_choice: Option<crate::multicam::MulticamAudioMode> = None;
                 let mut flatten_clicked = false;
                 // T2508: Delete-source two-step confirm flags,
@@ -18466,12 +18749,14 @@ impl NativeEditorApp {
                 let mut stop_clicked = false;
                 let mut cancel_clicked = false;
                 // T2504: pending angle at the playhead while a pass
-                // records this row clip's source (web
-                // `activeAngleId`), else the committed angle below.
-                let recording_active_angle_id = row_clip.as_ref().and_then(|clip| {
+                // records the resolved source (web
+                // `activeAngleId`), else the committed angle below
+                // (the first angle for a chosen source with no
+                // row clip).
+                let recording_active_angle_id = resolved_source_id.as_ref().and_then(|id| {
                     self.multicam_recording
                         .as_ref()
-                        .filter(|recording| recording.source_id == clip.source.id)
+                        .filter(|recording| &recording.source_id == id)
                         .and_then(|recording| {
                             multicam_recording_active_angle_id(
                                 recording,
@@ -18479,41 +18764,78 @@ impl NativeEditorApp {
                             )
                         })
                 });
+                let angle_switch_enabled =
+                    row_clip.is_some() || self.multicam_recording.is_some();
                 // T2508: a selection/source change disarms the
-                // Delete-source confirm (the row resolution above
-                // is the tab's current source; another source, or
-                // no row clip at all, drops the armed state).
-                match &row_clip {
-                    Some(clip)
-                        if self.multicam_delete_armed_for.as_deref()
-                            == Some(clip.source.id.as_str()) => {}
+                // Delete-source confirm (the resolved source
+                // above is the tab's current source; another
+                // source, or none at all, drops the armed state).
+                match &resolved_source_id {
+                    Some(id)
+                        if self.multicam_delete_armed_for.as_deref() == Some(id.as_str()) => {}
                     _ => self.multicam_delete_armed_for = None,
                 }
                 ui.horizontal(|ui| {
-                    match &row_clip {
-                    Some(clip) => {
-                        ui.label(format!("{}:", clip.source.name));
-                        for (index, angle) in clip.source.angles.iter().enumerate() {
+                    // T2516 source picker: every project source
+                    // by name, only when at least one exists (an
+                    // empty project hides it honestly). A pick
+                    // lands in `multicam_chosen_source` after the
+                    // row paints, like the other row actions.
+                    if !source_choices.is_empty() {
+                        ui.label("Source:");
+                        let mut picked_id = chosen_before.clone();
+                        egui::ComboBox::from_id_salt("MulticamSource")
+                            .selected_text(picker_text.as_str())
+                            .show_ui(ui, |ui| {
+                                for source in &source_choices {
+                                    ui.selectable_value(
+                                        &mut picked_id,
+                                        Some(source.id.clone()),
+                                        source.name.clone(),
+                                    );
+                                }
+                            });
+                        if picked_id != chosen_before {
+                            chosen_source_pick = picked_id;
+                        }
+                    }
+                    match &resolved_source {
+                    Some(source) => {
+                        ui.label(format!("{}:", source.name));
+                        for (index, angle) in source.angles.iter().enumerate() {
                             let text = egui::RichText::new(format!(
                                 "{} {}",
                                 index + 1,
                                 angle.name
                             ))
                             .color(multicam_angle_color(&angle.color));
+                            // T2516: switch needs a real row
+                            // clip of the resolved source (or a
+                            // recording pass to cut into); a
+                            // chosen source with neither paints
+                            // its angles disabled honestly.
                             if ui
-                                .selectable_label(
-                                    angle.id
-                                        == recording_active_angle_id
-                                            .as_deref()
-                                            .unwrap_or(clip.angle.id.as_str()),
-                                    text,
+                                .add_enabled(
+                                    angle_switch_enabled,
+                                    egui::SelectableLabel::new(
+                                        angle.id
+                                            == recording_active_angle_id
+                                                .as_deref()
+                                                .unwrap_or(
+                                                    committed_angle_id.as_deref().unwrap_or(""),
+                                                ),
+                                        text,
+                                    ),
                                 )
                                 .clicked()
                             {
                                 clicked_angle = Some(angle.id.clone());
                             }
                             if ui
-                                .small_button("＋")
+                                .add_enabled(
+                                    row_clip.is_some(),
+                                    egui::Button::new("＋"),
+                                )
                                 .on_hover_text(format!(
                                     "Insert a {} clip at the playhead",
                                     angle.name
@@ -18523,15 +18845,28 @@ impl NativeEditorApp {
                                 clicked_insert_angle = Some(angle.id.clone());
                             }
                         }
+                        // T2516 place-from-empty: places the
+                        // resolved source's whole common range
+                        // at the playhead on the first video
+                        // track — no row clip needed.
+                        if ui
+                            .button("Place at playhead")
+                            .on_hover_text(
+                                "Place this source at the playhead on the first video track",
+                            )
+                            .clicked()
+                        {
+                            place_clicked = true;
+                        }
                         ui.label("Audio:");
-                        let audio_text = match &clip.source.audio {
+                        let audio_text = match &source.audio {
                             crate::multicam::MulticamAudioMode::Follow => {
                                 "Follow".to_string()
                             }
                             crate::multicam::MulticamAudioMode::Fixed { angle_id } => {
                                 format!(
                                     "Fixed: {}",
-                                    clip.source
+                                    source
                                         .angles
                                         .iter()
                                         .find(|a| &a.id == angle_id)
@@ -18540,7 +18875,7 @@ impl NativeEditorApp {
                                 )
                             }
                         };
-                        let mut audio_pick = clip.source.audio.clone();
+                        let mut audio_pick = source.audio.clone();
                         egui::ComboBox::from_id_salt("MulticamAudioMode")
                             .selected_text(audio_text)
                             .show_ui(ui, |ui| {
@@ -18549,7 +18884,7 @@ impl NativeEditorApp {
                                     crate::multicam::MulticamAudioMode::Follow,
                                     "Follow",
                                 );
-                                for angle in &clip.source.angles {
+                                for angle in &source.angles {
                                     ui.selectable_value(
                                         &mut audio_pick,
                                         crate::multicam::MulticamAudioMode::Fixed {
@@ -18559,7 +18894,7 @@ impl NativeEditorApp {
                                     );
                                 }
                             });
-                        if audio_pick != clip.source.audio {
+                        if audio_pick != source.audio {
                             audio_mode_choice = Some(audio_pick);
                         }
                         if ui
@@ -18571,19 +18906,19 @@ impl NativeEditorApp {
                         {
                             flatten_clicked = true;
                         }
-                        // T2508: two-step Delete source for the row
-                        // clip's source — first click arms (the
+                        // T2508: two-step Delete source for the
+                        // resolved source — first click arms (the
                         // button turns "Confirm delete?" with a
                         // Cancel); the pure op refuses verbatim
                         // while clips still use the source.
                         if self.multicam_delete_armed_for.as_deref()
-                            == Some(clip.source.id.as_str())
+                            == Some(source.id.as_str())
                         {
                             if ui
                                 .button("Confirm delete?")
                                 .on_hover_text(format!(
                                     "Delete multicam source \"{}\"?",
-                                    clip.source.name
+                                    source.name
                                 ))
                                 .clicked()
                             {
@@ -18629,7 +18964,10 @@ impl NativeEditorApp {
                                 cancel_clicked = true;
                             }
                         } else if ui
-                            .button("Record cuts")
+                            .add_enabled(
+                                row_clip.is_some(),
+                                egui::Button::new("Record cuts"),
+                            )
                             .on_hover_text(
                                 "Play and cut live with the number keys 1-9 or the angle buttons",
                             )
@@ -18664,6 +19002,12 @@ impl NativeEditorApp {
                             }
                         });
                 });
+                // T2516: a picker pick lands as the chosen
+                // source (recording still outranks it in
+                // resolution until the pass ends).
+                if let Some(source_id) = chosen_source_pick {
+                    self.multicam_chosen_source = Some(source_id);
+                }
                 if stop_clicked {
                     self.stop_multicam_recording();
                 } else if cancel_clicked {
@@ -18671,19 +19015,19 @@ impl NativeEditorApp {
                 } else if delete_cancel_clicked {
                     self.cancel_multicam_delete_armed();
                 } else if delete_confirm_clicked {
-                    if let Some(clip) = &row_clip {
-                        let source_id = clip.source.id.clone();
-                        self.delete_multicam_source_for_source(&source_id);
+                    if let Some(source_id) = &resolved_source_id {
+                        self.delete_multicam_source_for_source(source_id);
                     }
                 } else if delete_arm_clicked {
-                    if let Some(clip) = &row_clip {
-                        self.multicam_delete_armed_for = Some(clip.source.id.clone());
+                    if let Some(source_id) = &resolved_source_id {
+                        self.multicam_delete_armed_for = Some(source_id.clone());
                     }
                 } else if record_clicked {
                     self.start_multicam_recording();
                 } else if self.multicam_recording.is_some()
                     && (audio_mode_choice.is_some()
                         || flatten_clicked
+                        || place_clicked
                         || clicked_insert_angle.is_some())
                 {
                     // Web disables Place/audio/Flatten while
@@ -18702,8 +19046,8 @@ impl NativeEditorApp {
                         // T2504: append a cut + preview-only switch;
                         // the model clip switches only on Stop.
                         self.record_multicam_cut(&angle_id);
-                    } else {
-                        if let Some(idx) = row_clip.as_ref().and_then(|clip| clip.mirror_idx) {
+                    } else if let Some(clip) = &row_clip {
+                        if let Some(idx) = clip.mirror_idx {
                             self.selected_clip = Some(idx);
                         }
                         if self.switch_selected_clip_angle(&angle_id) {
@@ -18713,17 +19057,26 @@ impl NativeEditorApp {
                                 self.preview.transport.frame_rate = target.source.frame_rate;
                             }
                         }
+                    } else {
+                        // T2516: chosen source with no row clip —
+                        // the angle button is disabled, so this
+                        // only notes the attempt (e.g. via a
+                        // future enabled path); never switch an
+                        // unrelated selected clip.
+                        self.status_line =
+                            "Place a multicam clip for the chosen source before switching its angle."
+                                .to_string();
                     }
                 } else if let Some(mode) = audio_mode_choice {
-                    if let Some(clip) = &row_clip {
-                        let source_id = clip.source.id.clone();
-                        self.set_multicam_audio_mode_for_source(&source_id, mode);
+                    if let Some(source_id) = &resolved_source_id {
+                        self.set_multicam_audio_mode_for_source(source_id, mode);
                     }
                 } else if flatten_clicked {
-                    if let Some(clip) = &row_clip {
-                        let source_id = clip.source.id.clone();
-                        self.flatten_multicam_clips_for_source(&source_id);
+                    if let Some(source_id) = &resolved_source_id {
+                        self.flatten_multicam_clips_for_source(source_id);
                     }
+                } else if place_clicked {
+                    self.place_multicam_clip_at_playhead();
                 } else if let Some(angle_id) = clicked_insert_angle {
                     if let Some(clip) = &row_clip {
                         let source_id = clip.source.id.clone();
@@ -18767,9 +19120,10 @@ impl NativeEditorApp {
             let preview_h = (avail.y - reserve - scopes_reserve).max(60.0);
             // T2503 multiview grid plan (web `MulticamMonitor`
             // parity): on the Multicam tab the single pane gives way
-            // to one tile per angle of the row clip's source (the
-            // playhead clip, else the selected multicam clip — the
-            // angle row's resolution) whenever that clip is linear
+            // to one tile per angle of the resolved source's
+            // clip (T2516: the matching row clip, else the
+            // chosen/recording preview-only snapshot) whenever
+            // that clip is linear
             // (not retimed), has more than one angle, and the grid
             // selector resolves to more than one column (`1×1`
             // keeps the single pane). Tiles share the canonical
@@ -18779,8 +19133,7 @@ impl NativeEditorApp {
             // main pane, which the grid drives manually as the
             // active angle's tile (see the allocate closure).
             let multicam_grid_clip = if self.preview_tab == PreviewTab::Multicam {
-                self.multicam_clip_under_playhead()
-                    .or_else(|| self.multicam_selected_clip())
+                self.multicam_resolved_clip()
             } else {
                 None
             };
@@ -19061,9 +19414,16 @@ impl NativeEditorApp {
                     // angle-row click (preview-only until Stop) —
                     // never a committed switch under the pass.
                     self.record_multicam_cut(&angle_id);
-                } else {
+                } else if multicam_grid_clip
+                    .as_ref()
+                    .is_some_and(|clip| !clip.model_clip_id.is_empty())
+                {
                     // Selection first (the switch acts on the
                     // selected clip), exactly like the angle row.
+                    // A preview-only grid clip (T2516 chosen
+                    // source with no row clip) has no model clip
+                    // to switch — noted below instead of
+                    // retargeting an unrelated selection.
                     if let Some(idx) = multicam_grid_clip
                         .as_ref()
                         .and_then(|clip| clip.mirror_idx)
@@ -19077,6 +19437,10 @@ impl NativeEditorApp {
                             self.preview.transport.frame_rate = target.source.frame_rate;
                         }
                     }
+                } else {
+                    self.status_line =
+                        "Place a multicam clip for the chosen source before switching its angle."
+                            .to_string();
                 }
             }
 
@@ -21578,6 +21942,7 @@ mod tests {
         assert_eq!(
             props.transition,
             Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
                 kind: crate::transitions::TransitionKind::Wipe,
                 duration_sec: 0.75,
                 alignment: crate::transitions::TransitionAlignment::Start,
@@ -21644,6 +22009,7 @@ mod tests {
         assert_eq!(
             app.transitions_state.get(0),
             Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
                 kind: crate::transitions::TransitionKind::Wipe,
                 duration_sec: 1.25,
                 alignment: crate::transitions::TransitionAlignment::Start,
@@ -25937,6 +26303,7 @@ mod tests {
         // a preset round-trips to a Center cut regardless of the
         // source cut's alignment.
         let cut = crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::Flash,
             duration_sec: 0.3,
             alignment: crate::transitions::TransitionAlignment::Start,
@@ -25948,6 +26315,7 @@ mod tests {
         assert_eq!(
             preset.to_cut_transition(),
             crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
                 kind: crate::transitions::TransitionKind::Flash,
                 duration_sec: 0.3,
                 alignment: crate::transitions::TransitionAlignment::Center,
@@ -25968,6 +26336,7 @@ mod tests {
         // builder (the window's button is disabled for a blank
         // draft; only headless callers reach this arm).
         let cut = crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::Crossfade,
             duration_sec: 1.0,
             alignment: crate::transitions::TransitionAlignment::End,
@@ -28811,6 +29180,235 @@ mod tests {
         assert_eq!(app.timeline_clips[new_idx].label, "Cam 2");
         assert_eq!(app.selected_clip, Some(0), "prior selection preserved");
         assert!((app.transport.playhead_sec - 3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multicam_chosen_source_wins_over_row_clip_and_deleted_chosen_falls_back() {
+        // T2516: resolution is recording > chosen (if it still
+        // exists) > row-clip source. A second source whose first
+        // angle is cam2 (offset 0.25) distinguishes the preview:
+        // chosen wins over the playhead clip's source (cam1/a1),
+        // previews its first angle at the playhead as shared
+        // time even off-clip, and deleting it clears the choice
+        // and falls back to the row clip.
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .multicam_sources
+            .push(crate::multicam::MulticamSource {
+                id: "mcsrc_2".to_string(),
+                name: "Take 2".to_string(),
+                angles: vec![
+                    crate::multicam::MulticamAngle {
+                        id: "b1".to_string(),
+                        name: "Cam 2".to_string(),
+                        media_id: "media-cam2".to_string(),
+                        offset: 0.25,
+                        duration: 20.0,
+                        color: "#ef4444".to_string(),
+                        extra: BTreeMap::new(),
+                    },
+                    crate::multicam::MulticamAngle {
+                        id: "b2".to_string(),
+                        name: "Cam 1".to_string(),
+                        media_id: "media-cam1".to_string(),
+                        offset: 0.75,
+                        duration: 20.0,
+                        color: "#f97316".to_string(),
+                        extra: BTreeMap::new(),
+                    },
+                ],
+                sync_method: "audio".to_string(),
+                confidence: None,
+                audio: crate::multicam::MulticamAudioMode::Follow,
+                created_at: 2,
+                extra: BTreeMap::new(),
+            });
+        app.transport.playhead_sec = 3.5;
+
+        // A chosen id that no longer exists is ignored.
+        app.multicam_chosen_source = Some("gone".to_string());
+        assert_eq!(
+            app.resolved_multicam_source_id().as_deref(),
+            Some("mcsrc_1"),
+            "stale chosen falls back to the row clip source"
+        );
+        let target = app.multicam_pane_target().expect("row clip pane target");
+        assert_eq!(target.source.path, PathBuf::from("cam1.mov"));
+        assert_eq!(target.clip.angle.id, "a1");
+
+        // Chosen wins over the row clip's source for the preview.
+        app.multicam_chosen_source = Some("mcsrc_2".to_string());
+        assert_eq!(
+            app.resolved_multicam_source_id().as_deref(),
+            Some("mcsrc_2")
+        );
+        let target = app.multicam_pane_target().expect("chosen pane target");
+        assert_eq!(target.source.path, PathBuf::from("cam2.mov"));
+        assert_eq!(target.clip.angle.id, "b1", "chosen source's first angle");
+        assert_eq!(target.clip.model_clip_id, "", "preview-only snapshot");
+        assert_eq!(target.clip.mirror_idx, None);
+        assert!(
+            (target.media_time_sec - 3.25).abs() < 1e-9,
+            "shared playhead 3.5 - b1 offset 0.25: {}",
+            target.media_time_sec
+        );
+
+        // Chosen-but-no-clip: off the row clip the preview still
+        // shows the chosen source at the playhead shared time.
+        app.transport.playhead_sec = 0.5;
+        let target = app.multicam_pane_target().expect("chosen off-clip target");
+        assert_eq!(target.source.path, PathBuf::from("cam2.mov"));
+        assert!((target.media_time_sec - 0.25).abs() < 1e-9);
+
+        // Deleting the chosen source clears the choice; the
+        // resolution falls back to the row (selected) clip and
+        // the pane returns to playhead-only behaviour.
+        assert!(app.delete_multicam_source_for_source("mcsrc_2"));
+        assert_eq!(app.multicam_chosen_source, None, "delete clears chosen");
+        assert_eq!(
+            app.resolved_multicam_source_id().as_deref(),
+            Some("mcsrc_1")
+        );
+        assert!(
+            app.multicam_pane_target().is_none(),
+            "no override: playhead outside the clip has no target"
+        );
+        app.transport.playhead_sec = 3.5;
+        let target = app.multicam_pane_target().expect("row clip pane target");
+        assert_eq!(target.source.path, PathBuf::from("cam1.mov"));
+
+        // A project rebuild also clears the choice.
+        app.multicam_chosen_source = Some("mcsrc_1".to_string());
+        app.rebuild_from_project();
+        assert_eq!(app.multicam_chosen_source, None);
+    }
+
+    #[test]
+    fn place_multicam_clip_from_empty_on_first_video_track_whole_range() {
+        // T2516 place-from-empty: with no multicam clip anywhere
+        // (no row clip needed), Place lands the resolved
+        // source's first angle over its whole common range
+        // (a1 [0,20] ∩ a2 [0.5,20.5] = 0.5..20) at the playhead
+        // on the first video track, mirrored like T2499 insert.
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips
+            .clear();
+        app.timeline_clips.clear();
+        app.clip_media.clear();
+        app.selected_clip = None;
+        app.multicam_chosen_source = Some("mcsrc_1".to_string());
+        app.transport.playhead_sec = 10.0;
+        assert!(app.multicam_clip_under_playhead().is_none());
+        assert!(app.multicam_selected_clip().is_none());
+
+        let first_video_id = {
+            let file = app.project_file.as_ref().expect("typed project");
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .find(|t| t.track_type == model::TrackType::Video)
+                .expect("first video track")
+                .id
+                .clone()
+        };
+        assert!(app.place_multicam_clip_at_playhead());
+        let new_id = {
+            assert_eq!(app.status_line, "Inserted Cam 1 at the playhead");
+            assert!(app.dirty);
+
+            let file = app.project_file.as_ref().expect("typed project");
+            let track = file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .find(|t| t.id == first_video_id)
+                .expect("first video track again");
+            assert_eq!(track.clips.len(), 1, "placed clip is the only clip");
+            let clip = &track.clips[0];
+            assert_eq!(clip.media_id, "media-cam1", "first angle media");
+            assert!((clip.start_time - 10.0).abs() < 1e-9, "at the playhead");
+            assert!(
+                (clip.duration - 19.5).abs() < 1e-9,
+                "whole common range 0.5..20: {}",
+                clip.duration
+            );
+            assert!((clip.in_point - 0.5).abs() < 1e-9);
+            assert!((clip.out_point - 20.0).abs() < 1e-9);
+            let tag = crate::multicam::clip_multicam_tag(
+                clip.metadata.as_ref().expect("placed tag"),
+            )
+            .expect("multicam tag on placed clip");
+            assert_eq!(tag.source_id, "mcsrc_1");
+            assert_eq!(tag.angle_id, "a1");
+            clip.id.clone()
+        };
+
+        assert_eq!(app.timeline_clips.len(), 1, "mirror re-synced by funnel");
+        assert_eq!(
+            app.clip_media[0].model_clip_id.as_deref(),
+            Some(new_id.as_str())
+        );
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam1")
+        );
+        assert_eq!(app.clip_media[0].path, Some(PathBuf::from("cam1.mov")));
+    }
+
+    #[test]
+    fn place_multicam_clip_locked_first_video_track_refuses_verbatim() {
+        // T2516: place-from-empty onto a locked first video
+        // track surfaces the insert op's refusal verbatim and
+        // writes nothing.
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips
+            .clear();
+        app.timeline_clips.clear();
+        app.clip_media.clear();
+        app.selected_clip = None;
+        app.multicam_chosen_source = Some("mcsrc_1".to_string());
+        app.transport.playhead_sec = 10.0;
+        let first_video_idx = {
+            let file = app.project_file.as_mut().expect("typed project");
+            let idx = file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .position(|t| t.track_type == model::TrackType::Video)
+                .expect("first video track");
+            file.project.timeline.tracks[idx].locked = true;
+            idx
+        };
+
+        assert!(!app.place_multicam_clip_at_playhead());
+        assert_eq!(app.status_line, "Unlock the target track first.");
+        assert!(!app.dirty, "refusal never dirties");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert!(
+            file.project.timeline.tracks[first_video_idx]
+                .clips
+                .is_empty(),
+            "refusal inserts nothing"
+        );
+        assert!(app.timeline_clips.is_empty());
     }
 
     #[test]

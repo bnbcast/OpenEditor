@@ -8843,6 +8843,7 @@ mod tests {
         // 0.25s), leaving a caller-seeded cut index untouched.
         let mut dirty = ClipPropsView::new(ClipKind::Video, "clip");
         dirty.transition = Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::Flash,
             duration_sec: 2.0,
             alignment: crate::transitions::TransitionAlignment::Center,
@@ -8852,6 +8853,7 @@ mod tests {
         assert_eq!(
             dirty.transition,
             Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
                 kind: crate::transitions::TransitionKind::Flash,
                 duration_sec: 1.0,
                 alignment: crate::transitions::TransitionAlignment::Center,
@@ -8860,6 +8862,7 @@ mod tests {
         assert_eq!(dirty.transition_cut_index, Some(3));
 
         dirty.transition = Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::FilmBurn,
             duration_sec: 0.1,
             alignment: crate::transitions::TransitionAlignment::Center,
@@ -8880,6 +8883,7 @@ mod tests {
         let mut view = ClipPropsView::from_model_clip(&clip);
         let baseline = view.clone();
         view.transition = Some(crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::DipToBlack,
             duration_sec: 0.5,
             alignment: crate::transitions::TransitionAlignment::Center,
@@ -8918,6 +8922,7 @@ mod tests {
         // fields untouched.
         let clip = sample_model_clip();
         let seeded = crate::transitions::CutTransition {
+                            params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::Crossfade,
             duration_sec: 1.5,
             alignment: crate::transitions::TransitionAlignment::Center,
