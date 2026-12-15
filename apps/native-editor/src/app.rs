@@ -10718,6 +10718,19 @@ impl NativeEditorApp {
         )
     }
 
+    /// Chroma key the preview should display right now (T2617):
+    /// the current preview clip (playhead clip else selected, same
+    /// resolution as `current_preview_crop`), then its typed
+    /// `chroma_key`. Sanitising (disabled/malformed -> None)
+    /// happens in `PreviewPane::set_chroma_key`, so the raw clone
+    /// passes through. The inspector's `"chromaKey"` effect-params
+    /// precedence (T2615) is a separate surface not read here.
+    fn current_preview_chroma(&self) -> Option<crate::model::ChromaKeySettings> {
+        self.model_clip_under_playhead()
+            .or_else(|| self.selected_model_clip())
+            .and_then(|clip| clip.chroma_key.clone())
+    }
+
     /// Per-clip effects write-back (T2155): persist the shared
     /// effects/color panel state (`effect_state`) into the selected
     /// typed clip's `model::Clip::effects`, returning whether a
@@ -24716,7 +24729,7 @@ impl NativeEditorApp {
         {
             self.audio_preview.pause();
         }
-        let mirrored_playhead = self.transport.playhead_sec;
+        let mut mirrored_playhead = self.transport.playhead_sec;
         // T2503: pane playhead before this frame's bridge writes, so
         // the multiview grid's manual tick of the main pane (active
         // tile, no `PreviewPane::ui`) can pass the true media-time
@@ -24799,6 +24812,11 @@ impl NativeEditorApp {
             self.preview.transport.duration_sec = target.source.duration_sec;
             self.preview.transport.frame_rate = target.source.frame_rate;
             self.preview.transport.playing = false;
+            // T2614 fix: the pane clock now shows MEDIA time, so the
+            // Program pane-to-canonical reconcile below must compare
+            // against it (not the canonical playhead) or it would
+            // seek the canonical transport to the media time.
+            mirrored_playhead = target.media_time_sec;
             self.preview
                 .set_external_playing(self.pump_mirror_playing());
         } else {
@@ -24821,6 +24839,9 @@ impl NativeEditorApp {
         // unchanged).
         let preview_crop = self.current_preview_crop();
         self.preview.set_crop(preview_crop);
+        // T2617: mirror the current clip's chroma key beside crop;
+        // the pane's grab+pump consume it like crop.
+        self.preview.set_chroma_key(self.current_preview_chroma());
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):

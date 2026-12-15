@@ -40,7 +40,13 @@
 //! (mirroring web, whose scopes read the composited program canvas
 //! *after* the renderer's crop) — and [`PreviewPane::ui`] paints the
 //! texture at full UV ([`PreviewPane::paint_uv_rect`]; applying
-//! [`crop_uv_rect`] there would double-crop). [`crop_uv_rect`] remains
+//! [`crop_uv_rect`] there would double-crop). The pane likewise
+//! consumes an optional [`crate::model::ChromaKeySettings`]
+//! ([`PreviewPane::chroma_key`] / [`PreviewPane::set_chroma_key`],
+//! T2617): grab and pump splice [`chroma_filter_segment`] after the
+//! crop and before the `scale=...` (export order
+//! crop→chroma→scale), with disabled/malformed settings leaving the
+//! byte-identical baseline argv. [`crop_uv_rect`] remains
 //! the pure UV mapping for uncropped full-frame textures (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Paused/still
@@ -711,6 +717,66 @@ pub fn crop_filter_string(crop: Option<&CropRect>) -> Option<String> {
     ))
 }
 
+/// Clamp one chroma-key unit field into `0..=1` (T2617), or `None`
+/// when the value is non-finite (a malformed stored setting, see
+/// [`effective_chroma_key`]). `-0.0` normalises to `0.0`. Pure.
+fn clamp_chroma_unit(value: f64) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let clamped = value.clamp(0.0, 1.0);
+    Some(if clamped == 0.0 { 0.0 } else { clamped })
+}
+
+/// One `0..=1` key-colour channel as a `0..=255` byte (nearest,
+/// halves away from zero via `f64::round`). Assumes the sanitised
+/// range from [`clamp_chroma_unit`]. Pure.
+fn chroma_channel_u8(value: f64) -> u32 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+/// ffmpeg chroma-key segment for `settings` (T2617):
+/// `colorkey=0xRRGGBB:<similarity>:<blend>` — the `0..=1` key colour
+/// as `0xRRGGBB`, `tolerance` as ffmpeg's `similarity`, and
+/// `edge_softness` as its `blend` — plus a `despill=type=...:mix=...`
+/// segment (joined with `,`) when `spill_suppression > 0`, typed by
+/// the dominant spill channel (`blue` when the key's blue channel
+/// dominates green, otherwise `green` — ffmpeg's `despill` has no
+/// red type, so a red-dominant key falls back to `green`). `None`
+/// when the settings are disabled or malformed (any non-finite
+/// field; see [`effective_chroma_key`], whose sanitising this
+/// applies first), so identity/disabled leaves grab/pump argv
+/// byte-identical to the baseline. Pure.
+///
+/// This is the single preview-side copy of the segment mapping:
+/// `export.rs` had no `chroma_key_filter_segment` /
+/// `chroma_filter_segment` builder when this landed (checked by
+/// grep, T2617), so export should reuse this function
+/// (`crate::preview::chroma_filter_segment`) rather than carry a
+/// second spelling — the parent reconciles to one copy.
+pub fn chroma_filter_segment(settings: &crate::model::ChromaKeySettings) -> Option<String> {
+    let clean = effective_chroma_key(Some(settings.clone()))?;
+    let key = &clean.key_color;
+    let hex = format!(
+        "0x{:02X}{:02X}{:02X}",
+        chroma_channel_u8(key.r),
+        chroma_channel_u8(key.g),
+        chroma_channel_u8(key.b)
+    );
+    let mut segment = format!(
+        "colorkey={hex}:{}:{}",
+        clean.tolerance, clean.edge_softness
+    );
+    if clean.spill_suppression > 0.0 {
+        let spill_type = if key.b > key.g { "blue" } else { "green" };
+        segment.push_str(&format!(
+            ",despill=type={spill_type}:mix={}",
+            clean.spill_suppression
+        ));
+    }
+    Some(segment)
+}
+
 /// argv for a one-frame raw-RGBA grab at `time_sec` (negative/non-finite
 /// times clamp to 0). Input seeking (`-ss` before `-i`) keeps the spawn
 /// fast; ffmpeg decodes-and-discards to the requested time.
@@ -770,10 +836,37 @@ pub(crate) fn build_frame_args_with_effects_os(
     crop: Option<&CropRect>,
     effects: &[crate::effects::EffectState],
 ) -> Vec<OsString> {
+    build_frame_args_with_crop_chroma_effects_os(path, time_sec, width, height, crop, None, effects)
+}
+
+/// Like [`build_frame_args_with_effects_os`], but also splicing the
+/// chroma-key segment from [`chroma_filter_segment`] (T2617) into
+/// the `-vf` chain after the crop filter and before `scale=...` —
+/// export's crop→chroma→scale order — so keyed stills match what
+/// export renders. `None`/disabled/malformed `chroma` (no segment)
+/// yields exactly the [`build_frame_args_with_effects_os`] argv.
+/// Pure.
+pub(crate) fn build_frame_args_with_crop_chroma_effects_os(
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+    chroma: Option<&crate::model::ChromaKeySettings>,
+    effects: &[crate::effects::EffectState],
+) -> Vec<OsString> {
     let scale = format!("scale={width}:{height}");
-    let base = match crop_filter_string(crop) {
-        Some(filter) => format!("{filter},{scale}"),
-        None => scale,
+    let mut pre_scale: Vec<String> = Vec::new();
+    if let Some(filter) = crop_filter_string(crop) {
+        pre_scale.push(filter);
+    }
+    if let Some(segment) = chroma.and_then(chroma_filter_segment) {
+        pre_scale.push(segment);
+    }
+    let base = if pre_scale.is_empty() {
+        scale
+    } else {
+        format!("{},{}", pre_scale.join(","), scale)
     };
     let vf = match crate::effects::ffmpeg_filter_chain(effects) {
         Some(chain) => format!("{base},{chain}"),
@@ -844,6 +937,31 @@ pub fn crop_uv_rect(crop: Option<&CropRect>) -> Rect {
 pub(crate) fn effective_crop(crop: Option<CropRect>) -> Option<CropRect> {
     crop.map(|c| c.sanitized())
         .filter(|c| *c != CropRect::default())
+}
+
+/// The effective grab/pump chroma key (T2617): `chroma` with every
+/// `0..=1` field clamped (see [`clamp_chroma_unit`]), or `None`
+/// when there is nothing to key — absent, `enabled == false`, or
+/// malformed (any key-colour channel, `tolerance`, `edge_softness`,
+/// or `spill_suppression` non-finite). `None` therefore means "no
+/// `colorkey` segment" and yields byte-identical grab/pump argv to
+/// the baseline. The stored `extra` maps are preserved (only the
+/// renderable fields are sanitised; change detection compares the
+/// rendered segment via [`chroma_fingerprint_local`]). Pure.
+pub(crate) fn effective_chroma_key(
+    chroma: Option<crate::model::ChromaKeySettings>,
+) -> Option<crate::model::ChromaKeySettings> {
+    let mut clean = chroma?;
+    if !clean.enabled {
+        return None;
+    }
+    clean.key_color.r = clamp_chroma_unit(clean.key_color.r)?;
+    clean.key_color.g = clamp_chroma_unit(clean.key_color.g)?;
+    clean.key_color.b = clamp_chroma_unit(clean.key_color.b)?;
+    clean.tolerance = clamp_chroma_unit(clean.tolerance)?;
+    clean.edge_softness = clamp_chroma_unit(clean.edge_softness)?;
+    clean.spill_suppression = clamp_chroma_unit(clean.spill_suppression)?;
+    Some(clean)
 }
 
 /// Grab/pump geometry for `crop` on a `src_w`x`src_h` source (T2564):
@@ -1608,6 +1726,26 @@ pub fn pump_config_for_with_crop_and_effects(
     crop: Option<&CropRect>,
     effects: &[crate::effects::EffectState],
 ) -> FramePumpConfig {
+    pump_config_for_with_crop_chroma_and_effects(source, playhead_sec, fps, crop, None, effects)
+}
+
+/// Like [`pump_config_for_with_crop_and_effects`], but also
+/// consuming the pane's chroma key (T2617) so pumped frames are
+/// keyed exactly like grabbed stills: the `vf_chain` carries
+/// `[<crop_filter>,]<chroma segment>,scale=<W>:<H>` ahead of any
+/// effects chain (grab/export order crop→chroma→scale; playback's
+/// leading `scale=W:H` still lands first, so the single `-vf`
+/// element is `scale=W:H,[crop=...,]colorkey=...[,despill=...],scale=W:H[,<effects>]`).
+/// `None`/disabled/malformed `chroma` yields exactly the
+/// [`pump_config_for_with_crop_and_effects`] config. Pure.
+pub fn pump_config_for_with_crop_chroma_and_effects(
+    source: &PreviewSource,
+    playhead_sec: f64,
+    fps: f64,
+    crop: Option<&CropRect>,
+    chroma: Option<&crate::model::ChromaKeySettings>,
+    effects: &[crate::effects::EffectState],
+) -> FramePumpConfig {
     let src_w = source.width.min(PUMP_MAX_DIMENSION);
     let src_h = source.height.min(PUMP_MAX_DIMENSION);
     let (eff_crop, width, height) = cropped_grab_dims(crop, src_w, src_h);
@@ -1620,10 +1758,21 @@ pub fn pump_config_for_with_crop_and_effects(
         loop_mode: crate::playback::PumpLoopMode::Off,
         vf_chain: None,
     };
-    let crop_chain = eff_crop
+    let mut pre_scale: Vec<String> = Vec::new();
+    if let Some(filter) = eff_crop
         .as_ref()
         .and_then(|c| crop_filter_string(Some(c)))
-        .map(|filter| format!("{filter},scale={width}:{height}"));
+    {
+        pre_scale.push(filter);
+    }
+    if let Some(segment) = chroma.and_then(chroma_filter_segment) {
+        pre_scale.push(segment);
+    }
+    let crop_chain = if pre_scale.is_empty() {
+        None
+    } else {
+        Some(format!("{},scale={width}:{height}", pre_scale.join(",")))
+    };
     let chain = match (crop_chain, crate::effects::ffmpeg_filter_chain(effects)) {
         (Some(crop_chain), Some(effects_chain)) => Some(format!("{crop_chain},{effects_chain}")),
         (Some(crop_chain), None) => Some(crop_chain),
@@ -2082,6 +2231,7 @@ pub fn grab_frame_rgba_with_crop(
         width,
         height,
         crop,
+        None,
         FFMPEG_GRAB_TIMEOUT,
         None,
     )
@@ -2125,6 +2275,7 @@ pub fn grab_frame_rgba_with_effects(
         width,
         height,
         None,
+        None,
         effects,
         FFMPEG_GRAB_TIMEOUT,
         None,
@@ -2147,6 +2298,7 @@ fn grab_frame_rgba_with_crop_timed(
     width: u32,
     height: u32,
     crop: Option<&CropRect>,
+    chroma: Option<&crate::model::ChromaKeySettings>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, String> {
@@ -2157,6 +2309,7 @@ fn grab_frame_rgba_with_crop_timed(
         width,
         height,
         crop,
+        chroma,
         &[],
         timeout,
         cancel,
@@ -2178,6 +2331,7 @@ fn grab_frame_rgba_with_effects_timed(
     width: u32,
     height: u32,
     crop: Option<&CropRect>,
+    chroma: Option<&crate::model::ChromaKeySettings>,
     effects: &[crate::effects::EffectState],
     timeout: Duration,
     cancel: Option<&AtomicBool>,
@@ -2201,7 +2355,8 @@ fn grab_frame_rgba_with_effects_timed(
     if !time_sec.is_finite() {
         return Err(format!("frame time must be finite, got {time_sec}"));
     }
-    let args = build_frame_args_with_effects_os(path, time_sec, width, height, crop, effects);
+    let args =
+        build_frame_args_with_crop_chroma_effects_os(path, time_sec, width, height, crop, chroma, effects);
     let mut child = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
@@ -2331,15 +2486,18 @@ struct FrameMessage {
 
 /// Dedupe key for "the frame at the current playhead was already
 /// requested": `(path, frame_index, width, height,
-/// effects_fingerprint, crop_fingerprint)`. Keying on the frame index (not rounded
+/// effects_fingerprint, crop_fingerprint, chroma_fingerprint)`.
+/// Keying on the frame index (not rounded
 /// milliseconds) keeps dedupe correct above 1000 fps, where two
 /// distinct frames can share a millisecond; the effects fingerprint
 /// (see [`effects_fingerprint_local`]) keeps a frame grabbed under one
 /// effects chain from deduping a re-grab under a different one, and
 /// the crop fingerprint (see [`crop_fingerprint_local`], T2564) does
 /// the same across crops — a crop change re-grabs the cropped pixels
-/// instead of deduping against the uncropped still.
-type RequestKey = (PathBuf, i64, u32, u32, u64, u64);
+/// instead of deduping against the uncropped still. The chroma
+/// fingerprint (see [`chroma_fingerprint_local`], T2617) does the
+/// same across chroma keys.
+type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64);
 
 /// Local fingerprint of the visible effects chain for `effects`
 /// (T1223): FNV-1a (64-bit) over the bytes of
@@ -2384,6 +2542,21 @@ pub(crate) fn crop_fingerprint_local(crop: Option<&CropRect>) -> u64 {
     }
 }
 
+/// Local fingerprint of the effective chroma key (T2617): FNV-1a
+/// over the bytes of [`chroma_filter_segment`]'s segment, or `0`
+/// when the key yields no segment (`None`, disabled, or malformed)
+/// — exactly the cases that grab unkeyed pixels. Deliberately local
+/// like [`crop_fingerprint_local`]: two settings that render
+/// identically (clamped spellings, differing `extra`) share a
+/// fingerprint, and a change that alters the segment always changes
+/// it. Pure.
+pub(crate) fn chroma_fingerprint_local(chroma: Option<&crate::model::ChromaKeySettings>) -> u64 {
+    match chroma.and_then(chroma_filter_segment) {
+        Some(chain) => fingerprint_filter_chain(&chain),
+        None => 0,
+    }
+}
+
 /// The effects fingerprint a pumped frame may honestly be stamped
 /// with (T1301; expected-fingerprint form T2564): `Some(effects_fp)`
 /// only when the running pump's own vf fingerprint
@@ -2419,6 +2592,7 @@ fn request_key(
     fps: f64,
     effects_fingerprint: u64,
     crop_fingerprint: u64,
+    chroma_fingerprint: u64,
 ) -> RequestKey {
     (
         source.path.clone(),
@@ -2427,6 +2601,7 @@ fn request_key(
         source.height,
         effects_fingerprint,
         crop_fingerprint,
+        chroma_fingerprint,
     )
 }
 
@@ -2489,6 +2664,18 @@ pub struct PreviewPane {
     /// [`Self::paint_uv_rect`]) — this field is *not* a paint UV.
     /// Caller-owned: `load_source`/`clear_source` do not reset it.
     pub crop: Option<CropRect>,
+    /// Chroma key consumed by the ffmpeg grab and the decode pump
+    /// (T2617): both splice [`chroma_filter_segment`] after the
+    /// crop and before their `scale=...` (export order
+    /// crop→chroma→scale), so grabbed/pumped pixels are keyed like
+    /// export renders them. `None` (the default), a disabled
+    /// record, or a malformed record is the unkeyed full-frame
+    /// baseline. Set it via [`Self::set_chroma_key`] (a direct
+    /// write bypasses sanitising/invalidation, but every consumer
+    /// re-sanitises on read). Changing it forces a re-grab (see
+    /// [`Self::set_chroma_key`]). Caller-owned like `crop`:
+    /// `load_source`/`clear_source` do not reset it.
+    pub chroma_key: Option<crate::model::ChromaKeySettings>,
     /// Display zoom percent for the painted program texture (T2301):
     /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
     /// frame to the picture area exactly as before zoom existed;
@@ -2635,6 +2822,7 @@ impl Default for PreviewPane {
         Self {
             transport: TransportState::default(),
             crop: None,
+            chroma_key: None,
             // Manual (not derived) so the zoom default is fit (100.0),
             // not f32's 0.0 (T2301); every other field takes its
             // derived-default value.
@@ -2979,6 +3167,48 @@ impl PreviewPane {
         effective_crop(self.crop)
     }
 
+    /// Set the chroma key consumed by the grab/pump (T2617; see the
+    /// [`chroma_key`] field). The settings are sanitised
+    /// ([`effective_chroma_key`]); a disabled or malformed record
+    /// normalises to `None` (unkeyed, byte-identical baseline
+    /// grab/pump argv). Unlike a paint-only setting this *does*
+    /// change the grabbed pixels, so when the rendered segment
+    /// actually changes ([`chroma_fingerprint_local`] differs) it
+    /// invalidates the current grab (clears `last_attempted_key` /
+    /// `last_grabbed_frame`, the same mechanism [`Self::set_crop`]
+    /// and [`Self::set_effects`] use) so the next
+    /// [`Self::request_frame_if_needed`] re-grabs even at the same
+    /// paused frame index, now keyed; re-setting an equivalently
+    /// rendering key (e.g. an embedder mirroring the selected
+    /// clip's key every frame) invalidates nothing. The chroma
+    /// fingerprint is also folded into every [`RequestKey`], so a
+    /// stale key can never dedupe a grab for the new key. A running
+    /// pump keeps the key it was started with until `sync_pump`
+    /// notices the wanted config changed and restarts it (see
+    /// [`pump_config_for_with_crop_chroma_and_effects`]).
+    ///
+    /// [`chroma_key`]: PreviewPane::chroma_key
+    pub fn set_chroma_key(&mut self, chroma: Option<crate::model::ChromaKeySettings>) {
+        let next = effective_chroma_key(chroma);
+        let changed = chroma_fingerprint_local(self.chroma_key.as_ref())
+            != chroma_fingerprint_local(next.as_ref());
+        self.chroma_key = next;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
+    }
+
+    /// The effective grab/pump chroma key (T2617): the
+    /// [`chroma_key`] field sanitised (see
+    /// [`effective_chroma_key`]), so a direct field write of
+    /// garbage still grabs sanely. `None` grabs unkeyed pixels.
+    ///
+    /// [`chroma_key`]: PreviewPane::chroma_key
+    fn grab_chroma_key(&self) -> Option<crate::model::ChromaKeySettings> {
+        effective_chroma_key(self.chroma_key.clone())
+    }
+
     /// UV rect the program texture is painted through in [`Self::ui`]
     /// (T2564): always the full `0..=1` rect, because the grab/pump
     /// already cropped the texture's pixels to the cropped dims —
@@ -3199,12 +3429,14 @@ impl PreviewPane {
     /// the T1223 dishonesty bug T1301 fixes.)
     fn align_grab_trackers_to_current(&mut self, pumped_vf_fingerprint: u64) {
         let grab_crop = self.grab_crop();
+        let grab_chroma = self.grab_chroma_key();
         let expected_vf_fingerprint = self.source.as_ref().map(|source| {
-            pump_config_for_with_crop_and_effects(
+            pump_config_for_with_crop_chroma_and_effects(
                 source,
                 self.transport.playhead_sec,
                 self.transport.frame_rate,
                 grab_crop.as_ref(),
+                grab_chroma.as_ref(),
                 &self.effects,
             )
             .vf_chain_fingerprint()
@@ -3225,6 +3457,7 @@ impl PreviewPane {
                         self.transport.frame_rate,
                         effects_fingerprint,
                         crop_fingerprint_local(grab_crop.as_ref()),
+                        chroma_fingerprint_local(grab_chroma.as_ref()),
                     ));
                 }
             }
@@ -3817,11 +4050,13 @@ impl PreviewPane {
             return false;
         }
         let grab_crop = self.grab_crop();
-        let config = pump_config_for_with_crop_and_effects(
+        let grab_chroma = self.grab_chroma_key();
+        let config = pump_config_for_with_crop_chroma_and_effects(
             &source,
             self.transport.playhead_sec,
             self.transport.frame_rate,
             grab_crop.as_ref(),
+            grab_chroma.as_ref(),
             &self.effects,
         );
         // Timeline origin for pacing (T760): frames from this pump get
@@ -4114,13 +4349,15 @@ impl PreviewPane {
         // `start_sec` (excluded in `pump_config_needs_restart`) keeps
         // normal playhead advance from restarting every tick.
         let grab_crop = self.grab_crop();
+        let grab_chroma = self.grab_chroma_key();
         let config_changed = self.pump.as_ref().is_some_and(|pump| {
             self.source.as_ref().is_some_and(|source| {
-                let want = pump_config_for_with_crop_and_effects(
+                let want = pump_config_for_with_crop_chroma_and_effects(
                     source,
                     playhead,
                     fps,
                     grab_crop.as_ref(),
+                    grab_chroma.as_ref(),
                     &self.effects,
                 );
                 pump_config_needs_restart(&want, pump.config())
@@ -4323,6 +4560,7 @@ impl PreviewPane {
             self.transport.frame_rate,
             effects_fingerprint_local(&self.effects),
             crop_fingerprint_local(self.grab_crop().as_ref()),
+            chroma_fingerprint_local(self.grab_chroma_key().as_ref()),
         );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -4405,6 +4643,11 @@ impl PreviewPane {
         // dims; `poll` retains at the image's own size.
         let (grab_crop, grab_width, grab_height) =
             cropped_grab_dims(self.crop.as_ref(), width, height);
+        // T2617: the pane chroma key is consumed here too, spliced
+        // after the crop and before the scale (see
+        // `build_frame_args_with_crop_chroma_effects_os`); no
+        // key/disabled/malformed yields the baseline argv.
+        let grab_chroma = self.grab_chroma_key();
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
@@ -4419,6 +4662,7 @@ impl PreviewPane {
                         grab_width,
                         grab_height,
                         grab_crop.as_ref(),
+                        grab_chroma.as_ref(),
                         FFMPEG_GRAB_TIMEOUT,
                         Some(&cancel),
                     )
@@ -4430,6 +4674,7 @@ impl PreviewPane {
                         grab_width,
                         grab_height,
                         grab_crop.as_ref(),
+                        grab_chroma.as_ref(),
                         &grab_effects,
                         FFMPEG_GRAB_TIMEOUT,
                         Some(&cancel),
@@ -6016,7 +6261,7 @@ mod tests {
         let ctx = Context::default();
         let mut pane = PreviewPane {
             last_grabbed_frame: Some(7),
-            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0)),
+            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0)),
             ..Default::default()
         };
         pane.request_frame_now(&ctx);
@@ -6087,7 +6332,7 @@ mod tests {
         // Same tracker setup as
         // `request_frame_now_clears_frame_tracker_so_retry_can_refire`.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0));
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0, 0));
         pane.set_effects(visible.clone());
         assert_eq!(pane.effects, visible, "effects are stored");
         assert_eq!(
@@ -6141,8 +6386,8 @@ mod tests {
             enabled: true,
         }];
         let fp = effects_fingerprint_local(&visible);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0);
-        let effected = request_key(&source, 0.0, 30.0, fp, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0);
         assert_ne!(plain, effected, "same frame, different chain: different key");
         assert_eq!(plain.4, 0);
         assert_eq!(effected.4, fp);
@@ -6802,6 +7047,7 @@ mod tests {
             30.0,
             0,
             0,
+            0,
         ));
         pane.set_crop(Some(crop));
         assert_eq!(pane.crop, Some(crop.sanitized()));
@@ -6817,6 +7063,7 @@ mod tests {
             30.0,
             0,
             crop_fingerprint_local(Some(&crop)),
+            0,
         ));
         pane.set_crop(Some(crop));
         assert_eq!(pane.last_grabbed_frame(), Some(7), "same crop keeps trackers");
@@ -6874,11 +7121,302 @@ mod tests {
         };
         assert_eq!(crop_fingerprint_local(Some(&raw)), crop_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0);
-        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
+        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0);
         assert_ne!(plain, cropped, "same frame, different crop: different key");
         assert_eq!(plain.5, 0);
         assert_eq!(cropped.5, crop_fp);
+    }
+
+    // --- pane chroma key (T2617) -------------------------------------------
+
+    fn test_chroma(
+        enabled: bool,
+        r: f64,
+        g: f64,
+        b: f64,
+        tolerance: f64,
+        edge_softness: f64,
+        spill_suppression: f64,
+    ) -> crate::model::ChromaKeySettings {
+        crate::model::ChromaKeySettings {
+            enabled,
+            key_color: crate::model::Rgb {
+                r,
+                g,
+                b,
+                extra: Default::default(),
+            },
+            tolerance,
+            edge_softness,
+            spill_suppression,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn chroma_filter_segment_goldens_disabled_and_malformed() {
+        // Green default, no spill: colorkey only.
+        let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        assert_eq!(
+            chroma_filter_segment(&green),
+            Some("colorkey=0x00FF00:0.3:0.1".to_string())
+        );
+        // Spill > 0 appends despill (green-dominant key).
+        let green_spill = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5);
+        assert_eq!(
+            chroma_filter_segment(&green_spill),
+            Some("colorkey=0x00FF00:0.3:0.1,despill=type=green:mix=0.5".to_string())
+        );
+        // Blue-dominant key despills blue; custom colour rounds to bytes.
+        let blue = test_chroma(true, 0.0, 0.0, 1.0, 0.2, 0.25, 1.0);
+        assert_eq!(
+            chroma_filter_segment(&blue),
+            Some("colorkey=0x0000FF:0.2:0.25,despill=type=blue:mix=1".to_string())
+        );
+        let custom = test_chroma(true, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            chroma_filter_segment(&custom),
+            Some("colorkey=0xFF8000:0:0".to_string())
+        );
+        // Out-of-range spellings clamp into the segment.
+        let clamped = test_chroma(true, 2.0, 1.0, -1.0, 2.0, -1.0, 4.0);
+        assert_eq!(
+            chroma_filter_segment(&clamped),
+            Some("colorkey=0xFFFF00:1:0,despill=type=green:mix=1".to_string())
+        );
+        // Disabled and malformed keys yield no segment.
+        let disabled = test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5);
+        assert_eq!(chroma_filter_segment(&disabled), None);
+        let malformed = test_chroma(true, 0.0, f64::NAN, 0.0, 0.3, 0.1, 0.0);
+        assert_eq!(chroma_filter_segment(&malformed), None);
+        let malformed_tol = test_chroma(true, 0.0, 1.0, 0.0, f64::INFINITY, 0.1, 0.0);
+        assert_eq!(chroma_filter_segment(&malformed_tol), None);
+    }
+
+    #[test]
+    fn pane_grab_args_chroma_identity_is_baseline_and_orders_crop_chroma_scale() {
+        let baseline = build_frame_args_os(Path::new("in.mov"), 1.5, 1280, 720, None);
+        let disabled = test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5);
+        let malformed = test_chroma(true, 0.0, 1.0, 0.0, f64::NAN, 0.1, 0.0);
+        for chroma in [None, Some(&disabled), Some(&malformed)] {
+            assert_eq!(
+                build_frame_args_with_crop_chroma_effects_os(
+                    Path::new("in.mov"),
+                    1.5,
+                    1280,
+                    720,
+                    None,
+                    chroma,
+                    &[]
+                ),
+                baseline,
+                "identity chroma {chroma:?} takes the baseline argv"
+            );
+        }
+        let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        let args = build_frame_args_with_crop_chroma_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            1280,
+            720,
+            None,
+            Some(&green),
+            &[],
+        );
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some("colorkey=0x00FF00:0.3:0.1,scale=1280:720"),
+            "{args:?}"
+        );
+        // Crop -> chroma -> scale -> effects, mirroring export.
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let (eff, w, h) = cropped_grab_dims(Some(&crop), 1280, 720);
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        let args = build_frame_args_with_crop_chroma_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            w,
+            h,
+            eff.as_ref(),
+            Some(&green),
+            &visible,
+        );
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some(
+                "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
+                 colorkey=0x00FF00:0.3:0.1,scale=768:540,\
+                 eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
+            ),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn pane_set_chroma_key_sanitizes_and_invalidates_on_effective_change() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.chroma_key, None);
+        let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        let green_fp = chroma_fingerprint_local(Some(&green));
+        assert_ne!(green_fp, 0);
+
+        // None -> key at a paused frame: trackers cleared.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            0,
+            0,
+        ));
+        pane.set_chroma_key(Some(green.clone()));
+        assert_eq!(pane.chroma_key, Some(green.clone()));
+        assert_eq!(pane.last_grabbed_frame(), None, "chroma change invalidates");
+        assert!(pane.last_attempted_key.is_none(), "chroma change invalidates");
+
+        // Re-setting the same effective key (every-frame mirror, even
+        // under a clamped out-of-range spelling): nothing invalidated.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            0,
+            green_fp,
+        ));
+        pane.set_chroma_key(Some(green.clone()));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "same key keeps trackers");
+        assert!(pane.last_attempted_key.is_some());
+
+        // A different key invalidates; clearing via a disabled record
+        // is also a change from a real key.
+        pane.set_chroma_key(Some(test_chroma(true, 0.0, 0.0, 1.0, 0.3, 0.1, 0.0)));
+        assert_eq!(pane.last_grabbed_frame(), None, "different key invalidates");
+        pane.last_grabbed_frame = Some(7);
+        pane.set_chroma_key(Some(test_chroma(false, 0.0, 0.0, 1.0, 0.3, 0.1, 0.0)));
+        assert_eq!(pane.chroma_key, None, "disabled normalises to None");
+        assert_eq!(pane.last_grabbed_frame(), None, "key -> disabled invalidates");
+
+        // Identity -> identity (None/disabled/malformed): no change.
+        pane.last_grabbed_frame = Some(7);
+        pane.set_chroma_key(None);
+        pane.set_chroma_key(Some(test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0)));
+        pane.set_chroma_key(Some(test_chroma(true, 0.0, 1.0, 0.0, f64::NAN, 0.1, 0.0)));
+        assert_eq!(pane.chroma_key, None, "malformed normalises to None");
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "identity -> identity keeps");
+
+        // Sanitising clamps finite out-of-range fields on store.
+        pane.set_chroma_key(Some(test_chroma(true, 2.0, 1.0, -1.0, 2.0, -1.0, 4.0)));
+        let stored = pane.chroma_key.clone().expect("enabled key stored");
+        assert_eq!(stored.tolerance, 1.0);
+        assert_eq!(stored.edge_softness, 0.0);
+        assert_eq!(stored.spill_suppression, 1.0);
+        assert_eq!(stored.key_color.r, 1.0);
+        assert_eq!(stored.key_color.b, 0.0);
+    }
+
+    #[test]
+    fn request_key_includes_chroma_fingerprint() {
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        let chroma_fp = chroma_fingerprint_local(Some(&green));
+        assert_ne!(chroma_fp, 0);
+        assert_eq!(chroma_fingerprint_local(None), 0);
+        let disabled = test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        assert_eq!(chroma_fingerprint_local(Some(&disabled)), 0);
+        // Clamped spellings that render identically share it.
+        let clamped = test_chroma(true, -1.0, 2.0, 0.0, 0.3, 0.1, 0.0);
+        assert_eq!(chroma_fingerprint_local(Some(&clamped)), chroma_fp);
+
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0);
+        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp);
+        assert_ne!(plain, keyed, "same frame, different chroma: different key");
+        assert_eq!(plain.6, 0);
+        assert_eq!(keyed.6, chroma_fp);
+    }
+
+    #[test]
+    fn pump_config_with_chroma_threads_chain_and_defaults_to_baseline() {
+        let source = PreviewSource::new("clip.mov", 1280, 720);
+        let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        let disabled = test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
+        let baseline = pump_config_for_with_crop_and_effects(&source, 2.5, 24.0, None, &[]);
+        for chroma in [None, Some(&disabled)] {
+            let config = pump_config_for_with_crop_chroma_and_effects(
+                &source,
+                2.5,
+                24.0,
+                None,
+                chroma,
+                &[],
+            );
+            assert_eq!(config, baseline, "identity chroma {chroma:?} is the baseline");
+        }
+        assert_eq!(baseline, pump_config_for(&source, 2.5, 24.0));
+
+        // Chroma only: key segment ahead of the re-scale.
+        let config = pump_config_for_with_crop_chroma_and_effects(
+            &source,
+            2.5,
+            24.0,
+            None,
+            Some(&green),
+            &[],
+        );
+        assert_eq!((config.width, config.height), (1280, 720));
+        assert_eq!(
+            config.vf_chain.as_deref(),
+            Some("colorkey=0x00FF00:0.3:0.1,scale=1280:720")
+        );
+        let args = crate::playback::build_decode_args(&config);
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(args.iter().filter(|a| a.to_str() == Some("-vf")).count(), 1);
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some("scale=1280:720,colorkey=0x00FF00:0.3:0.1,scale=1280:720"),
+            "{args:?}"
+        );
+
+        // Crop -> chroma -> scale -> effects, at cropped dims.
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        let config = pump_config_for_with_crop_chroma_and_effects(
+            &source,
+            2.5,
+            24.0,
+            Some(&crop),
+            Some(&green),
+            &visible,
+        );
+        assert_eq!((config.width, config.height), (768, 540));
+        assert_eq!(
+            config.vf_chain.as_deref(),
+            Some(
+                "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
+                 colorkey=0x00FF00:0.3:0.1,scale=768:540,\
+                 eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
+            )
+        );
+        assert!(pump_config_needs_restart(&config, &baseline), "chroma picks up on next sync");
+        assert!(pump_config_needs_restart(&baseline, &config), "and back");
     }
 
     #[test]
@@ -7150,8 +7688,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0);
-        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);
@@ -7188,6 +7726,7 @@ mod tests {
             0.0,
             4,
             4,
+            None,
             None,
             Duration::from_secs(1),
             Some(&flag),

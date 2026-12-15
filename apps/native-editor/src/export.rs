@@ -227,6 +227,23 @@
 //! name at extract and in the builders -- see
 //! `crop_malformed_reason`.
 //!
+//! Per-clip chroma key (T2616, MIGRATION 3.5.6 remainder): the
+//! project extractor resolves each clip's effective key -- the
+//! first `"chromaKey"` effect's params when such an effect
+//! is present (web seed precedence, effect over typed), else the
+//! typed `Clip.chroma_key` settings -- onto
+//! [`ExportClipSpec::chroma_key`] (disabled/absent resolves to
+//! `None`), and the shared per-input chains in the concat/xfade
+//! and overlay builders splice [`chroma_key_filter_segment`]
+//! AFTER crop and BEFORE `scale=` -- trim -> setpts -> speed ->
+//! crop -> chroma -> scale -> fps/format -> grading -- so the
+//! matte is keyed at source (post-crop) resolution instead of
+//! being resampled by the canvas scale. Absent/disabled keys emit
+//! no segment, so unkeyed argv stays byte-identical. Malformed
+//! enabled settings (non-finite or out-of-`0..=1` fields) reject
+//! by name at extract and in the builders -- see
+//! `chroma_key_malformed_reason`.
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2603,6 +2620,23 @@ pub struct ExportClipSpec {
     /// `crop_malformed_reason`); black gap segments always carry
     /// `None`.
     pub crop: Option<model::Crop>,
+    /// Persisted per-clip chroma key (T2616), resolved by the
+    /// project extractor onto every speed segment / range-trimmed /
+    /// overlay spec of the clip: the first `"chromaKey"` effect's
+    /// synthesised settings when the clip carries such an effect
+    /// (any enabled state -- web seed precedence, effect over
+    /// typed), else its typed `Clip.chroma_key` -- and only while
+    /// enabled: a disabled or absent key resolves to `None` (the
+    /// unkeyed majority and the legacy shape; the inspector's
+    /// disabled spelling is likewise `None`). The concat/xfade and
+    /// overlay builders render it per input AFTER crop and BEFORE
+    /// `scale=` ([`chroma_key_filter_segment`]), so the matte is
+    /// keyed before the canvas scale resamples it. Malformed
+    /// enabled values (non-finite or out-of-`0..=1` fields) reject
+    /// by name at extract and in `validate_concat_export_clips`
+    /// (see `chroma_key_malformed_reason`); black gap segments
+    /// always carry `None`.
+    pub chroma_key: Option<model::ChromaKeySettings>,
     /// Track role (T2576/T2596): [`ClipRole::Base`] for the bottom
     /// / first-rendered track's specs, [`ClipRole::Overlay`] for an
     /// upper track's. In a mixed vec every base spec precedes every
@@ -2621,7 +2655,8 @@ pub struct ExportClipSpec {
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
 /// `fps` is the project frame rate, `stabilization` is `None`,
-/// `color_grading` is `None`, `crop` is `None`, and `role` is
+/// `color_grading` is `None`, `crop` is `None`, `chroma_key` is
+/// `None`, and `role` is
 /// [`ClipRole::Base`]
 /// (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
 /// [`ExportClipSpec`]; the
@@ -2638,7 +2673,7 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization`/`color_grading`/`crop` `None`.
+/// `speed` 1.0, `stabilization`/`color_grading`/`crop`/`chroma_key` `None`.
 /// Pure constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
 /// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
@@ -3158,6 +3193,172 @@ fn crop_filter_segment(crop: Option<&model::Crop>) -> Option<String> {
     crate::preview::crop_filter_string(Some(&rect))
 }
 
+/// Format one chroma-key unit parameter compactly (up to 6 decimal
+/// places, trailing zeros and a bare dot trimmed, `-0` normalised
+/// to `0`): the `format_wb_gain_offset` rule at the precision the
+/// `similarity` floor (`1e-05`) needs, and enough to absorb the
+/// f32-storage / endpoint-subtraction artefacts of the mapped
+/// values (`0.3000000119`, `0.3 - 0.1 = 0.19999999999999998`) into
+/// their short decimals cleanly. Pure.
+fn format_chroma_param(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// The first malformed field of a stored [`model::ChromaKeySettings`]
+/// (T2616), as a short reason phrase, or `None` when the settings
+/// are well-formed -- including whenever the key is disabled: a
+/// disabled record (the web clip may carry one verbatim) emits no
+/// segment and never rejects, whatever values it holds.
+///
+/// A well-formed enabled key has every renderable field finite and
+/// within `0..=1` (key-colour channels `r`/`g`/`b`, `tolerance`,
+/// `edge_softness`, `spill_suppression` -- the web slider/engine
+/// domain, clamped by the web setters and the inspector sanitize).
+/// Anything else rejects by name at extract and in
+/// [`validate_concat_export_clips`] rather than being clamped away
+/// (the `crop_malformed_reason` precedent: rendering a malformed
+/// stored value through a sanitising conversion could drop or move
+/// the key without a trace). Pure.
+fn chroma_key_malformed_reason(
+    settings: &model::ChromaKeySettings,
+) -> Option<&'static str> {
+    if !settings.enabled {
+        return None;
+    }
+    let unit = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
+    if !unit(settings.key_color.r) {
+        return Some("key_color.r must be finite and within 0..=1");
+    }
+    if !unit(settings.key_color.g) {
+        return Some("key_color.g must be finite and within 0..=1");
+    }
+    if !unit(settings.key_color.b) {
+        return Some("key_color.b must be finite and within 0..=1");
+    }
+    if !unit(settings.tolerance) {
+        return Some("tolerance must be finite and within 0..=1");
+    }
+    if !unit(settings.edge_softness) {
+        return Some("edge_softness must be finite and within 0..=1");
+    }
+    if !unit(settings.spill_suppression) {
+        return Some("spill_suppression must be finite and within 0..=1");
+    }
+    None
+}
+
+/// The per-input chroma-key filter segment for one spec (T2616):
+/// `colorkey=0xRRGGBB:similarity=<sim>:blend=<blend>` plus
+/// `,despill=type=<green|blue>:mix=<spill>` when
+/// `spill_suppression > 0`, spliced by the per-input chain builders
+/// AFTER crop and BEFORE `scale=` (keying at post-crop source
+/// resolution; the canvas scale must not resample the matte).
+/// `None` when the settings are disabled or carry a non-finite
+/// field (defensive: validated builder/extractor paths reject
+/// malformed enabled settings by name first -- see
+/// `chroma_key_malformed_reason` -- and finite fields are clamped
+/// into `0..=1` here exactly as `crop_filter_segment`'s conversion
+/// sanitises its input), so absent/disabled keys splice nothing
+/// and argv stays byte-identical. `pub(crate)` so the preview
+/// grab/pump can reuse this one spelling instead of carrying a
+/// second copy (preview.rs T2617 carries a preliminary copy today;
+/// migrating it onto this segment is the integrator's hunk).
+///
+/// Mapping math (web `video-effects-engine.ts` CPU chroma path,
+/// `applyChromaKey`): with RGB distance in `0..=255` space,
+/// `tolDist = tolerance * 441.67` and `softDist =
+/// edgeSoftness * 441.67` (441.67 = the maximum RGB distance
+/// `sqrt(3) * 255`), alpha is `smoothstep(tolDist - softDist,
+/// tolDist + softDist, dist)` -- a ramp centred on the tolerance
+/// with a half-width of the softness. Normalised by that maximum
+/// distance the ramp endpoints are exactly
+/// `tolerance - edge_softness` .. `tolerance + edge_softness` in
+/// `0..=1` units. FFmpeg `colorkey` (bundled build, probed via
+/// `-h filter=colorkey`: `similarity` `1e-05..=1`, `blend`
+/// `0..=1`, both normalised the same way) is instead a ONE-SIDED
+/// linear ramp: alpha 0 below `similarity`, rising linearly to 1
+/// at `similarity + blend` (probed: a pixel at normalised distance
+/// ~0.251 with `similarity=0.3:blend=0.1` keys to alpha 0, a pixel
+/// at ~0.353 to alpha 135/255 ~= (0.353 - 0.3) / 0.1). Matching the
+/// web ramp's endpoints therefore maps
+/// `similarity = max(tolerance - edge_softness, 0)` (floored at
+/// ffmpeg's `1e-05` minimum, since `similarity=0` is out of range
+/// and rejected by ffmpeg) and `blend = min(tolerance +
+/// edge_softness, 1) - similarity-start`, clamped to `0..=1`.
+/// Residual divergence, documented: ffmpeg's ramp is linear where
+/// the web CPU path is smoothstep, and the separate web
+/// `chroma-key-engine.ts` scales softness by `0.5` absolute instead
+/// of `441.67` -- this mapping follows the video-effects engine.
+///
+/// Spill: the web path subtracts `excess * amount * (1 - alpha)`
+/// from the key's dominant channel on edge pixels only
+/// (`0 < alpha < 1`). The bundled ffmpeg `despill` (probed via
+/// `-h filter=despill`: `type` green/blue only, `mix` `0..=1`
+/// default `0.5`, `expand` `0..=1` default `0`) has no red type
+/// and no alpha gating, but its `mix` is the strength analogue of
+/// the web amount, so `mix = spill_suppression` verbatim and
+/// `expand` stays at its default; `type` is `blue` when the key's
+/// blue channel dominates green, else `green` (a red-dominant key
+/// falls back to `green`, as in the preview copy). Key-colour
+/// channels map `0..=1` -> `0xRRGGBB` bytes by rounding
+/// (`round(channel * 255)`, uppercase hex). Pure.
+pub(crate) fn chroma_key_filter_segment(
+    settings: &model::ChromaKeySettings,
+) -> Option<String> {
+    if !settings.enabled {
+        return None;
+    }
+    let unit = |value: f64| -> Option<f64> {
+        if !value.is_finite() {
+            return None;
+        }
+        let clamped = value.clamp(0.0, 1.0);
+        Some(if clamped == 0.0 { 0.0 } else { clamped })
+    };
+    let r = unit(settings.key_color.r)?;
+    let g = unit(settings.key_color.g)?;
+    let b = unit(settings.key_color.b)?;
+    let tolerance = unit(settings.tolerance)?;
+    let edge_softness = unit(settings.edge_softness)?;
+    let spill = unit(settings.spill_suppression)?;
+    let hex = format!(
+        "0x{:02X}{:02X}{:02X}",
+        (r * 255.0).round() as u32,
+        (g * 255.0).round() as u32,
+        (b * 255.0).round() as u32
+    );
+    let start = (tolerance - edge_softness).max(0.0);
+    let end = (tolerance + edge_softness).min(1.0);
+    let similarity = start.max(1e-5);
+    let blend = (end - start).clamp(0.0, 1.0);
+    let mut segment = format!(
+        "colorkey={hex}:similarity={}:blend={}",
+        format_chroma_param(similarity),
+        format_chroma_param(blend)
+    );
+    if spill > 0.0 {
+        let spill_type = if b > g { "blue" } else { "green" };
+        segment.push_str(&format!(
+            ",despill=type={spill_type}:mix={}",
+            format_chroma_param(spill)
+        ));
+    }
+    Some(segment)
+}
+
 /// The first colour-grading sub-shape the export filter chain cannot
 /// express, by short field name (T2565), or `None` when the whole
 /// grading renders through white balance + the grade chain.
@@ -3294,6 +3495,12 @@ fn validate_concat_export_clips(
                      crop is requested: there is no source to crop"
                 ));
             }
+            if clip.chroma_key.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     chroma_key is requested: there is no source to key"
+                ));
+            }
             if !clip.fps.is_finite() || clip.fps <= 0.0 {
                 return Err(format!(
                     "clips[{index}].fps must be finite and > 0 for a black gap \
@@ -3381,6 +3588,27 @@ fn validate_concat_export_clips(
                 ));
             }
         }
+        // Chroma key (T2616): rendered per input after crop, before
+        // `scale=`; a malformed enabled key rejects here (the
+        // extractor names the same shapes at stage 'extract')
+        // rather than being sanitised away by the segment builder.
+        // A disabled key emits no segment and never rejects. An
+        // absent key emits no segment.
+        if let Some(settings) = &clip.chroma_key {
+            if let Some(reason) = chroma_key_malformed_reason(settings) {
+                return Err(format!(
+                    "clips[{index}].chroma_key: {reason} \
+                     (got key_color=({}, {}, {}), tolerance={}, \
+                     edge_softness={}, spill_suppression={})",
+                    settings.key_color.r,
+                    settings.key_color.g,
+                    settings.key_color.b,
+                    settings.tolerance,
+                    settings.edge_softness,
+                    settings.spill_suppression
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3388,7 +3616,7 @@ fn validate_concat_export_clips(
 /// One per-input filter chain for the concat/xfade builders (T2462
 /// extraction of the chain `build_concat_export_args` used to inline,
 /// so both builders emit byte-identical per-input segments):
-/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>],scale=<W>:<H>:flags=lanczos[,<grading chain>][<label>]`,
+/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>][,<chroma segment>],scale=<W>:<H>:flags=lanczos[,<grading chain>][<label>]`,
 /// where `i` is the ffmpeg input index (T2559: counted over file
 /// inputs only, so black gap segments -- which have no `-i` -- do not
 /// shift later inputs; with no gaps it equals the spec index).
@@ -3406,6 +3634,11 @@ fn validate_concat_export_clips(
 /// BEFORE `scale=` (after the speed segment, via
 /// `crop_filter_segment`), so the cropped region is what scales
 /// to the canvas target; absent/identity crops splice nothing.
+/// The spec's chroma key (T2616, see [`ExportClipSpec::chroma_key`])
+/// splices immediately after crop and still BEFORE `scale=` (via
+/// `chroma_key_filter_segment`), so the matte is keyed at source
+/// resolution instead of being resampled by the canvas scale;
+/// absent/disabled keys splice nothing.
 /// Assumes the clip already passed [`validate_concat_export_clips`].
 fn concat_export_clip_chain(
     input_index: usize,
@@ -3458,8 +3691,19 @@ fn concat_export_clip_chain(
         Some(segment) => format!(",{segment}"),
         None => String::new(),
     };
+    // Chroma key (T2616): after crop and BEFORE `scale=`, so the
+    // key runs at post-crop source resolution and the canvas scale
+    // never resamples the matte edges. Absent/disabled keys splice
+    // nothing, keeping legacy argv byte-identical.
+    let chroma_chain = match &clip.chroma_key {
+        Some(settings) => match chroma_key_filter_segment(settings) {
+            Some(segment) => format!(",{segment}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
     format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec)
     )
@@ -3489,7 +3733,7 @@ fn black_gap_chain(
 }
 
 /// One overlay-input filter chain for the overlay concat builder
-/// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]` (the crop segment is T2593's, spliced before `scale=` exactly as in [`concat_export_clip_chain`]).
+/// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>][,<chroma segment>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]` (the crop segment is T2593's and the chroma segment T2616's, both spliced before `scale=` exactly as in [`concat_export_clip_chain`]; the trailing `format=yuva420p` is what lets a keyed overlay's matte composite over the base).
 /// Deliberately a sibling of [`concat_export_clip_chain`] rather
 /// than a flag on it, so the legacy per-input bytes cannot move:
 /// the speed segment is the shared chain's (same emission rule),
@@ -3535,8 +3779,20 @@ fn overlay_export_clip_chain(
         Some(segment) => format!(",{segment}"),
         None => String::new(),
     };
+    // Chroma key (T2616): same splice as the base chain -- after
+    // crop, before `scale=` -- so an overlay's matte is keyed at
+    // source resolution and survives (via the trailing
+    // `format=yuva420p`) into the overlay composite. Absent/
+    // disabled keys splice nothing.
+    let chroma_chain = match &clip.chroma_key {
+        Some(settings) => match chroma_key_filter_segment(settings) {
+            Some(segment) => format!(",{segment}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
     format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec),
         format_concat_sec(clip.fps),
@@ -3771,6 +4027,13 @@ fn build_overlay_concat_export_args(
 ///   dimensions); absent/identity crops emit nothing, so uncropped
 ///   argv is byte-identical to before. Malformed crops and crops
 ///   on black gap segments are named `Err`s.
+/// - Per-clip chroma key (T2616): a spec's `chroma_key` renders
+///   AFTER its crop and BEFORE its `scale=` (see
+///   `chroma_key_filter_segment`) as `colorkey=` plus an optional
+///   `despill=`, so keyed mattes composite through the overlay
+///   fold's `format=yuva420p`; absent/disabled keys emit nothing,
+///   so unkeyed argv is byte-identical to before. Malformed
+///   enabled keys and keys on black gap segments are named `Err`s.
 /// - Black gap segments (T2559, see [`export_spec_is_black_gap`]):
 ///   a spec with an empty `source` contributes no `-i` input and
 ///   renders as `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[v{i}]`
