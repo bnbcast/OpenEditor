@@ -934,6 +934,80 @@ fn speed_state_for_model_clip(clip: &model::Clip) -> crate::speed::SpeedState {
     state
 }
 
+/// Timeline→media remap for preview-fed mask keyframes (T2654, the
+/// T2621 feeder caveat; `MaskKeyframe.time` is absolute timeline
+/// seconds in the timeline owning the clip, T2650): clone `masks`
+/// with every keyframe time mapped by the clip's constant forward
+/// rate, `media = in_point + (kf_time - start_time) * rate`, so
+/// the preview rasterizer — which evaluates keyframes in the
+/// pane's media clock on BOTH paths (grab: the playhead second
+/// handed to the file seek; pump: pump origin + relative
+/// `pts_sec`, the frame's absolute media time) — poses each
+/// keyframe at the media moment its timeline moment maps to.
+/// `rate` is [`nested_preview_speed`] (the canonical clamped
+/// rate, equal to `speed_state_for_model_clip(clip).rate`):
+/// reversed, ramped, or freeze-framed clips have no constant
+/// affine map, so they (and non-finite `start_time`/`in_point`)
+/// degrade v1-style to a static mask frozen at the earliest
+/// keyframe's path (sanitized-time order, mirroring the
+/// rasterizer) with keyframes cleared — the export snapshot
+/// shape. Per keyframe: non-finite times and non-finite mapped
+/// results drop (the inspector drops non-finite times too);
+/// mapped times clamp at `0.0` (media time is never negative,
+/// matching the rasterizer's `sanitize_sec`); a keyframe before
+/// the clip start whose mapped time stays positive is kept
+/// affinely, preserving the interpolation segment into the clip
+/// window. Stored order, paths, easings, and static masks are
+/// otherwise untouched; the input is not mutated. Multicam
+/// angle offset/drift and nest-level maps are not folded in
+/// (clip fields only, v1). Pure.
+fn remap_mask_keyframes_to_media(
+    clip: &model::Clip,
+    masks: &[model::ProjectMask],
+) -> Vec<model::ProjectMask> {
+    let mut out = masks.to_vec();
+    let rate = nested_preview_speed(clip)
+        .filter(|_| clip.start_time.is_finite() && clip.in_point.is_finite());
+    match rate {
+        Some(rate) => {
+            for mask in &mut out {
+                mask.keyframes.retain_mut(|keyframe| {
+                    if !keyframe.time.is_finite() {
+                        return false;
+                    }
+                    let mapped = clip.in_point + (keyframe.time - clip.start_time) * rate;
+                    if !mapped.is_finite() {
+                        return false;
+                    }
+                    keyframe.time = if mapped > 0.0 { mapped } else { 0.0 };
+                    true
+                });
+            }
+        }
+        None => {
+            let sanitized = |time: f64| {
+                if time.is_finite() && time > 0.0 {
+                    time
+                } else {
+                    0.0
+                }
+            };
+            for mask in &mut out {
+                let earliest = mask.keyframes.iter().min_by(|a, b| {
+                    sanitized(a.time)
+                        .partial_cmp(&sanitized(b.time))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if let Some(earliest) = earliest {
+                    mask.path = earliest.path.clone();
+                }
+                mask.keyframes.clear();
+            }
+        }
+    }
+    out
+}
+
 /// Write panel ramp keys back onto a model clip (T2431): delegates the
 /// sanitize / empty-`None` rules to the inspector's T1665 inverse
 /// (`inspector::apply_speed_keyframes_to_model`), then re-preserves
@@ -11808,6 +11882,33 @@ impl NativeEditorApp {
         self.model_clip_under_playhead()
             .or_else(|| self.selected_model_clip())
             .and_then(|clip| clip.chroma_key.clone())
+    }
+
+    /// Masks the preview should matte right now (T2621 feed,
+    /// T2654 remap): the current clip's stored masks
+    /// (`model_clip_under_playhead` else `selected_model_clip`,
+    /// the `current_preview_crop`/`current_preview_chroma`
+    /// resolution) cloned through
+    /// [`remap_mask_keyframes_to_media`], because stored
+    /// `MaskKeyframe.time` is absolute timeline seconds while
+    /// the pane rasterizer evaluates on both paths in its media
+    /// clock. Empty when no clip resolves or the project stores
+    /// no masks for it. Pure read; no I/O.
+    fn current_preview_masks(&self) -> Vec<model::ProjectMask> {
+        let Some(clip) = self
+            .model_clip_under_playhead()
+            .or_else(|| self.selected_model_clip())
+        else {
+            return Vec::new();
+        };
+        let Some(file) = self.project_file.as_ref() else {
+            return Vec::new();
+        };
+        let stored: Vec<model::ProjectMask> = model::masks_for_clip(&file.project, &clip.id)
+            .into_iter()
+            .cloned()
+            .collect();
+        remap_mask_keyframes_to_media(clip, &stored)
     }
 
     /// Per-clip effects write-back (T2155): persist the shared
@@ -26227,23 +26328,11 @@ impl NativeEditorApp {
         // the pane's grab+pump consume it like crop.
         self.preview.set_chroma_key(self.current_preview_chroma());
         // T2621: feed the current clip's typed masks (preview
-        // rasterizer applies them on grab/pump frames).
-        let preview_masks = self
-            .model_clip_under_playhead()
-            .or_else(|| self.selected_model_clip())
-            .map(|clip| {
-                self.project_file
-                    .as_ref()
-                    .map(|f| {
-                        crate::model::masks_for_clip(&f.project, &clip.id)
-                            .into_iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        self.preview.set_masks(preview_masks);
+        // rasterizer applies them on grab/pump frames). T2654:
+        // `current_preview_masks` remaps keyframe times
+        // timeline→media (both paths evaluate in the pane's
+        // media clock) instead of feeding them verbatim.
+        self.preview.set_masks(self.current_preview_masks());
         // T2637 (T2634 app wiring): mirror the header Guides menu
         // state into the pane beside crop/chroma/masks, so
         // `PreviewPane::ui` paints the guides via `paint_guides`
@@ -38154,6 +38243,295 @@ mod tests {
             .transform
             .crop = None;
         assert_eq!(app.current_preview_crop(), None, "absent crop is None");
+    }
+
+    #[test]
+    fn remap_mask_keyframes_to_media_table() {
+        // T2654 pure remap: media = in_point + (kf - start) * rate
+        // over the canonical clamped rate; retimed clips freeze
+        // at the earliest keyframe with keyframes cleared.
+        fn kf(time: f64, x: f64) -> model::MaskKeyframe {
+            model::MaskKeyframe {
+                id: format!("kf-{time}"),
+                time,
+                path: model::BezierPath {
+                    points: vec![model::BezierPoint {
+                        x,
+                        y: 0.0,
+                        handle_in: None,
+                        handle_out: None,
+                        extra: BTreeMap::new(),
+                    }],
+                    closed: true,
+                    extra: BTreeMap::new(),
+                },
+                easing: "linear".to_string(),
+                extra: BTreeMap::new(),
+            }
+        }
+        fn mask(keyframes: Vec<model::MaskKeyframe>) -> model::ProjectMask {
+            model::ProjectMask {
+                id: "m1".to_string(),
+                clip_id: "c1".to_string(),
+                mask_type: "drawn".to_string(),
+                path: model::BezierPath::default(),
+                feathering: 0.0,
+                inverted: false,
+                expansion: 0.0,
+                opacity: 1.0,
+                keyframes,
+                source_clip_id: None,
+                matte_source: None,
+                combine: None,
+                applies_to: None,
+                space: None,
+                extra: BTreeMap::new(),
+            }
+        }
+        fn clip(start: f64, in_point: f64, speed: Option<f64>) -> model::Clip {
+            let mut clip = model_clip_for_pool(
+                "c1".to_string(),
+                "media-1".to_string(),
+                "t".to_string(),
+                "C".to_string(),
+                start,
+                10.0,
+            );
+            clip.in_point = in_point;
+            clip.speed = speed;
+            clip
+        }
+        let times = |masks: &[model::ProjectMask]| -> Vec<f64> {
+            masks[0].keyframes.iter().map(|key| key.time).collect()
+        };
+
+        // Offset clip at 1x: timeline 10/12 -> media 3/5, and
+        // the stored input is not mutated.
+        let stored = vec![mask(vec![kf(10.0, 0.0), kf(12.0, 1.0)])];
+        let out = remap_mask_keyframes_to_media(&clip(10.0, 3.0, None), &stored);
+        assert_eq!(times(&out), vec![3.0, 5.0]);
+        assert_eq!(times(&stored), vec![10.0, 12.0], "input not mutated");
+
+        // Speeds scale the offset: 2x kf 11/13 -> 5/9; 0.5x
+        // kf 14 -> 5.
+        let out = remap_mask_keyframes_to_media(
+            &clip(10.0, 3.0, Some(2.0)),
+            &[mask(vec![kf(11.0, 0.0), kf(13.0, 1.0)])],
+        );
+        assert_eq!(times(&out), vec![5.0, 9.0]);
+        let out = remap_mask_keyframes_to_media(
+            &clip(10.0, 3.0, Some(0.5)),
+            &[mask(vec![kf(14.0, 0.0)])],
+        );
+        assert_eq!(times(&out), vec![5.0]);
+
+        // Before the clip start: affine-kept while the mapped
+        // media time is positive (the interpolation segment
+        // into the window survives), clamped at 0 once it
+        // would go negative.
+        let out = remap_mask_keyframes_to_media(
+            &clip(10.0, 20.0, None),
+            &[mask(vec![kf(5.0, 0.0)])],
+        );
+        assert_eq!(times(&out), vec![15.0]);
+        let out = remap_mask_keyframes_to_media(
+            &clip(10.0, 2.0, None),
+            &[mask(vec![kf(4.0, 0.0)])],
+        );
+        assert_eq!(times(&out), vec![0.0], "negative media clamps to 0");
+
+        // Non-finite keyframe times drop; finite ones remap.
+        let out = remap_mask_keyframes_to_media(
+            &clip(10.0, 3.0, None),
+            &[mask(vec![kf(f64::NAN, 0.0), kf(12.0, 1.0)])],
+        );
+        assert_eq!(times(&out), vec![5.0]);
+
+        // Retimed clips freeze at the earliest keyframe (by
+        // sanitized time, not stored order) with keyframes
+        // cleared: ramp, freeze frames, reversed, NaN start.
+        let frozen = |clip: &model::Clip| {
+            let out = remap_mask_keyframes_to_media(
+                clip,
+                &[mask(vec![kf(12.0, 0.25), kf(11.0, 0.75)])],
+            );
+            assert!(out[0].keyframes.is_empty(), "retimed clears keyframes");
+            assert_eq!(out[0].path.points[0].x, 0.75, "frozen at earliest kf");
+        };
+        let mut ramped = clip(10.0, 3.0, Some(2.0));
+        ramped.speed_keyframes = Some(vec![model::SpeedKeyframe {
+            id: "k1".to_string(),
+            time: 0.0,
+            speed: 0.5,
+            easing: "linear".to_string(),
+            extra: BTreeMap::new(),
+        }]);
+        frozen(&ramped);
+        let mut freeze_framed = clip(10.0, 3.0, None);
+        freeze_framed.freeze_frames = Some(vec![model::FreezeFrame {
+            id: "f1".to_string(),
+            clip_id: "c1".to_string(),
+            source_time: 0.0,
+            start_time: 0.0,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        }]);
+        frozen(&freeze_framed);
+        let mut reversed = clip(10.0, 3.0, None);
+        reversed.reversed = Some(true);
+        frozen(&reversed);
+        frozen(&clip(f64::NAN, 3.0, None));
+
+        // Static masks pass through both arms unchanged, and
+        // an empty mask list stays empty.
+        let mut static_mask = mask(Vec::new());
+        static_mask.path = kf(0.0, 0.5).path;
+        let stored_static = vec![static_mask];
+        for candidate in [clip(10.0, 3.0, None), ramped] {
+            let out = remap_mask_keyframes_to_media(&candidate, &stored_static);
+            assert_eq!(out, stored_static);
+        }
+        assert!(remap_mask_keyframes_to_media(&clip(0.0, 0.0, None), &[]).is_empty());
+    }
+
+    #[test]
+    fn current_preview_masks_remaps_timeline_keyframes_to_media_for_pane() {
+        // T2654 feeder fixture (`clip-insp` span 1..4 from
+        // `app_with_inspector_model_clip`, the
+        // `current_preview_crop` fixture shape): stored
+        // keyframes are absolute timeline seconds; the pane
+        // evaluates at media time on both the grab path
+        // (playhead seek second) and the pump path (origin +
+        // pts), so fed masks are remapped and pose-equal at
+        // corresponding timeline/media instants.
+        fn keyframed(clip_id: &str, id: &str) -> model::ProjectMask {
+            fn path(x: f64) -> model::BezierPath {
+                model::BezierPath {
+                    points: vec![
+                        model::BezierPoint {
+                            x,
+                            y: 0.0,
+                            handle_in: None,
+                            handle_out: None,
+                            extra: BTreeMap::new(),
+                        },
+                        model::BezierPoint {
+                            x,
+                            y: 1.0,
+                            handle_in: None,
+                            handle_out: None,
+                            extra: BTreeMap::new(),
+                        },
+                    ],
+                    closed: true,
+                    extra: BTreeMap::new(),
+                }
+            }
+            model::ProjectMask {
+                id: id.to_string(),
+                clip_id: clip_id.to_string(),
+                mask_type: "drawn".to_string(),
+                path: model::BezierPath::default(),
+                feathering: 0.0,
+                inverted: false,
+                expansion: 0.0,
+                opacity: 1.0,
+                keyframes: vec![
+                    model::MaskKeyframe {
+                        id: "k0".to_string(),
+                        time: 2.0,
+                        path: path(0.0),
+                        easing: "linear".to_string(),
+                        extra: BTreeMap::new(),
+                    },
+                    model::MaskKeyframe {
+                        id: "k1".to_string(),
+                        time: 3.0,
+                        path: path(1.0),
+                        easing: "linear".to_string(),
+                        extra: BTreeMap::new(),
+                    },
+                ],
+                source_clip_id: None,
+                matte_source: None,
+                combine: None,
+                applies_to: None,
+                space: None,
+                extra: BTreeMap::new(),
+            }
+        }
+        let first_x = |mask: &model::ProjectMask, at: f64| {
+            crate::preview::mask_path_at_time(mask, at).points[0].x
+        };
+
+        let mut app = app_with_inspector_model_clip();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed project").project;
+            project.masks.push(keyframed("clip-insp", "m-fed"));
+            project.masks.push(keyframed("other-clip", "m-other"));
+        }
+        let stored = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .masks[0]
+            .clone();
+
+        app.transport.playhead_sec = 2.0;
+        let fed = app.current_preview_masks();
+        assert_eq!(fed.len(), 1, "only the playhead clip's masks feed");
+        assert_eq!(fed[0].id, "m-fed");
+        // in_point 0 at 1x over span start 1: timeline 2/3 ->
+        // media 1/2 (not fed verbatim).
+        assert_eq!(fed[0].keyframes[0].time, 1.0);
+        assert_eq!(fed[0].keyframes[1].time, 2.0);
+        assert_eq!(stored.keyframes[0].time, 2.0, "stored masks untouched");
+        for (timeline, media) in [(2.0, 1.0), (2.5, 1.5), (3.0, 2.0)] {
+            let want = first_x(&stored, timeline);
+            let got = first_x(&fed[0], media);
+            assert!(
+                (want - got).abs() < 1e-9,
+                "pose at timeline {timeline} == media {media}: {want} vs {got}"
+            );
+        }
+
+        // Mirrored into the pane exactly as `central_preview_ui`
+        // does beside `set_crop`/`set_chroma_key`.
+        app.preview.set_masks(app.current_preview_masks());
+        assert_eq!(app.preview.masks.len(), 1);
+        assert_eq!(app.preview.masks[0].keyframes[0].time, 1.0);
+
+        // Offset + 2x: media = 5 + (t - 1) * 2, so timeline
+        // 2/3 -> media 7/9 and timeline 2.5 poses at media 8.
+        {
+            let typed = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0];
+            typed.in_point = 5.0;
+            typed.speed = Some(2.0);
+        }
+        let fed = app.current_preview_masks();
+        assert_eq!(fed[0].keyframes[0].time, 7.0);
+        assert_eq!(fed[0].keyframes[1].time, 9.0);
+        assert!((first_x(&stored, 2.5) - first_x(&fed[0], 8.0)).abs() < 1e-9);
+
+        // Off-playhead the selected clip still feeds (the
+        // `current_preview_crop` fallback pattern).
+        app.transport.playhead_sec = 99.0;
+        app.selected_clip = Some(0);
+        let fed = app.current_preview_masks();
+        assert_eq!(fed.len(), 1);
+        assert_eq!(fed[0].keyframes[0].time, 7.0);
+
+        // Blank app: no clip, no masks.
+        let blank = NativeEditorApp::blank(settings::Settings::default());
+        assert!(blank.current_preview_masks().is_empty());
     }
 
     #[test]
