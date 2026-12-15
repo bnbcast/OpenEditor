@@ -4652,7 +4652,9 @@ fn format_transform_offset(value: f64) -> String {
 /// - rotation: `rotate=<radians>:ow=iw:oh=ih:c=black` (dimensions
 ///   kept, corners black, as the canvas-space draw clips);
 /// - geometry restore (scale non-neutral or a position offset):
-///   `pad=w='max(in_w,<W>)+<2|dx|>':h='max(in_h,<H>)+<2|dy|>':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black,crop=<W>:<H>:x='(in_w-<W>)/2<dx>':y='(in_h-<H>)/2<dy>'`
+///   `pad=w='max(in_w,<W>)+<2|dx|>':h='max(in_h,<H>)+<2|dy|>':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black,crop=<W>:<H>:x='(in_w-<W>)/2<-dx>':y='(in_h-<H>)/2<-dy>'`
+///   (crop offsets are NEGATED position — window origin vs
+///   content displacement, T2780)
 ///   -- pad first enlarges the smaller dimension(s) to the
 ///   canvas (or keeps a larger scaled frame) and adds `2|offset|`
 ///   of slack so the centred crop can shift by the full pixel
@@ -4715,10 +4717,17 @@ fn keyframed_transform_filter_segment(
             format_chroma_param(2.0 * transform.position_x.abs()),
             format_chroma_param(2.0 * transform.position_y.abs())
         ));
+        // T2780 sign audit: ffmpeg crop x/y is the window origin,
+        // so content displacement is the NEGATIVE of the crop
+        // offset — web position (+x = content right, centre +
+        // position) needs crop offset −position. (Was +position
+        // since ff157608: mirrored placement, self-pinned golden.)
+        // −0.0 normalises to 0.0 so unpositioned goldens keep `+0`.
+        let neg = |v: f64| if v == 0.0 { 0.0 } else { -v };
         parts.push(format!(
             "crop={target_width}:{target_height}:x='(in_w-{target_width})/2{}':y='(in_h-{target_height})/2{}'",
-            format_transform_offset(transform.position_x),
-            format_transform_offset(transform.position_y)
+            format_transform_offset(neg(transform.position_x)),
+            format_transform_offset(neg(transform.position_y))
         ));
     }
     let opacity = transform.opacity.clamp(0.0, 1.0);
@@ -24647,7 +24656,7 @@ mod tests {
             "scale=iw*1.25:ih*1:flags=lanczos",
             "rotate=0.392699:ow=iw:oh=ih:c=black",
             "pad=w='max(in_w,1280)+100':h='max(in_h,720)+1'",
-            "crop=1280:720:x='(in_w-1280)/2+50':y='(in_h-720)/2+0.5'",
+            "crop=1280:720:x='(in_w-1280)/2-50':y='(in_h-720)/2-0.5'",
             "colorchannelmixer=aa=0.875,premultiply=inplace=1,format=yuv420p",
         ] {
             assert!(graph.contains(needle), "{needle} in {graph}");
