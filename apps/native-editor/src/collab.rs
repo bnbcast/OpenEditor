@@ -175,6 +175,16 @@ pub const MAX_VALID_DISPLAY_NAME_CHARS: usize = 128;
 /// Maximum length (in `char`s) of a sanitized presence name.
 pub const MAX_PRESENCE_NAME_CHARS: usize = 64;
 
+/// Maximum number of selected clip ids carried in one presence
+/// update (`MAX_SELECTION` in `packages/collab/src/room-core.ts`:
+/// the server keeps at most the first 200 string entries).
+pub const MAX_PRESENCE_SELECTION_IDS: usize = 200;
+
+/// Maximum length (in `char`s) of one selected clip id or of the
+/// presence `sequenceId` (`MAX_ID_CHARS` in `room-core.ts`: the
+/// server slices both to 128 chars).
+pub const MAX_PRESENCE_ID_CHARS: usize = 128;
+
 /// Maximum length (in `char`s) of a sanitized transport error
 /// message recorded in [`PresenceState::error`].
 pub const MAX_COLLAB_ERROR_CHARS: usize = 256;
@@ -653,6 +663,58 @@ fn sanitize_playhead_sec(sec: f64) -> f64 {
     }
 }
 
+/// Sanitize one presence id token (a selected model clip id or a
+/// `sequenceId`): control chars dropped, surrounding whitespace
+/// trimmed, truncated to [`MAX_PRESENCE_ID_CHARS`] chars. Unlike
+/// [`sanitize_collab_id`] a blank result stays blank -- callers map
+/// it to "no id" (dropped from a selection, `None` sequence)
+/// instead of inventing `"anon"`.
+fn sanitize_presence_id(id: &str) -> String {
+    let cleaned: String = id.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_PRESENCE_ID_CHARS)
+        .collect();
+    truncated.trim_end().to_string()
+}
+
+/// Sanitize a presence `selection` (already-resolved model clip
+/// ids; resolving timeline indices to ids is the app's job, see
+/// [`presence_from_state`]): each entry via
+/// [`sanitize_presence_id`], blanks dropped, duplicates dropped
+/// (first occurrence wins, order otherwise preserved), capped at
+/// [`MAX_PRESENCE_SELECTION_IDS`] entries -- mirroring the room
+/// server's caps (`room-core.ts` `MAX_SELECTION`/`MAX_ID_CHARS`)
+/// so a dirty or huge local selection cannot flood the wire.
+/// Pure.
+pub fn sanitize_presence_selection(selection: &[String]) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for id in selection {
+        if clean.len() >= MAX_PRESENCE_SELECTION_IDS {
+            break;
+        }
+        let id = sanitize_presence_id(id);
+        if id.is_empty() || clean.contains(&id) {
+            continue;
+        }
+        clean.push(id);
+    }
+    clean
+}
+
+/// Sanitize a presence `sequenceId`: [`sanitize_presence_id`]
+/// rules, with a blank result becoming `None` (the wire `null`).
+/// Pure.
+pub fn sanitize_presence_sequence_id(sequence_id: Option<&str>) -> Option<String> {
+    let clean = sanitize_presence_id(sequence_id.unwrap_or(""));
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 /// Sanitize a transport error message for [`PresenceState::error`]:
 /// control characters dropped, trimmed, truncated to
 /// [`MAX_COLLAB_ERROR_CHARS`] chars.
@@ -667,26 +729,54 @@ fn sanitize_error_message(message: &str) -> String {
 }
 
 /// One presence heartbeat from a participant: their (sanitized)
-/// display name and avatar colour, plus where their playhead is.
+/// display name and avatar colour, plus where their playhead is,
+/// which model clips they have selected (`selection`, resolved
+/// model clip ids), and which sequence is active for them
+/// (`sequence_id`, wire name `sequenceId`).
 ///
 /// Values are sanitized on construction via [`Self::new`], on copy
 /// via [`Self::sanitized`], and again by transports when sending, so
 /// a struct-literal `PresenceUpdate` with a dirty name/colour or a
-/// non-finite playhead cannot put junk on the wire.
+/// non-finite playhead cannot put junk on the wire. The selection /
+/// sequence fields sanitize via
+/// [`sanitize_presence_selection`] /
+/// [`sanitize_presence_sequence_id`] (server-mirroring caps).
+///
+/// Serde is back-compatible both ways: absent `selection` /
+/// `sequenceId` fields deserialize as empty/`None` (old frames),
+/// and empty/`None` fields are omitted on serialize, so the
+/// pre-selection JSON shape is unchanged for an empty presence.
+/// (The web `presence` frame itself still always carries
+/// `"selection":[]` / `"sequenceId":null` when empty -- see
+/// [`presence_frame`].)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresenceUpdate {
     pub name: String,
     pub color: String,
     pub playhead_sec: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<String>,
+    #[serde(
+        default,
+        rename = "sequenceId",
+        alias = "sequence_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sequence_id: Option<String>,
 }
 
 impl PresenceUpdate {
     /// Sanitizing constructor: see the type docs for the rules.
+    /// Selection/sequence start empty/`None`; chain
+    /// [`Self::with_selection`] / [`Self::with_sequence_id`] (or use
+    /// the [`presence_from_state`] builder) to set them.
     pub fn new(name: impl Into<String>, color: impl Into<String>, playhead_sec: f64) -> Self {
         Self {
             name: name.into(),
             color: color.into(),
             playhead_sec,
+            selection: Vec::new(),
+            sequence_id: None,
         }
         .sanitized()
     }
@@ -696,9 +786,25 @@ impl PresenceUpdate {
         Self::new(&participant.name, &participant.color, playhead_sec)
     }
 
+    /// This update with `selection` replaced (sanitized copy; see
+    /// [`sanitize_presence_selection`]). `selection` holds
+    /// already-resolved model clip ids.
+    pub fn with_selection(mut self, selection: Vec<String>) -> Self {
+        self.selection = selection;
+        self.sanitized()
+    }
+
+    /// This update with `sequence_id` replaced (sanitized copy;
+    /// see [`sanitize_presence_sequence_id`]).
+    pub fn with_sequence_id(mut self, sequence_id: Option<String>) -> Self {
+        self.sequence_id = sequence_id;
+        self.sanitized()
+    }
+
     /// Clean copy: name/color sanitized (see
     /// [`sanitize_presence_name`]/[`sanitize_presence_color`]),
-    /// playhead clamped to a finite `>= 0.0` value.
+    /// playhead clamped to a finite `>= 0.0` value, selection and
+    /// sequence sanitized/capped (see the type docs).
     pub fn sanitized(&self) -> Self {
         let name = sanitize_presence_name(&self.name);
         let color = sanitize_presence_color(&name, &self.color);
@@ -706,6 +812,8 @@ impl PresenceUpdate {
             name,
             color,
             playhead_sec: sanitize_playhead_sec(self.playhead_sec),
+            selection: sanitize_presence_selection(&self.selection),
+            sequence_id: sanitize_presence_sequence_id(self.sequence_id.as_deref()),
         }
     }
 
@@ -724,6 +832,38 @@ impl PresenceUpdate {
             is_self,
         }
     }
+}
+
+/// Pure builder for a full outbound [`PresenceUpdate`] from
+/// resolved local state: the participant `name`/`color`, the
+/// `playhead_sec`, the already-resolved selected model clip ids
+/// (`selection`), and the active `sequence_id` (`None` for the
+/// main/no-sequence case, wire `null`).
+///
+/// Resolving timeline indices to model clip ids is the caller's
+/// job (app-side, via its index-parallel clip metadata -- this
+/// module never sees mirror indices); the builder only sanitizes
+/// every field (see [`PresenceUpdate::sanitized`]), so dirty ids,
+/// blanks, duplicates and over-long values are normalized here.
+/// There is deliberately no `playing` parameter: the web
+/// `PresenceState` shape (`protocol.ts:47-51`) is
+/// `{playhead, selection, sequenceId}` -- playback state is not
+/// on the presence wire at all.
+pub fn presence_from_state(
+    name: impl Into<String>,
+    color: impl Into<String>,
+    playhead_sec: f64,
+    selection: Vec<String>,
+    sequence_id: Option<String>,
+) -> PresenceUpdate {
+    PresenceUpdate {
+        name: name.into(),
+        color: color.into(),
+        playhead_sec,
+        selection,
+        sequence_id,
+    }
+    .sanitized()
 }
 
 impl Default for PresenceUpdate {
@@ -783,7 +923,8 @@ pub enum CollabEvent {
     /// A participant left; the payload is their (sanitized) name,
     /// the identity key sessions remove by.
     ParticipantLeft(String),
-    /// A participant's presence changed (colour and/or playhead).
+    /// A participant's presence changed (colour, playhead,
+    /// selection and/or sequence).
     PresenceUpdated(PresenceUpdate),
     /// A transport-level problem worth surfacing to the user.
     Error(String),
@@ -2632,7 +2773,10 @@ impl SmoothedPlayheads {
 ///   [`Self::tick_peer_playheads`] advances the smoothed display
 ///   values (see that method for the integrator/rendering note).
 ///   A remote leave removes the smoothed entry, and disconnect
-///   clears the whole map, mirroring `peer_playheads`.
+///   clears the whole map, mirroring `peer_playheads`. Each
+///   remote `PresenceUpdated` likewise records the peer's
+///   `selection`/`sequenceId` (see [`Self::peer_selections`]);
+///   rendering remote selections is a separable later step.
 /// * [`Self::disconnect`] disconnects the transport and drops the
 ///   remote participants/playheads from the state (the local
 ///   participant and server URL are kept, per
@@ -2656,7 +2800,20 @@ pub struct CollabSession {
     pub transport: Box<dyn CollabTransport>,
     pub state: PresenceState,
     local_playhead_sec: f64,
+    /// Local selected model clip ids pushed by the next
+    /// [`Self::sync_from_state`] (sanitized; empty until set via
+    /// [`Self::set_local_selection`] /
+    /// [`Self::sync_from_state_with_selection`]).
+    local_selection: Vec<String>,
+    /// Local active sequence id pushed by the next
+    /// [`Self::sync_from_state`] (sanitized; `None` until set).
+    local_sequence_id: Option<String>,
     peer_playheads: BTreeMap<String, f64>,
+    /// Last selection/sequence reported by each remote peer,
+    /// keyed by sanitized name like `peer_playheads` (recorded on
+    /// remote `PresenceUpdated`, pruned on leave/disconnect;
+    /// rendering remote selections is a later, separable step).
+    peer_selections: BTreeMap<String, (Vec<String>, Option<String>)>,
     smoothed: SmoothedPlayheads,
     /// Highest room sequence the app has confirmed (applied)
     /// through the slice-1 doc-sync intercept (`None` until a
@@ -2677,7 +2834,10 @@ impl CollabSession {
             transport,
             state: PresenceState::default(),
             local_playhead_sec: 0.0,
+            local_selection: Vec::new(),
+            local_sequence_id: None,
             peer_playheads: BTreeMap::new(),
+            peer_selections: BTreeMap::new(),
             smoothed: SmoothedPlayheads::new(),
             remote_confirmed_seq: None,
         }
@@ -2826,6 +2986,7 @@ impl CollabSession {
         self.state.disconnect();
         self.state.participants.retain(|participant| participant.is_self);
         self.peer_playheads.clear();
+        self.peer_selections.clear();
         self.smoothed.clear();
         self.remote_confirmed_seq = None;
     }
@@ -2855,6 +3016,34 @@ impl CollabSession {
     /// [`PresenceUpdate`]).
     pub fn set_local_playhead_sec(&mut self, playhead_sec: f64) {
         self.local_playhead_sec = sanitize_playhead_sec(playhead_sec);
+    }
+
+    /// The local selected model clip ids pushed by
+    /// [`Self::sync_from_state`] (sanitized; empty until set).
+    pub fn local_selection(&self) -> &[String] {
+        &self.local_selection
+    }
+
+    /// Set the local selection pushed by the next
+    /// [`Self::sync_from_state`] (sanitized/capped like a
+    /// selection in [`PresenceUpdate`]). `selection` holds
+    /// already-resolved model clip ids -- resolving timeline
+    /// indices to ids is the caller's job.
+    pub fn set_local_selection(&mut self, selection: Vec<String>) {
+        self.local_selection = sanitize_presence_selection(&selection);
+    }
+
+    /// The local active sequence id pushed by
+    /// [`Self::sync_from_state`] (sanitized; `None` until set).
+    pub fn local_sequence_id(&self) -> Option<&str> {
+        self.local_sequence_id.as_deref()
+    }
+
+    /// Set the local active sequence id pushed by the next
+    /// [`Self::sync_from_state`] (sanitized like a `sequenceId`
+    /// in [`PresenceUpdate`]; blank becomes `None`).
+    pub fn set_local_sequence_id(&mut self, sequence_id: Option<String>) {
+        self.local_sequence_id = sanitize_presence_sequence_id(sequence_id.as_deref());
     }
 
     /// Playhead (seconds) of the local (`is_self`) participant, if
@@ -2915,8 +3104,13 @@ impl CollabSession {
 
     /// Push the local participant's presence (sanitized name/colour
     /// from the state's `is_self` participant, playhead from
-    /// [`Self::local_playhead_sec`]). No-op while disconnected or
-    /// when the state has no self participant.
+    /// [`Self::local_playhead_sec`], selection/sequence from
+    /// [`Self::local_selection`] / [`Self::local_sequence_id`]) --
+    /// built via [`presence_from_state`] and sent through the
+    /// transport's existing presence path (`WsCmd::Presence` on
+    /// the websocket transport, sanitized again there). No-op
+    /// while disconnected or when the state has no self
+    /// participant.
     pub fn sync_from_state(&mut self) {
         if !self.transport.is_connected() {
             return;
@@ -2924,15 +3118,39 @@ impl CollabSession {
         let Some(me) = self.state.self_participant().cloned() else {
             return;
         };
-        let update = PresenceUpdate::from_participant(&me, self.local_playhead_sec);
+        let update = presence_from_state(
+            &me.name,
+            &me.color,
+            self.local_playhead_sec,
+            self.local_selection.clone(),
+            self.local_sequence_id.clone(),
+        );
         self.transport.send_presence(&update);
     }
 
     /// [`Self::set_local_playhead_sec`] then [`Self::sync_from_state`]:
     /// push local presence at `playhead_sec` (the per-frame call for
-    /// an integrator with the timeline playhead in hand).
+    /// an integrator with the timeline playhead in hand). The
+    /// stored local selection/sequence ride along unchanged.
     pub fn sync_from_state_with_playhead(&mut self, playhead_sec: f64) {
         self.set_local_playhead_sec(playhead_sec);
+        self.sync_from_state();
+    }
+
+    /// Set the local playhead, selection (already-resolved model
+    /// clip ids) and active sequence id, then
+    /// [`Self::sync_from_state`]: push the full local presence in
+    /// one call. Equivalent to the three `set_local_*` setters
+    /// followed by [`Self::sync_from_state_with_playhead`].
+    pub fn sync_from_state_with_selection(
+        &mut self,
+        playhead_sec: f64,
+        selection: Vec<String>,
+        sequence_id: Option<String>,
+    ) {
+        self.set_local_playhead_sec(playhead_sec);
+        self.set_local_selection(selection);
+        self.set_local_sequence_id(sequence_id);
         self.sync_from_state();
     }
 
@@ -3013,7 +3231,11 @@ impl CollabSession {
                 };
                 if !is_self {
                     self.smoothed.observe(&update.name, update.playhead_sec);
-                    self.peer_playheads.insert(update.name, update.playhead_sec);
+                    self.peer_playheads.insert(update.name.clone(), update.playhead_sec);
+                    self.peer_selections.insert(
+                        update.name.clone(),
+                        (update.selection.clone(), update.sequence_id.clone()),
+                    );
                 }
             }
             CollabEvent::ParticipantLeft(name) => {
@@ -3027,6 +3249,7 @@ impl CollabSession {
                 if !self_left {
                     self.smoothed.remove(&key);
                     self.peer_playheads.remove(&key);
+                    self.peer_selections.remove(&key);
                 }
             }
             CollabEvent::Error(message) => {
@@ -3054,6 +3277,22 @@ impl CollabSession {
     /// All recorded peer playheads, keyed by sanitized name.
     pub fn peer_playheads(&self) -> &BTreeMap<String, f64> {
         &self.peer_playheads
+    }
+
+    /// Last `(selection, sequence_id)` reported by the named
+    /// peer, if any (sanitized; recorded on remote
+    /// `PresenceUpdated` alongside the playhead, pruned on leave
+    /// and disconnect like [`Self::peer_playheads`]).
+    pub fn peer_selection(
+        &self,
+        name: &str,
+    ) -> Option<&(Vec<String>, Option<String>)> {
+        self.peer_selections.get(&sanitize_presence_name(name))
+    }
+
+    /// All recorded peer selections, keyed by sanitized name.
+    pub fn peer_selections(&self) -> &BTreeMap<String, (Vec<String>, Option<String>)> {
+        &self.peer_selections
     }
 
     /// Advance the smoothed remote-playhead display values by
@@ -3179,7 +3418,10 @@ impl fmt::Debug for CollabSession {
             .field("state", &self.state)
             .field("connected", &self.transport.is_connected())
             .field("local_playhead_sec", &self.local_playhead_sec)
+            .field("local_selection", &self.local_selection)
+            .field("local_sequence_id", &self.local_sequence_id)
             .field("peer_playheads", &self.peer_playheads)
+            .field("peer_selections", &self.peer_selections)
             .field("smoothed", &self.smoothed)
             .field("remote_confirmed_seq", &self.remote_confirmed_seq)
             .finish()
@@ -3431,8 +3673,9 @@ pub fn hello_frame(identity: &CollabIdentity) -> String {
 }
 
 /// Serialized shape of the web presence payload
-/// (`protocol.ts:47-51`): native has no selection/sequence concept
-/// in phase 1, so those are the lossy `[]` / `null` (design §5.2).
+/// (`protocol.ts:47-51`): `playhead` (always a number here;
+/// sanitized, so never null/non-finite), `selection` (model clip
+/// ids, `[]` when none) and `sequenceId` (`null` when none).
 #[derive(Serialize)]
 struct PresenceWirePayload<'a> {
     playhead: f64,
@@ -3450,9 +3693,15 @@ struct PresenceWireFrame<'a> {
 }
 
 /// Web `presence` frame for `update`: exactly
-/// `{"type":"presence","presence":{"playhead":…,"selection":[],"sequenceId":null}}`
+/// `{"type":"presence","presence":{"playhead":…,"selection":[…],"sequenceId":…}}`
 /// (design §4.1/§5.2). `update` is sanitized first (its `name`/
-/// `color` are *not* sent -- identity lives only in `hello`).
+/// `color` are *not* sent -- identity lives only in `hello`); the
+/// sanitized `selection`/`sequence_id` are carried verbatim
+/// (empty/`None` serialize as `[]`/`null`, the pre-selection
+/// shape). This is the sole payload-construction site for the
+/// `WsCmd::Presence` send path in `ws_poll_loop` -- selection-only
+/// changes therefore change the frame string and pass its
+/// exact-repeat dedupe.
 ///
 /// `client_id` is accepted for call-site symmetry with
 /// [`hello_frame`] but is deliberately **not** emitted: the web
@@ -3462,13 +3711,12 @@ struct PresenceWireFrame<'a> {
 pub fn presence_frame(update: &PresenceUpdate, client_id: &str) -> String {
     let _ = client_id; // deliberately not on the wire (see docs)
     let clean = update.sanitized();
-    let empty_selection: Vec<String> = Vec::new();
     let frame = PresenceWireFrame {
         type_: "presence",
         presence: PresenceWirePayload {
             playhead: clean.playhead_sec,
-            selection: &empty_selection,
-            sequence_id: None,
+            selection: &clean.selection,
+            sequence_id: clean.sequence_id.as_deref(),
         },
     };
     serde_json::to_string(&frame).unwrap_or_else(|_| {
@@ -3494,26 +3742,43 @@ pub fn ping_frame() -> String {
 
 /// One remote peer as flattened by this layer from the web nested
 /// `PeerInfo` (`protocol.ts:53-58`, design §4.2):
-/// `user.{name,color}` and `presence.playhead` become the flat
-/// `name`/`color`/`playhead_sec` fields (`user.id`, `role`,
-/// `presence.selection` and `presence.sequenceId` are dropped in
-/// phase 1).
+/// `user.{name,color}` and `presence.{playhead,selection,
+/// sequenceId}` become the flat `name`/`color`/`playhead_sec`/
+/// `selection`/`sequence_id` fields (`user.id` and `role` are
+/// dropped).
 ///
 /// Sanitized like [`CollabIdentity`]: `client_id` via
 /// `sanitize_collab_id` (blank -> `"anon"`), `name`/`color` via the
-/// T718 presence sanitisers, and a null/missing/non-finite/negative
-/// playhead becomes `0.0` (design §5.2's null-playhead mapping).
+/// T718 presence sanitisers, a null/missing/non-finite/negative
+/// playhead becomes `0.0` (design §5.2's null-playhead mapping),
+/// and `selection`/`sequence_id` via
+/// [`sanitize_presence_selection`] /
+/// [`sanitize_presence_sequence_id`]. Serde is back-compatible:
+/// absent fields deserialize as empty/`None` and empty/`None`
+/// fields are omitted on serialize (see [`PresenceUpdate`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WirePeer {
     pub client_id: String,
     pub name: String,
     pub color: String,
     pub playhead_sec: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<String>,
+    #[serde(
+        default,
+        rename = "sequenceId",
+        alias = "sequence_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sequence_id: Option<String>,
 }
 
 impl WirePeer {
     /// Sanitizing constructor: `client_id`, `name`, `color`,
     /// `playhead_sec` (see the type docs for the rules).
+    /// Selection/sequence start empty/`None`; chain
+    /// [`Self::with_selection`] / [`Self::with_sequence_id`] (or
+    /// use [`Self::new_with_selection`]) to set them.
     pub fn new(
         client_id: impl Into<String>,
         name: impl Into<String>,
@@ -3525,8 +3790,44 @@ impl WirePeer {
             name: name.into(),
             color: color.into(),
             playhead_sec,
+            selection: Vec::new(),
+            sequence_id: None,
         }
         .sanitized()
+    }
+
+    /// Sanitizing constructor with presence selection/sequence:
+    /// `client_id`, `name`, `color`, `playhead_sec`, `selection`
+    /// (model clip ids), `sequence_id`.
+    pub fn new_with_selection(
+        client_id: impl Into<String>,
+        name: impl Into<String>,
+        color: impl Into<String>,
+        playhead_sec: f64,
+        selection: Vec<String>,
+        sequence_id: Option<String>,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            name: name.into(),
+            color: color.into(),
+            playhead_sec,
+            selection,
+            sequence_id,
+        }
+        .sanitized()
+    }
+
+    /// This peer with `selection` replaced (sanitized copy).
+    pub fn with_selection(mut self, selection: Vec<String>) -> Self {
+        self.selection = selection;
+        self.sanitized()
+    }
+
+    /// This peer with `sequence_id` replaced (sanitized copy).
+    pub fn with_sequence_id(mut self, sequence_id: Option<String>) -> Self {
+        self.sequence_id = sequence_id;
+        self.sanitized()
     }
 
     /// Clean copy (see the type docs).
@@ -3538,6 +3839,8 @@ impl WirePeer {
             name,
             color,
             playhead_sec: sanitize_playhead_sec(self.playhead_sec),
+            selection: sanitize_presence_selection(&self.selection),
+            sequence_id: sanitize_presence_sequence_id(self.sequence_id.as_deref()),
         }
     }
 
@@ -3556,13 +3859,16 @@ impl WirePeer {
         }
     }
 
-    /// The T718 presence update this peer describes (sanitized copy).
+    /// The T718 presence update this peer describes (sanitized
+    /// copy, selection/sequence carried).
     pub fn to_presence_update(&self) -> PresenceUpdate {
         let clean = self.sanitized();
         PresenceUpdate {
             name: clean.name,
             color: clean.color,
             playhead_sec: clean.playhead_sec,
+            selection: clean.selection,
+            sequence_id: clean.sequence_id,
         }
     }
 }
@@ -3714,10 +4020,13 @@ fn playhead_value(value: &Value) -> Option<f64> {
 
 /// Parse one `PeerInfo` object into a [`WirePeer`]. The canonical
 /// web shape is nested (`user.{name,color}`,
-/// `presence.playhead`); flat aliases (`name`, `color`,
-/// `playhead`/`playhead_sec` at the top level, `client_id` for
-/// `clientId`) are also accepted, nested winning. Entries without
-/// a string client id cannot be diffed and are skipped (`None`).
+/// `presence.{playhead,selection,sequenceId}`); flat aliases
+/// (`name`, `color`, `playhead`/`playhead_sec`, `selection`,
+/// `sequenceId`/`sequence_id` at the top level, `client_id` for
+/// `clientId`) are also accepted, nested winning. Missing
+/// `selection`/`sequenceId` (old frames) parse as empty/`None`.
+/// Entries without a string client id cannot be diffed and are
+/// skipped (`None`).
 fn parse_wire_peer(value: &Value) -> Option<WirePeer> {
     let obj = value.as_object()?;
     let client_id = wire_str(obj, &["clientId", "client_id"])?;
@@ -3741,7 +4050,42 @@ fn parse_wire_peer(value: &Value) -> Option<WirePeer> {
         .or_else(|| obj.get("playhead").and_then(playhead_value))
         .or_else(|| obj.get("playhead_sec").and_then(playhead_value))
         .unwrap_or(0.0);
-    Some(WirePeer::new(client_id, name, color, playhead_sec))
+    // Selection: nested `presence.selection` wins, flat top-level
+    // `selection` is the alias; non-array -> empty, non-string
+    // entries skipped (mirroring the server's filter).
+    let selection = presence
+        .and_then(|presence| presence.get("selection"))
+        .or_else(|| obj.get("selection"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Sequence: nested `presence.sequenceId` (snake_case alias
+    // accepted) wins over flat top-level; non-string/missing ->
+    // `None`.
+    let sequence_id = presence
+        .and_then(|presence| {
+            presence
+                .get("sequenceId")
+                .or_else(|| presence.get("sequence_id"))
+        })
+        .or_else(|| obj.get("sequenceId"))
+        .or_else(|| obj.get("sequence_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    Some(WirePeer::new_with_selection(
+        client_id,
+        name,
+        color,
+        playhead_sec,
+        selection,
+        sequence_id,
+    ))
 }
 
 /// Parse a wire `peers` array (order preserved); a missing or
@@ -3874,8 +4218,9 @@ fn wire_peers_by_client_id(peers: &[WirePeer]) -> BTreeMap<String, WirePeer> {
 ///    `ParticipantLeft(old_name)` + `ParticipantJoined(new)` +
 ///    `PresenceUpdated` (the loopback rename triple, because
 ///    session identity is name-keyed); same identity with a changed
-///    playhead -> `PresenceUpdated` only; unchanged -> no event
-///    (exact `f64` comparison).
+///    playhead, selection or sequence -> `PresenceUpdated` only;
+///    unchanged -> no event (exact `f64` comparison; selection /
+///    sequence compare on sanitized values).
 pub fn diff_peers(prev: &[WirePeer], next: &[WirePeer]) -> Vec<CollabEvent> {
     let prev_by_id = wire_peers_by_client_id(prev);
     let next_by_id = wire_peers_by_client_id(next);
@@ -3904,7 +4249,10 @@ pub fn diff_peers(prev: &[WirePeer], next: &[WirePeer]) -> Vec<CollabEvent> {
                     events.push(CollabEvent::PresenceUpdated(
                         new_peer.to_presence_update(),
                     ));
-                } else if old.playhead_sec != new_peer.playhead_sec {
+                } else if old.playhead_sec != new_peer.playhead_sec
+                    || old.selection != new_peer.selection
+                    || old.sequence_id != new_peer.sequence_id
+                {
                     events.push(CollabEvent::PresenceUpdated(
                         new_peer.to_presence_update(),
                     ));
@@ -4972,6 +5320,8 @@ mod tests {
             name: "  Grace  ".to_string(),
             color: "junk".to_string(),
             playhead_sec: -1.0,
+            selection: Vec::new(),
+            sequence_id: None,
         };
         assert_eq!(literal.sanitized().name, "Grace");
         literal.sanitize();
@@ -4982,6 +5332,190 @@ mod tests {
             PresenceUpdate::new("Ada Lovelace", "#e5484d", 2.0).to_participant(false),
             participant("Ada Lovelace", "#e5484d", false)
         );
+    }
+
+    #[test]
+    fn presence_from_state_builder_table() {
+        // No selection / no sequence: identical to `new`.
+        assert_eq!(
+            presence_from_state("Ada", "#e5484d", 0.0, Vec::new(), None),
+            PresenceUpdate::new("Ada", "#e5484d", 0.0)
+        );
+
+        // Resolved ids + sequence ride verbatim (sanitized).
+        let built = presence_from_state(
+            "Ada Lovelace",
+            "#E5484D",
+            12.5,
+            vec!["clip-1".to_string(), "clip-2".to_string()],
+            Some("seq-9".to_string()),
+        );
+        assert_eq!(
+            built,
+            PresenceUpdate {
+                name: "Ada Lovelace".to_string(),
+                color: "#e5484d".to_string(),
+                playhead_sec: 12.5,
+                selection: vec!["clip-1".to_string(), "clip-2".to_string()],
+                sequence_id: Some("seq-9".to_string()),
+            }
+        );
+        // The chained builders land on the same value.
+        assert_eq!(
+            PresenceUpdate::new("Ada Lovelace", "#e5484d", 12.5)
+                .with_selection(vec!["clip-1".to_string(), "clip-2".to_string()])
+                .with_sequence_id(Some("seq-9".to_string())),
+            built
+        );
+
+        // Dirty ids: controls dropped, trimmed, blanks and
+        // duplicates dropped (first wins), over-long truncated;
+        // a blank sequence becomes `None`; NaN playhead -> 0.0.
+        let dirty = presence_from_state(
+            "  Ada\u{0001}  ",
+            "junk",
+            f64::NAN,
+            vec![
+                "  clip-1\u{0001} ".to_string(),
+                "clip-1".to_string(),
+                String::new(),
+                "   ".to_string(),
+                "x".repeat(200),
+            ],
+            Some("  \u{0001} ".to_string()),
+        );
+        assert_eq!(dirty.name, "Ada");
+        assert_eq!(dirty.playhead_sec, 0.0);
+        assert_eq!(
+            dirty.selection,
+            vec!["clip-1".to_string(), "x".repeat(MAX_PRESENCE_ID_CHARS)]
+        );
+        assert_eq!(dirty.sequence_id, None);
+
+        // Over-long sequence truncates to the cap.
+        let long_seq = presence_from_state(
+            "Ada",
+            "#e5484d",
+            0.0,
+            Vec::new(),
+            Some("s".repeat(200)),
+        );
+        assert_eq!(
+            long_seq.sequence_id,
+            Some("s".repeat(MAX_PRESENCE_ID_CHARS))
+        );
+
+        // The selection cap mirrors the server's 200.
+        let many: Vec<String> = (0..250).map(|i| format!("clip-{i}")).collect();
+        let capped = presence_from_state("Ada", "#e5484d", 0.0, many, None);
+        assert_eq!(capped.selection.len(), MAX_PRESENCE_SELECTION_IDS);
+        assert_eq!(capped.selection.first().map(String::as_str), Some("clip-0"));
+        assert_eq!(capped.selection.last().map(String::as_str), Some("clip-199"));
+
+        // The free sanitisers agree with the builder.
+        assert_eq!(
+            sanitize_presence_selection(&[" a ".to_string(), "a".to_string()]),
+            vec!["a".to_string()]
+        );
+        assert_eq!(sanitize_presence_sequence_id(None), None);
+        assert_eq!(sanitize_presence_sequence_id(Some("  ")), None);
+        assert_eq!(
+            sanitize_presence_sequence_id(Some(" seq-1 ")),
+            Some("seq-1".to_string())
+        );
+    }
+
+    #[test]
+    fn presence_selection_wire_round_trip_and_old_frame_compat() {
+        let with = presence_from_state(
+            "Ada Lovelace",
+            "#e5484d",
+            12.5,
+            vec!["clip-1".to_string(), "clip-2".to_string()],
+            Some("seq-9".to_string()),
+        );
+
+        // Outbound: the frame carries the real selection/sequence.
+        let frame = presence_frame(&with, "c-abc");
+        let frame_json: Value = serde_json::from_str(&frame).expect("presence frame is JSON");
+        assert_eq!(
+            frame_json["presence"]["selection"],
+            serde_json::json!(["clip-1", "clip-2"])
+        );
+        assert_eq!(frame_json["presence"]["sequenceId"], serde_json::json!("seq-9"));
+
+        // Inbound: the same values in a `peers` frame parse onto
+        // the peer and back to the identical presence update.
+        let peers_frame = r#"{"type":"peers","peers":[{"clientId":"c-ada","user":{"name":"Ada Lovelace","color":"#e5484d"},"presence":{"playhead":12.5,"selection":["clip-1","clip-2"],"sequenceId":"seq-9"}}]}"#;
+        match parse_wire_message(peers_frame) {
+            CollabWireEvent::Peers { peers } => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].to_presence_update(), with);
+            }
+            other => panic!("expected Peers, got {other:?}"),
+        }
+
+        // Rust serde round-trip: with values, both keys present.
+        let with_json = serde_json::to_string(&with).expect("serialize");
+        assert!(with_json.contains("\"selection\":[\"clip-1\",\"clip-2\"]"), "{with_json}");
+        assert!(with_json.contains("\"sequenceId\":\"seq-9\""), "{with_json}");
+        assert_eq!(serde_json::from_str::<PresenceUpdate>(&with_json).unwrap(), with);
+
+        // Absent stays absent: an empty presence serializes to
+        // the pre-selection shape and parses back to itself.
+        let bare = PresenceUpdate::new("Ada", "#e5484d", 1.5);
+        let bare_json = serde_json::to_string(&bare).expect("serialize");
+        assert!(!bare_json.contains("selection"), "{bare_json}");
+        assert!(!bare_json.contains("sequenceId"), "{bare_json}");
+        assert!(!bare_json.contains("sequence_id"), "{bare_json}");
+        assert_eq!(serde_json::from_str::<PresenceUpdate>(&bare_json).unwrap(), bare);
+
+        // Old-frame compatibility (Rust serde): no selection /
+        // sequence keys -> empty/`None`; the snake_case alias for
+        // the sequence also parses.
+        let old: PresenceUpdate =
+            serde_json::from_str(r#"{"name":"Ada","color":"#e5484d","playhead_sec":2.5}"#)
+                .expect("old shape parses");
+        let expected_old = PresenceUpdate::new("Ada", "#e5484d", 2.5);
+        assert_eq!(old, expected_old);
+        let alias: PresenceUpdate = serde_json::from_str(
+            r#"{"name":"Ada","color":"#e5484d","playhead_sec":2.5,"selection":["clip-1"],"sequence_id":"seq-1"}"#,
+        )
+        .expect("alias shape parses");
+        assert_eq!(alias.selection, vec!["clip-1".to_string()]);
+        assert_eq!(alias.sequence_id.as_deref(), Some("seq-1"));
+        let old_peer: WirePeer = serde_json::from_str(
+            r#"{"client_id":"c-ada","name":"Ada","color":"#e5484d","playhead_sec":1.0}"#,
+        )
+        .expect("old peer shape parses");
+        assert_eq!(old_peer, WirePeer::new("c-ada", "Ada", "#e5484d", 1.0));
+
+        // Old-frame compatibility (wire): a peer whose presence
+        // has no selection/sequence keys parses empty/`None`.
+        let old_frame = r#"{"type":"peers","peers":[{"clientId":"c-old","user":{"name":"Old Peer","color":"#30a46c"},"presence":{"playhead":3.0}}]}"#;
+        match parse_wire_message(old_frame) {
+            CollabWireEvent::Peers { peers } => {
+                assert_eq!(peers, vec![wire_peer("c-old", "Old Peer", "#30a46c", 3.0)]);
+                assert!(peers[0].selection.is_empty());
+                assert_eq!(peers[0].sequence_id, None);
+            }
+            other => panic!("expected Peers, got {other:?}"),
+        }
+
+        // Malformed selection/sequence values are tolerated entry
+        // by entry (non-array -> empty, non-string entries
+        // skipped, non-string sequence -> `None`), never fatal.
+        let weird = r#"{"type":"peers","peers":[{"clientId":"c-w","user":{"name":"W","color":"#000000"},"presence":{"playhead":0.5,"selection":"clip-1","sequenceId":42}},{"clientId":"c-m","user":{"name":"M","color":"#000000"},"presence":{"playhead":0.5,"selection":[7,"clip-9",null],"sequenceId":"seq-2"}}]}"#;
+        match parse_wire_message(weird) {
+            CollabWireEvent::Peers { peers } => {
+                assert_eq!(peers.len(), 2);
+                assert!(peers[0].selection.is_empty());
+                assert_eq!(peers[0].sequence_id, None);
+                assert_eq!(peers[1].selection, vec!["clip-9".to_string()]);
+                assert_eq!(peers[1].sequence_id.as_deref(), Some("seq-2"));
+            }
+            other => panic!("expected Peers, got {other:?}"),
+        }
     }
 
     #[test]
@@ -5124,6 +5658,8 @@ mod tests {
             name: "  Ada Lovelace  ".to_string(),
             color: "#E5484D".to_string(),
             playhead_sec: 4.25,
+            selection: Vec::new(),
+            sequence_id: None,
         });
 
         // A late joiner gets the snapshot: Joined + last PresenceUpdated.
@@ -6107,6 +6643,8 @@ mod tests {
             name: "  Katherine Johnson  ".to_string(),
             color: "junk".to_string(),
             playhead_sec: f64::NAN,
+            selection: Vec::new(),
+            sequence_id: None,
         }));
         let katherine = session
             .state
@@ -6225,6 +6763,83 @@ mod tests {
         );
         assert_eq!(a.peer_playhead_sec("Grace Hopper"), None);
         a.disconnect();
+    }
+
+    #[test]
+    fn session_local_selection_syncs_and_peer_selection_is_tracked() {
+        let url = "loopback://t2843-presence-selection";
+        let (a_transport, b_transport) = loopback_pair(url);
+        let mut a = CollabSession::from_transport(a_transport);
+        a.state
+            .add_participant(Participant::with_default_color("Ada Lovelace", true));
+        let mut b = CollabSession::from_transport(b_transport);
+        b.state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        assert_eq!(a.connect(url), Ok(()));
+        assert_eq!(b.connect(url), Ok(()));
+        // Drain the connect-time presence (empty selection).
+        let _ = a.pump();
+        let _ = b.pump();
+        let ada_color = default_color_for_name("Ada Lovelace");
+
+        // Stored local selection/sequence (sanitized on set)
+        // ride the existing sync_from_state_with_playhead path.
+        a.set_local_selection(vec![" clip-1 ".to_string(), "clip-2".to_string()]);
+        a.set_local_sequence_id(Some(" seq-9 ".to_string()));
+        assert_eq!(
+            a.local_selection().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["clip-1", "clip-2"]
+        );
+        assert_eq!(a.local_sequence_id(), Some("seq-9"));
+        a.sync_from_state_with_playhead(3.0);
+        let expected = presence_from_state(
+            "Ada Lovelace",
+            ada_color,
+            3.0,
+            vec!["clip-1".to_string(), "clip-2".to_string()],
+            Some("seq-9".to_string()),
+        );
+        assert_eq!(b.pump(), vec![CollabEvent::PresenceUpdated(expected)]);
+        assert_eq!(
+            b.peer_selection("Ada Lovelace"),
+            Some(&(
+                vec!["clip-1".to_string(), "clip-2".to_string()],
+                Some("seq-9".to_string()),
+            ))
+        );
+        assert_eq!(b.peer_selections().len(), 1);
+
+        // The one-call sync replaces selection/sequence/playhead
+        // together (selection cleared to a new clip, sequence
+        // back to `None`) and B tracks the new values.
+        a.sync_from_state_with_selection(4.0, vec!["clip-3".to_string()], None);
+        assert_eq!(
+            a.local_selection().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["clip-3"]
+        );
+        assert_eq!(a.local_sequence_id(), None);
+        let expected = presence_from_state(
+            "Ada Lovelace",
+            ada_color,
+            4.0,
+            vec!["clip-3".to_string()],
+            None,
+        );
+        assert_eq!(b.pump(), vec![CollabEvent::PresenceUpdated(expected)]);
+        assert_eq!(
+            b.peer_selection("Ada Lovelace"),
+            Some(&(vec!["clip-3".to_string()], None))
+        );
+
+        // A leave prunes the peer selection like the playhead.
+        a.disconnect();
+        assert_eq!(
+            b.pump(),
+            vec![CollabEvent::ParticipantLeft("Ada Lovelace".to_string())]
+        );
+        assert_eq!(b.peer_selection("Ada Lovelace"), None);
+        assert!(b.peer_selections().is_empty());
+        b.disconnect();
     }
 
     #[test]
@@ -7288,6 +7903,39 @@ mod tests {
             presence_frame(&presence("Ada", "#e5484d", f64::NAN), "c-abc"),
             "{\"type\":\"presence\",\"presence\":{\"playhead\":0.0,\"selection\":[],\"sequenceId\":null}}"
         );
+        // With selection/sequence the real sanitized values ride
+        // the frame (empty stayed `[]`/`null` above).
+        assert_eq!(
+            presence_frame(
+                &presence_from_state(
+                    "Ada Lovelace",
+                    "#e5484d",
+                    12.5,
+                    vec!["clip-1".to_string(), "clip-2".to_string()],
+                    Some("seq-9".to_string()),
+                ),
+                "c-abc"
+            ),
+            "{\"type\":\"presence\",\"presence\":{\"playhead\":12.5,\"selection\":[\"clip-1\",\"clip-2\"],\"sequenceId\":\"seq-9\"}}"
+        );
+        // A dirty literal's selection/sequence sanitize in-frame.
+        assert_eq!(
+            presence_frame(
+                &PresenceUpdate {
+                    name: "Ada".to_string(),
+                    color: "#e5484d".to_string(),
+                    playhead_sec: 1.0,
+                    selection: vec![
+                        "  clip-1\u{0001} ".to_string(),
+                        "clip-1".to_string(),
+                        "  ".to_string(),
+                    ],
+                    sequence_id: Some("  seq-9  ".to_string()),
+                },
+                "c-abc"
+            ),
+            "{\"type\":\"presence\",\"presence\":{\"playhead\":1.0,\"selection\":[\"clip-1\"],\"sequenceId\":\"seq-9\"}}"
+        );
 
         // ping: exactly {type}.
         assert_eq!(ping_frame(), "{\"type\":\"ping\"}");
@@ -7323,7 +7971,11 @@ mod tests {
                     peers,
                     vec![
                         wire_peer("c-me", "Me Myself", "#12a594", 1.5),
-                        wire_peer("c-ada", "Ada Lovelace", "#e5484d", 12.5),
+                        // Ada's nested selection/sequenceId are
+                        // carried (previously dropped).
+                        wire_peer("c-ada", "Ada Lovelace", "#e5484d", 12.5).with_selection(
+                            vec!["clip-1".to_string()],
+                        ).with_sequence_id(Some("seq-9".to_string())),
                         wire_peer(
                             "c-grace",
                             "Grace Hopper",
@@ -7569,6 +8221,8 @@ mod tests {
             name: " Ada Lovelace ".to_string(),
             color: "#E5484D".to_string(),
             playhead_sec: 1.0,
+            selection: Vec::new(),
+            sequence_id: None,
         };
         assert_eq!(diff_peers(&[ada.clone()], &[dirty_ada]), vec![]);
         assert_eq!(diff_peers(&[], &[]), vec![]);
@@ -7598,6 +8252,32 @@ mod tests {
                 9.5
             ))]
         );
+
+        // Selection-only / sequence-only updates (same playhead):
+        // PresenceUpdated only -- previously invisible.
+        let selected = wire_peer("c-ada", "Ada Lovelace", "#e5484d", 1.0)
+            .with_selection(vec!["clip-1".to_string()]);
+        assert_eq!(
+            diff_peers(&[ada.clone()], &[selected.clone()]),
+            vec![CollabEvent::PresenceUpdated(
+                presence("Ada Lovelace", "#e5484d", 1.0)
+                    .with_selection(vec!["clip-1".to_string()])
+            )]
+        );
+        let resequenced = wire_peer("c-ada", "Ada Lovelace", "#e5484d", 1.0)
+            .with_sequence_id(Some("seq-2".to_string()));
+        assert_eq!(
+            diff_peers(&[ada.clone()], &[resequenced]),
+            vec![CollabEvent::PresenceUpdated(
+                presence("Ada Lovelace", "#e5484d", 1.0)
+                    .with_sequence_id(Some("seq-2".to_string()))
+            )]
+        );
+        // A dirty-but-equivalent selection sanitizes to the same
+        // value: no event (the anti-storm rule still holds).
+        let dirty_selected = wire_peer("c-ada", "Ada Lovelace", "#e5484d", 1.0)
+            .with_selection(vec!["  clip-1\u{0001} ".to_string()]);
+        assert_eq!(diff_peers(&[selected], &[dirty_selected]), vec![]);
 
         // Rename (same clientId): Left(old) + Joined(new) +
         // PresenceUpdated -- the loopback triple.

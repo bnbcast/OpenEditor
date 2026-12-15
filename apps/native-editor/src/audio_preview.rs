@@ -42,13 +42,17 @@
 //!   shared atomics  <--Arc--   builds stream on first
 //!   drain_events()             load, serves commands
 //!                              ring: Arc<RingShared> <-- gen-tagged blocks
-//!                              callback (cpal thread): pull+interp+gain
+//!                              callback (cpal thread): pull+interp+gain+meter
 //! ```
 //!
 //! The callback does no I/O: it locks the ring briefly, renders the
 //! block by fractional-step interpolation, multiplies the live volume,
 //! converts to the device sample type, and advances the position
-//! atomics. Pause is a **software gate** (the callback writes silence
+//! atomics. It also accumulates post-gain block peak/RMS stats
+//! (T2841/A1 meter tap, [`PeakRmsMeter`]) in block-local scalars and
+//! publishes them once per block — no allocation, no extra lock inside
+//! the ring hold — for UI polls to consume and clear via
+//! `AudioPreviewHandle::take_preview_meter_snapshot`. Pause is a **software gate** (the callback writes silence
 //! and does not advance); the stream itself is `pause()`d best-effort
 //! only on stop/unload/shutdown. Rate and volume bypass the command
 //! channel as atomic stores so they change glitch-free mid-block.
@@ -1362,6 +1366,197 @@ pub(crate) fn resolve_preview_device(name: Option<&str>) -> Result<Option<cpal::
 }
 
 // ---------------------------------------------------------------------------
+// Preview output meter tap (T2841, meters audit slice A1): pure stereo
+// peak/RMS accumulation over the post-master-gain programme samples the
+// cpal callback renders. Web parity (audit section 1.2): the web
+// service (`audio-mixer-meter.ts:25-34,100`) measures a raw 2048-sample
+// per-channel analyser window, `peak = max |s|`, `rms = sqrt(mean(s^2))`,
+// polled every 50 ms while playing (`AudioMixer.tsx:387-444`), with NO
+// decay/hold smoothing in the service itself. This tap keeps the same
+// measure math over its window (frames since the last snapshot, ~50 ms
+// at poll cadence) and adds the native peak-hold decay (`mixer.rs`
+// `METER_DECAY_TAU_SEC = 0.25` s, audit section 2.1b), which this meter
+// applies by added-audio time -- the one deliberate divergence from
+// web, so repeated snapshots decay to silence when no blocks arrive.
+// The integrator must not blindly stack the mixer paint's own
+// `tick_meter` decay on top of an already-decaying tap peak.
+// Sanitizing mirrors `voiceover::rms_level_f32` (audit A1): samples go
+// through `normalize_f32_sample` (NaN -> 0, +/-inf -> +/-1) instead of
+// web's skip-non-finite rule -- identical for NaN, differing only for
+// +/-inf.
+// ---------------------------------------------------------------------------
+
+/// Poll cadence of the web per-channel meter driver (50 ms while
+/// playing; audit section 1.2). This tap's RMS window is "frames since
+/// the last snapshot", so a poll at this cadence measures ~50 ms of
+/// audio (~2,400 frames at 48 kHz). The decay below runs on added
+/// audio time, not poll count, so polling faster or slower does not
+/// skew the fall rate. The web window behind the same poll is
+/// [`PREVIEW_METER_WINDOW_FRAMES`] samples.
+pub const PREVIEW_METER_POLL_INTERVAL_SEC: f64 = 0.05;
+
+/// Web analyser window behind the per-channel measure math
+/// (`fftSize = 2048`; audit section 1.2). Cited for parity: this tap
+/// accumulates whatever frames arrive between snapshots instead of a
+/// fixed-size analyser buffer, so the constant is documentation, not
+/// a cap. The polling cadence that reads such windows on web is
+/// [`PREVIEW_METER_POLL_INTERVAL_SEC`].
+pub const PREVIEW_METER_WINDOW_FRAMES: usize = 2048;
+
+/// Peak-hold decay time constant in seconds, by added-audio time:
+/// the held peak falls as `peak * exp(-elapsed / PREVIEW_METER_PEAK_DECAY_TAU_SEC)`
+/// (~36.8 % after 0.25 s of added quiet), matching the native mixer
+/// paint's `METER_DECAY_TAU_SEC` (audit section 2.1b); web's service
+/// itself applies no decay (audit section 1.2 note).
+pub const PREVIEW_METER_PEAK_DECAY_TAU_SEC: f64 = 0.25;
+
+/// Sanitize one published block peak (callback stats path): NaN
+/// becomes silence, everything else contributes its magnitude
+/// (post-gain peaks may legitimately exceed 1.0 up to the 4.0 gain
+/// ceiling, so no clamping to full scale here).
+fn sanitize_block_peak(peak: f32) -> f32 {
+    if peak.is_nan() {
+        0.0
+    } else {
+        peak.abs()
+    }
+}
+
+/// Sanitize one published block energy sum-of-squares: only finite
+/// positive sums contribute; NaN / infinite / negative sums (poison
+/// from impossible inputs) read as silence for that block.
+fn sanitize_block_energy(sum_sq: f64) -> f64 {
+    if sum_sq.is_finite() && sum_sq > 0.0 {
+        sum_sq
+    } else {
+        0.0
+    }
+}
+
+/// Stereo peak/RMS accumulator for the preview output tap (T2841/A1).
+///
+/// `add_block` folds interleaved stereo frames into the current
+/// window (peak + energy + frame count per channel); the callback
+/// instead accumulates block-local scalars over its post-gain frames
+/// and publishes once per block via `add_block_stats` (same math, no
+/// interleaved buffer, no allocation). `snapshot` consumes the
+/// window: it returns `(peak_l, peak_r, rms_l, rms_r)` where the RMS
+/// covers exactly the frames added since the previous snapshot, and
+/// the peak is the larger of that window's peak and the held peak
+/// decayed by the window's added-audio duration
+/// (`exp(-frames / (PREVIEW_SAMPLE_RATE_HZ * PREVIEW_METER_PEAK_DECAY_TAU_SEC))`;
+/// the decay clock assumes the 48 kHz preview rate, so a different
+/// device rate only skews the fall slightly). The returned peak
+/// becomes the new held peak; the window peak/energy/count clear.
+/// An empty snapshot (no frames added, e.g. while paused) therefore
+/// returns the held peak unchanged with `0.0` RMS -- paused decay to
+/// silence is the caller's `tick_meter` job (audit A1: gated/paused
+/// blocks publish nothing, UI decays). `reset` clears everything,
+/// held peak included, and runs on every seek/load/stop generation
+/// change (see `RingShared::flush_and_reposition`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PeakRmsMeter {
+    held_peak_l: f32,
+    held_peak_r: f32,
+    window_peak_l: f32,
+    window_peak_r: f32,
+    sum_sq_l: f64,
+    sum_sq_r: f64,
+    window_frames: u64,
+}
+
+impl PeakRmsMeter {
+    /// A silent meter (no held peak, empty window).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one interleaved-stereo block into the current window.
+    /// Samples sanitize through `normalize_f32_sample` (voiceover
+    /// rule: NaN -> 0, +/-inf -> +/-1, clamped to full scale), so
+    /// this path measures normalised-domain audio. A trailing
+    /// unpaired sample (odd slice length) is ignored, like
+    /// [`interpolate_at`]. Pure: no allocation, no locking.
+    pub fn add_block(&mut self, interleaved_stereo: &[f32]) {
+        for pair in interleaved_stereo.chunks_exact(2) {
+            let left = normalize_f32_sample(pair[0]) as f64;
+            let right = normalize_f32_sample(pair[1]) as f64;
+            self.window_peak_l = self.window_peak_l.max(left.abs() as f32);
+            self.window_peak_r = self.window_peak_r.max(right.abs() as f32);
+            self.sum_sq_l += left * left;
+            self.sum_sq_r += right * right;
+            self.window_frames += 1;
+        }
+    }
+
+    /// Publish one callback block's pre-accumulated stats (the
+    /// realtime path: block-local peak/energy over post-gain frames,
+    /// no per-frame call into the shared store). Peaks sanitize via
+    /// [`sanitize_block_peak`] (magnitude kept, NaN -> 0) and
+    /// energies via [`sanitize_block_energy`]; a zero frame count
+    /// publishes nothing.
+    pub(crate) fn add_block_stats(
+        &mut self,
+        peak_l: f32,
+        peak_r: f32,
+        sum_sq_l: f64,
+        sum_sq_r: f64,
+        frames: u64,
+    ) {
+        if frames == 0 {
+            return;
+        }
+        self.window_peak_l = self.window_peak_l.max(sanitize_block_peak(peak_l));
+        self.window_peak_r = self.window_peak_r.max(sanitize_block_peak(peak_r));
+        self.sum_sq_l += sanitize_block_energy(sum_sq_l);
+        self.sum_sq_r += sanitize_block_energy(sum_sq_r);
+        self.window_frames = self.window_frames.saturating_add(frames);
+    }
+
+    /// Consume the window and return
+    /// `(peak_l, peak_r, rms_l, rms_r)` -- see the type docs for the
+    /// decay/consume semantics. RMS/peak may exceed `1.0` on the
+    /// post-gain callback path (gain ceiling 4.0); clamping for
+    /// display is the caller's job.
+    pub fn snapshot(&mut self) -> (f32, f32, f32, f32) {
+        let elapsed_sec = self.window_frames as f64 / PREVIEW_SAMPLE_RATE_HZ as f64;
+        let decay = (-elapsed_sec / PREVIEW_METER_PEAK_DECAY_TAU_SEC).exp() as f32;
+        let peak_l = self.window_peak_l.max(self.held_peak_l * decay);
+        let peak_r = self.window_peak_r.max(self.held_peak_r * decay);
+        let (rms_l, rms_r) = if self.window_frames > 0 {
+            let frames = self.window_frames as f64;
+            (
+                (self.sum_sq_l / frames).sqrt() as f32,
+                (self.sum_sq_r / frames).sqrt() as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.held_peak_l = peak_l;
+        self.held_peak_r = peak_r;
+        self.window_peak_l = 0.0;
+        self.window_peak_r = 0.0;
+        self.sum_sq_l = 0.0;
+        self.sum_sq_r = 0.0;
+        self.window_frames = 0;
+        (peak_l, peak_r, rms_l, rms_r)
+    }
+
+    /// Clear the window AND the held peak (seek/load/stop generation
+    /// discipline; decay-to-silence must not leak across a jump).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Frames accumulated since the last [`Self::snapshot`]
+    /// (`0` = nothing published since: paused/gated, or already
+    /// consumed this poll).
+    pub fn frames_since_snapshot(&self) -> u64 {
+        self.window_frames
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared state (atomics read directly by the realtime callback)
 // ---------------------------------------------------------------------------
 
@@ -1386,6 +1581,12 @@ struct SharedState {
     // the engine polls (build_typed_output_stream moves it into the
     // 'static error closure).
     stream_error_slot: Arc<Mutex<Option<String>>>,
+    // T2841/A1 meter tap: the cpal callback publishes post-gain block
+    // stats once per rendered block (one short lock, poison-recovering
+    // like the voiceover RMS store's callback publish); the UI poll
+    // consumes via `take_preview_meter_snapshot`. No alloc in the
+    // callback: stats arrive as scalars in block-local accumulators.
+    preview_meter: Mutex<PeakRmsMeter>,
 }
 
 impl SharedState {
@@ -1405,6 +1606,7 @@ impl SharedState {
             last_error: Mutex::new(None),
             device_name: Mutex::new(None),
             stream_error_slot: Arc::new(Mutex::new(None)),
+            preview_meter: Mutex::new(PeakRmsMeter::new()),
         }
     }
 
@@ -1452,6 +1654,40 @@ impl SharedState {
     fn last_error(&self) -> Option<String> {
         lock_mutex(&self.last_error).clone()
     }
+
+    /// Callback-side meter publish (T2841/A1): fold one rendered
+    /// block's post-gain stats into the tap. One short
+    /// poison-recovering lock per device block, no allocation --
+    /// the voiceover callback's RMS-store publish shape.
+    fn publish_meter_block(
+        &self,
+        peak_l: f32,
+        peak_r: f32,
+        sum_sq_l: f64,
+        sum_sq_r: f64,
+        frames: u64,
+    ) {
+        lock_mutex(&self.preview_meter)
+            .add_block_stats(peak_l, peak_r, sum_sq_l, sum_sq_r, frames);
+    }
+
+    /// UI-side meter consume (T2841/A1): snapshot + clear the tap
+    /// window (see [`PeakRmsMeter::snapshot`] for semantics).
+    fn take_preview_meter_snapshot(&self) -> (f32, f32, f32, f32) {
+        lock_mutex(&self.preview_meter).snapshot()
+    }
+
+    /// Frames in the tap window since the last consume (peek
+    /// without clearing: `0` means the callback published nothing
+    /// since -- paused/gated, or already consumed this poll).
+    fn preview_meter_frames_since_snapshot(&self) -> u64 {
+        lock_mutex(&self.preview_meter).frames_since_snapshot()
+    }
+
+    /// Drop the meter window + held peak (seek/load/stop flushes).
+    fn reset_preview_meter(&self) {
+        lock_mutex(&self.preview_meter).reset();
+    }
 }
 
 /// Ring + the condvar the reader waits on when the ring is full (the
@@ -1478,7 +1714,12 @@ impl RingShared {
     /// position) -- a callback queued on the lock can never store a
     /// stale-derived position/`ended` over this update after the
     /// engine has replied. Only the flush + atomic stores run under
-    /// the lock; the reader wakeup is issued after dropping it.
+    /// the lock; the reader wakeup is issued after dropping it. The
+    /// A1 meter tap resets under the same lock (ring -> meter is the
+    /// only lock order involving the tap; the callback publishes
+    /// after dropping the ring guard, the UI takes the meter alone),
+    /// so a queued callback can never publish pre-seek stats into
+    /// the new generation's window.
     fn flush_and_reposition(
         &self,
         at_frame: u64,
@@ -1491,6 +1732,7 @@ impl RingShared {
             guard.flush(at_frame, generation);
             shared.set_position_frames(position_frames);
             shared.ended.store(false, Ordering::SeqCst);
+            shared.reset_preview_meter();
         }
         self.space_available.notify_all();
     }
@@ -1999,6 +2241,11 @@ pub(crate) fn guarded_render<T, F>(
 /// interpolate, multiply the live volume, convert, advance the
 /// position atomics -- no allocation, no I/O, no channel sends.
 /// Paused / gated / ended renders silence without touching position.
+/// A1 meter tap: post-volume `frame_stereo` peak/energy accumulate
+/// in block-local scalars (a few flops per frame, no lock inside the
+/// ring hold, no allocation) and publish once per block via
+/// `SharedState::publish_meter_block` after the ring guard drops;
+/// gated/paused/ended blocks publish nothing (the UI decays).
 fn render_output_block<T>(
     data: &mut [T],
     ring: &RingShared,
@@ -2026,6 +2273,12 @@ fn render_output_block<T>(
     let channel_count = if channels == 0 { 1usize } else { channels as usize };
     let frame_count = data.len() / channel_count;
     let mut underrun = false;
+    // A1 tap locals (post-gain, block-local; published below).
+    let mut tap_peak_l = 0.0f32;
+    let mut tap_peak_r = 0.0f32;
+    let mut tap_sum_sq_l = 0.0f64;
+    let mut tap_sum_sq_r = 0.0f64;
+    let mut tap_frames: u64 = 0;
 
     {
         let mut guard = lock_mutex(&ring.inner);
@@ -2063,6 +2316,13 @@ fn render_output_block<T>(
             }
             let (left, right) = guard.sample_at(pos);
             let frame_stereo = (left * volume, right * volume);
+            // A1 tap, AFTER master gain: stereo programme output as
+            // heard (device channel mapping below is presentation).
+            tap_peak_l = tap_peak_l.max(frame_stereo.0.abs());
+            tap_peak_r = tap_peak_r.max(frame_stereo.1.abs());
+            tap_sum_sq_l += frame_stereo.0 as f64 * frame_stereo.0 as f64;
+            tap_sum_sq_r += frame_stereo.1 as f64 * frame_stereo.1 as f64;
+            tap_frames += 1;
             for channel in 0..channel_count {
                 let index = frame * channel_count + channel;
                 data[index] = T::from_normalized_f32(map_stereo_to_channel(
@@ -2086,6 +2346,19 @@ fn render_output_block<T>(
         guard.prune_before(pos.floor() as u64);
     }
     ring.space_available.notify_all();
+    // A1: publish once per rendered block (scalar stats only; the
+    // one short meter lock mirrors voiceover's RMS-store publish).
+    // Blocks that broke out at the end-of-source mid-loop publish
+    // the frames actually rendered; early-outs never reach here.
+    if tap_frames > 0 {
+        shared.publish_meter_block(
+            tap_peak_l,
+            tap_peak_r,
+            tap_sum_sq_l,
+            tap_sum_sq_r,
+            tap_frames,
+        );
+    }
     if underrun {
         shared.underruns.fetch_add(1, Ordering::SeqCst);
     }
@@ -3107,6 +3380,30 @@ impl AudioPreviewHandle {
     /// diagnostics/status, never as per-block events).
     pub fn underrun_count(&self) -> u64 {
         self.shared.underruns.load(Ordering::SeqCst)
+    }
+
+    /// Consume the preview output meter tap (T2841/A1): returns
+    /// `(peak_l, peak_r, rms_l, rms_r)` measured over the programme
+    /// samples the callback rendered since the last take, **after**
+    /// the master gain — the post-fader output as heard. Each call
+    /// clears the RMS window; the peak is a hold that decays by
+    /// added-audio time (tau
+    /// [`PREVIEW_METER_PEAK_DECAY_TAU_SEC`]), so repeated takes with
+    /// no new blocks return the held peak unchanged with `0.0` RMS
+    /// (paused decay is the caller's tick job; see
+    /// [`PeakRmsMeter`]). Peaks/RMS may exceed `1.0` at high master
+    /// gain; clamp for display caller-side.
+    pub fn take_preview_meter_snapshot(&self) -> (f32, f32, f32, f32) {
+        self.shared.take_preview_meter_snapshot()
+    }
+
+    /// Frames accumulated in the meter tap since the last
+    /// [`Self::take_preview_meter_snapshot`] (peek, no consume):
+    /// `0` while paused/gated or when this poll already consumed
+    /// the window — lets a poll distinguish "tap published nothing"
+    /// from "tap measured silence".
+    pub fn preview_meter_frames_since_snapshot(&self) -> u64 {
+        self.shared.preview_meter_frames_since_snapshot()
     }
 
     /// Drain pending events without blocking (egui-frame cadence).
@@ -4406,6 +4703,249 @@ mod tests {
                 "{close_gate}: queued callback must not store a stale position"
             );
         }
+    }
+
+    // --- A1 preview meter tap (T2841) ---------------------------------------
+
+    fn assert_meter_approx(actual: f32, expected: f32, tol: f32) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{actual} != {expected} +- {tol}"
+        );
+    }
+
+    /// SharedState + ring loaded with 16 constant (0.4, -0.2) frames,
+    /// playing (optionally), master gain 0.5 -- the render-tap rig.
+    fn meter_test_shared(playing: bool) -> (Arc<RingShared>, Arc<SharedState>) {
+        let ring = Arc::new(RingShared::new(16));
+        let shared = Arc::new(SharedState::new());
+        shared.playing.store(playing, Ordering::SeqCst);
+        shared.wav_rate.store(48_000, Ordering::SeqCst);
+        shared.total_frames.store(16, Ordering::SeqCst);
+        shared.volume_bits.store(0.5f32.to_bits(), Ordering::SeqCst);
+        {
+            let mut guard = lock_mutex(&ring.inner);
+            let mut samples = Vec::new();
+            for _ in 0..16 {
+                samples.push(0.4);
+                samples.push(-0.2);
+            }
+            assert_eq!(guard.push(&samples, 0), 16);
+        }
+        (ring, shared)
+    }
+
+    #[test]
+    fn meter_sine_goldens_peak_and_rms() {
+        // Period-4 quadrature sine, amplitude 0.5: exact goldens
+        // (peak 0.5, rms 0.5/sqrt(2)).
+        let mut meter = PeakRmsMeter::new();
+        let mut block = Vec::new();
+        for i in 0..400 {
+            let v = [0.0f32, 0.5, 0.0, -0.5][i % 4];
+            block.push(v);
+            block.push(v);
+        }
+        meter.add_block(&block);
+        let (peak_l, peak_r, rms_l, rms_r) = meter.snapshot();
+        assert_eq!((peak_l, peak_r), (0.5, 0.5));
+        assert_meter_approx(rms_l, 0.35355339, 1e-6);
+        assert_meter_approx(rms_r, 0.35355339, 1e-6);
+
+        // True 1 kHz sine, amplitude 0.8, 4800 frames (100 whole
+        // cycles): sampled peak just under 0.8, rms = 0.8/sqrt(2).
+        let mut meter = PeakRmsMeter::new();
+        let mut block = Vec::new();
+        for i in 0..4800u32 {
+            let v = (0.8
+                * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin()) as f32;
+            block.push(v);
+            block.push(v);
+        }
+        meter.add_block(&block);
+        let (peak_l, _peak_r, rms_l, _rms_r) = meter.snapshot();
+        assert!(
+            (0.7982..=0.8001).contains(&peak_l),
+            "sampled sine peak {peak_l} must hug 0.8"
+        );
+        assert_meter_approx(rms_l, 0.56568542, 1e-3);
+    }
+
+    #[test]
+    fn meter_silence_and_stereo_independence() {
+        // Fresh meter + empty/odd blocks: silence, no frames.
+        let mut meter = PeakRmsMeter::new();
+        assert_eq!(meter.snapshot(), (0.0, 0.0, 0.0, 0.0));
+        meter.add_block(&[]);
+        meter.add_block(&[0.9]); // trailing unpaired sample: no frame
+        assert_eq!(meter.frames_since_snapshot(), 0);
+        assert_eq!(meter.snapshot(), (0.0, 0.0, 0.0, 0.0));
+
+        // All-zero block stays silent on both channels.
+        let mut meter = PeakRmsMeter::new();
+        meter.add_block(&[0.0; 200]);
+        assert_eq!(meter.snapshot(), (0.0, 0.0, 0.0, 0.0));
+
+        // Left-only constant DC: right channel untouched.
+        let mut meter = PeakRmsMeter::new();
+        let mut block = Vec::new();
+        for _ in 0..100 {
+            block.push(0.25);
+            block.push(0.0);
+        }
+        meter.add_block(&block);
+        assert_eq!(meter.snapshot(), (0.25, 0.0, 0.25, 0.0));
+    }
+
+    #[test]
+    fn meter_snapshot_consume_clears_window() {
+        let mut meter = PeakRmsMeter::new();
+        let mut loud = Vec::new();
+        for i in 0..100 {
+            let v = [0.0f32, 0.5, 0.0, -0.5][i % 4];
+            loud.push(v);
+            loud.push(v);
+        }
+        meter.add_block(&loud);
+        let (peak_l, _, rms_l, _) = meter.snapshot();
+        assert_eq!(peak_l, 0.5);
+        assert_meter_approx(rms_l, 0.35355339, 1e-6);
+        assert_eq!(meter.frames_since_snapshot(), 0, "window consumed");
+
+        // Immediate re-take: RMS window cleared (0.0); peak is the
+        // held peak decayed by zero added audio (unchanged).
+        assert_eq!(meter.snapshot(), (0.5, 0.5, 0.0, 0.0));
+
+        // A quiet block after the take measures only itself (rms
+        // 0.1, not a blend with the previous loud window); the held
+        // peak still dominates, decayed by just 10 frames of audio.
+        let mut quiet = Vec::new();
+        for _ in 0..10 {
+            quiet.push(0.1);
+            quiet.push(0.1);
+        }
+        meter.add_block(&quiet);
+        let (peak_l, _, rms_l, _) = meter.snapshot();
+        assert_meter_approx(rms_l, 0.1, 1e-6);
+        assert!(
+            peak_l > 0.499 && peak_l < 0.5,
+            "held peak decayed by 10 frames: {peak_l}"
+        );
+    }
+
+    #[test]
+    fn meter_peak_decay_by_added_audio_time() {
+        let mut meter = PeakRmsMeter::new();
+        let mut block = Vec::new();
+        for _ in 0..4800 {
+            block.push(0.5);
+            block.push(0.5);
+        }
+        meter.add_block(&block);
+        assert_eq!(meter.snapshot().0, 0.5);
+
+        // 12,000 silent frames = 0.25 s added audio = one tau:
+        // held peak falls to 0.5 * e^-1, rms reads silence.
+        meter.add_block(&vec![0.0; 24_000]);
+        let (peak_l, peak_r, rms_l, rms_r) = meter.snapshot();
+        assert_meter_approx(peak_l, 0.18393972, 1e-6);
+        assert_meter_approx(peak_r, 0.18393972, 1e-6);
+        assert_eq!((rms_l, rms_r), (0.0, 0.0));
+
+        // Another tau of quiet: 0.5 * e^-2.
+        meter.add_block(&vec![0.0; 24_000]);
+        assert_meter_approx(meter.snapshot().0, 0.06766764, 1e-6);
+    }
+
+    #[test]
+    fn meter_sanitizes_non_finite_like_voiceover() {
+        // add_block path: NaN -> 0, +/-inf -> +/-full scale (the
+        // voiceover `rms_level_f32` rule), frames still counted.
+        let mut meter = PeakRmsMeter::new();
+        meter.add_block(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25]);
+        let (peak_l, peak_r, rms_l, rms_r) = meter.snapshot();
+        assert_eq!((peak_l, peak_r), (1.0, 1.0));
+        assert_meter_approx(rms_l, 0.70710678, 1e-6); // sqrt((0+1)/2)
+        assert_meter_approx(rms_r, 0.72886899, 1e-6); // sqrt((1+0.0625)/2)
+
+        // Callback stats path: NaN peak -> 0, negative peak ->
+        // magnitude, NaN/negative energies -> silence.
+        let mut meter = PeakRmsMeter::new();
+        meter.add_block_stats(f32::NAN, -0.75, f64::NAN, -4.0, 4);
+        assert_eq!(meter.snapshot(), (0.0, 0.75, 0.0, 0.0));
+
+        // Zero-frame publish is a no-op.
+        let mut meter = PeakRmsMeter::new();
+        meter.add_block_stats(1.0, 1.0, 10.0, 10.0, 0);
+        assert_eq!(meter.snapshot(), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn meter_multiple_blocks_accumulate_and_reset_clears() {
+        let mut meter = PeakRmsMeter::new();
+        let mut block_a = Vec::new();
+        for _ in 0..100 {
+            block_a.push(0.6);
+            block_a.push(0.0);
+        }
+        let mut block_b = Vec::new();
+        for _ in 0..300 {
+            block_b.push(0.0);
+            block_b.push(0.3);
+        }
+        meter.add_block(&block_a);
+        meter.add_block(&block_b);
+        assert_eq!(meter.frames_since_snapshot(), 400);
+        let (peak_l, peak_r, rms_l, rms_r) = meter.snapshot();
+        assert_eq!((peak_l, peak_r), (0.6, 0.3));
+        assert_meter_approx(rms_l, 0.3, 1e-6); // sqrt(100*0.36/400)
+        assert_meter_approx(rms_r, 0.25980762, 1e-6); // sqrt(300*0.09/400)
+
+        // reset() drops the held peak too (unlike snapshot decay).
+        meter.add_block(&block_a);
+        meter.reset();
+        assert_eq!(meter.frames_since_snapshot(), 0);
+        assert_eq!(meter.snapshot(), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn meter_tap_measures_post_gain_render_and_publishes_nothing_when_gated() {
+        // Playing: ring (0.4, -0.2) at master gain 0.5 renders
+        // (0.2, -0.1); the tap must measure the POST-gain values.
+        let (ring, shared) = meter_test_shared(true);
+        let mut data = vec![0.0f32; 32];
+        render_output_block::<f32>(&mut data, &ring, &shared, 2, 48_000);
+        assert_meter_approx(data[0], 0.2, 1e-6);
+        assert_meter_approx(data[1], -0.1, 1e-6);
+        assert_eq!(shared.preview_meter_frames_since_snapshot(), 16);
+        let (peak_l, peak_r, rms_l, rms_r) = shared.take_preview_meter_snapshot();
+        assert_meter_approx(peak_l, 0.2, 1e-6);
+        assert_meter_approx(peak_r, 0.1, 1e-6);
+        assert_meter_approx(rms_l, 0.2, 1e-6);
+        assert_meter_approx(rms_r, 0.1, 1e-6);
+        assert_eq!(shared.preview_meter_frames_since_snapshot(), 0);
+
+        // Gated (paused): silence out, nothing published.
+        let (ring, shared) = meter_test_shared(false);
+        let mut data = vec![0.0f32; 32];
+        render_output_block::<f32>(&mut data, &ring, &shared, 2, 48_000);
+        assert!(data.iter().all(|sample| *sample == 0.0));
+        assert_eq!(shared.preview_meter_frames_since_snapshot(), 0);
+        assert_eq!(shared.take_preview_meter_snapshot(), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn meter_reset_on_flush_and_reposition() {
+        // A1 generation discipline: seek/load/stop flushes drop any
+        // pre-seek window + held peak with the ring flush.
+        let (ring, shared) = meter_test_shared(true);
+        lock_mutex(&shared.preview_meter).add_block(&[0.9, 0.8, 0.9, 0.8]);
+        assert_eq!(shared.preview_meter_frames_since_snapshot(), 2);
+
+        ring.flush_and_reposition(0, 7, 0.0, &shared);
+
+        assert_eq!(shared.preview_meter_frames_since_snapshot(), 0);
+        assert_eq!(shared.take_preview_meter_snapshot(), (0.0, 0.0, 0.0, 0.0));
     }
 
     // --- F-03 bounded reply waits -------------------------------------------

@@ -20807,10 +20807,11 @@ impl NativeEditorApp {
 
     /// Presence push at the canonical playhead (T1263 §A7): 100 ms
     /// trailing throttle + dedupe-by-gate, seek (≥1 s jump) bypasses.
-    /// Selection is deliberately not sent: `PresenceUpdate` has no
-    /// selection field and `selected_clip` is a timeline index, not a
-    /// stable clip id (§A7/A9.1). Reads last frame's playhead — fine at
-    /// 100 ms cadence.
+    /// Selection + active sequence ride along since T2843 (audit
+    /// §4): explicit timeline selection indices resolved to stable
+    /// `model_clip_id`s via `clip_media` (text clips contribute
+    /// nothing); selection-only changes wait ≤100 ms for the due
+    /// gate. Reads last frame's playhead — fine at 100 ms cadence.
     fn collab_presence_tick(&mut self) {
         if !self.collab_active || !self.collab_session.is_connected() {
             return;
@@ -20821,8 +20822,26 @@ impl NativeEditorApp {
             .collab_last_presence_at
             .is_none_or(|t| t.elapsed() >= COLLAB_PRESENCE_MIN_INTERVAL);
         if seek || due {
+            let mut indices = self.timeline.selection_set.selected_sorted();
+            if let Some(selected) = self.selected_clip {
+                if !indices.contains(&selected) {
+                    indices.push(selected);
+                }
+            }
+            let selection_ids: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| {
+                    self.clip_media
+                        .get(idx)
+                        .and_then(|media| media.model_clip_id.clone())
+                })
+                .collect();
+            let sequence_id = self
+                .project_file
+                .as_ref()
+                .and_then(|f| f.project.active_sequence_id.clone());
             self.collab_session
-                .sync_from_state_with_playhead(playhead);
+                .sync_from_state_with_selection(playhead, selection_ids, sequence_id);
             self.collab_last_sent_playhead = playhead;
             self.collab_last_presence_at = Some(Instant::now());
         }
