@@ -13330,6 +13330,298 @@ mod tests {
     }
 
     #[test]
+    fn fade_handle_geometry_and_hit_test_table() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        let (head, tail) = fade_handle_rects(rect);
+        assert_eq!(head, Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(110.0, 210.0)));
+        assert_eq!(tail, Rect::from_min_max(Pos2::new(290.0, 200.0), Pos2::new(300.0, 210.0)));
+        assert_eq!(
+            fade_handle_triangle_points(rect, FadeHandleEdge::Head),
+            [
+                Pos2::new(100.0, 200.0),
+                Pos2::new(110.0, 200.0),
+                Pos2::new(100.0, 210.0),
+            ]
+        );
+        assert_eq!(
+            fade_handle_triangle_points(rect, FadeHandleEdge::Tail),
+            [
+                Pos2::new(300.0, 200.0),
+                Pos2::new(290.0, 200.0),
+                Pos2::new(300.0, 210.0),
+            ]
+        );
+        // (pos, expected): corners inclusive, middle/below-band/outside miss.
+        let cases: [(Pos2, Option<FadeHandleEdge>); 11] = [
+            (Pos2::new(100.0, 200.0), Some(FadeHandleEdge::Head)),
+            (Pos2::new(105.0, 205.0), Some(FadeHandleEdge::Head)),
+            (Pos2::new(110.0, 210.0), Some(FadeHandleEdge::Head)),
+            (Pos2::new(295.0, 205.0), Some(FadeHandleEdge::Tail)),
+            (Pos2::new(300.0, 210.0), Some(FadeHandleEdge::Tail)),
+            (Pos2::new(200.0, 205.0), None),
+            (Pos2::new(105.0, 211.0), None),
+            (Pos2::new(105.0, 229.0), None),
+            (Pos2::new(99.0, 205.0), None),
+            (Pos2::new(301.0, 205.0), None),
+            (Pos2::new(105.0, 199.0), None),
+        ];
+        for (index, (pos, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                fade_handle_hit_test(rect, *pos),
+                *expected,
+                "case {index}: pos {pos:?}"
+            );
+        }
+        // Narrower than two grips: zones overlap, head wins.
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(115.0, 230.0));
+        assert_eq!(
+            fade_handle_hit_test(narrow, Pos2::new(107.0, 205.0)),
+            Some(FadeHandleEdge::Head)
+        );
+        assert_eq!(
+            fade_handle_hit_test(narrow, Pos2::new(113.0, 205.0)),
+            Some(FadeHandleEdge::Tail)
+        );
+        // Shorter than the grip height: the grip height clamps inside.
+        let short = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 206.0));
+        assert_eq!(fade_handle_rect(short, FadeHandleEdge::Head).max.y, 206.0);
+        // Degenerate / non-finite inputs hit nothing.
+        let flat = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(100.0, 230.0));
+        assert_eq!(fade_handle_hit_test(flat, Pos2::new(100.0, 205.0)), None);
+        assert_eq!(fade_handle_hit_test(rect, Pos2::new(f32::NAN, 205.0)), None);
+        assert_eq!(fade_handle_tooltip(FadeHandleEdge::Head), "Fade in — drag to resize");
+        assert_eq!(fade_handle_tooltip(FadeHandleEdge::Tail), "Fade out — drag to resize");
+    }
+
+    #[test]
+    fn fade_duration_clamp_table() {
+        // (clip_duration, other_fade, expected max): half-clip cap
+        // (web inspector slider max), pair room only bites past half.
+        let max_cases: [(f32, f32, f32); 9] = [
+            (4.0, 0.0, 2.0),
+            (4.0, 1.0, 2.0),
+            (4.0, 2.0, 2.0),
+            (4.0, 3.0, 1.0),
+            (4.0, 10.0, 0.0),
+            (4.0, f32::NAN, 2.0),
+            (5.0, -1.0, 2.5),
+            (0.0, 0.0, 0.0),
+            (f32::NAN, 0.0, 0.0),
+        ];
+        for (index, (duration, other, expected)) in max_cases.iter().enumerate() {
+            let got = max_fade_duration_sec(*duration, *other);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "max case {index}: expected {expected}, got {got}"
+            );
+        }
+        // (candidate, clip_duration, other, expected sanitized)
+        let sanitize_cases: [(f32, f32, f32, f32); 7] = [
+            (1.5, 4.0, 0.0, 1.5),
+            (3.0, 4.0, 0.0, 2.0),
+            (-1.0, 4.0, 0.0, 0.0),
+            (f32::NAN, 4.0, 0.0, 0.0),
+            (f32::INFINITY, 4.0, 0.0, 0.0),
+            (2.0, 4.0, 3.0, 1.0),
+            (0.25, 4.0, 0.0, 0.25),
+        ];
+        for (index, (candidate, duration, other, expected)) in sanitize_cases.iter().enumerate() {
+            let got = sanitize_fade_duration_sec(*candidate, *duration, *other);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "sanitize case {index}: expected {expected}, got {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn fade_duration_at_handle_table() {
+        // Clip spans [2, 6]. (edge, start, duration, other, pointer, expected)
+        let cases: [(FadeHandleEdge, f32, f32, f32, f32, Option<f32>); 12] = [
+            (FadeHandleEdge::Head, 2.0, 4.0, 0.0, 3.0, Some(1.0)),
+            (FadeHandleEdge::Head, 2.0, 4.0, 0.0, 1.0, Some(0.0)),
+            (FadeHandleEdge::Head, 2.0, 4.0, 0.0, 6.0, Some(2.0)),
+            (FadeHandleEdge::Head, 2.0, 4.0, 1.5, 5.0, Some(2.0)),
+            (FadeHandleEdge::Head, 2.0, 4.0, 3.0, 4.0, Some(1.0)),
+            (FadeHandleEdge::Tail, 2.0, 4.0, 0.0, 5.0, Some(1.0)),
+            (FadeHandleEdge::Tail, 2.0, 4.0, 0.0, 7.0, Some(0.0)),
+            (FadeHandleEdge::Tail, 2.0, 4.0, 0.0, 2.0, Some(2.0)),
+            (FadeHandleEdge::Tail, 2.0, 4.0, 0.5, 2.5, Some(2.0)),
+            (FadeHandleEdge::Head, 2.0, 0.0, 0.0, 2.5, Some(0.0)),
+            (FadeHandleEdge::Head, 2.0, 4.0, 0.0, f32::NAN, None),
+            (FadeHandleEdge::Tail, f32::NAN, 4.0, 0.0, 5.0, None),
+        ];
+        for (index, (edge, start, duration, other, pointer, expected)) in
+            cases.iter().enumerate()
+        {
+            let got = fade_duration_at_handle(*edge, *start, *duration, *other, *pointer);
+            match (*expected, got) {
+                (Some(expected), Some(got)) => assert!(
+                    (got - expected).abs() < 1e-4,
+                    "case {index}: expected {expected}, got {got}"
+                ),
+                (None, None) => {}
+                (expected, got) => panic!("case {index}: expected {expected:?}, got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fade_gain_and_envelope_table() {
+        // (local, duration, fade_in, fade_out, expected gain)
+        let gain_cases: [(f32, f32, f32, f32, f32); 9] = [
+            (0.0, 4.0, 2.0, 0.0, 0.0),
+            (1.0, 4.0, 2.0, 0.0, 0.5),
+            (2.0, 4.0, 2.0, 0.0, 1.0),
+            (3.0, 4.0, 2.0, 0.0, 1.0),
+            (4.0, 4.0, 0.0, 2.0, 0.0),
+            (3.0, 4.0, 0.0, 2.0, 0.5),
+            (2.5, 5.0, 5.0, 5.0, 0.5),
+            (0.0, 0.0, 1.0, 1.0, 1.0),
+            (f32::NAN, 4.0, 1.0, 0.0, 1.0),
+        ];
+        for (index, (local, duration, fade_in, fade_out, expected)) in
+            gain_cases.iter().enumerate()
+        {
+            let got = fade_gain_at_local_time(*local, *duration, *fade_in, *fade_out);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "gain case {index}: expected {expected}, got {got}"
+            );
+        }
+        // Rect (100,200)-(500,230), D=4: base y=228, top y=216.
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(500.0, 230.0));
+        let assert_points = |label: &str, got: Vec<Pos2>, expected: [(f32, f32); 4], count: usize| {
+            assert_eq!(got.len(), count, "{label}: point count");
+            for (index, (expected_x, expected_y)) in expected.iter().take(count).enumerate() {
+                let point = got[index];
+                assert!(
+                    (point.x - expected_x).abs() < 1e-3 && (point.y - expected_y).abs() < 1e-3,
+                    "{label} point {index}: expected ({expected_x}, {expected_y}), got {point:?}"
+                );
+            }
+        };
+        assert_points(
+            "fade-in only",
+            fade_envelope_points(rect, 4.0, 1.0, 0.0),
+            [(100.0, 228.0), (200.0, 216.0), (500.0, 216.0), (0.0, 0.0)],
+            3,
+        );
+        assert_points(
+            "both fades",
+            fade_envelope_points(rect, 4.0, 1.0, 1.0),
+            [(100.0, 228.0), (200.0, 216.0), (400.0, 216.0), (500.0, 228.0)],
+            4,
+        );
+        // Overlapping legacy pair (in = out = duration): crossing
+        // midpoint at gain 0.5, the web envelope's peak point.
+        assert_points(
+            "overlapping",
+            fade_envelope_points(rect, 4.0, 4.0, 4.0),
+            [(100.0, 228.0), (300.0, 222.0), (500.0, 228.0), (0.0, 0.0)],
+            3,
+        );
+        // No fades / too narrow / degenerate rects paint nothing.
+        assert!(fade_envelope_points(rect, 4.0, 0.0, 0.0).is_empty());
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(108.0, 230.0));
+        assert!(fade_envelope_points(narrow, 4.0, 1.0, 0.0).is_empty());
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 200.0), Pos2::new(500.0, 230.0));
+        assert!(fade_envelope_points(nan_rect, 4.0, 1.0, 0.0).is_empty());
+        assert!(fade_envelope_points(rect, 0.0, 1.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn fade_builders_clamp_and_sanitized_durations_stay_raw() {
+        // 4s clip: each side caps at half (2s); pair clamp is sequential.
+        let both = clip(0, 0.0, 4.0).with_fades(3.0, 3.0);
+        assert_eq!(both.sanitized_fade_durations_sec(), (2.0, 2.0));
+        let single = clip(0, 0.0, 4.0).with_fade_in_sec(10.0);
+        assert_eq!(single.fade_in_sec, 2.0);
+        // Fade-out clamps against the already-stored fade-in (1.5s in
+        // leaves the pair room at exactly the half cap, 2.0s).
+        let out = clip(0, 0.0, 4.0).with_fade_in_sec(1.5).with_fade_out_sec(3.0);
+        assert_eq!(out.sanitized_fade_durations_sec(), (1.5, 2.0));
+        let nan_pair = clip(0, 0.0, 4.0).with_fades(f32::NAN, 1.0);
+        assert_eq!(nan_pair.sanitized_fade_durations_sec(), (0.0, 1.0));
+        // Direct field assignment (legacy overlap) reads back raw —
+        // only the drag clamp enforces half/pair.
+        let mut legacy = clip(0, 0.0, 4.0);
+        legacy.fade_in_sec = 3.0;
+        legacy.fade_out_sec = 3.0;
+        assert_eq!(legacy.sanitized_fade_durations_sec(), (3.0, 3.0));
+        legacy.fade_in_sec = f32::NAN;
+        assert_eq!(legacy.sanitized_fade_durations_sec(), (0.0, 3.0));
+    }
+
+    #[test]
+    fn fade_drag_intent_carries_clip_track_and_pair() {
+        let drag = FadeDrag {
+            clip_index: 3,
+            track: 1,
+            edge: FadeHandleEdge::Tail,
+            clip_start_sec: 2.0,
+            clip_duration_sec: 4.0,
+            original_fade_in_sec: 0.5,
+            original_fade_out_sec: 0.0,
+            preview_fade_in_sec: 0.5,
+            preview_fade_out_sec: 1.25,
+        };
+        assert_eq!(
+            fade_change_from_drag(&drag),
+            ClipFadeDurationChanged {
+                clip_index: 3,
+                track: 1,
+                new_fade_in_sec: 0.5,
+                new_fade_out_sec: 1.25,
+            }
+        );
+        let outcome = TimelineOutcome::default();
+        assert_eq!(outcome.preview_fade_changed, None);
+        assert_eq!(outcome.fade_duration_changed, None);
+        assert!(!TimelineState::default().is_dragging_fade_handle());
+    }
+
+    #[test]
+    fn apply_move_and_trim_applies_fade_reports() {
+        let mut clips = vec![clip(0, 0.0, 4.0)];
+        let mut outcome = TimelineOutcome::default();
+        outcome.preview_fade_changed = Some(ClipFadeDurationChanged {
+            clip_index: 0,
+            track: 0,
+            new_fade_in_sec: 1.0,
+            new_fade_out_sec: 0.5,
+        });
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].sanitized_fade_durations_sec(), (1.0, 0.5));
+        let mut outcome = TimelineOutcome::default();
+        outcome.fade_duration_changed = Some(ClipFadeDurationChanged {
+            clip_index: 0,
+            track: 0,
+            new_fade_in_sec: 2.0,
+            new_fade_out_sec: 0.0,
+        });
+        apply_move_and_trim(&mut clips, &outcome);
+        assert_eq!(clips[0].sanitized_fade_durations_sec(), (2.0, 0.0));
+    }
+
+    #[test]
+    fn fade_serde_round_trip_and_legacy_default() {
+        let clip = clip(0, 0.0, 4.0).with_fades(0.5, 1.5);
+        let json = serde_json::to_string(&clip).expect("serialize clip with fades");
+        assert!(json.contains("\"fade_in_sec\":0.5"), "fade-in wire shape: {json}");
+        assert!(json.contains("\"fade_out_sec\":1.5"), "fade-out wire shape: {json}");
+        let restored: TimelineClip =
+            serde_json::from_str(&json).expect("deserialize clip with fades");
+        assert_eq!(restored, clip);
+        // Pre-T2623 JSON (no fade fields) deserializes as no fades.
+        let legacy: TimelineClip = serde_json::from_str(
+            r#"{"track":0,"start_sec":0.0,"duration_sec":1.0,"label":"x","color":[255,0,0,255],"peaks":null,"keyframe_secs":[],"group_id":null,"speed_rate":1.0}"#,
+        )
+        .expect("deserialize legacy clip");
+        assert_eq!(legacy.sanitized_fade_durations_sec(), (0.0, 0.0));
+    }
+
+    #[test]
     fn timeline_widget_paints_transition_spans_without_panic() {
         use egui::{Context, RawInput};
 

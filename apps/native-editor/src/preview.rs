@@ -1559,7 +1559,7 @@ pub fn apply_masks_to_rgba(
     if pixels != Some(alpha.len()) || rgba.len() < expected {
         return false;
     }
-    for (pixel, &matte) in rgba[..expected].chunks_exact(4).zip(alpha.iter()) {
+    for (pixel, &matte) in rgba[..expected].chunks_exact_mut(4).zip(alpha.iter()) {
         let a = pixel[3] as u32;
         pixel[3] = ((a * matte as u32 + 127) / 255) as u8;
     }

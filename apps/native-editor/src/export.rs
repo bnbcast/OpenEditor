@@ -18752,7 +18752,7 @@ mod tests {
                     clip.effects.push(model::Effect {
                         id: "fx-chroma".to_string(),
                         effect_type: "chromaKey".to_string(),
-                        params: params.into_iter().collect(),
+                        params: params.clone().into_iter().collect(),
                         enabled,
                         metadata: None,
                         extra: std::collections::BTreeMap::new(),

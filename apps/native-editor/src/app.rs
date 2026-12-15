@@ -128,7 +128,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use serde_json::Value;
 
-use crate::preview::PreviewPane;
+use crate::preview::{GuidesState, PreviewPane};
 use crate::{
     about, i18n, inspector, mcp_server, media_pool, model, project_io, settings, shortcuts_help,
     text_clip, timeline, transport, undo, waveform, welcome,
@@ -3968,12 +3968,15 @@ pub(crate) struct MulticamTileTarget {
 
 /// One indexed multiview grid tile: `(position, target, texture
 /// info)` rows painted by the Multicam grid, where texture info is
-/// `Some((texture id, texture size))` once a frame has landed for
-/// the tile's pane, else `None`.
+/// `Some((texture id, texture size, paint UV, guides))` once a
+/// frame has landed for the tile's pane, else `None`. Guides
+/// (T2634): the active tile snapshots the main pane's fed guides;
+/// non-active tiles snapshot their own pane's, which is never fed
+/// and so stays all-off.
 type IndexedMulticamTile<'a> = (
     usize,
     &'a MulticamTileTarget,
-    &'a Option<(egui::TextureId, egui::Vec2, egui::Rect)>,
+    &'a Option<(egui::TextureId, egui::Vec2, egui::Rect, GuidesState)>,
 );
 
 /// In-flight live multicam cut recording (T2504): the native twin of
@@ -5225,10 +5228,21 @@ pub struct NativeEditorApp {
     /// otherwise. Cleared only by a successful stop-commit or an
     /// explicit Cancel — never by a refused commit attempt.
     multicam_recording: Option<MulticamRecording>,
-    /// Preview guides toggle (T2291): thirds + centre cross painted over
-    /// the fitted picture in `central_preview_ui` when on. Paint-only;
-    /// blank seed is off, so existing layout is unchanged until toggled.
-    pub preview_guides: bool,
+    /// Preview guides (T2634, replacing the T2291 single
+    /// `preview_guides: bool`): which guide overlays the header
+    /// Guides menu enables, fed to the pane every frame via
+    /// `PreviewPane::set_guides` beside `set_crop` /
+    /// `set_chroma_key` / `set_masks` in `central_preview_ui`, so
+    /// `PreviewPane::ui`'s `paint_guides` is the only paint site
+    /// (the app-side T2291 thirds+centre block is deleted — no
+    /// double paint). Paint-only; blank seed is all-off
+    /// (`GuidesState::default()`), reset to all-off on
+    /// `rebuild_from_project`, and not persisted (like the former
+    /// bool). Multicam tile panes are never fed this state (they
+    /// stay at their all-off `PreviewPane::default()`); the active
+    /// tile reuses the main pane, so it paints these guides over
+    /// its fitted rect via `paint_guides` in the grid paint.
+    pub guides_state: GuidesState,
     /// Preview grab quality (T2302): the header dropdown's selection,
     /// applied at load time via [`scaled_dims`] in
     /// `load_preview_for_selection` and `preview_source_target`.
@@ -6194,7 +6208,9 @@ impl NativeEditorApp {
             preview_tab: PreviewTab::Program,
             // T2504: no recording pass in flight at construction.
             multicam_recording: None,
-            preview_guides: false,
+            // T2634: blank seed is all-off guides (the pane's own
+            // default too) — construction paints exactly as before.
+            guides_state: GuidesState::default(),
             // T2302: blank seed is Full quality, loaded at Full — no
             // spurious reload of an empty pane at construction.
             preview_quality: PreviewQuality::Full,
@@ -18462,6 +18478,10 @@ impl NativeEditorApp {
         // T2291: a rebuilt project starts on the Program monitor (the
         // Source target belonged to the replaced project's selection).
         self.preview_tab = PreviewTab::Program;
+        // T2634: guides reset to all-off on a rebuilt project
+        // (app-owned view state, not persisted — the blank seed,
+        // beside the `preview_tab` reset above).
+        self.guides_state = GuidesState::default();
         // T2504: a rebuilt project discards any in-flight recording
         // pass (its source/cuts belonged to the replaced project; a
         // same-project structural resync during stop-commit works
@@ -18713,10 +18733,6 @@ impl NativeEditorApp {
             // T1248 §2: snapshot the seeded vec so merely opening the
             // panel (or a selection click) never counts as a change.
             self.markers_last_snapshot = self.markers_panel.markers.clone();
-            // T2625: seed the markers undo mirror with the same vec, so
-            // a clip-only undo leaves the mirror equal to the panel
-            // (the `restore_markers_from_undo_mirror` no-op guard).
-            self.sync_undo_markers_from_panel();
             // T2303 (MIGRATION 3.6.4): seed the transitions panel
             // from the first typed track's stored pair transitions
             // (`transition_cuts_from_track` inverse of the panel
@@ -18754,6 +18770,11 @@ impl NativeEditorApp {
                 duration = f.project.timeline.duration;
             }
         }
+        // T2625: seed the markers undo mirror with the seeded panel
+        // vec, so a clip-only undo leaves the mirror equal to the
+        // panel (the `restore_markers_from_undo_mirror` no-op
+        // guard). Outside the project borrow above (E0502).
+        self.sync_undo_markers_from_panel();
 
         let max_end = self
             .timeline_clips
@@ -25293,10 +25314,17 @@ impl NativeEditorApp {
             })
             .unwrap_or_default();
         self.preview.set_masks(preview_masks);
+        // T2637 (T2634 app wiring): mirror the header Guides menu
+        // state into the pane beside crop/chroma/masks, so
+        // `PreviewPane::ui` paints the guides via `paint_guides`
+        // (the only paint site now — the app-side T2291
+        // thirds+centre block below is deleted, so no double
+        // paint). Paint-only: `set_guides` never re-grabs.
+        self.preview.set_guides(self.guides_state);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):
-            // Program/Source tabs plus the Guides paint toggle, drawn
+            // Program/Source tabs plus the Guides menu (T2634), drawn
             // before the picture allocation below so `preview_h`
             // accounts for the row. Source is enabled iff a visual
             // timeline clip with a media path is selected
@@ -25366,7 +25394,30 @@ impl NativeEditorApp {
                 {
                     self.create_multicam_source_from_selection();
                 }
-                ui.checkbox(&mut self.preview_guides, "Guides");
+                // T2634/T2637 Guides menu (replacing the T2291 single
+                // checkbox): a `menu_button` mirroring the Quality /
+                // Zoom dropdowns below, with one checkbox per guide
+                // bound to the app-owned `guides_state` (fed to the
+                // pane beside `set_crop` above). "Composition grid"
+                // is the thirds grid, "Title and action safe
+                // margins" is web's combined checkbox
+                // (`set_safe_margins` sets both rects together), and
+                // "Center lines" is the native-only T2291 centre
+                // cross, preserved as its own flag.
+                ui.menu_button("Guides", |ui| {
+                    ui.checkbox(
+                        &mut self.guides_state.show_thirds_grid,
+                        "Composition grid",
+                    );
+                    let mut safe_margins = self.guides_state.safe_margins_enabled();
+                    if ui
+                        .checkbox(&mut safe_margins, "Title and action safe margins")
+                        .changed()
+                    {
+                        self.guides_state.set_safe_margins(safe_margins);
+                    }
+                    ui.checkbox(&mut self.guides_state.show_center_lines, "Center lines");
+                });
                 ui.label("Quality");
                 egui::ComboBox::from_id_salt("Quality")
                     .selected_text(self.preview_quality.label())
@@ -26118,6 +26169,13 @@ impl NativeEditorApp {
                     // the main pane's `crop` (set beside `set_effects`
                     // above); inactive angle panes carry no crop, so
                     // their UV is the full frame (raw angle view).
+                    // Guides (T2634, snapshot likewise): the active
+                    // tile carries the main pane's fed guides and
+                    // paints them via `paint_guides` over its fitted
+                    // rect (the manual-paint seam — this grid never
+                    // calls `PreviewPane::ui`); non-active panes are
+                    // never fed `guides_state`, so their snapshot is
+                    // all-off and they paint no guides (unchanged).
                     let texture_infos: Vec<_> = multicam_grid_targets
                         .iter()
                         .map(|target| {
@@ -26132,6 +26190,7 @@ impl NativeEditorApp {
                                         handle.id(),
                                         self.preview.texture_size(),
                                         self.preview.paint_uv_rect(),
+                                        *self.preview.guides_state(),
                                     )
                                 })
                             } else {
@@ -26144,6 +26203,7 @@ impl NativeEditorApp {
                                                 handle.id(),
                                                 pane.texture_size(),
                                                 pane.paint_uv_rect(),
+                                                *pane.guides_state(),
                                             )
                                         })
                                     })
@@ -26200,7 +26260,7 @@ impl NativeEditorApp {
                                         egui::Color32::from_gray(22),
                                     );
                                     match texture_info {
-                                        Some((texture_id, texture_size, uv)) => {
+                                        Some((texture_id, texture_size, uv, guides)) => {
                                             // Fit the cropped aspect
                                             // (T2560), like `PreviewPane::ui`:
                                             // identity UV is the full texture,
@@ -26223,6 +26283,21 @@ impl NativeEditorApp {
                                                     paint_rect,
                                                     *uv,
                                                     egui::Color32::WHITE,
+                                                );
+                                                // T2634 guides over
+                                                // the fitted rect (see
+                                                // the snapshot note
+                                                // above): the active
+                                                // tile paints the main
+                                                // pane's guides;
+                                                // non-active tiles
+                                                // snapshot all-off, so
+                                                // this paints nothing
+                                                // for them.
+                                                crate::preview::paint_guides(
+                                                    painter,
+                                                    paint_rect,
+                                                    guides,
                                                 );
                                             } else {
                                                 painter.text(
@@ -26734,7 +26809,9 @@ impl NativeEditorApp {
             );
             // T2503: in the multiview grid the fitted-main-pane rect
             // does not describe any tile, so no single-picture rect
-            // is offered (guides below paint nothing this frame).
+            // is offered (the text/shape overlays below paint
+            // nothing this frame; guides paint per-tile in the grid
+            // paint above instead, T2634).
             let picture_rect = if !multicam_grid_active && self.preview.texture().is_some() {
                 let fitted =
                     crate::preview::fit_size(self.preview.texture_size(), picture_area.size());
@@ -26778,61 +26855,11 @@ impl NativeEditorApp {
                 );
             }
 
-            // T2291 guides (paint-only): rule-of-thirds + centre cross
-            // over the fitted picture, in either tab (both show the same
-            // pane texture). Uses the same reconstructed fitted rect as
-            // the overlays above; falls back to nothing when no texture
-            // has been fitted yet.
-            if self.preview_guides {
-                if let Some(rect) = picture_rect {
-                    if rect.width() > 0.0 && rect.height() > 0.0 {
-                        let painter = ui.painter();
-                        let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(170));
-                        for fraction in [1.0f32 / 3.0, 2.0 / 3.0] {
-                            painter.line_segment(
-                                [
-                                    egui::Pos2::new(
-                                        rect.left() + rect.width() * fraction,
-                                        rect.top(),
-                                    ),
-                                    egui::Pos2::new(
-                                        rect.left() + rect.width() * fraction,
-                                        rect.bottom(),
-                                    ),
-                                ],
-                                stroke,
-                            );
-                            painter.line_segment(
-                                [
-                                    egui::Pos2::new(
-                                        rect.left(),
-                                        rect.top() + rect.height() * fraction,
-                                    ),
-                                    egui::Pos2::new(
-                                        rect.right(),
-                                        rect.top() + rect.height() * fraction,
-                                    ),
-                                ],
-                                stroke,
-                            );
-                        }
-                        painter.line_segment(
-                            [
-                                egui::Pos2::new(rect.center().x, rect.top()),
-                                egui::Pos2::new(rect.center().x, rect.bottom()),
-                            ],
-                            stroke,
-                        );
-                        painter.line_segment(
-                            [
-                                egui::Pos2::new(rect.left(), rect.center().y),
-                                egui::Pos2::new(rect.right(), rect.center().y),
-                            ],
-                            stroke,
-                        );
-                    }
-                }
-            }
+            // T2634: guide overlays are no longer painted app-side
+            // here (the T2291 thirds+centre block that read the old
+            // `preview_guides` bool is deleted); `PreviewPane::ui`
+            // paints them via `paint_guides` from the state fed
+            // beside `set_crop` above, over its own fitted rect.
         });
 
         // T2291: the pane-to-canonical reconcile is Program-only; in
@@ -36678,7 +36705,10 @@ mod tests {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert_eq!(app.preview_tab, PreviewTab::Program);
         assert_eq!(PreviewTab::default(), PreviewTab::Program);
-        assert!(!app.preview_guides);
+        // T2634: the former `preview_guides` bool is now the
+        // app-owned `guides_state`, blank-seeded all-off.
+        assert_eq!(app.guides_state, GuidesState::default());
+        assert!(!app.guides_state.any_enabled());
         // No click keeps the current tab.
         assert_eq!(
             preview_tab_after(PreviewTab::Program, None, true, false),
@@ -36751,6 +36781,82 @@ mod tests {
             egui::Color32::from_rgb(0xef, 0x44, 0x44)
         );
         assert_eq!(multicam_angle_color("nope"), egui::Color32::from_gray(170));
+    }
+
+    #[test]
+    fn preview_guides_blank_menu_transitions_and_feed() {
+        // T2634/T2637: the blank app seeds all-off guides (and the
+        // pane too), the header-menu transitions are the pure
+        // `GuidesState` flips the checkboxes perform, a project
+        // rebuild resets to all-off, and `central_preview_ui`
+        // feeds the app state into the pane beside crop/chroma.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.guides_state, GuidesState::default());
+        assert_eq!(
+            app.guides_state,
+            GuidesState {
+                show_center_lines: false,
+                show_thirds_grid: false,
+                show_title_safe: false,
+                show_action_safe: false,
+            }
+        );
+        assert!(!app.guides_state.any_enabled());
+        assert_eq!(app.preview.guides_state(), &GuidesState::default());
+        // "Composition grid" checkbox binds the field directly.
+        app.guides_state.show_thirds_grid = true;
+        assert!(app.guides_state.show_thirds_grid);
+        assert!(app.guides_state.any_enabled());
+        // "Title and action safe margins" combined checkbox: the
+        // menu reads `safe_margins_enabled()` and writes back via
+        // `set_safe_margins`, setting both rects together and
+        // leaving the other flags untouched.
+        let mut safe_margins = app.guides_state.safe_margins_enabled();
+        assert!(!safe_margins);
+        safe_margins = !safe_margins;
+        app.guides_state.set_safe_margins(safe_margins);
+        assert!(app.guides_state.show_title_safe);
+        assert!(app.guides_state.show_action_safe);
+        assert!(app.guides_state.safe_margins_enabled());
+        assert!(app.guides_state.show_thirds_grid, "thirds untouched");
+        assert!(!app.guides_state.show_center_lines, "centre untouched");
+        // Unchecking the combined box clears both rects together.
+        let mut safe_margins = app.guides_state.safe_margins_enabled();
+        safe_margins = !safe_margins;
+        app.guides_state.set_safe_margins(safe_margins);
+        assert!(!app.guides_state.show_title_safe);
+        assert!(!app.guides_state.show_action_safe);
+        assert!(app.guides_state.show_thirds_grid, "thirds untouched");
+        // "Center lines" flips only the centre cross (T2291 native).
+        app.guides_state.toggle_center_lines();
+        assert!(app.guides_state.show_center_lines);
+        app.guides_state.toggle_center_lines();
+        assert!(!app.guides_state.show_center_lines, "toggle is its own inverse");
+        // RESET semantics: a rebuilt project returns to all-off.
+        assert!(app.guides_state.any_enabled());
+        app.rebuild_from_project();
+        assert_eq!(app.guides_state, GuidesState::default());
+        assert!(!app.guides_state.any_enabled());
+        // Feed: one headless `central_preview_ui` frame mirrors the
+        // app state into the pane (beside set_crop/set_chroma/
+        // set_masks), and the menu-able state survives the frame.
+        app.guides_state = GuidesState::thirds_and_center();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.central_preview_ui(ctx),
+        );
+        assert_eq!(app.preview.guides_state(), &app.guides_state);
+        assert_eq!(
+            app.preview.guides_state(),
+            &GuidesState::thirds_and_center()
+        );
     }
 
     #[test]
