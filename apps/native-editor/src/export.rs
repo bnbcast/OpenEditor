@@ -445,8 +445,8 @@
 //! (`crate::preview::warp_preview_transform`) as one static
 //! similarity affine per analysed frame -- never through the
 //! legacy vidstab two-pass. Precedence at extract: enabled +
-//! shape-valid analysis (`crate::inspector::warp_analysis_is_valid`)
-//! + in-subset settings => warp carrier on every spec and
+//! shape-valid analysis (`crate::inspector::warp_analysis_is_valid`) +
+//! in-subset settings => warp carrier on every spec and
 //! `stabilization` `None` (no double warp); enabled with an
 //! absent/malformed analysis => the legacy vidstab spec exactly
 //! as before (a malformed analysis reads as no analysis, audit
