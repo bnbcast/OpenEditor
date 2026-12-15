@@ -335,7 +335,7 @@ impl TransportState {
             return false;
         }
         if let Some(out) = self.loop_out_sec {
-            if !(sec < out) {
+            if sec.partial_cmp(&out) != Some(std::cmp::Ordering::Less) {
                 return false;
             }
         }
@@ -353,7 +353,7 @@ impl TransportState {
             return false;
         }
         if let Some(inn) = self.loop_in_sec {
-            if !(sec > inn) {
+            if sec.partial_cmp(&inn) != Some(std::cmp::Ordering::Greater) {
                 return false;
             }
         }

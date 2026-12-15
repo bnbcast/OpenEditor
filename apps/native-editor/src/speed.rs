@@ -644,7 +644,7 @@ pub fn integrate_rate(keys: &[SpeedKey], from: f64, to: f64) -> f64 {
 /// keys) or a non-positive denominator fall back to the linear
 /// estimate `S / r0`.
 fn solve_offset_in_segment(segment: &RateSegment, source_span: f64) -> f64 {
-    if !(source_span > 0.0) {
+    if source_span.partial_cmp(&0.0) != Some(Ordering::Greater) {
         return 0.0;
     }
     let len = segment.end - segment.start;
@@ -770,7 +770,7 @@ pub fn source_time_at_timeline_time(
 /// direct difference of logarithms would cancel. Rates reaching
 /// here are sanitized (`0.1..=4.0`), hence positive and finite.
 fn reciprocal_rate_integral(r_lo: f64, r_hi: f64, dt: f64) -> f64 {
-    if !(dt > 0.0) {
+    if dt.partial_cmp(&0.0) != Some(Ordering::Greater) {
         return 0.0;
     }
     if r_lo == r_hi {

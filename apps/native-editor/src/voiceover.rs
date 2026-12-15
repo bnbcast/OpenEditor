@@ -1199,7 +1199,7 @@ pub fn placement_for_take(
     }
     // Unreachable given the guards above except for float
     // underflow of a positive remaining/punch span to 0.0.
-    if !(duration_sec > 0.0) {
+    if duration_sec.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
 
@@ -1364,7 +1364,7 @@ pub fn silence_ratio(samples: &[f32], threshold: f32) -> f32 {
     let threshold = sanitize_silence_threshold(threshold);
     let silent = samples
         .iter()
-        .filter(|&&sample| !(sample.abs() >= threshold))
+        .filter(|&&sample| !matches!(sample.abs().partial_cmp(&threshold), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)))
         .count();
     (silent as f32) / (samples.len() as f32)
 }
@@ -1574,7 +1574,7 @@ pub fn wav_duration_sec_from_bytes(bytes: &[u8]) -> Result<f64, String> {
 /// yields `f32::NEG_INFINITY`; an infinite amplitude yields
 /// `f32::INFINITY`.
 fn amplitude_to_dbfs(amplitude: f64) -> f32 {
-    if !(amplitude > 0.0) {
+    if amplitude.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return f32::NEG_INFINITY;
     }
     (20.0 * amplitude.log10()) as f32

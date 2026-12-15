@@ -3778,7 +3778,7 @@ pub fn stage_progress01(
             native_stage_weight(*stage, loudness_runs, stabilization_runs, sei_runs)
         })
         .sum();
-    if !(total > 0.0) {
+    if total.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return 0.0;
     }
     let mut completed: f32 = stages_run[..stage_index]

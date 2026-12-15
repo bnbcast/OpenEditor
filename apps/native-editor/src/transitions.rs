@@ -1973,7 +1973,7 @@ pub fn transition_window_for_cut(
 /// `0.0`, `0.5` and `1.0` map to exactly `0.0`, `0.5` and `1.0`, and
 /// the curve is monotonic on `0.0..=1.0`. Pure.
 pub fn ease_transition(t: f32) -> f32 {
-    if !(t > 0.0) {
+    if t.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         0.0
     } else if t >= 1.0 {
         1.0
@@ -1997,7 +1997,7 @@ pub fn ease_transition(t: f32) -> f32 {
 pub fn transition_progress_at(time_sec: f64, window: (f64, f64)) -> f32 {
     let start_sec = if window.0.is_finite() { window.0 } else { 0.0 };
     let end_sec = if window.1.is_finite() { window.1 } else { start_sec };
-    if !(end_sec > start_sec) {
+    if end_sec.partial_cmp(&start_sec) != Some(std::cmp::Ordering::Greater) {
         return if time_sec >= start_sec { 1.0 } else { 0.0 };
     }
     let raw = ((time_sec - start_sec) / (end_sec - start_sec)).clamp(0.0, 1.0);

@@ -529,7 +529,7 @@ pub fn retime_word(
     };
     let start_sec = sanitize_sec(new_start).max(lo_sec);
     let end_sec = sanitize_sec(new_end).min(hi_sec);
-    if !(end_sec > start_sec) {
+    if end_sec.partial_cmp(&start_sec) != Some(Ordering::Greater) {
         return false;
     }
     words[index].start_sec = start_sec;

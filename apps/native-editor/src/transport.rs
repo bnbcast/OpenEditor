@@ -438,7 +438,7 @@ pub fn next_shuttle_rate(current_rate: f64, dir: i32, same_dir_recent: bool) -> 
 /// finite, non-degenerate range from
 /// [`TransportState::effective_loop_range`].
 pub fn loop_progress_for(playhead: f64, range_in: f64, range_out: f64) -> f32 {
-    if !(range_out > range_in) {
+    if range_out.partial_cmp(&range_in) != Some(std::cmp::Ordering::Greater) {
         return 1.0;
     }
     let progress = (playhead - range_in) / (range_out - range_in);
@@ -881,7 +881,7 @@ impl TransportState {
             return false;
         }
         if let Some(out) = self.loop_out_sec {
-            if !(sec < out) {
+            if sec.partial_cmp(&out) != Some(std::cmp::Ordering::Less) {
                 return false;
             }
         }
@@ -902,7 +902,7 @@ impl TransportState {
             return false;
         }
         if let Some(inn) = self.loop_in_sec {
-            if !(sec > inn) {
+            if sec.partial_cmp(&inn) != Some(std::cmp::Ordering::Greater) {
                 return false;
             }
         }
