@@ -1402,7 +1402,7 @@ fn vectorscope_paint_stride(grid: usize) -> usize {
     if grid <= VECTORSCOPE_MAX_PAINT_GRID {
         1
     } else {
-        (grid + VECTORSCOPE_MAX_PAINT_GRID - 1) / VECTORSCOPE_MAX_PAINT_GRID
+        grid.div_ceil(VECTORSCOPE_MAX_PAINT_GRID)
     }
 }
 
@@ -1464,7 +1464,7 @@ pub fn paint_vectorscope(ui: &mut Ui, data: &VectorscopeData, size: Vec2) {
         return;
     }
     let stride = vectorscope_paint_stride(data.grid);
-    let paint_grid = (data.grid + stride - 1) / stride;
+    let paint_grid = data.grid.div_ceil(stride);
     // Normaliser: largest block sum (the single-bin max when stride 1).
     let mut block_max = 0_u32;
     for cr_block in 0..paint_grid {
