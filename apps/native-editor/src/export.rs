@@ -4397,7 +4397,7 @@ fn keyframed_transform_filter_segment(
     let scaled = !approx(transform.scale_x, 1.0) || !approx(transform.scale_y, 1.0);
     if scaled {
         parts.push(format!(
-            "scale=iw:{}:ih:{}:flags=lanczos",
+            "scale=iw*{}:ih*{}:flags=lanczos",
             format_chroma_param(transform.scale_x.abs()),
             format_chroma_param(transform.scale_y.abs())
         ));
@@ -23926,7 +23926,7 @@ mod tests {
         let graph = str_args(&args).join(" ");
         for needle in [
             "scale=iw*1.25:ih*1:flags=lanczos",
-            "rotate=0.785398:ow=iw:oh=ih:c=black",
+            "rotate=0.392699:ow=iw:oh=ih:c=black",
             "pad=w='max(in_w,1280)+100':h='max(in_h,720)+1'",
             "crop=1280:720:x='(in_w-1280)/2+50':y='(in_h-720)/2+0.5'",
             "colorchannelmixer=aa=0.875,premultiply=inplace=1,format=yuv420p",
