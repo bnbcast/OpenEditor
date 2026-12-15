@@ -23127,6 +23127,407 @@ impl NativeEditorApp {
         true
     }
 
+    /// Apply the selected clip's stored motion-tracking analysis
+    /// to itself (T2699, v1 self-apply): resolve the typed clip
+    /// ([`selected_model_clip`](Self::selected_model_clip)), read
+    /// the analysis the motion job stored in its metadata
+    /// ([`crate::tracking::get_tracking_analysis`]), re-validate
+    /// its source signature against the clip's current parts (the
+    /// `motion_tracking_job_for_clip` pattern, computed read-only
+    /// — no worker is spawned), then materialize with
+    /// [`crate::tracking::materialize_tracking_application`]
+    /// (source == target == the same clip's transform/keyframes/
+    /// start/duration, canvas = project `settings` dims, source
+    /// dims = the probed/typed stored dims) and commit the merged
+    /// keyframes + application envelope
+    /// ([`crate::tracking::insert_tracking_application`]) onto
+    /// the typed clip.
+    ///
+    /// Refusals are honest `status_line`s with no mutation: no
+    /// selection / no typed clip, no stored analysis ("No motion
+    /// tracking analysis on this clip — track motion first."),
+    /// unknown source dimensions/frame rate, a stale signature
+    /// (web `applyMotionTracking` wording), a locked owning track
+    /// (model `Track.locked` or the timeline widget lock mirror,
+    /// the `normalize_selected_clip_loudness` guard shape), or a
+    /// materialization error verbatim (e.g. web's "Choose valid
+    /// tracking options"). The envelope insert runs on a cloned
+    /// metadata value and lands only when it succeeds (the
+    /// planar-store pattern), so a refused apply never leaves
+    /// half-written keyframes.
+    ///
+    /// Commit tail, loudness precedent: one
+    /// [`undo::SnapshotCommand`] over the timeline mirror is
+    /// snapshotted BEFORE the write and executed AFTER it with
+    /// label "Apply motion tracking" (same honest limitation as
+    /// normalize: `timeline::TimelineClip` carries no keyframes,
+    /// so the step records one history entry but undo/redo of it
+    /// restores the mirror list only), the project is marked
+    /// dirty after the model write (T1248 §0.2), and the active
+    /// sequence store is flushed. The status reports the honest
+    /// counts: generated keyframes written and originals
+    /// replaced; lost samples are interpolated through, never
+    /// skipped (T2680), and say so when present.
+    pub(crate) fn apply_motion_tracking_for_selected_clip(
+        &mut self,
+        options: crate::tracking::MotionTrackingApplyOptions,
+    ) -> bool {
+        let Some(idx) = self.selected_clip else {
+            self.status_line =
+                "Motion tracking apply failed: select a video clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Motion tracking apply failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Motion tracking apply failed: selected clip has no typed model clip"
+                    .to_string();
+            return false;
+        };
+        let clip_id = model_clip.id.clone();
+        let metadata_value = model_clip.metadata.clone().unwrap_or(Value::Null);
+        let Some(analysis) = crate::tracking::get_tracking_analysis(&metadata_value) else {
+            self.status_line =
+                "No motion tracking analysis on this clip — track motion first.".to_string();
+            return false;
+        };
+        // Source geometry + signature inputs, resolved exactly as
+        // in `start_motion_tracking_for_selected_clip` (pool probe
+        // first, typed metadata second, project frame rate for
+        // fps; typed metadata/source-file verbatim for the
+        // signature, else the fingerprint built from the probed
+        // values) — except that no media file need exist: apply
+        // reads only stored geometry, never decodes.
+        let clip_path = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone());
+        let geometry = (|| -> Result<(u32, u32, f64, f64, Value, Option<Value>), String> {
+            let pooled = clip_path.as_ref().and_then(|path| {
+                self.media_pool
+                    .items()
+                    .iter()
+                    .find(|item| item.path == *path)
+            });
+            let pooled_dims = pooled.and_then(|item| match (item.width, item.height) {
+                (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+                _ => None,
+            });
+            let pooled_frame_rate = pooled
+                .and_then(|item| item.frame_rate)
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let pooled_duration = pooled
+                .and_then(|item| item.duration_sec)
+                .filter(|value| value.is_finite() && *value >= 0.0);
+            let pooled_pixel_aspect = pooled
+                .and_then(|item| item.pixel_aspect_ratio)
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let typed = self.project_file.as_ref().and_then(|file| {
+                file.project
+                    .media_library
+                    .items
+                    .iter()
+                    .find(|item| item.id == model_clip.media_id)
+            });
+            let typed_dims = typed.and_then(|item| {
+                let width = u32::try_from(item.metadata.width).ok().filter(|w| *w > 0)?;
+                let height = u32::try_from(item.metadata.height).ok().filter(|h| *h > 0)?;
+                Some((width, height))
+            });
+            let typed_frame_rate = typed
+                .and_then(|item| Some(item.metadata.frame_rate))
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let typed_pixel_aspect = typed
+                .and_then(|item| item.metadata.pixel_aspect_ratio)
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let Some((source_width, source_height)) = pooled_dims.or(typed_dims) else {
+                return Err(
+                    "Motion tracking apply failed: clip source dimensions are unknown (probe the media first)"
+                        .to_string(),
+                );
+            };
+            let Some(frame_rate) = pooled_frame_rate
+                .or(typed_frame_rate)
+                .or_else(|| {
+                    let fps = self.transport.frame_rate();
+                    fps.is_finite().then_some(fps).filter(|value| *value > 0.0)
+                })
+            else {
+                return Err("Motion tracking apply failed: clip frame rate is unknown"
+                    .to_string());
+            };
+            let (media_metadata, source_file) = match typed {
+                Some(item) => (
+                    serde_json::to_value(&item.metadata)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    item.source_file
+                        .as_ref()
+                        .and_then(|source| serde_json::to_value(source).ok()),
+                ),
+                None => {
+                    let file_size = clip_path
+                        .as_ref()
+                        .and_then(|path| std::fs::metadata(path).ok())
+                        .map(|meta| meta.len() as f64)
+                        .unwrap_or(0.0);
+                    let fingerprint = crate::tracking::WebMediaMetadataFingerprint::new(
+                        pooled_duration.unwrap_or(0.0),
+                        source_width as f64,
+                        source_height as f64,
+                        frame_rate,
+                        "",
+                        0.0,
+                        0.0,
+                        file_size,
+                    );
+                    (
+                        fingerprint
+                            .to_value()
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        None,
+                    )
+                }
+            };
+            let pixel_aspect = typed_pixel_aspect.or(pooled_pixel_aspect).unwrap_or(1.0);
+            Ok((
+                source_width,
+                source_height,
+                frame_rate,
+                pixel_aspect,
+                media_metadata,
+                source_file,
+            ))
+        })();
+        let (source_width, source_height, frame_rate, pixel_aspect, media_metadata, source_file) =
+            match geometry {
+                Ok(geometry) => geometry,
+                Err(message) => {
+                    self.status_line = message;
+                    return false;
+                }
+            };
+        // Expected signature from the job builder's parts
+        // (`motion_tracking_job_for_clip`): model `in_point`
+        // (finite, `>= 0`, else `0`) to model `out_point` (finite,
+        // past the in-point, else in-point + mirror duration).
+        if model_clip.in_point.is_finite() && model_clip.out_point == model_clip.in_point {
+            self.status_line =
+                "Motion tracking is unavailable for freeze-frame clips (inPoint == outPoint)"
+                    .to_string();
+            return false;
+        }
+        let in_point_sec = if model_clip.in_point.is_finite() && model_clip.in_point >= 0.0 {
+            model_clip.in_point
+        } else {
+            0.0
+        };
+        let mirror_duration_sec = f64::from(self.timeline_clips[idx].duration_sec);
+        let out_point_sec = if model_clip.out_point.is_finite()
+            && model_clip.out_point > in_point_sec
+        {
+            model_clip.out_point
+        } else if mirror_duration_sec.is_finite() && mirror_duration_sec > 0.0 {
+            in_point_sec + mirror_duration_sec
+        } else {
+            self.status_line =
+                "Motion tracking apply failed: clip has no trackable span".to_string();
+            return false;
+        };
+        let span_sec = out_point_sec - in_point_sec;
+        if !(span_sec.is_finite() && span_sec > 0.0) {
+            self.status_line =
+                "Motion tracking apply failed: clip has no trackable span".to_string();
+            return false;
+        }
+        let expected_signature = match crate::tracking::tracking_source_signature(
+            &crate::tracking::TrackingSourceSignatureParts {
+                media_id: model_clip.media_id.clone(),
+                source_file,
+                metadata: media_metadata,
+                frame_rate,
+                in_point: in_point_sec,
+                out_point: out_point_sec,
+                duration: span_sec,
+                speed: model_clip.speed,
+                reversed: model_clip.reversed,
+                speed_keyframes: model_clip
+                    .speed_keyframes
+                    .as_ref()
+                    .map(|frames| serde_json::to_value(frames).unwrap_or(Value::Null)),
+                freeze_frames: model_clip
+                    .freeze_frames
+                    .as_ref()
+                    .map(|frames| serde_json::to_value(frames).unwrap_or(Value::Null)),
+            },
+        ) {
+            Ok(signature) => signature,
+            Err(error) => {
+                self.status_line = format!("Motion tracking apply failed: {error}");
+                return false;
+            }
+        };
+        if !crate::tracking::validate_tracking_analysis_signature(
+            &analysis,
+            &clip_id,
+            &expected_signature,
+        ) {
+            self.status_line =
+                "Analyze the current source before applying tracking".to_string();
+            return false;
+        }
+        // Locked guard (web `assertEditable`, loudness guard
+        // shape): the owning typed track by the clip it contains;
+        // the timeline widget lock mirror for the same track
+        // index refuses too.
+        let owning_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == clip_id))
+                .map(|(track_idx, track)| (track_idx, track.name.clone(), track.locked))
+        });
+        if let Some((track_idx, track_name, track_locked)) = owning_track {
+            if track_locked || self.timeline.track_locked(track_idx) {
+                self.status_line = format!(
+                    "The track \"{track_name}\" is locked. Unlock it to apply motion tracking."
+                );
+                return false;
+            }
+        }
+        let (canvas_width, canvas_height) = self
+            .project_file
+            .as_ref()
+            .map(|file| {
+                (
+                    file.project.settings.width as f64,
+                    file.project.settings.height as f64,
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+        if !(canvas_width.is_finite()
+            && canvas_width > 0.0
+            && canvas_height.is_finite()
+            && canvas_height > 0.0)
+        {
+            self.status_line =
+                "Motion tracking apply failed: project canvas size is unknown".to_string();
+            return false;
+        }
+        let prior_application = crate::tracking::get_tracking_application(&metadata_value);
+        let (source_display_width, source_display_height) =
+            crate::tracking::tracking_display_size(
+                source_width as f64,
+                source_height as f64,
+                pixel_aspect,
+            );
+        let params = crate::tracking::TrackingMaterializationParams {
+            canvas_width,
+            canvas_height,
+            source_width: source_width as f64,
+            source_height: source_height as f64,
+            source_display_width,
+            source_display_height,
+            source_start_time: model_clip.start_time,
+            source_duration: model_clip.duration,
+            source_transform: &model_clip.transform,
+            source_keyframes: &model_clip.keyframes,
+            target_start_time: model_clip.start_time,
+            target_duration: model_clip.duration,
+            target_transform: &model_clip.transform,
+            target_keyframes: &model_clip.keyframes,
+            target_prior_application: prior_application.as_ref(),
+            target_normalized: false,
+            options,
+        };
+        let materialization =
+            match crate::tracking::materialize_tracking_application(&analysis.data, &params) {
+                Ok(materialization) => materialization,
+                Err(error) => {
+                    // Verbatim, no mutation (the write below has
+                    // not run).
+                    self.status_line = error.to_string();
+                    return false;
+                }
+            };
+        let generated_count = materialization.generated_keyframes.len();
+        let replaced_count = materialization.application.replaced_keys.len();
+        let lost_count = analysis.data.lost_frames.len();
+        let crate::tracking::MotionTrackingMaterialization {
+            merged_keyframes,
+            application,
+            ..
+        } = materialization;
+        // Snapshot the timeline mirror BEFORE the model write
+        // (loudness precedent); executed after it below.
+        let before_timeline = self.timeline_clips.clone();
+        let mut stored = false;
+        let mut failure: Option<String> = None;
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Motion tracking apply failed: selected clip is no longer available"
+                        .to_string();
+                return false;
+            };
+            for track in &mut file.project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if clip.id == clip_id {
+                        let mut metadata = clip.metadata.clone().unwrap_or(Value::Null);
+                        match crate::tracking::insert_tracking_application(
+                            &mut metadata,
+                            &application,
+                        ) {
+                            Ok(()) => {
+                                clip.keyframes = merged_keyframes.clone();
+                                clip.metadata = Some(metadata);
+                                stored = true;
+                            }
+                            Err(error) => failure = Some(error.to_string()),
+                        }
+                        break;
+                    }
+                }
+                if stored || failure.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(message) = failure {
+            self.status_line = message;
+            return false;
+        }
+        if !stored {
+            self.status_line =
+                "Motion tracking apply failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Apply motion tracking",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.sync_active_sequence_to_store();
+        let mut status = format!(
+            "Motion tracking applied: {generated_count} keyframes written ({replaced_count} replaced)"
+        );
+        if lost_count > 0 {
+            status.push_str(&format!(
+                "; {lost_count} lost samples interpolated through"
+            ));
+        }
+        self.status_line = status;
+        true
+    }
+
     /// Start planar tracking for the selected clip (T2673): the
     /// entry point the future inspector Planar Tracking section's
     /// Track button will call (that section, its props, the quad
@@ -27175,6 +27576,25 @@ impl NativeEditorApp {
                 .unwrap_or(false);
             if tracking_requested {
                 self.start_motion_tracking_for_selected_clip();
+            }
+            // T2699: Motion Tracking Apply-button request,
+            // consumed beside the Track consume above (flag
+            // always cleared; the sanitized options clone rides
+            // along). Refusals/status are owned by
+            // `apply_motion_tracking_for_selected_clip` — the
+            // inspector cannot know whether an analysis is
+            // stored, so it never disables the button.
+            let motion_apply_request = self
+                .inspector_props
+                .as_mut()
+                .and_then(|props| props.motion_tracking.as_mut())
+                .map(|tracking| {
+                    let requested = tracking.apply_requested;
+                    tracking.apply_requested = false;
+                    (requested, tracking.apply_options())
+                });
+            if let Some((true, options)) = motion_apply_request {
+                self.apply_motion_tracking_for_selected_clip(options);
             }
             // T2674: Planar Tracking Track-button request, consumed
             // beside the motion consume above (flag always cleared).
@@ -32933,6 +33353,281 @@ mod tests {
         assert!(motion_tracking_is_current(Some(7), 7));
         assert!(!motion_tracking_is_current(Some(8), 7));
         assert!(!motion_tracking_is_current(None, 7));
+    }
+
+    /// Fixture for motion-tracking apply (T2699): the inspector
+    /// model clip plus a typed `media-1` item (100x100 @ 25 fps,
+    /// signature metadata verbatim) and a fabricated analysis
+    /// (frames 0/25/50, the last lost) stored in the clip's
+    /// metadata under the signature the apply path recomputes.
+    /// Canvas is pinned to 1000x1000 for exact projection math.
+    fn app_with_motion_tracking_analysis() -> NativeEditorApp {
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        let pool_item = media_pool::MediaItem::new("clip.mp4");
+        let mut media_item = model_media_item(&pool_item, "media-1".to_string(), (100, 100));
+        media_item.metadata.frame_rate = 25.0;
+        media_item.metadata.duration = 3.0;
+        let clip_snapshot = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .clone();
+        let signature = crate::tracking::tracking_source_signature(
+            &crate::tracking::TrackingSourceSignatureParts {
+                media_id: clip_snapshot.media_id.clone(),
+                source_file: None,
+                metadata: serde_json::to_value(&media_item.metadata)
+                    .expect("media metadata value"),
+                frame_rate: 25.0,
+                in_point: clip_snapshot.in_point,
+                out_point: clip_snapshot.out_point,
+                duration: clip_snapshot.out_point - clip_snapshot.in_point,
+                speed: clip_snapshot.speed,
+                reversed: clip_snapshot.reversed,
+                speed_keyframes: None,
+                freeze_frames: None,
+            },
+        )
+        .expect("fixture signature");
+        let sample = |frame: u32, x: f32, y: f32, lost: bool| {
+            crate::tracking::FrameTransformSample {
+                frame,
+                position: crate::tracking::Point2::new(x, y),
+                scale: 1.0,
+                rotation_degrees: 0.0,
+                confidence: 0.9,
+                lost,
+                tracked_points: 9,
+            }
+        };
+        let analysis = crate::tracking::build_tracking_analysis(
+            "track-1",
+            &clip_snapshot.id,
+            &signature,
+            25.0,
+            crate::tracking::TrackingRegion {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            &[
+                sample(0, 50.0, 50.0, false),
+                sample(25, 60.0, 50.0, false),
+                sample(50, 62.0, 70.0, true),
+            ],
+            1.0,
+            1.0,
+            None,
+        )
+        .expect("build fixture analysis");
+        let file = app.project_file.as_mut().expect("typed project");
+        file.project.media_library.items.push(media_item);
+        file.project.settings.width = 1000;
+        file.project.settings.height = 1000;
+        let clip = &mut file.project.timeline.tracks[0].clips[0];
+        let mut metadata = clip.metadata.clone().unwrap_or(Value::Null);
+        crate::tracking::insert_tracking_analysis(&mut metadata, &analysis)
+            .expect("insert fixture analysis");
+        clip.metadata = Some(metadata);
+        app
+    }
+
+    fn motion_apply_options() -> crate::tracking::MotionTrackingApplyOptions {
+        crate::tracking::MotionTrackingApplyOptions {
+            offset: crate::tracking::TrackingPosition { x: 0.0, y: 0.0 },
+            apply_scale: true,
+            apply_rotation: true,
+            smoothing: 0.0,
+            mode: crate::tracking::MotionTrackingApplyMode::Follow,
+        }
+    }
+
+    #[test]
+    fn apply_motion_tracking_writes_keyframes_and_reapply_replaces_generated() {
+        // T2699: a valid stored analysis materializes onto the
+        // same clip — generated linear keys on all five channels,
+        // the application envelope in metadata, one undo step,
+        // dirty after the write; a re-apply replaces the prior
+        // generated ids instead of duplicating them.
+        let mut app = app_with_motion_tracking_analysis();
+        assert!(!app.dirty, "fixture starts clean");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(app.apply_motion_tracking_for_selected_clip(motion_apply_options()));
+        assert!(app.dirty, "apply marks dirty after the write");
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
+        let clip = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .clone();
+        assert!(!clip.keyframes.is_empty(), "generated keyframes written");
+        let channels: std::collections::BTreeSet<&str> =
+            clip.keyframes.iter().map(|key| key.property.as_str()).collect();
+        assert_eq!(channels.len(), 5, "all five channels: {channels:?}");
+        for channel in ["position.x", "position.y", "scale.x", "scale.y", "rotation"] {
+            assert!(channels.contains(channel), "channel {channel} generated");
+        }
+        assert!(
+            clip.keyframes
+                .iter()
+                .all(|key| key.id.starts_with("tracking-track-1-") && key.easing == "linear"),
+            "web generated-key shape (ids + linear easing)"
+        );
+        let metadata = clip.metadata.clone().expect("metadata stored");
+        let application = crate::tracking::get_tracking_application(&metadata)
+            .expect("application envelope reads back");
+        assert_eq!(application.source_clip_id, "clip-insp");
+        assert_eq!(
+            application.generated_ids.len(),
+            clip.keyframes.len(),
+            "fixture has no authored keys: merged == generated"
+        );
+        assert!(
+            app.status_line.contains(&format!(
+                "Motion tracking applied: {} keyframes written (0 replaced)",
+                application.generated_ids.len()
+            )),
+            "honest-count status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line
+                .contains("1 lost samples interpolated through"),
+            "lost samples are interpolated through (web/T2680), not skipped: {}",
+            app.status_line
+        );
+
+        // Re-apply: the prior generated keys are stripped via the
+        // stored envelope, so ids stay unique and the envelope
+        // still names exactly the tracking keys on the clip.
+        assert!(app.apply_motion_tracking_for_selected_clip(motion_apply_options()));
+        assert_eq!(app.undo_stack.undo_len(), 2, "re-apply is a second undo step");
+        let clip = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .clone();
+        let ids: std::collections::BTreeSet<&str> =
+            clip.keyframes.iter().map(|key| key.id.as_str()).collect();
+        assert_eq!(ids.len(), clip.keyframes.len(), "no duplicate ids after re-apply");
+        let channels: std::collections::BTreeSet<&str> =
+            clip.keyframes.iter().map(|key| key.property.as_str()).collect();
+        assert_eq!(channels.len(), 5, "channels survive re-apply: {channels:?}");
+        let metadata = clip.metadata.clone().expect("metadata retained");
+        let application = crate::tracking::get_tracking_application(&metadata)
+            .expect("re-applied envelope reads back");
+        assert_eq!(
+            application.generated_ids.len(),
+            clip.keyframes.len(),
+            "envelope generatedIds == tracking keys on the clip"
+        );
+    }
+
+    #[test]
+    fn apply_motion_tracking_refusals_no_analysis_stale_locked_and_invalid_options() {
+        // T2699 refusals: no stored analysis, a stale signature,
+        // a locked owning track, and invalid options (materialize
+        // error verbatim) — none mutate the clip or record undo.
+        let clip_keyframes = |app: &NativeEditorApp| {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0]
+                .keyframes
+                .len()
+        };
+
+        // No analysis on the clip (plain fixture: the analysis
+        // check runs before any geometry resolution).
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        assert!(!app.apply_motion_tracking_for_selected_clip(motion_apply_options()));
+        assert_eq!(
+            app.status_line,
+            "No motion tracking analysis on this clip — track motion first."
+        );
+        assert_eq!(clip_keyframes(&app), 0, "no-analysis refusal writes nothing");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+
+        // Stale signature: the stored analysis no longer matches
+        // the clip's current source parts.
+        let mut app = app_with_motion_tracking_analysis();
+        {
+            let clip = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0];
+            let mut metadata = clip.metadata.clone().unwrap_or(Value::Null);
+            let mut analysis =
+                crate::tracking::get_tracking_analysis(&metadata).expect("fixture analysis");
+            analysis.signature = "stale-sig".to_string();
+            crate::tracking::insert_tracking_analysis(&mut metadata, &analysis)
+                .expect("re-insert stale analysis");
+            clip.metadata = Some(metadata);
+        }
+        assert!(!app.apply_motion_tracking_for_selected_clip(motion_apply_options()));
+        assert_eq!(
+            app.status_line,
+            "Analyze the current source before applying tracking"
+        );
+        assert_eq!(clip_keyframes(&app), 0, "stale refusal writes nothing");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+
+        // Locked owning track (web `assertEditable` guard shape).
+        let mut app = app_with_motion_tracking_analysis();
+        {
+            let track = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0];
+            track.name = "Dialogue".to_string();
+            track.locked = true;
+        }
+        assert!(!app.apply_motion_tracking_for_selected_clip(motion_apply_options()));
+        assert_eq!(
+            app.status_line,
+            "The track \"Dialogue\" is locked. Unlock it to apply motion tracking."
+        );
+        assert_eq!(clip_keyframes(&app), 0, "locked refusal writes nothing");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+
+        // Invalid options: the materializer refusal surfaces
+        // verbatim with no mutation.
+        let mut app = app_with_motion_tracking_analysis();
+        let mut bad_options = motion_apply_options();
+        bad_options.smoothing = 99.0;
+        assert!(!app.apply_motion_tracking_for_selected_clip(bad_options));
+        assert_eq!(app.status_line, "Choose valid tracking options");
+        assert_eq!(clip_keyframes(&app), 0, "invalid-options refusal writes nothing");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
     }
 
     #[test]

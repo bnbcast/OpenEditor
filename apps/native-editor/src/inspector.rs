@@ -2323,11 +2323,15 @@ pub struct ClipPropsView {
     /// [`sanitize_loudness_props`] (target clamped `-40..=-5` LUFS,
     /// non-finite readouts dropped to `None`).
     pub loudness: Option<LoudnessProps>,
-    /// Motion-tracking snapshot (T2666): the Track-button request
-    /// flag only. The app host clears it spawning the decode/track
-    /// worker (`start_motion_tracking_for_selected_clip`); the
-    /// stored analysis lives on the typed clip's metadata, not
-    /// here. Preserved by sanitize like
+    /// Motion-tracking snapshot (T2666; apply flag + options
+    /// T2699): the Track/Apply-button request flags and the apply
+    /// options (see [`MotionTrackingProps`]). The app host clears
+    /// each flag after handling it — Track spawns the decode/track
+    /// worker (`start_motion_tracking_for_selected_clip`), Apply
+    /// materializes the stored analysis onto this clip
+    /// (`apply_motion_tracking_for_selected_clip`); the stored
+    /// analysis lives on the typed clip's metadata, not here.
+    /// Preserved by sanitize like
     /// [`LoudnessProps::measure_requested`]; not in `changed_fields`,
     /// never written by `apply_to_model_clip`.
     pub motion_tracking: Option<MotionTrackingProps>,
@@ -2863,6 +2867,15 @@ impl ClipPropsView {
         // `planar`).
         if let Some(planar) = self.planar.as_mut() {
             sanitize_planar_props(planar);
+        }
+        // Motion-tracking snapshot (T2699): apply offsets
+        // finite-or-0 and smoothing clamped to `0..=10` via
+        // `sanitize_motion_tracking_props`. Both request flags
+        // are deliberately preserved: the app host clears them
+        // after handling a Track/Apply click (see
+        // `motion_tracking`).
+        if let Some(tracking) = self.motion_tracking.as_mut() {
+            sanitize_motion_tracking_props(tracking);
         }
         // Mask snapshot (T2599): web mask ranges + blank/duplicate
         // id drop via `sanitize_mask_props`. `Some` stays `Some`
@@ -7298,23 +7311,138 @@ fn sanitize_loudness_readout(value: Option<f64>) -> Option<f64> {
         .map(|v| if v == 0.0 { 0.0 } else { v })
 }
 
-/// Motion-tracking snapshot (T2666): the Track-button request
-/// flag only. The app host clears it spawning the decode/track
-/// worker (`start_motion_tracking_for_selected_clip`); the stored
-/// analysis lives on the typed clip's metadata, not here.
-/// Preserved by sanitize like `LoudnessProps::measure_requested`;
-/// not in `changed_fields`, never written by `apply_to_model_clip`.
+/// Motion-tracking snapshot (T2666, apply options T2699): the
+/// Track-button and Apply-button request flags plus the apply
+/// options mirroring web `MotionTrackingApplyOptions`
+/// (`motion-tracking-edit.ts:11`: `offset{x,y}`, `applyScale`,
+/// `applyRotation`, `smoothing`, `mode: "follow" | "pin"`). The
+/// app host clears each flag after handling it — Track spawns the
+/// decode/track worker (`start_motion_tracking_for_selected_clip`),
+/// Apply materializes the stored analysis onto the same clip
+/// (`apply_motion_tracking_for_selected_clip`, consuming
+/// [`apply_options`](Self::apply_options)); the stored analysis
+/// lives on the typed clip's metadata, not here. Preserved by
+/// sanitize like `LoudnessProps::measure_requested` (the options
+/// are clamped per the tracking validation: finite offsets,
+/// smoothing `0..=10`); not in `changed_fields`, never written by
+/// `apply_to_model_clip`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionTrackingProps {
+    /// One-shot Track request set by the section's "Track motion"
+    /// button; the app host clears it after spawning the worker.
     pub track_requested: bool,
+    /// One-shot Apply request set by the section's "Apply
+    /// tracking" button; the app host clears it after consuming
+    /// [`apply_options`](Self::apply_options). Preserved by
+    /// sanitize like [`track_requested`](Self::track_requested).
+    pub apply_requested: bool,
+    /// Apply-mode offset X in canvas pixels (web
+    /// `options.offset.x`, default `0`); non-finite sanitizes to
+    /// `0`.
+    pub offset_x: f64,
+    /// Apply-mode offset Y in canvas pixels (web
+    /// `options.offset.y`, default `0`); non-finite sanitizes to
+    /// `0`.
+    pub offset_y: f64,
+    /// Whether generated `scale.x`/`scale.y` keys are written
+    /// (web `options.applyScale`, default `true`).
+    pub apply_scale: bool,
+    /// Whether generated `rotation` keys are written (web
+    /// `options.applyRotation`, default `true`).
+    pub apply_rotation: bool,
+    /// Path-smoothing radius in frames (web
+    /// `options.smoothing`, default `0`), clamped to `0..=10` by
+    /// sanitize (the tracking validation range); non-finite
+    /// sanitizes to `0`.
+    pub smoothing: f64,
+    /// Follow vs pin alignment (web `options.mode`, default
+    /// [`Follow`](crate::tracking::MotionTrackingApplyMode::Follow)).
+    pub mode: crate::tracking::MotionTrackingApplyMode,
 }
 
 impl Default for MotionTrackingProps {
+    /// Web section defaults (`MotionTrackingSection.tsx`):
+    /// offset `(0, 0)`, scale/rotation on, smoothing `0`, follow
+    /// mode, no pending requests.
     fn default() -> Self {
         Self {
             track_requested: false,
+            apply_requested: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            apply_scale: true,
+            apply_rotation: true,
+            smoothing: 0.0,
+            mode: crate::tracking::MotionTrackingApplyMode::Follow,
         }
     }
+}
+
+impl MotionTrackingProps {
+    /// Sanitize in place (see [`sanitize_motion_tracking_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_motion_tracking_props(self);
+    }
+
+    /// The apply options for the app host, sanitized (see
+    /// [`sanitize_motion_tracking_props`]): a pure conversion of
+    /// a sanitized copy, mirroring web
+    /// `MotionTrackingApplyOptions` field for field.
+    pub fn apply_options(&self) -> crate::tracking::MotionTrackingApplyOptions {
+        let mut clean = self.clone();
+        clean.sanitize();
+        crate::tracking::MotionTrackingApplyOptions {
+            offset: crate::tracking::TrackingPosition {
+                x: clean.offset_x,
+                y: clean.offset_y,
+            },
+            apply_scale: clean.apply_scale,
+            apply_rotation: clean.apply_rotation,
+            smoothing: clean.smoothing,
+            mode: clean.mode,
+        }
+    }
+}
+
+/// Sanitize one apply offset (T2699): finite input kept verbatim
+/// except `-0.0`, which normalises to `0.0`; non-finite input
+/// falls back to the web default `0`.
+fn sanitize_motion_tracking_offset(value: f64) -> f64 {
+    if value.is_finite() {
+        if value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize a [`MotionTrackingProps`] snapshot in place (T2699):
+/// offsets finite-or-`0` via [`sanitize_motion_tracking_offset`],
+/// smoothing clamped to `0..=10` (the range
+/// `crate::tracking::build_tracking_application` refuses outside
+/// of; non-finite falls back to the web default `0`, `-0.0`
+/// normalises). [`track_requested`](MotionTrackingProps::track_requested),
+/// [`apply_requested`](MotionTrackingProps::apply_requested), the
+/// scale/rotation gates, and
+/// [`mode`](MotionTrackingProps::mode) are left untouched (a
+/// pending request must survive sanitizes until the app host
+/// handles it).
+pub fn sanitize_motion_tracking_props(props: &mut MotionTrackingProps) {
+    props.offset_x = sanitize_motion_tracking_offset(props.offset_x);
+    props.offset_y = sanitize_motion_tracking_offset(props.offset_y);
+    props.smoothing = if props.smoothing.is_finite() {
+        let clamped = props.smoothing.clamp(0.0, 10.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        0.0
+    };
 }
 
 pub fn motion_tracking_props_from_model_clip(_clip: &model::Clip) -> Option<MotionTrackingProps> {
@@ -7326,11 +7454,68 @@ pub const MOTION_TRACKING_APPLY_NOTE: &str =
      Retimed, reversed, and freeze-frame clips are refused.";
 
 pub fn render_motion_tracking_section(ui: &mut egui::Ui, tracking: &mut MotionTrackingProps) {
+    sanitize_motion_tracking_props(tracking);
     let _ = egui::CollapsingHeader::new("Motion Tracking")
         .default_open(true)
         .show(ui, |ui| {
             if ui.button("Track motion").clicked() {
                 tracking.track_requested = true;
+            }
+            // Apply options (T2699, compact web parity): the
+            // follow/pin mode combo, the offset pair, the
+            // scale/rotation channel gates, and the smoothing
+            // radius. The Apply button is always enabled — the
+            // inspector cannot know whether an analysis is stored
+            // on the clip, so the app host refuses honestly when
+            // there is none (or it is stale).
+            egui::ComboBox::from_label("Apply mode")
+                .selected_text(match tracking.mode {
+                    crate::tracking::MotionTrackingApplyMode::Follow => "Follow",
+                    crate::tracking::MotionTrackingApplyMode::Pin => "Pin",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut tracking.mode,
+                        crate::tracking::MotionTrackingApplyMode::Follow,
+                        "Follow",
+                    );
+                    ui.selectable_value(
+                        &mut tracking.mode,
+                        crate::tracking::MotionTrackingApplyMode::Pin,
+                        "Pin",
+                    );
+                });
+            sanitize_motion_tracking_props(tracking);
+            ui.horizontal(|ui| {
+                ui.label("Offset X");
+                ui.add(
+                    DragValue::new(&mut tracking.offset_x)
+                        .speed(1.0)
+                        .suffix(" px"),
+                );
+                ui.label("Offset Y");
+                ui.add(
+                    DragValue::new(&mut tracking.offset_y)
+                        .speed(1.0)
+                        .suffix(" px"),
+                );
+            });
+            sanitize_motion_tracking_props(tracking);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut tracking.apply_scale, "Scale");
+                ui.checkbox(&mut tracking.apply_rotation, "Rotation");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Smoothing");
+                ui.add(
+                    DragValue::new(&mut tracking.smoothing)
+                        .range(0.0..=10.0)
+                        .speed(0.5),
+                );
+            });
+            sanitize_motion_tracking_props(tracking);
+            if ui.button("Apply tracking").clicked() {
+                tracking.apply_requested = true;
             }
             ui.label(egui::RichText::new(MOTION_TRACKING_APPLY_NOTE).small().weak());
         });
@@ -17143,6 +17328,154 @@ mod tests {
         ClipPropsView::from_model_clip(&sample_model_clip())
             .apply_to_model_clip(&mut baseline_clip);
         assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn motion_tracking_props_sanitize_seed_and_exclusion() {
+        // T2699: seed is the web-default snapshot (no model
+        // storage to read) in the free helper and in
+        // `from_model_clip*`; `new()` (no clip) and `Default`
+        // views stay `None`.
+        let plain = sample_model_clip();
+        let seeded =
+            motion_tracking_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(seeded, MotionTrackingProps::default());
+        assert!(!seeded.track_requested);
+        assert!(!seeded.apply_requested);
+        assert_eq!((seeded.offset_x, seeded.offset_y), (0.0, 0.0));
+        assert!(seeded.apply_scale);
+        assert!(seeded.apply_rotation);
+        assert_eq!(seeded.smoothing, 0.0);
+        assert_eq!(
+            seeded.mode,
+            crate::tracking::MotionTrackingApplyMode::Follow
+        );
+        assert_eq!(
+            seeded.apply_options(),
+            crate::tracking::MotionTrackingApplyOptions {
+                offset: crate::tracking::TrackingPosition { x: 0.0, y: 0.0 },
+                apply_scale: true,
+                apply_rotation: true,
+                smoothing: 0.0,
+                mode: crate::tracking::MotionTrackingApplyMode::Follow,
+            }
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).motion_tracking,
+            Some(seeded.clone())
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&plain, ClipKind::Video)
+                .motion_tracking,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").motion_tracking, None);
+        assert_eq!(ClipPropsView::default().motion_tracking, None);
+
+        // Sanitize: non-finite offsets fall back to `0`, `-0.0`
+        // normalises, smoothing clamps to `0..=10` (non-finite ->
+        // `0`); both request flags, the channel gates, and the
+        // mode are preserved.
+        let mut props = MotionTrackingProps {
+            track_requested: true,
+            apply_requested: true,
+            offset_x: f64::NAN,
+            offset_y: -0.0,
+            apply_scale: false,
+            apply_rotation: false,
+            smoothing: 99.0,
+            mode: crate::tracking::MotionTrackingApplyMode::Pin,
+        };
+        sanitize_motion_tracking_props(&mut props);
+        assert_eq!(props.offset_x, 0.0);
+        assert!(props.offset_x.is_sign_positive());
+        assert_eq!(props.offset_y, 0.0);
+        assert!(props.offset_y.is_sign_positive());
+        assert_eq!(props.smoothing, 10.0);
+        assert!(props.track_requested);
+        assert!(props.apply_requested);
+        assert!(!props.apply_scale);
+        assert!(!props.apply_rotation);
+        assert_eq!(
+            props.mode,
+            crate::tracking::MotionTrackingApplyMode::Pin
+        );
+        assert_eq!(
+            props.apply_options(),
+            crate::tracking::MotionTrackingApplyOptions {
+                offset: crate::tracking::TrackingPosition { x: 0.0, y: 0.0 },
+                apply_scale: false,
+                apply_rotation: false,
+                smoothing: 10.0,
+                mode: crate::tracking::MotionTrackingApplyMode::Pin,
+            }
+        );
+        props.smoothing = f64::INFINITY;
+        props.offset_x = 12.5;
+        sanitize_motion_tracking_props(&mut props);
+        assert_eq!(props.smoothing, 0.0, "non-finite smoothing -> default");
+        assert_eq!(props.offset_x, 12.5, "finite offset kept verbatim");
+        props.smoothing = -3.0;
+        sanitize_motion_tracking_props(&mut props);
+        assert_eq!(props.smoothing, 0.0, "negative smoothing clamps to 0");
+
+        // View-level sanitize reaches the snapshot and preserves
+        // the pending Apply flag for the app-host consume.
+        let mut view = ClipPropsView::from_model_clip(&plain);
+        view.motion_tracking = Some(MotionTrackingProps {
+            apply_requested: true,
+            smoothing: 42.0,
+            ..MotionTrackingProps::default()
+        });
+        view.sanitize();
+        let sanitized = view.motion_tracking.as_ref().expect("snapshot");
+        assert!(sanitized.apply_requested, "apply flag survives sanitize");
+        assert_eq!(sanitized.smoothing, 10.0);
+
+        // Seam (T2699): like the Track flag, the apply flag +
+        // options have no model storage written by
+        // `apply_to_model_clip`, and neither changed-fields list
+        // reports them — an options/flag-only edit never dirties
+        // the view.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.motion_tracking = Some(MotionTrackingProps {
+            track_requested: true,
+            apply_requested: true,
+            offset_x: 5.0,
+            offset_y: -7.0,
+            apply_scale: false,
+            apply_rotation: true,
+            smoothing: 3.0,
+            mode: crate::tracking::MotionTrackingApplyMode::Pin,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        view.apply_to_model_clip(&mut clip);
+
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+
+        // Headless section render: no click is simulated, so
+        // neither flag latches and the default snapshot survives
+        // untouched (sanitize is idempotent on it).
+        let expected = MotionTrackingProps::default();
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_motion_tracking_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
     }
 
     #[test]
