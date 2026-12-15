@@ -244,6 +244,40 @@
 //! by name at extract and in the builders -- see
 //! `chroma_key_malformed_reason`.
 //!
+//! Static per-clip visibility masks (T2641): the project extractor
+//! clones each clip's stored masks (`model::masks_for_clip`, in
+//! stored order) onto [`ExportClipSpec::masks`] (every speed
+//! segment / range-trimmed / nested-inner spec of the clip carries
+//! the same value), and the concat/xfade/overlay builders splice a
+//! per-input matte segment AFTER `scale=` (and after the xfade
+//! `fps=`/`format=` normalisation and any colour grade) -- trim ->
+//! setpts -> speed -> crop -> chroma -> scale -> fps/format ->
+//! grading -> matte -- so the matte is rasterised at canvas
+//! (post-scale) resolution: mask path fractions are frame-relative,
+//! so rasterising at the chain point's own dimensions matches the
+//! preview geometry without needing the (probe-less) source dims.
+//! The matte itself is supplied to ffmpeg as an extra rawvideo
+//! input per masked clip (one gray8 frame, `-stream_loop -1`, in
+//! `mask-{spec_index}.raw` under the export temp dir; see
+//! [`write_clip_mask_raw_files`] / [`TempExportDir::mask_raw_path`]),
+//! trimmed/`setpts`ed to the clip window, then merged: on the
+//! base/xfade (single-stream) path with `premultiply`, which
+//! composites the matte over black exactly like the preview pane
+//! (`alphamerge` alone would be a silent no-op there -- the
+//! `yuv420p` encode discards alpha but keeps the RGB outside the
+//! matte); on overlay specs with `alphamerge`, whose alpha
+//! survives the chain's trailing `format=yuva420p` into the
+//! `overlay` composite. Invert/combine/feather/expansion/opacity
+//! are all handled by the shared preview rasterizer
+//! (`crate::preview::rasterize_mask_alpha`). Unsupported mask
+//! shapes reject by name at extract and in the builders -- see
+//! `mask_unsupported_reason` (effects masks, track mattes, unknown
+//! types, and keyframed masks). The plain builders keep rejecting
+//! masked specs by name: the matte carrier needs a temp directory,
+//! so masked argv comes from the `*_with_masks` builders/runners
+//! (the orchestrator threads [`TempExportDir`] into them when any
+//! spec carries masks).
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2637,6 +2671,23 @@ pub struct ExportClipSpec {
     /// (see `chroma_key_malformed_reason`); black gap segments
     /// always carry `None`.
     pub chroma_key: Option<model::ChromaKeySettings>,
+    /// Persisted per-clip visibility masks (T2641), cloned verbatim
+    /// from `Project.masks` for this clip by the project extractor
+    /// (`model::masks_for_clip`, stored order -- combine modes are
+    /// positional, so order is meaning) onto every speed segment /
+    /// range-trimmed / overlay spec of the clip; empty is the
+    /// unmasked majority and the legacy shape. The concat/xfade and
+    /// overlay builders render the combined matte per input AFTER
+    /// `scale=` (see [`write_clip_mask_raw_files`] and the
+    /// `*_with_masks` builders) -- `premultiply` on the
+    /// single-stream path, `alphamerge` on overlay specs -- at
+    /// canvas resolution via `crate::preview::rasterize_mask_alpha`.
+    /// Unsupported shapes (effects masks, track mattes, unknown
+    /// types, keyframed masks) reject by name at extract and in
+    /// `validate_concat_export_clips` (see
+    /// `mask_unsupported_reason`); black gap segments always carry
+    /// an empty vec.
+    pub masks: Vec<model::ProjectMask>,
     /// Track role (T2576/T2596): [`ClipRole::Base`] for the bottom
     /// / first-rendered track's specs, [`ClipRole::Overlay`] for an
     /// upper track's. In a mixed vec every base spec precedes every
@@ -2656,7 +2707,7 @@ pub struct ExportClipSpec {
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
 /// `fps` is the project frame rate, `stabilization` is `None`,
 /// `color_grading` is `None`, `crop` is `None`, `chroma_key` is
-/// `None`, and `role` is
+/// `None`, `masks` is empty, and `role` is
 /// [`ClipRole::Base`]
 /// (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
 /// [`ExportClipSpec`]; the
@@ -2673,11 +2724,12 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization`/`color_grading`/`crop`/`chroma_key` `None`.
+/// `speed` 1.0, `stabilization`/`color_grading`/`crop`/`chroma_key` `None`,
+/// `masks` empty.
 /// Pure constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
 /// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
-/// speed, stabilization, colour grading or a crop requested) by name
+/// speed, stabilization, colour grading, a crop or masks requested) by name
 /// before building argv.
 pub fn black_gap_export_spec(
     duration_sec: f64,
@@ -2699,6 +2751,7 @@ pub fn black_gap_export_spec(
         color_grading: None,
         crop: None,
         chroma_key: None,
+        masks: Vec::new(),
         role: ClipRole::Base,
     }
 }
@@ -3360,6 +3413,87 @@ pub(crate) fn chroma_key_filter_segment(
     Some(segment)
 }
 
+/// The reason one stored [`model::ProjectMask`] cannot be rendered
+/// by the native exporter's static-matte carrier (T2641), as a short
+/// phrase, or `None` when the mask rasterises through
+/// `crate::preview::rasterize_mask_alpha` (a visibility
+/// `shape`/`drawn` mask; invert/combine/feather/expansion/opacity
+/// are the rasterizer's own semantics). Rejected, each by name at
+/// extract and in [`validate_concat_export_clips`] rather than
+/// silently dropped:
+///
+/// - `applies_to == "effects"`: the static carrier can only matte
+///   the clip's visibility (the preview rasterizer likewise skips
+///   effects masks) -- an effects mask would silently stop
+///   controlling anything;
+/// - track mattes (`mask_type == "track-matte"`, or a non-blank
+///   `source_clip_id`): the matte would have to be another clip's
+///   pixels, which the per-clip raw carrier cannot supply;
+/// - unknown `mask_type` spellings (the inspector drops these at
+///   seed time, but export reads the model raw, so a stored
+///   unknown type must not fall through silently);
+/// - keyframed masks (non-empty `keyframes`): the carrier is one
+///   static plane per spec, so an animated path cannot be honoured
+///   yet.
+///
+/// Pure.
+fn mask_unsupported_reason(mask: &model::ProjectMask) -> Option<String> {
+    if mask.applies_to.as_deref() == Some("effects") {
+        return Some(
+            "appliesTo \"effects\" masks are not supported by the native \
+             exporter yet (only visibility masks can be matted)"
+                .to_string(),
+        );
+    }
+    if mask.mask_type == "track-matte"
+        || mask
+            .source_clip_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Some(
+            "track-matte masks (sourceClipId) are not supported by the \
+             native exporter yet (the static matte carrier has no source \
+             clip pixels)"
+                .to_string(),
+        );
+    }
+    if !matches!(mask.mask_type.as_str(), "shape" | "drawn") {
+        return Some(format!(
+            "unknown mask type \"{}\" is not supported by the native \
+             exporter yet",
+            mask.mask_type
+        ));
+    }
+    if !mask.keyframes.is_empty() {
+        return Some(
+            "keyframed masks are not supported by the native exporter yet".to_string(),
+        );
+    }
+    None
+}
+
+/// The stored masks for one clip, cloned for [`ExportClipSpec::masks`]
+/// (T2641): `model::masks_for_clip` in stored order, with every
+/// unsupported shape named at stage `'extract'` (see
+/// [`mask_unsupported_reason`]) instead of being carried and then
+/// silently unrendered by the builders.
+fn extractor_clip_masks(
+    project: &model::Project,
+    clip_id: &str,
+) -> Result<Vec<model::ProjectMask>, String> {
+    let masks = model::masks_for_clip(project, clip_id);
+    for mask in &masks {
+        if let Some(reason) = mask_unsupported_reason(mask) {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: mask {}: {reason}",
+                mask.id
+            ));
+        }
+    }
+    Ok(masks.into_iter().cloned().collect())
+}
+
 /// The first colour-grading sub-shape the export filter chain cannot
 /// express, by short field name (T2565), or `None` when the whole
 /// grading renders through white balance + the grade chain.
@@ -3502,6 +3636,12 @@ fn validate_concat_export_clips(
                      chroma_key is requested: there is no source to key"
                 ));
             }
+            if !clip.masks.is_empty() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     masks are requested: there is no source to matte"
+                ));
+            }
             if !clip.fps.is_finite() || clip.fps <= 0.0 {
                 return Err(format!(
                     "clips[{index}].fps must be finite and > 0 for a black gap \
@@ -3610,6 +3750,28 @@ fn validate_concat_export_clips(
                 ));
             }
         }
+        // Static visibility masks (T2641): rendered per input after
+        // `scale=` from the rawvideo matte carrier; only the shapes
+        // with no static carrier reject here (the extractor names
+        // the same shapes at stage 'extract'). A masked clip also
+        // needs a usable `fps`: it becomes the matte input's
+        // rawvideo rate (`-r`), which a legacy `speed == 1.0` spec
+        // was never required to carry.
+        for (mask_index, mask) in clip.masks.iter().enumerate() {
+            if let Some(reason) = mask_unsupported_reason(mask) {
+                return Err(format!(
+                    "clips[{index}].masks[{mask_index}] (mask {}): {reason}",
+                    mask.id
+                ));
+            }
+        }
+        if !clip.masks.is_empty() && (!clip.fps.is_finite() || clip.fps <= 0.0) {
+            return Err(format!(
+                "clips[{index}].fps must be finite and > 0 when masks are \
+                 present (got {})",
+                clip.fps
+            ));
+        }
     }
     Ok(())
 }
@@ -3640,7 +3802,20 @@ fn validate_concat_export_clips(
 /// `chroma_key_filter_segment`), so the matte is keyed at source
 /// resolution instead of being resampled by the canvas scale;
 /// absent/disabled keys splice nothing.
-/// Assumes the clip already passed [`validate_concat_export_clips`].
+/// The spec's static masks (T2641, see [`ExportClipSpec::masks`])
+/// splice AFTER `scale=` (and after the xfade normalisation and
+/// grading): `mask_input_index` names the clip's rawvideo matte
+/// input, the clip chain terminates at `[<label>src]` instead of
+/// `[<label>]`, the matte input is trimmed/`setpts`ed through the
+/// same speed segment to the clip window (`[<label>mask]`), and
+/// `[<label>src][<label>mask]premultiply[<label>]` composites the
+/// matte over black -- the single-stream spelling of the preview's
+/// destination-in over its black pane (an `alphamerge` here would
+/// be discarded by the `yuv420p` encode, RGB and all). `None`
+/// (unmasked) emits the legacy single segment byte-identically.
+/// Assumes the clip already passed [`validate_concat_export_clips`]
+/// and that a `Some` mask index has its `-i` emitted by
+/// `export_args_with_filter_graph` with the same counting.
 fn concat_export_clip_chain(
     input_index: usize,
     clip: &ExportClipSpec,
@@ -3648,6 +3823,7 @@ fn concat_export_clip_chain(
     target_height: u32,
     label: &str,
     xfade_normalize: bool,
+    mask_input_index: Option<usize>,
 ) -> String {
     // Speed chain (T2433): only when `speed != 1.0`, so `1.0`
     // argv stays byte-identical to the legacy goldens. The rate
@@ -3703,11 +3879,31 @@ fn concat_export_clip_chain(
         },
         None => String::new(),
     };
-    format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
-        format_concat_sec(clip.in_sec),
-        format_concat_sec(clip.out_sec)
-    )
+    match mask_input_index {
+        Some(mask_index) => {
+            // Static mask (T2641): the clip chain ends at the
+            // post-scale `[<label>src]`; the gray matte input runs
+            // the same trim/setpts/speed prefix (its window is the
+            // clip's source span rebased to 0) into `[<label>mask]`;
+            // `premultiply` then multiplies the picture by the
+            // matte (`premultiply` reads the first plane of its
+            // second input -- the gray luma -- as alpha). The
+            // matte file holds one frame looped by the input's
+            // `-stream_loop -1`, so the trim window is what bounds
+            // it; every output frame sees the same static plane.
+            format!(
+                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]premultiply[{label}]",
+                format_concat_sec(clip.in_sec),
+                format_concat_sec(clip.out_sec),
+                format_concat_sec(clip.out_sec - clip.in_sec),
+            )
+        }
+        None => format!(
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
+            format_concat_sec(clip.in_sec),
+            format_concat_sec(clip.out_sec)
+        ),
+    }
 }
 
 /// One black gap segment for the concat builder (T2559):
@@ -3750,12 +3946,26 @@ fn black_gap_chain(
 /// unshifted stream starting at 0 is already exhausted by main
 /// time `s`. Assumes the clip already passed
 /// [`validate_concat_export_clips`] (non-gap, valid `fps`).
+///
+/// A masked spec (`mask_input_index` `Some`, T2641) splices
+/// the same post-scale matte as [`concat_export_clip_chain`] but
+/// merges with `alphamerge` instead of `premultiply`: the chain
+/// already ends in `format=yuva420p`, so the merged alpha
+/// survives into the `overlay` composite (outside the matte the
+/// overlay is transparent and the stream below shows through)
+/// instead of being blackened. Both the clip segment and the
+/// matte segment carry the `setpts=PTS+<start>/TB` shift, so the
+/// framesync pairs them at the same timeline position; the matte
+/// segment ends at `[<label>mask]` and the merge writes
+/// `[<label>]`. `None` emits the legacy single segment
+/// byte-identically.
 fn overlay_export_clip_chain(
     input_index: usize,
     clip: &ExportClipSpec,
     target_width: u32,
     target_height: u32,
     label: &str,
+    mask_input_index: Option<usize>,
 ) -> String {
     let speed_chain = if clip.speed == 1.0 {
         String::new()
@@ -3792,13 +4002,24 @@ fn overlay_export_clip_chain(
         },
         None => String::new(),
     };
-    format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
-        format_concat_sec(clip.in_sec),
-        format_concat_sec(clip.out_sec),
-        format_concat_sec(clip.fps),
-        format_concat_sec(clip.timeline_start),
-    )
+    match mask_input_index {
+        Some(mask_index) => format!(
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
+            format_concat_sec(clip.in_sec),
+            format_concat_sec(clip.out_sec),
+            format_concat_sec(clip.fps),
+            format_concat_sec(clip.timeline_start),
+            format_concat_sec(clip.out_sec - clip.in_sec),
+            format_concat_sec(clip.timeline_start),
+        ),
+        None => format!(
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+            format_concat_sec(clip.in_sec),
+            format_concat_sec(clip.out_sec),
+            format_concat_sec(clip.fps),
+            format_concat_sec(clip.timeline_start),
+        ),
+    }
 }
 
 /// Timeline duration a spec occupies in the joined stream:
@@ -3808,22 +4029,50 @@ fn spec_timeline_duration(clip: &ExportClipSpec) -> f64 {
     (clip.out_sec - clip.in_sec) / clip.speed
 }
 
+/// Deterministic raw-matte file name for the spec at `spec_index`
+/// inside `mask_dir` (T2641): `mask-{spec_index}.raw`. The one
+/// spelling shared by the `*_with_masks` builders' `-i` emission,
+/// [`TempExportDir::mask_raw_path`], and
+/// [`write_clip_mask_raw_files`]'s writes, so the three can never
+/// drift apart. The index is the spec's slice index (black gap
+/// segments consume a position but never carry masks).
+fn export_mask_path(mask_dir: &Path, spec_index: usize) -> PathBuf {
+    mask_dir.join(format!("mask-{spec_index}.raw"))
+}
+
 /// Shared argv tail for the concat/xfade export builders (T2462):
 /// `-y`, one `-protocol_whitelist file` + `-i` pair per clip, the
 /// single `-filter_complex` graph, `-map <map_label>`, the libx264
 /// encode tail, the container pair, and `output` last. Factored out
 /// of `build_concat_export_args` so the xfade builder's tail is
 /// byte-identical by construction.
+///
+/// With `mask_dir` `Some` (T2641), every masked clip's matte input
+/// is emitted immediately after its own `-i`, as
+/// `-protocol_whitelist file -stream_loop -1 -f rawvideo
+/// -pix_fmt gray -s <target W>x<H> -r <clip fps> -i
+/// <mask_dir>/mask-<spec index>.raw` -- interleaved counting, so
+/// the graph's `[i:v]` refs (built with the same counting in the
+/// chain callers) stay aligned, and the single gray frame loops
+/// under the chain's `trim` window. The builders reject masked
+/// specs before reaching here with `mask_dir` `None`, so the
+/// `is_some` guard below is only the alignment-safe fallback for
+/// the unmasked majority (`None` emits the legacy tail
+/// byte-identically).
 fn export_args_with_filter_graph(
     clips: &[ExportClipSpec],
     output: &Path,
     graph: &str,
     map_label: &str,
+    mask_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
     push(&mut args, "-y");
-    for clip in clips {
+    // The matte raster size: the chain's scale target (the first
+    // spec's dimensions, as in every builder calling this tail).
+    let (target_width, target_height) = (clips[0].width, clips[0].height);
+    for (spec_index, clip) in clips.iter().enumerate() {
         // T2559: black gap segments are filtergraph `color` sources,
         // not inputs -- skipping them keeps the `[i:v]` input refs in
         // the graph (counted over file inputs only) aligned. The
@@ -3836,6 +4085,32 @@ fn export_args_with_filter_graph(
         // inputs only.
         push_pair(&mut args, "-protocol_whitelist", "file");
         push_pair(&mut args, "-i", clip.source.as_os_str().to_os_string());
+        // T2641: the masked clip's gray matte follows its own input
+        // (interleaved `[i:v]` counting, mirrored by the chain
+        // callers). `-stream_loop -1` repeats the single written
+        // frame endlessly under the chain's trim window; `-r` is
+        // the spec's (validated, masked) project fps.
+        if !clip.masks.is_empty() {
+            if let Some(mask_dir) = mask_dir {
+                push_pair(&mut args, "-protocol_whitelist", "file");
+                push_pair(&mut args, "-stream_loop", "-1");
+                push_pair(&mut args, "-f", "rawvideo");
+                push_pair(&mut args, "-pix_fmt", "gray");
+                push_pair(
+                    &mut args,
+                    "-s",
+                    &format!("{target_width}x{target_height}"),
+                );
+                push_pair(&mut args, "-r", &format_concat_sec(clip.fps));
+                push_pair(
+                    &mut args,
+                    "-i",
+                    export_mask_path(mask_dir, spec_index)
+                        .as_os_str()
+                        .to_os_string(),
+                );
+            }
+        }
     }
     push_pair(&mut args, "-filter_complex", graph);
     push_pair(&mut args, "-map", map_label);
@@ -3894,6 +4169,7 @@ fn build_overlay_concat_export_args(
     clips: &[ExportClipSpec],
     base_count: usize,
     output: &Path,
+    mask_dir: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     let (target_width, target_height) = (clips[0].width, clips[0].height);
     let base = &clips[..base_count];
@@ -3914,6 +4190,11 @@ fn build_overlay_concat_export_args(
         if export_spec_is_black_gap(clip) {
             graph.push_str(&black_gap_chain(clip, target_width, target_height, &label));
         } else {
+            // T2641: a masked base clip also consumes the matte
+            // input right after its own (`mask_dir` is `Some`
+            // whenever any spec is masked -- the caller rejects
+            // that combination before reaching this builder).
+            let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
             graph.push_str(&concat_export_clip_chain(
                 input_index,
                 clip,
@@ -3921,8 +4202,9 @@ fn build_overlay_concat_export_args(
                 target_height,
                 &label,
                 false,
+                mask_input_index,
             ));
-            input_index += 1;
+            input_index += 1 + usize::from(mask_input_index.is_some());
         }
     }
     if !single_base {
@@ -3935,14 +4217,17 @@ fn build_overlay_concat_export_args(
     // Overlay inputs, then the sequential overlay fold.
     for (index, clip) in overlays.iter().enumerate() {
         graph.push(';');
+        // T2641: same interleaved matte counting as the base loop.
+        let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
         graph.push_str(&overlay_export_clip_chain(
             input_index,
             clip,
             target_width,
             target_height,
             &format!("ov{index}"),
+            mask_input_index,
         ));
-        input_index += 1;
+        input_index += 1 + usize::from(mask_input_index.is_some());
     }
     let mut acc_label = "vbase".to_string();
     for (index, clip) in overlays.iter().enumerate() {
@@ -3961,7 +4246,9 @@ fn build_overlay_concat_export_args(
         acc_label = out_label;
     }
 
-    Ok(export_args_with_filter_graph(clips, output, &graph, "[vout]"))
+    Ok(export_args_with_filter_graph(
+        clips, output, &graph, "[vout]", mask_dir,
+    ))
 }
 
 /// Build the ffmpeg argv (without the program name) for a P0 cuts-only
@@ -4035,6 +4322,14 @@ fn build_overlay_concat_export_args(
 ///   fold's `format=yuva420p`; absent/disabled keys emit nothing,
 ///   so unkeyed argv is byte-identical to before. Malformed
 ///   enabled keys and keys on black gap segments are named `Err`s.
+/// - Per-clip static masks (T2641): a spec's `masks` renders AFTER
+///   its `scale=` (see [`build_concat_export_args_with_masks`]) as
+///   a `premultiply`/`alphamerge` splice against a per-clip gray
+///   rawvideo matte input; this plain builder rejects any masked
+///   spec by name (the matte needs a temp directory) instead of
+///   silently exporting unmatted. Unsupported mask shapes and
+///   masks on black gap segments are named `Err`s in either
+///   builder.
 /// - Black gap segments (T2559, see [`export_spec_is_black_gap`]):
 ///   a spec with an empty `source` contributes no `-i` input and
 ///   renders as `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[v{i}]`
@@ -4058,6 +4353,21 @@ pub fn build_concat_export_args(
     clips: &[ExportClipSpec],
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
+    build_concat_export_args_inner(clips, output, None)
+}
+
+/// Shared core of [`build_concat_export_args`] and
+/// [`build_concat_export_args_with_masks`] (T2641): the legacy body
+/// above, with `mask_dir` threading the matte-input emission. A
+/// masked spec with `mask_dir` `None` is a named `Err` here (after
+/// the shared eligibility validation), never a silently unmatted
+/// export; `Some` with no masked spec emits byte-identical argv to
+/// the plain builder (the directory is unused).
+fn build_concat_export_args_inner(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
     if clips.is_empty() {
         return Err(
             "clips must not be empty: at least one ExportClipSpec is required".to_string(),
@@ -4067,6 +4377,16 @@ pub fn build_concat_export_args(
         return Err("output must not be empty".to_string());
     }
     validate_concat_export_clips(clips, false)?;
+    if mask_dir.is_none() {
+        if let Some(index) = clips.iter().position(|clip| !clip.masks.is_empty()) {
+            return Err(format!(
+                "clips[{index}].masks requires a mask temp directory: use \
+                 build_concat_export_args_with_masks so the static matte is \
+                 supplied as a rawvideo input (the plain builder never drops \
+                 masks silently)"
+            ));
+        }
+    }
 
     // T2576 role partition: `[base..., overlay...]` or all-base.
     // The all-base shape falls through to the legacy graph below
@@ -4095,7 +4415,7 @@ pub fn build_concat_export_args(
         ));
     }
     if base_count < clips.len() {
-        return build_overlay_concat_export_args(clips, base_count, output);
+        return build_overlay_concat_export_args(clips, base_count, output, mask_dir);
     }
 
     // Scale target: the first clip's dimensions, for every input.
@@ -4118,6 +4438,10 @@ pub fn build_concat_export_args(
         if export_spec_is_black_gap(clip) {
             graph.push_str(&black_gap_chain(clip, target_width, target_height, &label));
         } else {
+            // T2641: a masked clip also consumes its matte input
+            // immediately after its own (same interleaved counting
+            // `export_args_with_filter_graph` emits).
+            let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
             graph.push_str(&concat_export_clip_chain(
                 input_index,
                 clip,
@@ -4125,8 +4449,9 @@ pub fn build_concat_export_args(
                 target_height,
                 &label,
                 false,
+                mask_input_index,
             ));
-            input_index += 1;
+            input_index += 1 + usize::from(mask_input_index.is_some());
         }
     }
     if !single {
@@ -4137,7 +4462,9 @@ pub fn build_concat_export_args(
         graph.push_str(&format!("concat=n={}:v=1:a=0[v]", clips.len()));
     }
 
-    Ok(export_args_with_filter_graph(clips, output, &graph, "[v]"))
+    Ok(export_args_with_filter_graph(
+        clips, output, &graph, "[v]", mask_dir,
+    ))
 }
 
 /// Build the ffmpeg argv for a Model-B xfade export (T2462): like
@@ -4224,8 +4551,28 @@ pub fn build_xfade_export_args(
     joins: &[Option<XfadeJoin>],
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
+    build_xfade_export_args_inner(clips, joins, output, None)
+}
+
+/// Shared core of [`build_xfade_export_args`] and
+/// [`build_xfade_export_args_with_masks`] (T2641): the legacy body
+/// below, with `mask_dir` threading the matte-input emission
+/// through the shared [`concat_export_clip_chain`] (the single
+/// splice both builders use). Delegations route through
+/// [`build_concat_export_args_inner`] with the same `mask_dir`, so
+/// an all-`None` `joins` slice builds the masked concat argv
+/// byte-identically to [`build_concat_export_args_with_masks`]; a
+/// masked spec with `mask_dir` `None` rejects by name here too
+/// (on the active-joins path after validation, on the delegated
+/// path inside the concat core).
+fn build_xfade_export_args_inner(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
     if clips.is_empty() {
-        return build_concat_export_args(clips, output);
+        return build_concat_export_args_inner(clips, output, mask_dir);
     }
     if joins.len() + 1 != clips.len() {
         return Err(format!(
@@ -4240,7 +4587,7 @@ pub fn build_xfade_export_args(
         return Err("output must not be empty".to_string());
     }
     if !xfade_joins_active(joins) {
-        return build_concat_export_args(clips, output);
+        return build_concat_export_args_inner(clips, output, mask_dir);
     }
     // T2576: an overlay spec has no slot in the join fold (the fold
     // butt-joins/xfades ONE stream; overlay compositing happens on
@@ -4273,23 +4620,42 @@ pub fn build_xfade_export_args(
         ));
     }
     validate_concat_export_clips(clips, true)?;
+    if mask_dir.is_none() {
+        if let Some(index) = clips.iter().position(|clip| !clip.masks.is_empty()) {
+            return Err(format!(
+                "clips[{index}].masks requires a mask temp directory: use \
+                 build_xfade_export_args_with_masks so the static matte is \
+                 supplied as a rawvideo input (the plain builder never drops \
+                 masks silently)"
+            ));
+        }
+    }
 
     // Scale target: the first clip's dimensions, for every input
     // (as in the concat builder).
     let (target_width, target_height) = (clips[0].width, clips[0].height);
     let mut graph = String::new();
+    // T2641: ffmpeg input indices count file inputs plus each
+    // masked clip's matte input (interleaved right after its clip,
+    // as `export_args_with_filter_graph` emits them), so the
+    // per-input index is a counter here, not the spec index (the
+    // `[v{index}]` labels stay per spec).
+    let mut input_index = 0usize;
     for (index, clip) in clips.iter().enumerate() {
         if index > 0 {
             graph.push(';');
         }
+        let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
         graph.push_str(&concat_export_clip_chain(
-            index,
+            input_index,
             clip,
             target_width,
             target_height,
             &format!("v{index}"),
             true,
+            mask_input_index,
         ));
+        input_index += 1 + usize::from(mask_input_index.is_some());
     }
 
     // Fold left to right over the joins, tracking the accumulated
@@ -4335,7 +4701,9 @@ pub fn build_xfade_export_args(
         acc_label = out_label;
     }
 
-    Ok(export_args_with_filter_graph(clips, output, &graph, "[v]"))
+    Ok(export_args_with_filter_graph(
+        clips, output, &graph, "[v]", mask_dir,
+    ))
 }
 
 /// Build the ffmpeg argv for a P0 cuts-only concat export, with
@@ -4716,6 +5084,115 @@ pub fn build_xfade_export_args_with_lut_burnin(
     Ok(args)
 }
 
+/// Build the [`build_concat_export_args`] argv with static-mask
+/// support (T2641): every clip whose [`ExportClipSpec::masks`] is
+/// non-empty gains a gray8 rawvideo matte input --
+/// `-protocol_whitelist file -stream_loop -1 -f rawvideo
+/// -pix_fmt gray -s <target W>x<H> -r <clip fps> -i
+/// <mask_dir>/mask-<spec index>.raw` -- emitted immediately after
+/// the clip's own `-i`, and its per-input chain splices the matte
+/// AFTER `scale=` (after any xfade normalisation and colour
+/// grade): `[i:v]...[v{i}src];[m:v]trim=start=0:end=<span>,
+/// setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][v{i}mask];
+/// [v{i}src][v{i}mask]premultiply[v{i}]` on base specs (matte over
+/// black, the preview semantics) and
+/// `...[ov{j}src];[m:v]...[ov{j}mask];[ov{j}src][ov{j}mask]
+/// alphamerge[ov{j}]` on overlay specs (alpha survives into the
+/// overlay fold). The matte files themselves are written by
+/// [`write_clip_mask_raw_files`] (one rasterised gray frame per
+/// masked spec at the scale target -- the first spec's dims);
+/// this builder stays pure and only names them. With no masked
+/// spec the argv is byte-identical to [`build_concat_export_args`]
+/// (`mask_dir` is then unused). Errors are exactly the plain
+/// builder's (validation included), plus an empty `mask_dir`.
+///
+/// The post-scale splice point is deliberate: mask fractions are
+/// frame-relative so the matte is geometrically correct at canvas
+/// resolution, and the builder is probe-less (source dims are
+/// unknown here), so rasterising at the chain point's own
+/// dimensions is the only well-defined choice -- it also matches
+/// the preview rasterizer's `width`/`height` contract.
+pub fn build_concat_export_args_with_masks(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if mask_dir.as_os_str().is_empty() {
+        return Err("mask_dir must not be empty".to_string());
+    }
+    build_concat_export_args_inner(clips, output, Some(mask_dir))
+}
+
+/// [`build_concat_export_args_with_masks`] with optional caption
+/// burn-in (T2641): the [`build_concat_export_args_with_burnin`]
+/// composition over the masked builder -- `None` delegates
+/// byte-identically to the masked argv, `Some` escapes the sidecar
+/// path first (its named `Err` propagates before any argv is
+/// built) and appends the `subtitles` segment LAST, on the masked
+/// graph's terminal label (the matte splices are per-input and
+/// never touch `[v]`/`[vout]`, so the surgery is unchanged).
+pub fn build_concat_export_args_with_masks_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_concat_export_args_with_masks(clips, output, mask_dir);
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_concat_export_args_with_masks(clips, output, mask_dir)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
+/// Build the [`build_xfade_export_args`] argv with static-mask
+/// support (T2641): the masked twin of
+/// [`build_concat_export_args_with_masks`] over the xfade builder.
+/// Masked inputs render through the same shared
+/// `concat_export_clip_chain` splice (after `scale=`, after the
+/// `fps=`/`format=yuv420p` xfade normalisation and any grade, as
+/// `premultiply` into `[v{i}]`), so masked labels feed the join
+/// fold exactly like unmasked ones and the `yuv420p` format
+/// agreement `xfade` requires is preserved. An inactive `joins`
+/// slice delegates to the masked concat builder byte-identically.
+/// Errors are exactly the plain xfade builder's, plus an empty
+/// `mask_dir`.
+pub fn build_xfade_export_args_with_masks(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if mask_dir.as_os_str().is_empty() {
+        return Err("mask_dir must not be empty".to_string());
+    }
+    build_xfade_export_args_inner(clips, joins, output, Some(mask_dir))
+}
+
+/// [`build_xfade_export_args_with_masks`] with optional caption
+/// burn-in (T2641): the [`build_xfade_export_args_with_burnin`]
+/// composition over the masked xfade builder (`None`
+/// byte-identical to the masked argv; `Some` escapes first and
+/// appends `subtitles` LAST after the join fold).
+pub fn build_xfade_export_args_with_masks_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_xfade_export_args_with_masks(clips, joins, output, mask_dir);
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_xfade_export_args_with_masks(clips, joins, output, mask_dir)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
 /// Run stage `'video'` of the native export pipeline
 /// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§8): spawn `ffmpeg`
 /// with the exact [`build_concat_export_args`] argv for `clips` into
@@ -5015,6 +5492,108 @@ pub fn run_xfade_stage_with_lut_burnin(
         burn_in_ass,
     )
     .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Static-mask variant of [`run_concat_stage`] (stage `'video'`,
+/// T2641): same exists-check-first order and `stage 'video': `
+/// errors, but the argv comes from
+/// [`build_concat_export_args_with_masks`], so each masked spec's
+/// matte is read from `mask_dir/mask-<spec index>.raw`. The caller
+/// owns writing those files first ([`write_clip_mask_raw_files`]
+/// into a [`TempExportDir`] is the orchestrated shape); this
+/// runner only spawns. With no masked spec it spawns exactly
+/// [`run_concat_stage`]'s argv.
+pub fn run_concat_stage_with_masks(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks(clips, output, mask_dir)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked caption-burn-in variant of [`run_concat_stage_with_masks`]
+/// (stage `'video'`, T2641): the argv is built by
+/// [`build_concat_export_args_with_masks_burnin`] with `mask_dir`
+/// and `burn_in_ass` threaded through (`None` burn-in spawns
+/// exactly [`run_concat_stage_with_masks`]'s argv). Same
+/// exists-check-first order and errors; like its burn-in siblings
+/// it probes for no filter.
+pub fn run_concat_stage_with_masks_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_burnin(clips, output, mask_dir, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Static-mask variant of [`run_xfade_stage`] (stage `'video'`,
+/// T2641): the argv is built by [`build_xfade_export_args_with_masks`]
+/// for `clips` + `joins` with matte files under `mask_dir` (written
+/// beforehand by the caller, see [`write_clip_mask_raw_files`]);
+/// an all-`None` `joins` spawns exactly
+/// [`run_concat_stage_with_masks`]'s argv by delegation. Same
+/// exists-check-first order and errors.
+pub fn run_xfade_stage_with_masks(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks(clips, joins, output, mask_dir)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked caption-burn-in variant of [`run_xfade_stage_with_masks`]
+/// (stage `'video'`, T2641): the argv is built by
+/// [`build_xfade_export_args_with_masks_burnin`] (`None` burn-in
+/// spawns exactly [`run_xfade_stage_with_masks`]'s argv; `Some`
+/// appends the post-fold `subtitles` segment). Same
+/// exists-check-first order and errors; probes for no filter.
+pub fn run_xfade_stage_with_masks_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_xfade_export_args_with_masks_burnin(clips, joins, output, mask_dir, burn_in_ass)
+            .map_err(|e| format!("stage 'video': {e}"))?;
     run_video_filter_stage_args(ffmpeg, &args, output)
 }
 
@@ -6336,6 +6915,17 @@ impl TempExportDir {
         self.path.join(format!("stabilized-{clip_index}.mp4"))
     }
 
+    /// Stage `'video'` static-matte scratch for the spec at
+    /// `clip_index` (`mask-{index}.raw`, T2641): one gray8 frame
+    /// (the spec builders' scale target -- the first spec's
+    /// `width`x`height`) that the `*_with_masks` builders read as
+    /// a `-stream_loop -1` rawvideo input. The guard only names
+    /// the path -- [`write_clip_mask_raw_files`] creates the file.
+    /// Dies with the directory.
+    pub fn mask_raw_path(&self, clip_index: usize) -> PathBuf {
+        export_mask_path(&self.path, clip_index)
+    }
+
     /// Stage `'sei'` output (T2330 M2+M3): the captioned copy of
     /// stage `'mux'`'s [`Self::partial_output_path`] after
     /// [`embed_sei_into_mp4_file`] grows the captioned samples
@@ -6423,6 +7013,77 @@ impl TempExportDir {
             }
         }
     }
+}
+
+/// Write the static-matte raw files stage `'video'` consumes for
+/// the masked specs in `clips` (T2641): for every spec with a
+/// non-empty [`ExportClipSpec::masks`], rasterise its combined
+/// visibility matte at the scale target (the first spec's
+/// `width`x`height` -- the dimensions every per-input chain
+/// scales to before the post-scale matte splice) via
+/// `crate::preview::rasterize_mask_alpha` at time `0.0` (keyframed
+/// masks reject by name first, so the static path is the only
+/// path left to read) and write the single gray8 plane to
+/// `temp.mask_raw_path(spec_index)`. The builders loop that one
+/// frame with `-stream_loop -1` under each clip's trim window, so
+/// the file never holds more than one frame however long the clip
+/// runs. Unmasked specs write nothing; with no masked spec this
+/// is an `Ok` no-op (no file, no spawn -- the rasterizer is pure
+/// CPU work over the spec vec). Files die with `temp`'s `Drop`
+/// like every other scratch file in the tree.
+///
+/// Every `Err` is `stage 'video': `-prefixed exactly once:
+/// a masked black gap segment (no source to matte), an
+/// unsupported mask shape (see `mask_unsupported_reason` -- the
+/// same named rejects the extractor and builders make, repeated
+/// here so a hand-built spec written through this fn fails before
+/// ffmpeg is spawned on a missing matte), a rasterization that
+/// yields no plane at the target dims, or the write itself.
+pub fn write_clip_mask_raw_files(
+    clips: &[ExportClipSpec],
+    temp: &TempExportDir,
+) -> Result<(), String> {
+    let Some(first) = clips.first() else {
+        return Ok(());
+    };
+    let (target_width, target_height) = (first.width, first.height);
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.masks.is_empty() {
+            continue;
+        }
+        if export_spec_is_black_gap(clip) {
+            return Err(format!(
+                "stage 'video': clips[{index}] is a black gap segment (empty \
+                 source) but masks are requested: there is no source to matte"
+            ));
+        }
+        for mask in &clip.masks {
+            if let Some(reason) = mask_unsupported_reason(mask) {
+                return Err(format!(
+                    "stage 'video': clips[{index}].masks (mask {}): {reason}",
+                    mask.id
+                ));
+            }
+        }
+        let Some(alpha) =
+            crate::preview::rasterize_mask_alpha(&clip.masks, target_width, target_height, 0.0)
+        else {
+            return Err(format!(
+                "stage 'video': clips[{index}].masks rasterized to no alpha \
+                 plane at the {target_width}x{target_height} scale target \
+                 (no rasterizable visibility mask)"
+            ));
+        };
+        let path = temp.mask_raw_path(index);
+        fs::write(&path, &alpha).map_err(|e| {
+            format!(
+                "stage 'video': failed to write mask raw file '{}' for \
+                 clips[{index}]: {e}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl Drop for TempExportDir {
@@ -6525,7 +7186,12 @@ pub struct NativeExportStages {
 /// stage 'loudness'  (only when `stages.loudness_two_pass` and a WAV
 ///                   was produced)
 ///                   run_loudnorm_two_pass_stage(wav, loudnorm_wav_path)
-/// stage 'video'     run_concat_stage_with_burnin(prepared specs,
+/// stage 'video'     (T2641: when any prepared spec carries masks,
+///                     `write_clip_mask_raw_files` first writes the
+///                     gray matte planes into `temp`, then the
+///                     `*_with_masks_burnin` runners below read them
+///                     from `temp.path()`)
+///                     run_concat_stage_with_burnin(prepared specs,
 ///                     temp.video_path_for_format(settings.format),
 ///                     stages.burn_in_ass)
 /// stage 'mux'       run_final_mux_stage(video, wav_opt, partial)
@@ -6645,12 +7311,40 @@ pub fn run_native_export_stages(
     // parallel to them); empty/all-`None` joins keep the plain
     // concat runner byte-identically.
     let video_path = temp.video_path_for_format(settings.format);
+    // T2641: static masks ride temp rawvideo files. Written here,
+    // inside stage 'video' prep (after stabilize/mixdown/loudness,
+    // before the spawn), so a mask write failure is already
+    // stage-'video'-prefixed and no ffmpeg run is spent on a
+    // half-matted spec set; the files die with `temp`'s Drop.
+    let has_masks = prepared_specs.iter().any(|clip| !clip.masks.is_empty());
+    if has_masks {
+        write_clip_mask_raw_files(&prepared_specs, temp)?;
+    }
     if xfade_joins_active(&stages.xfade_joins) {
-        run_xfade_stage_with_burnin(
+        if has_masks {
+            run_xfade_stage_with_masks_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &stages.xfade_joins,
+                &video_path,
+                temp.path(),
+                stages.burn_in_ass.as_deref(),
+            )?;
+        } else {
+            run_xfade_stage_with_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &stages.xfade_joins,
+                &video_path,
+                stages.burn_in_ass.as_deref(),
+            )?;
+        }
+    } else if has_masks {
+        run_concat_stage_with_masks_burnin(
             ffmpeg,
             &prepared_specs,
-            &stages.xfade_joins,
             &video_path,
+            temp.path(),
             stages.burn_in_ass.as_deref(),
         )?;
     } else {
@@ -9236,6 +9930,7 @@ fn transform_nested_video_specs(
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role,
             });
         } else {
@@ -9254,6 +9949,7 @@ fn transform_nested_video_specs(
                 color_grading: spec.color_grading,
                 crop: spec.crop,
                 chroma_key: spec.chroma_key,
+                masks: spec.masks,
                 role,
             });
         }
@@ -10255,6 +10951,12 @@ fn export_specs_from_project_core(
                 ));
             }
         }
+        // Static masks (T2641): the clip's stored visibility masks
+        // clone onto every spec below (like chroma) and render per
+        // input after `scale=`; unsupported shapes (effects masks,
+        // track mattes, unknown types, keyframed masks) reject by
+        // name -- never a silent drop of the matte.
+        let masks = extractor_clip_masks(project, &clip.id)?;
         // Stabilization: accepted when ENABLED (the inspector
         // bridge's legacy `{enabled, strength}` subset is the one
         // source of truth -- disabled effects precedent: a
@@ -10352,6 +11054,14 @@ fn export_specs_from_project_core(
                      chroma_key on a nest clip is not supported yet (cuts-only P0 \
                      nested expansion carries each inner clip's own chroma key); \
                      remove the key or un-nest the sequence, then export again"
+                ));
+            }
+            if !masks.is_empty() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     masks on a nest clip are not supported yet (cuts-only P0 \
+                     nested expansion carries each inner clip's own masks); \
+                     remove the masks or un-nest the sequence, then export again"
                 ));
             }
             if stabilization.is_some() {
@@ -10507,6 +11217,7 @@ fn export_specs_from_project_core(
                         color_grading: clip.color_grading.clone(),
                         crop: clip.transform.crop.clone(),
                         chroma_key: chroma_key.clone(),
+                        masks: masks.clone(),
                         role: selected_role,
                     },
                 ));
@@ -10676,6 +11387,7 @@ fn export_specs_from_project_core(
                     color_grading: spec.color_grading.clone(),
                     crop: spec.crop.clone(),
                     chroma_key: spec.chroma_key.clone(),
+                    masks: spec.masks.clone(),
                     role: spec.role,
                 },
             ));
@@ -15504,6 +16216,7 @@ mod tests {
             color_grading: None,
             crop: None,
             chroma_key: None,
+            masks: Vec::new(),
             role: ClipRole::Base,
         }
     }
@@ -18508,6 +19221,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -18523,6 +19237,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
             ]
@@ -18850,6 +19565,485 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    // --- per-clip static masks (T2641) ---------------------------------
+
+    fn export_test_mask(clip_id: &str, mask_id: &str) -> model::ProjectMask {
+        model::ProjectMask {
+            id: mask_id.to_string(),
+            clip_id: clip_id.to_string(),
+            mask_type: "drawn".to_string(),
+            path: model::BezierPath {
+                points: [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
+                    .into_iter()
+                    .map(|(x, y)| model::BezierPoint {
+                        x,
+                        y,
+                        handle_in: None,
+                        handle_out: None,
+                        extra: Default::default(),
+                    })
+                    .collect(),
+                closed: true,
+                extra: Default::default(),
+            },
+            feathering: 0.0,
+            inverted: false,
+            expansion: 0.0,
+            opacity: 1.0,
+            keyframes: Vec::new(),
+            source_clip_id: None,
+            matte_source: None,
+            combine: None,
+            applies_to: None,
+            space: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn export_test_mask_keyframe(path: &model::BezierPath) -> model::MaskKeyframe {
+        model::MaskKeyframe {
+            id: "kf-0".to_string(),
+            time: 0.0,
+            path: path.clone(),
+            easing: "linear".to_string(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn build_concat_export_args_with_masks_two_clip_golden_premultiply() {
+        // T2641 golden: the masked first clip's matte input is
+        // interleaved right after its own `-i` (clip b renumbers to
+        // input 2), and the post-scale splice is
+        // `[v0src][v0mask]premultiply[v0]` between the scale chain
+        // and the concat fold.
+        let mut masked = concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked.clone(), concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720)];
+        let args = build_concat_export_args_with_masks(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("masked concat builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0src];[1:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]premultiply[v0];[2:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        // The matte input options sit contiguously after a.mp4's
+        // `-i a.mp4` and before b.mp4's whitelist: looped gray8 at
+        // the scale target (first spec dims) and the clip fps.
+        let mask_path = Path::new("maskdir")
+            .join("mask-0.raw")
+            .to_string_lossy()
+            .into_owned();
+        let at = a.iter().position(|x| x == "-stream_loop").expect("mask input");
+        assert_eq!(
+            a[at - 2..at + 12].join(" "),
+            format!(
+                "-protocol_whitelist file -stream_loop -1 -f rawvideo \
+                 -pix_fmt gray -s 1920:1080 -r 30 -i {mask_path}"
+            )
+        );
+        // The plain builder refuses the same specs by name instead
+        // of exporting unmatted.
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("plain builder must reject masked specs");
+        assert!(
+            err.starts_with("clips[0].masks requires a mask temp directory")
+                && err.contains("build_concat_export_args_with_masks"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_with_masks_single_and_unmasked_identity() {
+        // Single masked clip: `[vsrc]`/`[vmask]` intermediates into
+        // the direct `[v]` label (no concat node).
+        let mut masked = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let args = build_concat_export_args_with_masks(
+            &[masked],
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("single masked clip builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[vsrc];[1:v]trim=start=0:end=2,setpts=PTS-STARTPTS[vmask];[vsrc][vmask]premultiply[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[v]"), "{}", a.join(" "));
+
+        // No masked spec: the masked builder is byte-identical to
+        // the plain builder and emits no matte input.
+        let plain = [concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080)];
+        assert_eq!(
+            build_concat_export_args_with_masks(
+                &plain,
+                Path::new("joined.mp4"),
+                Path::new("maskdir")
+            )
+            .expect("unmasked with_masks builds"),
+            build_concat_export_args(&plain, Path::new("joined.mp4"))
+                .expect("unmasked plain builds")
+        );
+        // Empty mask_dir rejects by name.
+        let err = build_concat_export_args_with_masks(
+            &plain,
+            Path::new("joined.mp4"),
+            Path::new(""),
+        )
+        .expect_err("empty mask_dir must fail");
+        assert!(err.contains("mask_dir must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn build_concat_export_args_with_masks_splice_after_crop_chroma_scale() {
+        // The matte splice is POST-scale (after crop/chroma, which
+        // stay pre-scale): crop < colorkey < scale < premultiply.
+        let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        clip.crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        clip.chroma_key = Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5));
+        clip.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let args = build_concat_export_args_with_masks(
+            &[clip],
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("crop+chroma+mask builds");
+        let graph = str_args(&args).join(" ");
+        let order = ["crop=iw", "colorkey=", "scale=1280:720", "premultiply[v]"]
+            .map(|needle| graph.find(needle).expect("segment present"));
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "splice order crop < chroma < scale < matte: {graph}"
+        );
+    }
+
+    #[test]
+    fn build_xfade_export_args_with_masks_golden_premultiply_before_join() {
+        use crate::transitions::TransitionAlignment;
+        // T2641: the shared concat chain carries the matte splice
+        // on the xfade path too -- after `scale=`/fps/format
+        // normalisation, `premultiply` into `[v0]`, then the join
+        // fold consumes the matted label unchanged; clip b is
+        // input 2. An inactive join delegates to the masked concat.
+        let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked, concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080)];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let args = build_xfade_export_args_with_masks(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("masked xfade builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0src];[1:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS[v0mask];[v0src][v0mask]premultiply[v0];[2:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert_eq!(
+            build_xfade_export_args_with_masks(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                Path::new("maskdir")
+            )
+            .expect("inactive joins delegate"),
+            build_concat_export_args_with_masks(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir")
+            )
+            .expect("masked concat builds")
+        );
+        // The plain xfade builder refuses masked specs by name.
+        let err = build_xfade_export_args(&clips, &joins, Path::new("joined.mp4"))
+            .expect_err("plain xfade must reject masked specs");
+        assert!(
+            err.starts_with("clips[0].masks requires a mask temp directory")
+                && err.contains("build_xfade_export_args_with_masks"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_with_masks_overlay_alphamerge_golden() {
+        // T2641 overlay spelling: the masked overlay merges with
+        // `alphamerge` (alpha survives `format=yuva420p` into the
+        // fold); clip and matte both carry the PTS shift; the
+        // matte is input 2, named by the overlay spec's slice
+        // index (`mask-1.raw`).
+        let base = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        overlay.masks = vec![export_test_mask("clip-ov", "mask-ov")];
+        let clips = [base, overlay];
+        let args = build_concat_export_args_with_masks(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect("masked overlay builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0src];[2:v]trim=start=0:end=1,setpts=PTS-STARTPTS,setpts=PTS+0.5/TB[ov0mask];[ov0src][ov0mask]alphamerge[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(a.join(" ").contains("mask-1.raw"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_concat_export_args_mask_shapes_rejected_named() {
+        // Each unsupported shape rejects with its mask named (the
+        // plain builder's validation runs before the mask-dir
+        // requirement, so these land identically either way).
+        let mut effects = export_test_mask("clip-a", "mask-a");
+        effects.applies_to = Some("effects".to_string());
+        let mut track_type = export_test_mask("clip-a", "mask-a");
+        track_type.mask_type = "track-matte".to_string();
+        let mut track_source = export_test_mask("clip-a", "mask-a");
+        track_source.source_clip_id = Some("clip-9".to_string());
+        let mut unknown = export_test_mask("clip-a", "mask-a");
+        unknown.mask_type = "scribble".to_string();
+        let mut keyframed = export_test_mask("clip-a", "mask-a");
+        let kf = export_test_mask_keyframe(&keyframed.path.clone());
+        keyframed.keyframes = vec![kf];
+        for (mask, needle) in [
+            (effects, "appliesTo \"effects\""),
+            (track_type, "track-matte masks (sourceClipId)"),
+            (track_source, "track-matte masks (sourceClipId)"),
+            (unknown, "unknown mask type \"scribble\""),
+            (
+                keyframed,
+                "keyframed masks are not supported by the native exporter yet",
+            ),
+        ] {
+            let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+            clip.masks = vec![mask];
+            let err = build_concat_export_args(&[clip], Path::new("joined.mp4"))
+                .expect_err("unsupported mask shape must reject");
+            assert!(
+                err.starts_with("clips[0].masks[0] (mask mask-a):") && err.contains(needle),
+                "{err}"
+            );
+        }
+        // Masks on a black gap segment: no source to matte.
+        let mut gap = black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0);
+        gap.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let err = build_concat_export_args_with_masks(
+            &[gap],
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+        )
+        .expect_err("masked gap segment must reject");
+        assert!(
+            err.contains("black gap segment") && err.contains("masks are requested"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_masks_carried_and_rejected_named() {
+        // Stored visibility mask on clip-a clones onto spec 0 only,
+        // survives the ranged trim, and builds through the masked
+        // builder.
+        let expected = export_test_mask("clip-a", "mask-a");
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        project.masks.push(expected.clone());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("masked clip extracts (T2641)");
+        assert_eq!(video[0].masks, vec![expected.clone()]);
+        assert!(video[1].masks.is_empty());
+        assert!(build_concat_export_args_with_masks(
+            &video,
+            Path::new("joined.mp4"),
+            Path::new("maskdir")
+        )
+        .is_ok());
+        let (ranged, _, _, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("ranged masked slice extracts");
+        assert_eq!(ranged[0].masks, vec![expected]);
+
+        // Unsupported shapes reject at extract, mask named.
+        let mut effects = export_test_mask("clip-a", "mask-a");
+        effects.applies_to = Some("effects".to_string());
+        let mut keyframed = export_test_mask("clip-a", "mask-a");
+        let kf = export_test_mask_keyframe(&keyframed.path.clone());
+        keyframed.keyframes = vec![kf];
+        let mut track = export_test_mask("clip-a", "mask-a");
+        track.mask_type = "track-matte".to_string();
+        track.source_clip_id = Some("clip-b".to_string());
+        for (mask, needle) in [
+            (effects, "appliesTo \"effects\""),
+            (
+                keyframed,
+                "keyframed masks are not supported by the native exporter yet",
+            ),
+            (track, "track-matte masks (sourceClipId)"),
+        ] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            project.masks.push(mask);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("unsupported mask shape must reject at extract");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a: mask mask-a:")
+                    && err.contains(needle),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_clip_mask_raw_files_writes_one_gray_frame() {
+        // Writer contract: one gray8 plane per masked spec at the
+        // first spec's dims, deterministic `mask-{index}.raw`
+        // names under the temp dir, nothing for unmasked specs.
+        let temp = TempExportDir::create("mask-writer").expect("temp dir");
+        let mut masked = concat_clip("a.mp4", 0.0, 1.0, 0.0, 4, 2);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let plain = concat_clip("b.mp4", 0.0, 1.0, 1.0, 4, 2);
+        write_clip_mask_raw_files(&[masked, plain], &temp).expect("mask files write");
+        let path = temp.mask_raw_path(0);
+        assert_eq!(path.file_name().unwrap(), "mask-0.raw");
+        assert_eq!(
+            std::fs::read(&path).expect("mask file readable"),
+            vec![255, 255, 0, 0, 255, 255, 0, 0],
+            "left-half matte at 4x2"
+        );
+        assert!(!temp.mask_raw_path(1).exists(), "unmasked spec writes nothing");
+
+        // No masked spec: Ok no-op, no file.
+        let temp = TempExportDir::create("mask-writer-none").expect("temp dir");
+        let plain = concat_clip("b.mp4", 0.0, 1.0, 0.0, 4, 2);
+        write_clip_mask_raw_files(&[plain], &temp).expect("unmasked write is a no-op");
+        assert!(!temp.mask_raw_path(0).exists());
+
+        // Unsupported shape: named stage-'video' Err before any
+        // file for that clip is written.
+        let temp = TempExportDir::create("mask-writer-effects").expect("temp dir");
+        let mut effects = export_test_mask("clip-a", "mask-a");
+        effects.applies_to = Some("effects".to_string());
+        let mut clip = concat_clip("a.mp4", 0.0, 1.0, 0.0, 4, 2);
+        clip.masks = vec![effects];
+        let err = write_clip_mask_raw_files(&[clip], &temp)
+            .expect_err("effects mask must reject in the writer");
+        assert!(
+            err.starts_with("stage 'video': clips[0].masks (mask mask-a):")
+                && err.contains("appliesTo \"effects\""),
+            "{err}"
+        );
+        assert!(!temp.mask_raw_path(0).exists());
+    }
+
+    #[test]
+    fn build_with_masks_burnin_composes_after_matte_splice() {
+        // Burn-in composes on the masked builders (per-input matte
+        // splices never touch the terminal labels): `None` is the
+        // masked argv, `Some` appends LAST after the matte.
+        use crate::transitions::TransitionAlignment;
+        let mut masked = concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked.clone(), concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720)];
+        assert_eq!(
+            build_concat_export_args_with_masks_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir"),
+                None
+            )
+            .expect("None burn-in delegates"),
+            build_concat_export_args_with_masks(
+                &clips,
+                Path::new("joined.mp4"),
+                Path::new("maskdir")
+            )
+            .expect("masked concat builds")
+        );
+        let args = build_concat_export_args_with_masks_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("masked burn-in builds");
+        let a = str_args(&args);
+        let graph = a.join(" ");
+        assert!(
+            graph.contains("premultiply[v0]"), "{graph}"
+        );
+        assert!(
+            graph.contains("concat=n=2:v=1:a=0[v];[v]subtitles='/tmp/captions.ass'[vout]"),
+            "{graph}"
+        );
+        assert!(
+            graph.find("premultiply").unwrap() < graph.find("subtitles=").unwrap(),
+            "{graph}"
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+
+        // Xfade twin: matte splice, join fold, then subtitles.
+        let mut masked = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let clips = [masked, concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080)];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let args = build_xfade_export_args_with_masks_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("masked xfade burn-in builds");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains("premultiply[v0];[2:v]")
+                && graph.contains("xfade=transition=fade:duration=1:offset=4.5[v];[v]subtitles='/tmp/captions.ass'[vout]"),
+            "{graph}"
+        );
     }
 
     #[test]
@@ -20969,6 +22163,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -20984,6 +22179,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
             ]
@@ -21031,6 +22227,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }]
         );
@@ -21065,6 +22262,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }]
         );
@@ -21100,6 +22298,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }]
         );
@@ -21366,6 +22565,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -21381,6 +22581,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    masks: Vec::new(),
                     role: ClipRole::Base,
                 },
             ]
@@ -21526,6 +22727,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }]
         );
@@ -21582,6 +22784,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }]
         );
@@ -22424,6 +23627,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                masks: Vec::new(),
                 role: ClipRole::Base,
             }
         );
