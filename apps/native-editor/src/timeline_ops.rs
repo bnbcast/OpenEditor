@@ -2191,8 +2191,9 @@ pub fn delete_clips_at_indices(clips: &mut Vec<TimelineClip>, indices: &[usize])
 /// Only the one containing clip splits per time — a linked-group
 /// partner on another track (or an overlapping clip later in slice
 /// order) is not cut, as in `split_at_playhead`; both pieces keep the
-/// original `group_id`, so a caller wanting every track cut loops
-/// per track.
+/// original `group_id`. A caller wanting a whole linked group cut
+/// at one time uses [`split_linked_at`] /
+/// [`split_selected_linked`] (T2541) instead of looping per track.
 ///
 /// Returns the number of splits actually performed (at most the
 /// number of distinct sanitized times). An empty `times`, an empty
@@ -2233,14 +2234,186 @@ fn split_once_at_time(clips: &mut Vec<TimelineClip>, at_sec: f64) -> bool {
     }) else {
         return false;
     };
-    let original = clips[index].clone();
+    split_one_at_index(clips, index, at_sec)
+}
+
+/// Split `clips[index]` at `at_sec` via the shared remnant builders
+/// (the single-split core extracted for T2541): the left piece
+/// replaces `clips[index]` and the right piece is inserted
+/// immediately after it. Returns `false`, leaving `clips`
+/// untouched, when `index` is out of range or the clip's sanitized
+/// span does not strictly contain `at_sec`. There is no id to
+/// mint — [`TimelineClip`] carries no id field, so the right piece
+/// is the remnant clone exactly as in [`split_once_at_time`]
+/// (derived `"(2)"` label, `group_id` and every other field
+/// carried verbatim).
+fn split_one_at_index(clips: &mut Vec<TimelineClip>, index: usize, at_sec: f64) -> bool {
+    let Some(original) = clips.get(index).cloned() else {
+        return false;
+    };
     let (start_sec, end_sec) = edit_clip_span_sec(&original);
+    if !(start_sec < at_sec && at_sec < end_sec) {
+        return false;
+    }
     let left_piece = left_remnant_to(&original, at_sec);
     let right_piece =
         right_remnant_at(&original, at_sec, end_sec - at_sec, at_sec - start_sec);
     clips[index] = left_piece;
     clips.insert(index + 1, right_piece);
     true
+}
+
+// ---------------------------------------------------------------------------
+// T2541 (MIGRATION 3.4.3 remainder): linked-group split at one time
+// ---------------------------------------------------------------------------
+//
+// `split_clips_at_times` above cuts only the first containing clip
+// per time, so splitting one member of a linked A/V pair left its
+// partner whole and desynced the pair. The two ops below close
+// that gap over a non-empty `group_id` group (the same membership
+// test as `group_clip_indices` / `timeline::linked_indices`):
+// every member strictly containing the cut time is split there via
+// the extracted single-split core ([`split_one_at_index`]), so both
+// pieces of every split member keep the original `group_id` — the
+// right pieces stay linked to the same group, as in
+// `timeline::split_clip_at_time`.
+//
+// Web reference: `splitAt` in `packages/core/src/editing/
+// premiere-edits.ts:100-124` splits every clip on the given tracks
+// that straddles the time, and the web playhead split expands the
+// selection through its linked partners before splitting each
+// straddling id (`useKeyboardShortcuts.ts` `splitAtPlayhead` via
+// `getEditableTimelineSelection`, which honors the linked-selection
+// flag). Callers here pass that flag as `linked` to
+// [`split_selected_linked`]; with it off — or for an ungrouped
+// anchor — the op is exactly the single split.
+
+/// Split every member of the linked group `group_id` that strictly
+/// contains `at_sec` at `at_sec`, returning the final slice indices
+/// of the new right-hand pieces (in the originating members' slice
+/// order).
+///
+/// Members are found with [`group_clip_indices`] (same non-empty
+/// `group_id`, any track) *before* any mutation, then split in
+/// ascending slice order via [`split_one_at_index`] with a running
+/// insert offset, so each member is cut at the same absolute time
+/// regardless of earlier insertions shifting indices. A member
+/// whose sanitized span does not strictly contain the (sanitized)
+/// cut — outside it or exactly on either edge — is left untouched,
+/// as is every non-member, however many other clips contain the
+/// time. Both pieces of a split member keep the original
+/// `group_id` verbatim (the remnant builders clone the source
+/// clip; [`TimelineClip`] has no id field to mint).
+///
+/// `locked_tracks` names track indices that must not be edited
+/// (callers derive it from the timeline state's locked tracks —
+/// `timeline::can_edit_track` is the same predicate the blade
+/// emission/`timeline_ui_vec` applier gate on in `timeline.rs`): a
+/// member on a locked track is refused — skipped untouched — while
+/// unlocked members still split. Passing an empty slice disables
+/// lock gating, matching [`split_clips_at_times`], which has no
+/// lock concept.
+///
+/// Returns an empty vec, leaving `clips` untouched, when
+/// `group_id` is empty (empty-id clips are ungrouped, never a
+/// group), when `at_sec` is non-finite, when no clip carries the
+/// id, or when no member strictly contains the time. A negative
+/// finite `at_sec` sanitizes to `0.0` and so straddles nothing.
+pub fn split_linked_at(
+    clips: &mut Vec<TimelineClip>,
+    at_sec: f32,
+    group_id: &str,
+    locked_tracks: &[usize],
+) -> Vec<usize> {
+    if group_id.is_empty() || !at_sec.is_finite() || clips.is_empty() {
+        return Vec::new();
+    }
+    let cut_sec = sanitize_non_negative(at_sec) as f64;
+    let members = group_clip_indices(clips, group_id);
+    let mut right_indices: Vec<usize> = Vec::new();
+    // Ascending original indices plus the count of pieces inserted
+    // so far: a split at original `index` now sits at
+    // `index + inserted`, and its right piece lands right after it.
+    let mut inserted_before: usize = 0;
+    for index in members {
+        if locked_tracks.contains(&clips[index].track) {
+            continue;
+        }
+        let current_index = index + inserted_before;
+        if split_one_at_index(clips, current_index, cut_sec) {
+            right_indices.push(current_index + 1);
+            inserted_before += 1;
+        }
+    }
+    right_indices
+}
+
+/// [`split_linked_at`] for the group of the selected clip, or the
+/// single split when `linked` is off / the selected clip is
+/// ungrouped: `selected` is the positional selection used by
+/// `timeline.rs` (an index into `clips`), taken as a plain
+/// `Option<usize>` like [`nudge_selected`]. Returns the final
+/// slice indices of the new right-hand pieces (see
+/// [`split_linked_at`]); the originating/anchor clip's right piece
+/// is among them whenever it straddles the cut.
+///
+/// With `linked == true` and a selected clip carrying a non-empty
+/// [`TimelineClip::group_id`], the whole group is split via
+/// [`split_linked_at`] — including a straddling partner when the
+/// anchor itself does not straddle `at_sec` — mirroring the web
+/// playhead/blade split expanding through linked partners only
+/// when linked selection is on. With `linked == false`, or an
+/// ungrouped selected clip (`group_id: None`, or an empty id set
+/// by direct assignment), only the selected clip splits, exactly
+/// like the existing single split ([`split_one_at_index`]):
+/// byte-identical to the pre-T2541 behaviour, partners untouched.
+///
+/// Lock gating (`locked_tracks`, see [`split_linked_at`]): a
+/// selected clip on a locked track refuses the whole op (empty
+/// vec, untouched) — the same refusal as the blade tool emitting
+/// nothing for a locked clicked clip in `timeline.rs`. In the
+/// linked path a *partner* on a locked track is instead skipped
+/// per-member while the anchor and other unlocked members split.
+///
+/// `None` (no selection), a stale/out-of-range `selected`, or a
+/// non-finite `at_sec` addresses nothing and returns an empty vec
+/// with `clips` untouched.
+pub fn split_selected_linked(
+    clips: &mut Vec<TimelineClip>,
+    selected: Option<usize>,
+    at_sec: f32,
+    linked: bool,
+    locked_tracks: &[usize],
+) -> Vec<usize> {
+    let Some(clip_index) = selected else {
+        return Vec::new();
+    };
+    if !at_sec.is_finite() {
+        return Vec::new();
+    }
+    // Read (and clone) the anchor's group/track before mutating.
+    let Some(anchor) = clips.get(clip_index).cloned() else {
+        return Vec::new();
+    };
+    if locked_tracks.contains(&anchor.track) {
+        return Vec::new();
+    }
+    let group_id = anchor
+        .group_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_owned());
+    if linked {
+        if let Some(group_id) = group_id {
+            return split_linked_at(clips, at_sec, &group_id, locked_tracks);
+        }
+    }
+    let cut_sec = sanitize_non_negative(at_sec) as f64;
+    if split_one_at_index(clips, clip_index, cut_sec) {
+        vec![clip_index + 1]
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -5324,5 +5497,186 @@ mod tests {
         let mut empty: Vec<TimelineClip> = Vec::new();
         assert_eq!(split_clips_at_times(&mut empty, &[5.0]), 0);
         assert!(empty.is_empty());
+    }
+
+    // --- T2541: linked-group split -------------------------------------------
+
+    fn labelled_grouped(
+        track: usize,
+        start_sec: f32,
+        duration_sec: f32,
+        label: &str,
+        group_id: &str,
+    ) -> TimelineClip {
+        let mut value = grouped_on(track, start_sec, duration_sec, group_id);
+        value.label = label.to_owned();
+        value
+    }
+
+    #[test]
+    fn split_linked_at_splits_av_pair_at_same_offset_and_keeps_group() {
+        // Linked A/V pair 0..10 on tracks 0/1, plus an ungrouped
+        // neighbour also containing the cut, which must not split.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+            labelled_clip(2, 0.0, 10.0, "neighbour"),
+        ];
+        let neighbour = clips[2].clone();
+        let rights = split_linked_at(&mut clips, 4.0, "av-1", &[]);
+        // Video right piece lands at 1, audio's original index 1
+        // shifted to 2 by the first insert, so its right piece is 3.
+        assert_eq!(rights, vec![1, 3]);
+        assert_eq!(clips.len(), 5);
+        // Both members cut at the same absolute offset: 0..4 + 4..10.
+        for left in [0usize, 2] {
+            approx(clips[left].start_sec, 0.0);
+            approx(clips[left].duration_sec, 4.0);
+        }
+        for right in [1usize, 3] {
+            approx(clips[right].start_sec, 4.0);
+            approx(clips[right].duration_sec, 6.0);
+        }
+        assert_eq!(clips[0].label, "video");
+        assert_eq!(clips[1].label, "video (2)");
+        assert_eq!(clips[2].label, "audio");
+        assert_eq!(clips[3].label, "audio (2)");
+        assert_eq!(clips[0].track, 0);
+        assert_eq!(clips[3].track, 1);
+        // group_id preserved on both pieces of both members.
+        for index in [0usize, 1, 2, 3] {
+            assert_eq!(clips[index].group_id.as_deref(), Some("av-1"));
+        }
+        assert_eq!(clips[4], neighbour);
+    }
+
+    #[test]
+    fn split_linked_at_splits_only_the_straddling_member() {
+        // Video 0..10 straddles 4; its audio partner 20..30 does not.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 20.0, 10.0, "audio", "av-1"),
+        ];
+        let audio = clips[1].clone();
+        let rights = split_linked_at(&mut clips, 4.0, "av-1", &[]);
+        assert_eq!(rights, vec![1]);
+        assert_eq!(clips.len(), 3);
+        approx(clips[1].start_sec, 4.0);
+        approx(clips[1].duration_sec, 6.0);
+        assert_eq!(clips[1].group_id.as_deref(), Some("av-1"));
+        assert_eq!(clips[2], audio);
+        // Via the selected wrapper: anchor not straddling, partner
+        // straddling -> only the partner splits.
+        let mut clips = vec![
+            labelled_grouped(0, 20.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let video = clips[0].clone();
+        let rights = split_selected_linked(&mut clips, Some(0), 4.0, true, &[]);
+        assert_eq!(rights, vec![2]);
+        assert_eq!(clips[0], video);
+        approx(clips[1].duration_sec, 4.0);
+        approx(clips[2].start_sec, 4.0);
+        approx(clips[2].duration_sec, 6.0);
+    }
+
+    #[test]
+    fn split_selected_linked_off_or_ungrouped_is_the_single_split() {
+        // Linked off: only the selected clip splits, partner whole.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let audio = clips[1].clone();
+        let rights = split_selected_linked(&mut clips, Some(0), 4.0, false, &[]);
+        assert_eq!(rights, vec![1]);
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[2], audio);
+        // Linked on, ungrouped anchor: two `None`-group clips never
+        // link, so only the anchor splits (single-split regression).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 10.0, "a"),
+            labelled_clip(1, 0.0, 10.0, "b"),
+        ];
+        let b = clips[1].clone();
+        let rights = split_selected_linked(&mut clips, Some(0), 4.0, true, &[]);
+        assert_eq!(rights, vec![1]);
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[2], b);
+        // Linked on, grouped anchor: both pieces split (wrapper
+        // delegates to split_linked_at).
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let rights = split_selected_linked(&mut clips, Some(1), 4.0, true, &[]);
+        assert_eq!(rights, vec![1, 3]);
+        assert_eq!(clips.len(), 4);
+    }
+
+    #[test]
+    fn split_linked_noops_leave_clips_untouched() {
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let before = clips.clone();
+        // Empty / unknown group ids are never a group.
+        assert!(split_linked_at(&mut clips, 4.0, "", &[]).is_empty());
+        assert!(split_linked_at(&mut clips, 4.0, "nope", &[]).is_empty());
+        // Edges, outside, negative (sanitizes to 0.0) and non-finite
+        // cut times straddle nothing.
+        for at_sec in [0.0, 10.0, -1.0, 99.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                split_linked_at(&mut clips, at_sec, "av-1", &[]).is_empty(),
+                "at {at_sec}"
+            );
+            assert!(
+                split_selected_linked(&mut clips, Some(0), at_sec, true, &[]).is_empty(),
+                "selected at {at_sec}"
+            );
+        }
+        // No selection / stale selection.
+        assert!(split_selected_linked(&mut clips, None, 4.0, true, &[]).is_empty());
+        assert!(split_selected_linked(&mut clips, Some(9), 4.0, true, &[]).is_empty());
+        assert_eq!(clips, before);
+        // Empty vec.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(split_linked_at(&mut empty, 4.0, "av-1", &[]).is_empty());
+        assert!(split_selected_linked(&mut empty, Some(0), 4.0, true, &[]).is_empty());
+    }
+
+    #[test]
+    fn split_linked_locked_member_refused_per_existing_blade_semantics() {
+        // Partner locked: the locked member is skipped untouched,
+        // the unlocked member still splits.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let audio = clips[1].clone();
+        let rights = split_linked_at(&mut clips, 4.0, "av-1", &[1]);
+        assert_eq!(rights, vec![1]);
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[2], audio);
+        // Selected wrapper, partner locked: same per-member refusal.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let audio = clips[1].clone();
+        let rights = split_selected_linked(&mut clips, Some(0), 4.0, true, &[1]);
+        assert_eq!(rights, vec![1]);
+        assert_eq!(clips[2], audio);
+        // Anchor locked: the whole op refuses (blade-on-locked-clip
+        // semantics), even though the partner is unlocked.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1"),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1"),
+        ];
+        let before = clips.clone();
+        assert!(split_selected_linked(&mut clips, Some(0), 4.0, true, &[0]).is_empty());
+        assert!(split_selected_linked(&mut clips, Some(0), 4.0, false, &[0]).is_empty());
+        assert_eq!(clips, before);
     }
 }

@@ -2419,6 +2419,35 @@ pub(crate) fn lut_should_apply(
     !params_changed && Some(current_fp) != source_fp && Some(current_fp) != graded_fp
 }
 
+/// Whether the CPU white-balance preview apply should run at all
+/// (T2542, MIGRATION 3.5.4): exactly when `state` is non-identity per
+/// `crate::color::white_balance_is_identity` (sanitized kelvin
+/// `6500` and sanitized tint `0.0`, the lib's daylight-neutral
+/// defaults). This cheap gate runs before any frame fingerprint or
+/// clone in `central_preview_ui`, so the default panel state is a
+/// byte-identical no-op. Pure.
+pub(crate) fn white_balance_preview_should_apply(
+    state: &crate::color::ColorPanelState,
+) -> bool {
+    !crate::color::white_balance_is_identity(state.kelvin, f64::from(state.tint))
+}
+
+/// Sanitized white-balance parameter snapshot for the preview
+/// fingerprint guard (T2542): kelvin bits widened stays `u64`, tint
+/// bits widened from `f32`. Sanitizing a clone first mirrors
+/// `apply_white_balance_rgba`'s own sanitization, so a non-finite
+/// stored value snapshots as the identity it will apply as. Pure.
+pub(crate) fn white_balance_params(
+    state: &crate::color::ColorPanelState,
+) -> (u64, u64) {
+    let mut sanitized = state.clone();
+    sanitized.sanitize();
+    (
+        sanitized.kelvin.to_bits(),
+        u64::from(sanitized.tint.to_bits()),
+    )
+}
+
 /// Preview header monitor tab (T2291, web `MonitorTab` parity): which
 /// transport the single native `PreviewPane` is bridged to in
 /// `central_preview_ui`. `Program` is the canonical timeline transport
@@ -3536,6 +3565,17 @@ pub struct NativeEditorApp {
     /// back to a `start_sec`-derived key (see
     /// `inspector_seed_identity`).
     inspector_seeded_for: Option<(usize, usize, String)>,
+    /// Multi-clip inspector seed (T2540, MIGRATION 3.5.1): when the
+    /// timeline selection (`selection_set` ∪ `selected`s) resolves to
+    /// >1 typed model clips, the sorted mirror indices plus the
+    /// merged baseline view `inspector_props` was seeded from
+    /// (common values kept, mixed values cleared to neutral — see
+    /// `merge_inspector_seed_views`). The baseline is what lets
+    /// multi-apply tell a user edit apart from an untouched mixed
+    /// field, so untouched fields never clobber the other clips.
+    /// `None` in single-clip mode and in the unresolved fallback
+    /// (single-clip behaviour for the primary, unchanged).
+    inspector_multi_seed: Option<(Vec<usize>, inspector::ClipProps)>,
     settings_open: bool,
     about_open: bool,
     /// Persistent shortcuts-help state (AUDIT-COLLAB-312, T1870):
@@ -3883,7 +3923,22 @@ pub struct NativeEditorApp {
     /// White-balance panel state (T1280): Kelvin/tint sliders edited
     /// beside `effect_state` in the color window; daylight-neutral by
     /// default, so adoption is behaviour-neutral until touched.
+    /// T2542 (MIGRATION 3.5.4): applied to the retained preview frame
+    /// in `central_preview_ui` (CPU, identity-gated) — see the three
+    /// `wb_applied_*` fields below. Not persisted to the model: no
+    /// kelvin/tint model fields exist and the web
+    /// `colorGrading.temperature/tint` offsets have no lib conversion
+    /// to kelvin (see `color_window` docs).
     color_wb: crate::color::ColorPanelState,
+    /// Partial colour-grade panel state (T2542, MIGRATION 3.5.4):
+    /// wheels/HSL/curves edited by `color::render_color_grade_section`
+    /// in `color_window`. Per-clip view like `effect_state`: seeded
+    /// (identity default — no model carrier/conversion exists yet)
+    /// and reset on no-selection in `reconcile_inspector`, reset on
+    /// project rebuild. Not applied to preview/export yet (the lib
+    /// builders are export-filter only; see the honest label in
+    /// `color_window`).
+    color_grade_state: crate::color::ColorGradeState,
     /// User-picked `.cube` 3D LUT state (T1978 mount of T1744):
     /// hosted in `color_window` via
     /// `crate::color::render_lut_picker_section`, fed by that
@@ -3912,6 +3967,24 @@ pub struct NativeEditorApp {
     /// picker's current parameters blocks re-grading in place (see
     /// the `params_changed` limitation in `central_preview_ui`).
     pub lut_applied_params: Option<(String, u64)>,
+    /// Fingerprint of the retained source frame last white-balance
+    /// graded in place by `central_preview_ui` (T2542, MIGRATION
+    /// 3.5.4; the T2051 LUT guard mirrored): retained-frame
+    /// fingerprint before the WB clone overwrites it via
+    /// `PreviewPane::set_program_frame_rgba`; `None` until the first
+    /// guarded apply.
+    pub wb_applied_source_fp: Option<u64>,
+    /// Fingerprint of the WB-graded pixels installed by that same
+    /// apply (before install): a later frame fingerprinting to this
+    /// value is the already-graded frame and must not be re-graded
+    /// (double-apply guard); `None` until the first guarded apply.
+    pub wb_applied_graded_fp: Option<u64>,
+    /// Snapshot of the WB parameters at that apply
+    /// (`white_balance_params`: sanitized kelvin/tint bits); `None`
+    /// until the first guarded apply. A mismatch against the panel
+    /// state's current parameters blocks re-grading in place (see
+    /// the `params_changed` limitation in `central_preview_ui`).
+    pub wb_applied_params: Option<(u64, u64)>,
     effects_open: bool,
     speed_open: bool,
     color_open: bool,
@@ -4168,6 +4241,7 @@ impl NativeEditorApp {
             inspector_audio_presets_seeded_for: None,
             inspector_synced_to: None,
             inspector_seeded_for: None,
+            inspector_multi_seed: None,
             settings_open: false,
             about_open: false,
             // `ShortcutsHelpState::default()` (closed, blank query,
@@ -4267,10 +4341,14 @@ impl NativeEditorApp {
             effect_state: crate::effects::EffectState::default(),
             speed_state: crate::speed::SpeedState::default(),
             color_wb: crate::color::ColorPanelState::default(),
+            color_grade_state: crate::color::ColorGradeState::default(),
             lut_picker: crate::color::LutPickerState::default(),
             lut_applied_source_fp: None,
             lut_applied_graded_fp: None,
             lut_applied_params: None,
+            wb_applied_source_fp: None,
+            wb_applied_graded_fp: None,
+            wb_applied_params: None,
             effects_open: false,
             speed_open: false,
             color_open: false,
@@ -4908,6 +4986,59 @@ impl NativeEditorApp {
 
     fn sync_undo_clips_from_timeline(&mut self) {
         *self.undo_clips.borrow_mut() = self.timeline_clips.clone();
+    }
+
+    /// Locked track indices for `timeline_ops::split_selected_linked`
+    /// (T2545): the `track_locked` map entries set to `true`
+    /// (missing/`false` reads unlocked), ascending — the map is a
+    /// `BTreeMap`, so iteration is already in track order.
+    fn locked_track_indices(&self) -> Vec<usize> {
+        self.timeline
+            .track_locked
+            .iter()
+            .filter(|(_, locked)| **locked)
+            .map(|(track, _)| *track)
+            .collect()
+    }
+
+    /// Media/undo/dirty/status follow-through for an applied split
+    /// (T2545; shared by the playhead and blade outcome branches):
+    /// each final right-piece index in `right_indices` (ascending,
+    /// as `split_selected_linked` returns them) gets a clone of its
+    /// left piece's `clip_media` entry inserted at that index, then
+    /// the index-based undo stack is cleared + re-synced and the
+    /// project marked dirty — exactly the single-split follow-through
+    /// this generalizes. Ascending insertion is load-bearing: after
+    /// the inserts for all earlier right pieces, `clip_media` is
+    /// aligned with the final clips up to the next right piece's
+    /// left neighbour (`right - 1`), so that entry is the originating
+    /// clip's media (descending live lookups would read
+    /// not-yet-shifted slots). An empty `right_indices` is a no-op.
+    /// The status is `single_status` for one split, else
+    /// `"{n} clips split"`. Selection is left alone (it still points
+    /// at a first piece).
+    fn apply_split_result(&mut self, right_indices: &[usize], single_status: String) {
+        if right_indices.is_empty() {
+            return;
+        }
+        for &right in right_indices {
+            let Some(source) = right.checked_sub(1) else {
+                continue;
+            };
+            if let Some(entry) = self.clip_media.get(source).cloned() {
+                if right <= self.clip_media.len() {
+                    self.clip_media.insert(right, entry);
+                }
+            }
+        }
+        self.undo_stack.clear();
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = if right_indices.len() == 1 {
+            single_status
+        } else {
+            format!("{} clips split", right_indices.len())
+        };
     }
 
     /// Mark the project as having unsaved changes (T619). Called on
@@ -8254,12 +8385,24 @@ impl NativeEditorApp {
     /// retained frame the window passes `(None, 0, 0)` so the panel
     /// renders the scopes placeholder.
     ///
-    /// Limitation (honest label below): the preview pane has no
-    /// white-balance seam yet — preview frames go through the ffmpeg
-    /// effects chain (`set_effects`), so WB sliders do not affect the
-    /// preview today. WB is a CPU grade (`apply_white_balance_to_frame`)
-    /// earmarked for the export/stills follow-up; the sliders only
-    /// edit panel state for now.
+    /// White-balance preview apply (T2542, MIGRATION 3.5.4): the WB
+    /// sliders now grade the retained preview frame in
+    /// `central_preview_ui` (`color::apply_white_balance_rgba` on a
+    /// clone, installed via `PreviewPane::set_program_frame_rgba`
+    /// under the T2051 fingerprint guard mirrored for WB). WB is
+    /// still not threaded into export, and neither WB nor the grade
+    /// section below is persisted to the model clip: `model::Clip`
+    /// has no kelvin/tint/grade fields, and the web
+    /// `colorGrading.temperature/tint` offsets (neutral `0`, not
+    /// kelvin) have no conversion in `color.rs` — writing kelvin
+    /// into them would corrupt web rendering, so seeding/write-back
+    /// await a lib-level carrier.
+    ///
+    /// Colour grade section (T2542): hosted below via
+    /// `color::render_color_grade_section` over `color_grade_state`.
+    /// The lib's wheels/HSL/curves builders are export-filter only
+    /// (`color_grade_filter_chain`) with no CPU preview apply, and
+    /// no export threading exists yet — hence the honest label.
     ///
     /// LUT picker (T1978 mount of T1744): the section below renders
     /// `lut_picker` after the WB controls; its "Choose LUT file…"
@@ -8296,10 +8439,15 @@ impl NativeEditorApp {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "White balance is not applied to preview or export yet.",
+                        "White balance applies to the preview; not yet to export. \
+                         Color grade is not applied yet.",
                     )
                     .weak(),
                 );
+                // Colour grade section (T2542, MIGRATION 3.5.4):
+                // wheels/HSL/curves over `color_grade_state` (seeded/
+                // reset per selected clip in `reconcile_inspector`).
+                crate::color::render_color_grade_section(ui, &mut self.color_grade_state);
                 ui.separator();
                 // LUT picker (T1978 mount of T1744): `color.rs` opens
                 // no dialog, so the app-side picker lives here,
@@ -8399,6 +8547,12 @@ impl NativeEditorApp {
     /// reverse; unknown kinds alone (no panel edit of a known
     /// field) compare equal above and are preserved.
     pub(crate) fn write_back_effects_if_changed(&mut self) -> bool {
+        // T2540: in active multi-clip mode the effects panel is an
+        // unseeded placeholder — never persist its edits to the
+        // primary clip alone.
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            return false;
+        }
         let Some(clip_id) = self.selected_model_clip_id() else {
             return false;
         };
@@ -8505,6 +8659,12 @@ impl NativeEditorApp {
     /// dirty — when there is no selection, no `model_clip_id`, no
     /// typed project, or no matching track clip.
     pub(crate) fn write_back_speed_if_changed(&mut self) -> bool {
+        // T2540: in active multi-clip mode the speed panel is an
+        // unseeded placeholder — never persist its edits to the
+        // primary clip alone.
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            return false;
+        }
         let Some(clip_id) = self.selected_model_clip_id() else {
             return false;
         };
@@ -14942,6 +15102,10 @@ impl NativeEditorApp {
         // T1280: WB resets with the shared effect state on project
         // switch (symmetry decision, APP-BUNDLE-3B-SEQUENCE §S6).
         self.color_wb = crate::color::ColorPanelState::default();
+        // T2542: the colour-grade panel state resets with them on
+        // project switch (it reseeds per selected clip in
+        // `reconcile_inspector`).
+        self.color_grade_state = crate::color::ColorGradeState::default();
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
         // T1727: a project rebuild closes any template preview (its
@@ -17219,6 +17383,319 @@ impl NativeEditorApp {
         };
     }
 
+    /// Mirror indices of the current timeline selection (T2540):
+    /// `timeline.selection_set` ∪ `timeline.selected` ∪ the app
+    /// primary `selected_clip`, in-range only, sorted/deduped. The
+    /// union matters because app code assigns `selected_clip`
+    /// directly (bypassing the set sync documented on
+    /// `TimelineState::selection_set`), so the set alone can lag
+    /// the primary. Linked-group members are *not* included — this
+    /// is the explicit multi-selection, matching the web
+    /// `MultiClipInspector`'s `clipIds` contract.
+    fn inspector_selection_indices(&self) -> Vec<usize> {
+        let mut indices = self.timeline.selection_set.selected_sorted();
+        for extra in [self.timeline.selected, self.selected_clip] {
+            if let Some(i) = extra {
+                if !indices.contains(&i) {
+                    indices.push(i);
+                }
+            }
+        }
+        indices.retain(|i| *i < self.timeline_clips.len());
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Whether every index resolves (mirror `model_clip_id` -> a
+    /// typed track clip) (T2540). Short-circuits on the first
+    /// unresolved clip; callers only reach it while no matching
+    /// multi-seed is stored, so the unresolved fallback does not
+    /// reseed per frame beyond this scan.
+    fn inspector_multi_resolves(&self, indices: &[usize]) -> bool {
+        let Some(f) = self.project_file.as_ref() else {
+            return false;
+        };
+        indices.iter().all(|&i| {
+            self.clip_media
+                .get(i)
+                .and_then(|m| m.model_clip_id.as_deref())
+                .map_or(false, |cid| {
+                    f.project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter())
+                        .any(|c| c.id == cid)
+                })
+        })
+    }
+
+    /// Whether multi-clip inspector mode is active for exactly
+    /// `indices` (T2540): >1 index with a stored seed for that same
+    /// set (`inspector_multi_seed`). When false — single selection,
+    /// no typed project, or any unresolved member — every caller
+    /// keeps the single-clip behaviour unchanged.
+    fn inspector_multi_active(&self, indices: &[usize]) -> bool {
+        indices.len() > 1
+            && matches!(&self.inspector_multi_seed, Some((seeded, _)) if seeded.as_slice() == indices)
+    }
+
+    /// Inspector header text for a multi-selection (T2540): web
+    /// `MultiClipInspector` parity (`"{n} clip(s) selected"` card,
+    /// `MultiClipInspector.tsx:443`). `None` at <=1 (the single-clip
+    /// header in `render_inspector` stands). Pure.
+    fn inspector_multi_title(count: usize) -> Option<String> {
+        (count > 1).then(|| format!("{count} clips selected"))
+    }
+
+    /// Merge per-clip seed views into one multi-clip seed view
+    /// (T2540): common values win via `inspector::merged_scalar` /
+    /// `merged_volume_db` (unanimous within `1e-9` of the first,
+    /// else `None`); a mixed numeric field is *cleared* to the
+    /// neutral default of a fresh view (`ClipPropsView::new`) — the
+    /// view has no mixed-marker representation, so the stored
+    /// baseline copy (see `inspector_multi_seed`) is what keeps an
+    /// untouched cleared field from being written back over the
+    /// other clips at apply time. Non-numeric identity fields
+    /// (name/kind/text/linked/nested) keep the first view's; the
+    /// Transition/Multicam snapshots and the speed ramp are cleared
+    /// (those sections stay unseeded placeholders in multi mode).
+    fn merge_inspector_seed_views(
+        views: &[inspector::ClipPropsView],
+    ) -> inspector::ClipPropsView {
+        if views.is_empty() {
+            return inspector::ClipPropsView::new(inspector::ClipKind::Video, String::new());
+        }
+        let mut merged = views[0].clone();
+        let neutral = inspector::ClipPropsView::new(merged.kind, String::new());
+        let merge_scalar = |values: Vec<f64>| inspector::merged_scalar(&values);
+        merged.start_sec = merge_scalar(views.iter().map(|v| v.start_sec).collect())
+            .unwrap_or(neutral.start_sec);
+        merged.duration_sec = merge_scalar(views.iter().map(|v| v.duration_sec).collect())
+            .unwrap_or(neutral.duration_sec);
+        merged.position_x =
+            merge_scalar(views.iter().map(|v| f64::from(v.position_x)).collect())
+                .map_or(neutral.position_x, |v| v as f32);
+        merged.position_y =
+            merge_scalar(views.iter().map(|v| f64::from(v.position_y)).collect())
+                .map_or(neutral.position_y, |v| v as f32);
+        merged.scale_x_percent =
+            merge_scalar(views.iter().map(|v| f64::from(v.scale_x_percent)).collect())
+                .map_or(neutral.scale_x_percent, |v| v as f32);
+        merged.scale_y_percent =
+            merge_scalar(views.iter().map(|v| f64::from(v.scale_y_percent)).collect())
+                .map_or(neutral.scale_y_percent, |v| v as f32);
+        merged.rotation_degrees =
+            merge_scalar(views.iter().map(|v| f64::from(v.rotation_degrees)).collect())
+                .map_or(neutral.rotation_degrees, |v| v as f32);
+        merged.opacity = merge_scalar(views.iter().map(|v| f64::from(v.opacity)).collect())
+            .map_or(neutral.opacity, |v| v as f32);
+        merged.volume = inspector::merged_volume_db(&views.iter().map(|v| v.volume).collect())
+            .unwrap_or(neutral.volume);
+        merged.pan = merge_scalar(views.iter().map(|v| f64::from(v.pan)).collect())
+            .map_or(neutral.pan, |v| v as f32);
+        merged.speed_rate = merge_scalar(views.iter().map(|v| v.speed_rate).collect())
+            .unwrap_or(neutral.speed_rate);
+        merged.stabilization.smoothness = inspector::clamp_smoothness(
+            merge_scalar(
+                views
+                    .iter()
+                    .map(|v| f64::from(v.stabilization.smoothness))
+                    .collect(),
+            )
+            .map_or(neutral.stabilization.smoothness, |v| v as f32),
+        );
+        if views.iter().any(|v| v.stabilization.enabled != views[0].stabilization.enabled) {
+            merged.stabilization.enabled = neutral.stabilization.enabled;
+        }
+        merged.scale_percent = merged.scale_x_percent;
+        merged.transition = None;
+        merged.transition_cut_index = None;
+        merged.multicam = None;
+        merged.speed_keyframes.clear();
+        merged
+    }
+
+    /// Multi-clip counterpart of `apply_inspector_to_model_clip`
+    /// (T2540): write the merged view's *edited* fields to every
+    /// selected model clip. An edited field is one whose sanitized
+    /// view value differs from the stored merged baseline
+    /// (`inspector_multi_seed`) — untouched fields (common or
+    /// cleared-mixed) are never written, so per-clip values survive.
+    ///
+    /// Eligible fields are the model-backed set of
+    /// `inspector::changed_fields` minus the per-clip positional
+    /// ones — `start_sec` / `duration_sec` / `name` are excluded:
+    /// writing one absolute start/duration/name to every clip would
+    /// collapse distinct clips onto the same timeline slot (the web
+    /// multi inspector exposes no timing/name fields at all;
+    /// `MultiClipInspector.tsx` batch-edits transform/audio only),
+    /// and `speed_rate` is excluded because the Speed section is
+    /// unseeded in multi mode. Canvas `position_x/y` *are* eligible
+    /// (web align-to-common-position semantics). Per clip the apply
+    /// runs through a view rebuilt from that clip's own model state
+    /// with only the edited fields overlaid, then
+    /// `ClipPropsView::apply_to_model_clip` — so positional fields
+    /// round-trip untouched — followed by the single-apply mirror
+    /// sync (start/duration only; the label is per-clip and stays).
+    /// `mark_dirty` fires once, after all writes. Transition /
+    /// Multicam / Speed / Effects section state is not persisted
+    /// here (unseeded placeholders; see `reconcile_inspector`) and
+    /// there is no undo entry, mirroring the single-clip path.
+    /// Returns whether any model clip changed.
+    fn apply_inspector_multi(
+        &mut self,
+        indices: &[usize],
+        view: &inspector::ClipPropsView,
+    ) -> bool {
+        let Some((_, baseline)) = self.inspector_multi_seed.clone() else {
+            return false;
+        };
+        let sane_pos = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let edited_position_x =
+            sane_pos(view.position_x) != sane_pos(baseline.position_x);
+        let edited_position_y =
+            sane_pos(view.position_y) != sane_pos(baseline.position_y);
+        let edited_scale_x = inspector::clamp_scale_percent(view.scale_x_percent)
+            != inspector::clamp_scale_percent(baseline.scale_x_percent);
+        let edited_scale_y = inspector::clamp_scale_percent(view.scale_y_percent)
+            != inspector::clamp_scale_percent(baseline.scale_y_percent);
+        let edited_rotation = inspector::clamp_rotation_degrees(view.rotation_degrees)
+            != inspector::clamp_rotation_degrees(baseline.rotation_degrees);
+        let edited_opacity = inspector::clamp_opacity(view.opacity)
+            != inspector::clamp_opacity(baseline.opacity);
+        let edited_volume = inspector::clamp_volume(view.volume)
+            != inspector::clamp_volume(baseline.volume);
+        let edited_pan = inspector::clamp_pan(view.pan) != inspector::clamp_pan(baseline.pan);
+        let edited_stab_enabled =
+            view.stabilization.enabled != baseline.stabilization.enabled;
+        let edited_stab_smoothness = inspector::clamp_smoothness(view.stabilization.smoothness)
+            != inspector::clamp_smoothness(baseline.stabilization.smoothness);
+        if !(edited_position_x
+            || edited_position_y
+            || edited_scale_x
+            || edited_scale_y
+            || edited_rotation
+            || edited_opacity
+            || edited_volume
+            || edited_pan
+            || edited_stab_enabled
+            || edited_stab_smoothness)
+        {
+            return false;
+        }
+        struct MultiTarget {
+            idx: usize,
+            cid: String,
+            kind: inspector::ClipKind,
+            label: String,
+            clip: model::Clip,
+        }
+        let mut targets: Vec<MultiTarget> = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let Some(meta) = self.clip_media.get(idx) else {
+                continue;
+            };
+            let Some(cid) = meta.model_clip_id.clone() else {
+                continue;
+            };
+            let Some(clip) = self.project_file.as_ref().and_then(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == cid)
+                    .cloned()
+            }) else {
+                continue;
+            };
+            targets.push(MultiTarget {
+                idx,
+                cid,
+                kind: meta.kind,
+                label: self
+                    .timeline_clips
+                    .get(idx)
+                    .map(|mc| mc.label.clone())
+                    .unwrap_or_default(),
+                clip,
+            });
+        }
+        if targets.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for target in &targets {
+            let mut effective = inspector::ClipPropsView::from_model_clip_with_context(
+                &target.clip,
+                target.kind,
+                target.label.clone(),
+            );
+            if edited_position_x {
+                effective.position_x = view.position_x;
+            }
+            if edited_position_y {
+                effective.position_y = view.position_y;
+            }
+            if edited_scale_x {
+                effective.scale_x_percent = view.scale_x_percent;
+            }
+            if edited_scale_y {
+                effective.scale_y_percent = view.scale_y_percent;
+            }
+            effective.scale_percent = effective.scale_x_percent;
+            if edited_rotation {
+                effective.rotation_degrees = view.rotation_degrees;
+            }
+            if edited_opacity {
+                effective.opacity = view.opacity;
+            }
+            if edited_volume {
+                effective.volume = view.volume;
+            }
+            if edited_pan {
+                effective.pan = view.pan;
+            }
+            if edited_stab_enabled {
+                effective.stabilization.enabled = view.stabilization.enabled;
+            }
+            if edited_stab_smoothness {
+                effective.stabilization.smoothness = view.stabilization.smoothness;
+            }
+            let mut applied = false;
+            if let Some(f) = self.project_file.as_mut() {
+                let clip = f
+                    .project
+                    .timeline
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|t| t.clips.iter_mut())
+                    .find(|c| c.id == target.cid);
+                if let Some(clip) = clip {
+                    if inspector::has_unsynced_changes(&effective, clip) {
+                        effective.apply_to_model_clip(clip);
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                any_changed = true;
+                if let Some(mirror) = self.timeline_clips.get_mut(target.idx) {
+                    mirror.start_sec = inspector::clamp_start_sec(effective.start_sec) as f32;
+                    mirror.duration_sec =
+                        inspector::clamp_duration_sec(effective.duration_sec) as f32;
+                }
+            }
+        }
+        if any_changed {
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+        }
+        any_changed
+    }
+
     /// Keep `inspector_props` bound to the selected mirror clip: rebuild
     /// on selection change, sync edits (name, text content) back into
     /// the mirror clip / native text clip otherwise.
@@ -17245,13 +17722,19 @@ impl NativeEditorApp {
     /// (`speed_state`) from the selected clip's stored
     /// `speed` / `reversed` / `pitch_correction` fields; no selection
     /// (or an out-of-range one) resets it to the neutral default.
+    /// T2542: the same gate also resets the colour-grade panel state
+    /// (`color_grade_state`) to identity under all three outcomes
+    /// (no model carrier/conversion to seed from yet — see the
+    /// seeding-branch assignment).
     fn reconcile_inspector(&mut self) {
         let Some(idx) = self.selected_clip else {
             self.inspector_props = None;
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
+            self.inspector_multi_seed = None;
             self.effect_state = crate::effects::EffectState::default();
             self.speed_state = crate::speed::SpeedState::default();
+            self.color_grade_state = crate::color::ColorGradeState::default();
             return;
         };
         if idx >= self.timeline_clips.len() {
@@ -17259,8 +17742,10 @@ impl NativeEditorApp {
             self.inspector_props = None;
             self.inspector_synced_to = None;
             self.inspector_seeded_for = None;
+            self.inspector_multi_seed = None;
             self.effect_state = crate::effects::EffectState::default();
             self.speed_state = crate::speed::SpeedState::default();
+            self.color_grade_state = crate::color::ColorGradeState::default();
             return;
         }
         let identity = self.inspector_seed_identity(idx);
@@ -17270,9 +17755,26 @@ impl NativeEditorApp {
         // identity (or the pre-existing synced_to mismatch) reseeds.
         let identity_changed =
             self.inspector_seeded_for.is_some() && self.inspector_seeded_for != identity;
+        // T2540 multi-clip seeding (MIGRATION 3.5.1): the selection
+        // is `selection_set` ∪ `timeline.selected` ∪ the app primary
+        // (app code assigns `selected_clip` directly, bypassing the
+        // set sync — see `inspector_selection_indices`). A change of
+        // that set reseeds even when the primary identity is stable:
+        // growing to >1 *resolvable* model clips seeds the merged
+        // view; shrinking back to <=1 reseeds the single view. The
+        // resolves check short-circuits on the first unresolved clip
+        // and is only reached while no matching multi-seed is
+        // stored, so the unresolved fallback keeps today's
+        // single-clip behaviour (and its no-reseed-per-frame gate).
+        let multi_indices = self.inspector_selection_indices();
+        let multi_changed = (multi_indices.len() > 1
+            && !self.inspector_multi_active(&multi_indices)
+            && self.inspector_multi_resolves(&multi_indices))
+            || (multi_indices.len() <= 1 && self.inspector_multi_seed.is_some());
         if self.inspector_synced_to != Some(idx)
             || self.inspector_props.is_none()
             || identity_changed
+            || multi_changed
         {
             let label = self.timeline_clips[idx].label.clone();
             let meta = self.clip_media.get(idx).cloned();
@@ -17360,6 +17862,57 @@ impl NativeEditorApp {
                 }
                 None => inspector::ClipProps::new(kind, label.clone()),
             };
+            // T2540: multi-clip seed views (loaded only when the
+            // >1 selection fully resolves to typed model clips;
+            // cloned so no borrow spans the assignments below).
+            // Any unresolved member (text clip, dangling id, no
+            // typed project) leaves this `None` and the seed below
+            // keeps the single-clip primary behaviour unchanged.
+            let multi_views: Option<Vec<inspector::ClipPropsView>> =
+                if multi_indices.len() > 1 {
+                    let mut views = Vec::with_capacity(multi_indices.len());
+                    let mut resolved = true;
+                    for &sel_idx in &multi_indices {
+                        let Some(sel_meta) = self.clip_media.get(sel_idx) else {
+                            resolved = false;
+                            break;
+                        };
+                        let Some(sel_cid) = sel_meta.model_clip_id.as_deref() else {
+                            resolved = false;
+                            break;
+                        };
+                        let Some(sel_clip) = self.project_file.as_ref().and_then(|f| {
+                            f.project
+                                .timeline
+                                .tracks
+                                .iter()
+                                .flat_map(|t| t.clips.iter())
+                                .find(|c| c.id == sel_cid)
+                                .cloned()
+                        }) else {
+                            resolved = false;
+                            break;
+                        };
+                        let sel_kind = sel_meta.kind;
+                        let sel_label = self
+                            .timeline_clips
+                            .get(sel_idx)
+                            .map(|mc| mc.label.clone())
+                            .unwrap_or_default();
+                        views.push(inspector::ClipPropsView::from_model_clip_with_context(
+                            &sel_clip,
+                            sel_kind,
+                            sel_label,
+                        ));
+                    }
+                    if resolved && views.len() == multi_indices.len() {
+                        Some(views)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             if kind == inspector::ClipKind::Text {
                 if let Some(tid) = meta.as_ref().and_then(|m| m.text_id.as_deref()) {
                     // T2311: font_family has no mirror counterpart
@@ -17425,17 +17978,54 @@ impl NativeEditorApp {
             if let Some(mc) = multicam_seed {
                 props.multicam = Some(mc);
             }
+            // T2540: in multi-clip mode the merged seed replaces the
+            // primary seed wholesale (the merge clears the Transition /
+            // Multicam snapshots and the speed ramp — those sections
+            // stay unseeded placeholders, and the effects/speed panel
+            // states below reset to neutral with their write-backs
+            // guarded while multi is active).
+            let props = match &multi_views {
+                Some(views) => Self::merge_inspector_seed_views(views),
+                None => props,
+            };
+            self.inspector_multi_seed =
+                multi_views.as_ref().map(|_| (multi_indices.clone(), props.clone()));
+            let multi_active = multi_views.is_some();
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
             self.inspector_seeded_for = identity;
             // T2098: seed the effects panel state with the view.
-            self.effect_state = seeded_effect_state;
+            self.effect_state = if multi_active {
+                crate::effects::EffectState::default()
+            } else {
+                seeded_effect_state
+            };
             // T2244: seed the speed panel state with the view.
-            self.speed_state = seeded_speed_state;
+            self.speed_state = if multi_active {
+                crate::speed::SpeedState::default()
+            } else {
+                seeded_speed_state
+            };
+            // T2542: seed the colour-grade panel state with the view.
+            // No model carrier exists to seed from (model::Clip has
+            // no grade fields; the web `colorGrading` shapes differ
+            // from the lib's ColorGradeState and color.rs provides
+            // no conversion), so this is the identity default — the
+            // same fallback the effects seed uses for a clip with no
+            // stored state. Panel edits therefore do not leak across
+            // clips, but are not persisted per clip yet.
+            self.color_grade_state = crate::color::ColorGradeState::default();
             return;
         }
         if self.inspector_seeded_for.is_none() {
             self.inspector_seeded_for = identity;
+        }
+        // T2540: in active multi-clip mode the name/text sync below
+        // is single-clip positional behaviour (it would rename /
+        // rewrite only the primary) — suppressed here; batch edits
+        // flow through `apply_inspector_multi` instead.
+        if self.inspector_multi_active(&multi_indices) {
+            return;
         }
         let Some(props) = self.inspector_props.clone() else {
             return;
@@ -17647,6 +18237,14 @@ impl NativeEditorApp {
         let Some(view) = self.inspector_props.clone() else {
             return false;
         };
+        // T2540: active multi-clip mode (stored seed for exactly
+        // this selection set) applies through the batch path; any
+        // unresolved member falls through to the single-clip
+        // primary behaviour below, unchanged.
+        let multi_indices = self.inspector_selection_indices();
+        if self.inspector_multi_active(&multi_indices) {
+            return self.apply_inspector_multi(&multi_indices, &view);
+        }
         let Some(cid) = self
             .clip_media
             .get(idx)
@@ -19468,7 +20066,25 @@ impl NativeEditorApp {
                 self.inspector_audio_presets_seeded_for = self.inspector_seeded_for.clone();
             }
             let inspector_before = self.inspector_props.clone();
-            inspector::render_inspector_panel(ctx, &mut self.inspector_props);
+            // T2540: multi-selection header (web `MultiClipInspector`
+            // "{n} clips selected" card parity). `render_inspector_panel`
+            // owns its `SidePanel` and draws no slot above
+            // `render_inspector`, so the app host shows the same panel
+            // (id/config unchanged) with the count heading only in
+            // multi mode; the single-clip path calls the lib host
+            // exactly as before.
+            match Self::inspector_multi_title(self.inspector_selection_indices().len()) {
+                Some(title) => {
+                    egui::SidePanel::right("inspector_panel")
+                        .resizable(true)
+                        .default_width(280.0)
+                        .show(ctx, |ui| {
+                            ui.heading(title);
+                            inspector::render_inspector(ui, &mut self.inspector_props);
+                        });
+                }
+                None => inspector::render_inspector_panel(ctx, &mut self.inspector_props),
+            }
             if inspector_before != self.inspector_props {
                 self.apply_inspector_to_model_clip();
             }
@@ -20084,12 +20700,25 @@ impl NativeEditorApp {
                 format!("Duplicated clip {idx}")
             };
         }
-        let mut split_idx = outcome.split_clip;
-        if split_idx.is_none() && outcome.split_requested {
-            // `split_at_playhead` returns only success; locate the
-            // piece about to split first (mirroring its strict
-            // containment rule) so the outcome can name it and the
-            // media entry can be aligned.
+        // T2545: playhead split (`Ctrl`/`Cmd+B`, `split_requested`)
+        // and blade-tool clicks (`blade_split_requested`, previously
+        // dropped here) both route through
+        // `timeline_ops::split_selected_linked` (T2541): with linked
+        // selection on, a grouped anchor splits its whole group at
+        // the cut (a locked anchor refuses all, a locked partner is
+        // skipped); off or ungrouped it is the single split. The
+        // slice widget used here (`timeline_ui`) only reports both
+        // requests, while the Vec variant would already have applied
+        // a single split and set `split_clip` — honour that shape
+        // first so neither double-applies (see the T642 note above).
+        // The two requests are disjoint, so at most one branch runs.
+        if let Some(idx) = outcome.split_clip {
+            // Already applied by the widget: only the follow-through
+            // for the single right piece at `idx + 1` is owed.
+            self.apply_split_result(&[idx + 1], format!("Split clip {idx} at playhead"));
+        } else if outcome.split_requested {
+            // Locate the piece about to split first (mirroring the
+            // strict containment rule) so it anchors the linked split.
             let playhead = self.timeline.playhead_sec;
             let containing = if playhead.is_finite() {
                 let ph = if playhead > 0.0 { playhead } else { 0.0 };
@@ -20110,23 +20739,39 @@ impl NativeEditorApp {
             } else {
                 None
             };
-            if timeline::split_at_playhead(&mut self.timeline_clips, playhead) {
-                split_idx = containing;
+            let locked_tracks = self.locked_track_indices();
+            let rights = crate::timeline_ops::split_selected_linked(
+                &mut self.timeline_clips,
+                containing,
+                playhead,
+                self.timeline.linked_selection,
+                &locked_tracks,
+            );
+            if !rights.is_empty() {
+                let status = format!(
+                    "Split clip {} at playhead",
+                    rights[0].saturating_sub(1)
+                );
+                self.apply_split_result(&rights, status);
             }
-        }
-        if let Some(idx) = split_idx {
-            // The right-hand piece sits right after the first piece
-            // and shares its media entry. Selection still points at
-            // the first piece, matching `split_at_playhead`.
-            if let Some(entry) = self.clip_media.get(idx).cloned() {
-                if idx < self.clip_media.len() {
-                    self.clip_media.insert(idx + 1, entry);
-                }
+        } else if let Some(blade) = outcome.blade_split_requested {
+            // Blade tool (MIGRATION 3.4.3): split the clicked clip at
+            // the click time, expanding to its linked group when
+            // linked selection is on — the same op as the playhead
+            // split with the clicked clip as the anchor.
+            let locked_tracks = self.locked_track_indices();
+            let rights = crate::timeline_ops::split_selected_linked(
+                &mut self.timeline_clips,
+                Some(blade.clip_index),
+                blade.at_sec,
+                self.timeline.linked_selection,
+                &locked_tracks,
+            );
+            if !rights.is_empty() {
+                let status =
+                    format!("Split clip {} at {:.2}s", blade.clip_index, blade.at_sec);
+                self.apply_split_result(&rights, status);
             }
-            self.undo_stack.clear();
-            self.sync_undo_clips_from_timeline();
-            self.mark_dirty();
-            self.status_line = format!("Split clip {idx} at playhead");
         }
 
         // Central (last): preview + waveform + text overlay.
@@ -21257,6 +21902,90 @@ impl NativeEditorApp {
                     self.status_line =
                         "Place a multicam clip for the chosen source before switching its angle."
                             .to_string();
+                }
+            }
+
+            // White-balance preview guarded apply (T2542, MIGRATION
+            // 3.5.4): the same clone-transform-install pattern as the
+            // LUT block below, placed immediately before it so the
+            // composition order is WB -> LUT (the
+            // `color::apply_color_grade` order). The app owns this
+            // hand-off: clone the retained frame bytes
+            // (`PreviewPane::frame_rgba`), transform the clone with
+            // `color::apply_white_balance_rgba`, install it via
+            // `PreviewPane::set_program_frame_rgba` (which re-uploads
+            // the texture and retains the graded pixels) — no
+            // `preview.rs` seam is needed. Guards, mirroring T2051:
+            // the cheap identity gate
+            // (`white_balance_preview_should_apply`) runs first, so a
+            // default WB never fingerprints or clones; then the
+            // fingerprint triple (`wb_applied_*`) blocks double-apply
+            // on the already-graded pixels, and a parameter change
+            // against already-graded pixels is reported, not
+            // re-graded (the LUT `params_changed` limitation — the
+            // source bytes were overwritten in place; the next new
+            // frame grades under the new parameters). One extra
+            // cross-check: a frame fingerprinting to
+            // `lut_applied_graded_fp` is the finished WB+LUT
+            // composition, so WB must also skip it — otherwise the
+            // two in-place graders would compound on every repaint.
+            // Cost note: like the LUT block, the fingerprint hashes
+            // the full retained frame per repaint while WB is
+            // non-identity (the preview.rs cadence guidance); the
+            // identity gate keeps the common case free.
+            if white_balance_preview_should_apply(&self.color_wb) {
+                if let Some(fp) = crate::preview::retained_frame_fingerprint(&self.preview) {
+                    let params = white_balance_params(&self.color_wb);
+                    let params_changed = self
+                        .wb_applied_params
+                        .as_ref()
+                        .map_or(false, |applied| *applied != params)
+                        && self.wb_applied_source_fp.is_some();
+                    if lut_should_apply(
+                        fp,
+                        self.wb_applied_source_fp,
+                        self.wb_applied_graded_fp,
+                        params_changed,
+                    ) && Some(fp) != self.lut_applied_graded_fp
+                    {
+                        // Clone the retained bytes first (owned, so
+                        // no borrow of `preview` is live across the
+                        // install below), then transform the clone.
+                        let mut graded = match self.preview.frame_rgba() {
+                            Some((bytes, _, _)) => bytes.to_vec(),
+                            None => Vec::new(),
+                        };
+                        let dims = match self.preview.frame_rgba() {
+                            Some((_, width, height)) => Some((width, height)),
+                            None => None,
+                        };
+                        if let Some((width, height)) = dims {
+                            if crate::color::apply_white_balance_rgba(
+                                &mut graded,
+                                width,
+                                height,
+                                self.color_wb.kelvin,
+                                f64::from(self.color_wb.tint),
+                            ) {
+                                let graded_fp = crate::preview::frame_fingerprint(
+                                    &graded, width, height,
+                                );
+                                if self
+                                    .preview
+                                    .set_program_frame_rgba(ctx, &graded, width, height)
+                                {
+                                    self.wb_applied_source_fp = Some(fp);
+                                    self.wb_applied_graded_fp = Some(graded_fp);
+                                    self.wb_applied_params = Some(params);
+                                }
+                            }
+                        }
+                    } else {
+                        // Already graded in place, composed under the
+                        // LUT, or params changed on already-graded
+                        // pixels: report only, never grade again.
+                        ui.label("White balance active");
+                    }
                 }
             }
 
@@ -23682,6 +24411,185 @@ mod tests {
         assert!(
             !app.apply_inspector_to_model_clip(),
             "in-sync view must not re-apply"
+        );
+    }
+
+    /// Blank app rebuilt from a typed project with two clips on
+    /// track 0 sharing volume (0.5) and rotation (10°): `clip-ma`
+    /// (0–4s, opacity 0.6, scale 1.5) and `clip-mb` (4–8s, opacity
+    /// 0.9, scale 0.5) — T2540 multi-clip inspector fixture.
+    fn app_with_inspector_multi_clips() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip_a = model_clip_for_pool(
+            "clip-ma".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "MA".to_string(),
+            0.0,
+            4.0,
+        );
+        clip_a.volume = 0.5;
+        clip_a.transform.opacity = 0.6;
+        clip_a.transform.scale.x = 1.5;
+        clip_a.transform.scale.y = 1.5;
+        clip_a.transform.rotation = 10.0;
+        let mut clip_b = model_clip_for_pool(
+            "clip-mb".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "MB".to_string(),
+            4.0,
+            4.0,
+        );
+        clip_b.volume = 0.5;
+        clip_b.transform.opacity = 0.9;
+        clip_b.transform.scale.x = 0.5;
+        clip_b.transform.scale.y = 0.5;
+        clip_b.transform.rotation = 10.0;
+        file.project.timeline.tracks[0].clips.push(clip_a);
+        file.project.timeline.tracks[0].clips.push(clip_b);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn inspector_multi_seed_merges_common_values_and_clears_mixed() {
+        // T2540: a >1 resolved selection seeds the merged view —
+        // common volume/rotation kept, differing opacity/scale
+        // cleared to neutral, transition/multicam unseeded.
+        let mut app = app_with_inspector_multi_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(props.volume, 0.5, "common volume wins");
+        assert_eq!(props.rotation_degrees, 10.0, "common rotation wins");
+        assert_eq!(props.opacity, 1.0, "differing opacity cleared to neutral");
+        assert_eq!(props.scale_x_percent, 100.0, "differing scale cleared");
+        assert_eq!(props.transition, None);
+        assert_eq!(props.multicam, None);
+        assert!(!app.dirty, "seeding alone must not dirty");
+        assert_eq!(
+            app.inspector_multi_seed.as_ref().map(|(idxs, _)| idxs.clone()),
+            Some(vec![0, 1]),
+            "baseline stored for exactly the selection set"
+        );
+    }
+
+    #[test]
+    fn inspector_multi_apply_writes_both_clips_and_skips_positional_fields() {
+        // T2540: edits to eligible fields land on EVERY selected
+        // model clip; mixed-but-untouched fields (scale) keep their
+        // per-clip values; positional edits (start/name) never apply.
+        let mut app = app_with_inspector_multi_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            props.volume = 0.25;
+            props.opacity = 0.8;
+            props.start_sec = 9.0;
+            props.name = "renamed".to_string();
+        }
+        assert!(app.apply_inspector_to_model_clip(), "batch edit must apply");
+        assert!(app.dirty, "batch apply must mark dirty");
+        let clips = &app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        for clip in clips {
+            assert!(
+                (clip.volume - 0.25).abs() < 1e-6,
+                "both clips get the edited volume: {}",
+                clip.volume
+            );
+            assert!(
+                (clip.transform.opacity - 0.8).abs() < 1e-6,
+                "both clips get the edited opacity: {}",
+                clip.transform.opacity
+            );
+        }
+        assert_eq!(clips[0].start_time, 0.0, "start_sec is not batch-applied");
+        assert_eq!(clips[1].start_time, 4.0, "start_sec is not batch-applied");
+        assert_eq!(clips[0].transform.scale.x, 1.5, "untouched mixed scale preserved");
+        assert_eq!(clips[1].transform.scale.x, 0.5, "untouched mixed scale preserved");
+        assert_eq!(app.timeline_clips[0].label, "MA", "name is not batch-applied");
+        assert_eq!(app.timeline_clips[1].label, "MB", "name is not batch-applied");
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "in-sync batch view must not re-apply"
+        );
+    }
+
+    #[test]
+    fn inspector_single_selection_unchanged_by_multi_seed() {
+        // T2540 regression: a 1-clip selection seeds/applies exactly
+        // as before (primary values, no multi-seed recorded).
+        let mut app = app_with_inspector_multi_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.select(0);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(props.opacity, 0.6, "single seed keeps the primary value");
+        assert!(
+            app.inspector_multi_seed.is_none(),
+            "no multi-seed for a single selection"
+        );
+        app.inspector_props.as_mut().expect("seeded view").volume = 0.9;
+        assert!(app.apply_inspector_to_model_clip());
+        let clips = &app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips;
+        assert!((clips[0].volume - 0.9).abs() < 1e-6, "primary clip edited");
+        assert!((clips[1].volume - 0.5).abs() < 1e-6, "unselected clip untouched");
+    }
+
+    #[test]
+    fn inspector_multi_unresolved_member_falls_back_to_single_clip() {
+        // T2540 fallback: a >1 selection with an unresolved mirror
+        // member (no media/model resolution) keeps single-clip
+        // primary behaviour — primary seed, primary-only apply.
+        let mut app = app_with_inspector_multi_clips();
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            8.0,
+            2.0,
+            "loose",
+            egui::Color32::RED,
+        ));
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 2);
+        app.reconcile_inspector();
+        assert!(
+            app.inspector_multi_seed.is_none(),
+            "unresolved member disables multi mode"
+        );
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(props.opacity, 0.6, "fallback seeds the primary view");
+        app.inspector_props.as_mut().expect("seeded view").volume = 0.9;
+        assert!(app.apply_inspector_to_model_clip());
+        let clips = &app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips;
+        assert!((clips[0].volume - 0.9).abs() < 1e-6, "primary clip edited");
+        assert!((clips[1].volume - 0.5).abs() < 1e-6, "other clip untouched in fallback");
+    }
+
+    #[test]
+    fn inspector_multi_title_counts_only_multi_selections() {
+        // T2540 pure header-title fn (web "{n} clips selected" card).
+        assert_eq!(NativeEditorApp::inspector_multi_title(0), None);
+        assert_eq!(NativeEditorApp::inspector_multi_title(1), None);
+        assert_eq!(
+            NativeEditorApp::inspector_multi_title(2).as_deref(),
+            Some("2 clips selected")
+        );
+        assert_eq!(
+            NativeEditorApp::inspector_multi_title(12).as_deref(),
+            Some("12 clips selected")
         );
     }
 
@@ -26326,6 +27234,240 @@ mod tests {
             3,
             "post-drain re-mirror includes the new piece"
         );
+    }
+
+    /// T2545 fixture: a linked A/V pair (`group_id` "av-1"), Video
+    /// on track 0 and Audio on track 1, both 0..10s, with
+    /// index-aligned `clip_media` rows. The bottom-panel outcome
+    /// block itself needs an egui frame, so these tests drive the
+    /// same two calls it makes — `split_selected_linked` with the
+    /// derived locks, then `apply_split_result`.
+    fn linked_av_split_app() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        for (track, label, id) in [(0usize, "Video", "clip-v"), (1usize, "Audio", "clip-a")] {
+            let mut clip =
+                timeline::TimelineClip::new(track, 0.0, 10.0, label, egui::Color32::RED);
+            clip.group_id = Some("av-1".to_string());
+            app.timeline_clips.push(clip);
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: Some(id.to_string()),
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        }
+        app.timeline.linked_selection = true;
+        app
+    }
+
+    fn split_media_ids(app: &NativeEditorApp) -> Vec<Option<String>> {
+        app.clip_media
+            .iter()
+            .map(|m| m.model_clip_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn linked_playhead_split_splits_group_and_aligns_media() {
+        let mut app = linked_av_split_app();
+        // Mirror the playhead branch: anchor is the first clip
+        // strictly containing the playhead (4s -> Video, index 0),
+        // locks derived from the timeline state.
+        let playhead = 4.0f32;
+        let containing = app.timeline_clips.iter().position(|clip| {
+            clip.start_sec < playhead && playhead < clip.end_sec()
+        });
+        assert_eq!(containing, Some(0));
+        let locked = app.locked_track_indices();
+        assert!(locked.is_empty());
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            containing,
+            playhead,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert_eq!(rights, vec![1, 3]);
+        app.apply_split_result(
+            &rights,
+            format!("Split clip {} at playhead", rights[0].saturating_sub(1)),
+        );
+        // Both members cut at the same absolute time, group kept on
+        // every piece.
+        assert_eq!(app.timeline_clips.len(), 4);
+        let labels: Vec<&str> = app
+            .timeline_clips
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Video", "Video (2)", "Audio", "Audio (2)"]);
+        for index in [0usize, 2] {
+            assert!((app.timeline_clips[index].duration_sec - 4.0).abs() < 1e-6);
+        }
+        for index in [1usize, 3] {
+            assert!((app.timeline_clips[index].start_sec - 4.0).abs() < 1e-6);
+            assert!((app.timeline_clips[index].duration_sec - 6.0).abs() < 1e-6);
+        }
+        assert!(app
+            .timeline_clips
+            .iter()
+            .all(|c| c.group_id.as_deref() == Some("av-1")));
+        // `clip_media` stays index-aligned: each right piece shares
+        // its left piece's entry.
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-v".to_string()),
+                Some("clip-v".to_string()),
+                Some("clip-a".to_string()),
+                Some("clip-a".to_string()),
+            ]
+        );
+        assert!(app.dirty);
+        assert_eq!(app.status_line, "2 clips split");
+    }
+
+    #[test]
+    fn unlinked_playhead_split_splits_only_the_containing_clip() {
+        let mut app = linked_av_split_app();
+        app.timeline.linked_selection = false;
+        let locked = app.locked_track_indices();
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            Some(0),
+            4.0,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert_eq!(rights, vec![1]);
+        app.apply_split_result(&rights, "Split clip 0 at playhead".to_string());
+        assert_eq!(app.timeline_clips.len(), 3);
+        assert_eq!(app.timeline_clips[1].label, "Video (2)");
+        // Partner untouched (whole) at its shifted index.
+        assert_eq!(app.timeline_clips[2].label, "Audio");
+        assert!((app.timeline_clips[2].duration_sec - 10.0).abs() < 1e-6);
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-v".to_string()),
+                Some("clip-v".to_string()),
+                Some("clip-a".to_string()),
+            ]
+        );
+        assert_eq!(app.status_line, "Split clip 0 at playhead");
+    }
+
+    #[test]
+    fn blade_split_splits_clicked_clip_and_partner_when_linked() {
+        // Linked on: clicking the Audio partner (index 1) at 4s
+        // splits both members (the outcome branch passes the
+        // clicked clip as the anchor).
+        let mut app = linked_av_split_app();
+        let locked = app.locked_track_indices();
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            Some(1),
+            4.0,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert_eq!(rights, vec![1, 3]);
+        app.apply_split_result(&rights, format!("Split clip {} at {:.2}s", 1, 4.0f32));
+        assert_eq!(app.timeline_clips.len(), 4);
+        assert!(app
+            .timeline_clips
+            .iter()
+            .all(|c| c.group_id.as_deref() == Some("av-1")));
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-v".to_string()),
+                Some("clip-v".to_string()),
+                Some("clip-a".to_string()),
+                Some("clip-a".to_string()),
+            ]
+        );
+        assert!(app.dirty);
+        assert_eq!(app.status_line, "2 clips split");
+
+        // Linked off: only the clicked clip splits.
+        let mut app = linked_av_split_app();
+        app.timeline.linked_selection = false;
+        let locked = app.locked_track_indices();
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            Some(1),
+            4.0,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert_eq!(rights, vec![2]);
+        app.apply_split_result(&rights, format!("Split clip {} at {:.2}s", 1, 4.0f32));
+        assert_eq!(app.timeline_clips.len(), 3);
+        assert_eq!(app.timeline_clips[0].label, "Video");
+        assert!((app.timeline_clips[0].duration_sec - 10.0).abs() < 1e-6);
+        assert_eq!(app.timeline_clips[2].label, "Audio (2)");
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-v".to_string()),
+                Some("clip-a".to_string()),
+                Some("clip-a".to_string()),
+            ]
+        );
+        assert_eq!(app.status_line, "Split clip 1 at 4.00s");
+    }
+
+    #[test]
+    fn split_lock_derivation_and_locked_anchor_refusal() {
+        // Partner (track 1) locked: derivation names it, the anchor
+        // still splits single, the partner stays whole.
+        let mut app = linked_av_split_app();
+        assert!(app.timeline.toggle_track_locked(1));
+        assert_eq!(app.locked_track_indices(), vec![1]);
+        let locked = app.locked_track_indices();
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            Some(0),
+            4.0,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert_eq!(rights, vec![1]);
+        app.apply_split_result(&rights, "Split clip 0 at playhead".to_string());
+        assert_eq!(app.timeline_clips.len(), 3);
+        assert_eq!(app.timeline_clips[2].label, "Audio");
+        assert!((app.timeline_clips[2].duration_sec - 10.0).abs() < 1e-6);
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-v".to_string()),
+                Some("clip-v".to_string()),
+                Some("clip-a".to_string()),
+            ]
+        );
+
+        // Anchor (track 0) locked: the op refuses everything and
+        // the follow-through no-ops (no media, dirty, or status).
+        let mut app = linked_av_split_app();
+        assert!(app.timeline.toggle_track_locked(0));
+        assert_eq!(app.locked_track_indices(), vec![0]);
+        let status_before = app.status_line.clone();
+        let locked = app.locked_track_indices();
+        let rights = crate::timeline_ops::split_selected_linked(
+            &mut app.timeline_clips,
+            Some(0),
+            4.0,
+            app.timeline.linked_selection,
+            &locked,
+        );
+        assert!(rights.is_empty());
+        assert_eq!(app.timeline_clips.len(), 2);
+        app.apply_split_result(&rights, "Split clip 0 at playhead".to_string());
+        assert_eq!(app.clip_media.len(), 2);
+        assert!(!app.dirty);
+        assert_eq!(app.status_line, status_before);
     }
 
     #[test]
@@ -29862,6 +31004,111 @@ mod tests {
         assert!(!lut_should_apply(10, Some(9), Some(11), true));
         assert!(!lut_should_apply(10, Some(10), Some(11), true));
         assert!(!lut_should_apply(10, Some(9), Some(10), true));
+    }
+
+    #[test]
+    fn white_balance_preview_gate_identity_vs_nondefault() {
+        // T2542 (MIGRATION 3.5.4): the app-level transform gate is
+        // exactly non-identity WB — daylight default (6500 K / tint
+        // 0) never transforms, a warm kelvin or a nonzero tint does,
+        // and non-finite values sanitize to identity (no transform).
+        let default = crate::color::ColorPanelState::default();
+        assert!(!white_balance_preview_should_apply(&default));
+        let warm = crate::color::ColorPanelState {
+            kelvin: 3200.0,
+            tint: 0.0,
+            ..Default::default()
+        };
+        assert!(white_balance_preview_should_apply(&warm));
+        let tinted = crate::color::ColorPanelState {
+            kelvin: 6500.0,
+            tint: 0.5,
+            ..Default::default()
+        };
+        assert!(white_balance_preview_should_apply(&tinted));
+        let non_finite = crate::color::ColorPanelState {
+            kelvin: f64::NAN,
+            tint: f32::INFINITY,
+            ..Default::default()
+        };
+        assert!(!white_balance_preview_should_apply(&non_finite));
+    }
+
+    #[test]
+    fn white_balance_params_snapshot_sanitizes_and_tracks_edits() {
+        // T2542: the fingerprint-guard parameter snapshot is over
+        // sanitized values — defaults snapshot stably, a kelvin
+        // edit changes the snapshot (the `params_changed` signal),
+        // and non-finite state snapshots as the identity defaults.
+        let default = crate::color::ColorPanelState::default();
+        let base = white_balance_params(&default);
+        assert_eq!(base, white_balance_params(&default));
+        let warm = crate::color::ColorPanelState {
+            kelvin: 3200.0,
+            tint: 0.0,
+            ..Default::default()
+        };
+        assert_ne!(base, white_balance_params(&warm));
+        let non_finite = crate::color::ColorPanelState {
+            kelvin: f64::NAN,
+            tint: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(base, white_balance_params(&non_finite));
+    }
+
+    #[test]
+    fn color_grade_state_seeds_identity_per_selection() {
+        // T2542: the grade panel state is a per-clip view seeded to
+        // identity in the seeding branch (no model carrier to seed
+        // from yet — see `reconcile_inspector`), preserved across
+        // same-identity reconciles, and reset on selection change /
+        // no selection. Seeding alone never dirties. A blank app
+        // also starts with identity grade and no WB apply recorded.
+        let blank = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            blank.color_grade_state,
+            crate::color::ColorGradeState::default()
+        );
+        assert_eq!(blank.wb_applied_source_fp, None);
+        assert_eq!(blank.wb_applied_graded_fp, None);
+        assert_eq!(blank.wb_applied_params, None);
+
+        let (mut app, _, _) = app_with_effects_model_clips();
+        app.color_grade_state.hsl.saturation = 0.5;
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.color_grade_state,
+            crate::color::ColorGradeState::default(),
+            "selection seed resets grade to identity (no model carrier)"
+        );
+        assert!(!app.dirty, "grade seeding alone must not dirty");
+        // Same identity: panel edits survive the reconcile.
+        app.color_grade_state.hsl.saturation = 0.5;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.color_grade_state.hsl.saturation, 0.5,
+            "same-identity reconcile keeps grade edits"
+        );
+        // Selection change reseeds (edits do not leak across clips).
+        app.selected_clip = Some(1);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.color_grade_state,
+            crate::color::ColorGradeState::default(),
+            "clip switch reseeds grade to identity"
+        );
+        // No selection resets to identity too.
+        app.color_grade_state.hsl.saturation = 0.5;
+        app.selected_clip = None;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.color_grade_state,
+            crate::color::ColorGradeState::default(),
+            "no selection seeds the identity grade"
+        );
     }
 
     #[test]
