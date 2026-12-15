@@ -57,6 +57,11 @@
 //!   [`multicam_offset_at_angle`] / [`multicam_offset_at_source`] /
 //!   [`media_time_at_angle`] / [`shared_time_at_angle`] /
 //!   [`shared_time_at_timeline_with_angle`] mappings consume it.
+//! - Drift-aware switch/insert (T2531): [`switch_clip_to_angle`]
+//!   (via [`switch_angle_media_drift_aware`]), the target-angle
+//!   half of [`switch_angle_media`], [`multicam_common_range`] and
+//!   [`insert_multicam_clip`] re-express shared endpoints through
+//!   those mappings; see the drift-storage deviations below.
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
 //! the record/insert-time rebuild invocations
 //! web makes internally (`source.ts:365,486-489`) — those stay an
@@ -284,8 +289,38 @@
 //!   layered on `offset`: applying an analysis whose intercept was
 //!   already folded into `offset` would double-count it. The slope
 //!   is evaluated at shared time (web `multicamOffsetAt`'s
-//!   `timelineTime`, `drift.ts:173-178`); the retarget/switch
-//!   helpers remain constant-offset.
+//!   `timelineTime`, `drift.ts:173-178`).
+//! - Drift-aware switch/insert (T2531): web's Premiere angles carry
+//!   no drift (`source.ts:80-89`), so web `retarget`
+//!   (`:373-389`) preserves both the timeline duration (the clip
+//!   spreads unchanged apart from media/in/out) and the media span
+//!   `outPoint - inPoint` (`:376,386`), and web
+//!   `insertMulticamClip` derives its range from the constant-offset
+//!   `multicamCommonRange` (`:135-140`, used at `:307-315`) with
+//!   `inPoint = a - angle.offset`, `outPoint = inPoint + duration`
+//!   (`:345,353`) — it uses no `fixed-audio.ts` range helper
+//!   (`sharedTimeAt` there, `:123-130`, is a clip-at-time mapping).
+//!   Natively, with both angles drift-free the same numbers fall
+//!   out of the constant-offset fast paths below byte-for-byte.
+//!   With stored drift a span has two endpoints on two clocks:
+//!   [`switch_clip_to_angle`] keeps the timeline duration untouched
+//!   (mirror web's spread) but recomputes both media endpoints
+//!   (`shared_time_at_angle` of the current angle's in/out, then
+//!   `media_time_at_angle` of the target), so the media span
+//!   rescales by `(1 - slope_B) / (1 - slope_A)` relative to the
+//!   source angle's media span — the endpoint mapping above, not
+//!   web's media-span preservation, is what keeps both shared
+//!   moments in sync on a sloped clock. [`insert_multicam_clip`]
+//!   likewise keeps web's frame-floored shared duration as the
+//!   timeline duration, takes the drift-aware common range, and
+//!   maps the chosen angle's in/out from the shared endpoints.
+//!   Left constant-offset, deliberately: the raw-offset primitives
+//!   [`switch_in_point`] / [`retarget_timespan`] (they take offsets,
+//!   not angles), [`fixed_audio_runs`] (the fixed-audio rebuild
+//!   site, T2484/T2495 — a separate op), and
+//!   `split_plain_clip_at` (within-angle 1x timeline->media advance,
+//!   the same media term [`shared_time_at_timeline_with_angle`]
+//!   uses; cross-angle correction happens at the switch).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -547,7 +582,9 @@ pub struct MulticamClipAtTime<'a> {
 
 /// Result of a span-preserving angle switch (`retarget`,
 /// `source.ts:373-389`): the target angle's media id and the moved
-/// in/out points.
+/// in/out points. With stored drift on either angle the moved
+/// endpoints come from the drift-aware mapping (T2531) and the
+/// media span rescales; see [`switch_angle_media_drift_aware`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchedMedia {
     pub media_id: String,
@@ -648,10 +685,20 @@ pub fn shared_time_at_timeline_with_angle(
     shared_time_at_angle(angle, in_point + (time - clip_start_time))
 }
 
+/// Whether `angle` carries any stored drift (T2531 fast-path gate):
+/// both fields exactly zero is the pre-T2524 shape, for which every
+/// drift-aware mapping below reduces to the constant-offset one.
+fn angle_has_drift(angle: &MulticamAngle) -> bool {
+    angle.drift_intercept_seconds != 0.0 || angle.drift_seconds_per_second != 0.0
+}
+
 /// New in-point after switching angle: `in_point + from_offset -
 /// to_offset` (`source.ts:377`). Equivalently, keep the shared time
 /// `in_point + from_offset` invariant and re-express it in the
-/// target angle's media time.
+/// target angle's media time. Raw-offset primitive (T2531): it
+/// takes offsets, not angles, so it cannot see stored drift and
+/// stays constant-offset; drift-aware callers use
+/// [`switch_angle_media_drift_aware`].
 pub fn switch_in_point(in_point: f64, from_offset: f64, to_offset: f64) -> f64 {
     in_point + from_offset - to_offset
 }
@@ -660,7 +707,10 @@ pub fn switch_in_point(in_point: f64, from_offset: f64, to_offset: f64) -> f64 {
 /// the played span `out_point - in_point` moves whole by the offset
 /// delta so speed/reverse/ramps survive. Refuses when the target
 /// angle lacks footage for the span; the in-point is clamped at 0
-/// exactly as web's `safeIn` within `EPS`.
+/// exactly as web's `safeIn` within `EPS`. Raw-offset primitive
+/// (T2531, like [`switch_in_point`]): constant-offset by
+/// construction; drift-aware callers use
+/// [`switch_angle_media_drift_aware`].
 pub fn retarget_timespan(
     in_point: f64,
     out_point: f64,
@@ -677,15 +727,62 @@ pub fn retarget_timespan(
     Ok((safe_in, safe_in + span))
 }
 
+/// Drift-aware endpoint retarget (T2531): both shared endpoints are
+/// re-expressed in `to_angle`'s media time via
+/// [`media_time_at_angle`], so each shared moment stays the same
+/// sound on the target clock. The in-point clamp at 0 mirrors web's
+/// `safeIn` (`source.ts:381`): within `EPS` below zero it clamps and
+/// the (drift-rescaled) media span is preserved from there, exactly
+/// as the constant-offset path preserves its span (`:386`).
+/// Footage refusal is web's message verbatim (`:379`), checked
+/// against the mapped out-point.
+fn switch_media_endpoints(
+    shared_start: f64,
+    shared_end: f64,
+    to_angle: &MulticamAngle,
+) -> Result<SwitchedMedia, String> {
+    let moved_in = media_time_at_angle(to_angle, shared_start);
+    let moved_out = media_time_at_angle(to_angle, shared_end);
+    if moved_in < -EPS || moved_out > to_angle.duration + EPS {
+        return Err(format!(
+            "{} has no footage for this part of the shot.",
+            to_angle.name
+        ));
+    }
+    let safe_in = moved_in.max(0.0);
+    let span = moved_out - moved_in;
+    Ok(SwitchedMedia {
+        media_id: to_angle.media_id.clone(),
+        in_point: safe_in,
+        out_point: safe_in + span,
+    })
+}
+
 /// Web `retarget` (`source.ts:373-389`) over plain values: switch a
 /// clip's media/in/out to `to_angle`, keeping the played span. The
 /// error message is web's verbatim (`:379`).
+///
+/// Drift (T2531): this legacy signature receives only the source
+/// angle's constant `from_offset`, so the source side is treated as
+/// drift-free (`shared = media + from_offset`); the target side is
+/// drift-aware — when `to_angle` carries stored drift both
+/// endpoints go through [`switch_media_endpoints`], otherwise the
+/// constant-offset span math below runs verbatim (byte-identical to
+/// the pre-T2531 results). Callers that have the source angle use
+/// [`switch_angle_media_drift_aware`] instead.
 pub fn switch_angle_media(
     in_point: f64,
     out_point: f64,
     from_offset: f64,
     to_angle: &MulticamAngle,
 ) -> Result<SwitchedMedia, String> {
+    if angle_has_drift(to_angle) {
+        return switch_media_endpoints(
+            in_point + from_offset,
+            out_point + from_offset,
+            to_angle,
+        );
+    }
     let span = out_point - in_point;
     let moved_in = switch_in_point(in_point, from_offset, to_angle.offset);
     if moved_in < -EPS || moved_in + span > to_angle.duration + EPS {
@@ -700,6 +797,32 @@ pub fn switch_angle_media(
         in_point: safe_in,
         out_point: safe_in + span,
     })
+}
+
+/// Drift-aware [`switch_angle_media`] with both angles (T2531): the
+/// clip's current media in/out are mapped to shared time through
+/// `from_angle` ([`shared_time_at_angle`], so the clip-start shared
+/// moment is that of its current `in_point`), then re-expressed in
+/// `to_angle`'s media time ([`media_time_at_angle`]). The timeline
+/// duration is the caller's to keep — web's `retarget` spreads the
+/// clip, changing only media/in/out (`source.ts:382-388`), and
+/// [`switch_clip_to_angle`] does the same — while the media span
+/// rescales by `(1 - slope_to) / (1 - slope_from)` when either
+/// clock is sloped (see module deviations). When neither angle
+/// carries drift the constant-offset fast path in
+/// [`switch_angle_media`] runs, byte-identical to pre-T2531.
+pub fn switch_angle_media_drift_aware(
+    in_point: f64,
+    out_point: f64,
+    from_angle: &MulticamAngle,
+    to_angle: &MulticamAngle,
+) -> Result<SwitchedMedia, String> {
+    if !angle_has_drift(from_angle) && !angle_has_drift(to_angle) {
+        return switch_angle_media(in_point, out_point, from_angle.offset, to_angle);
+    }
+    let shared_start = shared_time_at_angle(from_angle, in_point);
+    let shared_end = shared_time_at_angle(from_angle, out_point);
+    switch_media_endpoints(shared_start, shared_end, to_angle)
 }
 
 // ---------------------------------------------------------------------------
@@ -856,15 +979,45 @@ pub fn delete_multicam_source(
 /// Shared-time range in which every angle has footage: intersection
 /// of `[offset, offset + duration]`, `None` when empty or no angles
 /// (`multicamCommonRange`, `source.ts:135-140`).
+///
+/// Drift (T2531): an angle with stored drift covers the shared
+/// interval between [`shared_time_at_angle`] of its media 0 and of
+/// its media `duration` (ordered, so a degenerate reversed clock
+/// still yields its span); the intersection is taken over those
+/// intervals. When no angle carries drift the constant-offset fold
+/// below runs verbatim, byte-identical to web's range. Callers
+/// ([`create_multicam_source`], [`set_multicam_angle_offsets`],
+/// [`insert_multicam_clip`]) validate/place against the same
+/// drift-aware range.
 pub fn multicam_common_range(angles: &[MulticamAngle]) -> Option<CommonRange> {
     if angles.is_empty() {
         return None;
     }
-    let start = angles.iter().map(|a| a.offset).fold(f64::NEG_INFINITY, f64::max);
-    let end = angles
-        .iter()
-        .map(|a| a.offset + a.duration)
-        .fold(f64::INFINITY, f64::min);
+    if angles.iter().all(|angle| !angle_has_drift(angle)) {
+        let start = angles.iter().map(|a| a.offset).fold(f64::NEG_INFINITY, f64::max);
+        let end = angles
+            .iter()
+            .map(|a| a.offset + a.duration)
+            .fold(f64::INFINITY, f64::min);
+        return if end - start > EPS {
+            Some(CommonRange { start, end })
+        } else {
+            None
+        };
+    }
+    let mut start = f64::NEG_INFINITY;
+    let mut end = f64::INFINITY;
+    for angle in angles {
+        let at_zero = shared_time_at_angle(angle, 0.0);
+        let at_end = shared_time_at_angle(angle, angle.duration);
+        let (low, high) = if at_zero <= at_end {
+            (at_zero, at_end)
+        } else {
+            (at_end, at_zero)
+        };
+        start = start.max(low);
+        end = end.min(high);
+    }
     if end - start > EPS {
         Some(CommonRange { start, end })
     } else {
@@ -955,7 +1108,12 @@ pub fn multicam_clip_at_time<'a>(
 /// core, `source.ts:392-430`). Check order and messages mirror web:
 /// not-a-multicam-clip, locked track, missing source/angle, missing
 /// target angle, same-angle no-op (`Ok(false)`, clip untouched),
-/// out-of-footage refusal. On error the clip is unmodified.
+/// out-of-footage refusal. On error the clip is unmodified. The
+/// timeline `start_time`/`duration` are untouched (web spreads the
+/// clip, `source.ts:382-388`); media in/out are retargeted through
+/// [`switch_angle_media_drift_aware`], so with stored drift both
+/// shared endpoints stay the same sounds on the target clock
+/// (T2531 — see module deviations).
 pub fn switch_clip_to_angle(
     clip: &mut PlainClip,
     sources: &[MulticamSource],
@@ -984,7 +1142,8 @@ pub fn switch_clip_to_angle(
     if to.id == from.id {
         return Ok(false);
     }
-    let switched = switch_angle_media(clip.in_point, clip.out_point, from.offset, to)?;
+    let switched =
+        switch_angle_media_drift_aware(clip.in_point, clip.out_point, from, to)?;
     clip.media_id = switched.media_id;
     clip.in_point = switched.in_point;
     clip.out_point = switched.out_point;
@@ -1435,6 +1594,19 @@ fn js_min(a: f64, b: f64) -> f64 {
 /// placement and the fixed-audio rebuild are the caller's (see
 /// module deviations); a locked target track yields web's
 /// `"Unlock the target track first."` (`:336`).
+///
+/// Drift (T2531): the shared range is [`multicam_common_range`]'s
+/// drift-aware intersection, clamped and frame-floored exactly as
+/// web (`source.ts:312-315`) — a requested range outside the
+/// drift-aware coverage clamps to it, and refuses with web's
+/// message only when nothing shared remains, never merely because
+/// an angle is drifted. For a drifted chosen angle, in/out are the
+/// shared endpoints (`shared_start`, `shared_start + duration`)
+/// mapped via [`media_time_at_angle`]; the timeline `duration`
+/// stays the frame-floored shared span (web `:351`), so the media
+/// span rescales by `(1 - slope)`. A drift-free chosen angle keeps
+/// web's `in_point = shared_start - offset`,
+/// `out_point = in_point + duration` verbatim.
 pub fn insert_multicam_clip(
     sources: &[MulticamSource],
     options: &InsertMulticamClipOptions,
@@ -1465,7 +1637,15 @@ pub fn insert_multicam_clip(
     if target_track.track_locked {
         return Err("Unlock the target track first.".to_string());
     }
-    let in_point = shared_start - angle.offset;
+    let (in_point, out_point) = if angle_has_drift(angle) {
+        (
+            media_time_at_angle(angle, shared_start),
+            media_time_at_angle(angle, shared_start + duration),
+        )
+    } else {
+        let in_point = shared_start - angle.offset;
+        (in_point, in_point + duration)
+    };
     let mut metadata = json!({});
     with_multicam_tag(
         &mut metadata,
@@ -1482,7 +1662,7 @@ pub fn insert_multicam_clip(
         start_time,
         duration,
         in_point,
-        out_point: in_point + duration,
+        out_point,
         // Web stamps `volume: 1` on the inserted clip (:357).
         volume: 1.0,
         metadata: Some(metadata),
@@ -3276,6 +3456,125 @@ mod tests {
         assert_eq!(in_point, 0.0);
     }
 
+    // --- drift-aware switch (T2531) ---
+
+    #[test]
+    fn switch_drift_aware_sloped_target_shifts_both_endpoints() {
+        // A (a1) drift-free -> B (a3) stored slope -50 ppm (web lag
+        // +50 ppm negated by `apply_drift_analysis`, T2524), offset
+        // 0.5. Shared 1000/1018.5 map to B media 999.55/1018.050925,
+        // not the constant-offset 999.5/1018.0.
+        let mut source = take1();
+        source.angles[2].duration = 4000.0;
+        source.angles[2].drift_seconds_per_second = -0.00005;
+        let sources = vec![source];
+        let expected_in = media_time_at_angle(
+            &sources[0].angles[2],
+            shared_time_at_angle(&sources[0].angles[0], 1000.0),
+        );
+        let expected_out = media_time_at_angle(
+            &sources[0].angles[2],
+            shared_time_at_angle(&sources[0].angles[0], 1018.5),
+        );
+        assert!((expected_in - 999.55).abs() < 1e-9, "got {expected_in}");
+        assert!((expected_out - 1018.050925).abs() < 1e-9, "got {expected_out}");
+
+        let mut clip = tagged_clip("c1", "cam1", "a1", 1000.0, 1018.5, 0.0);
+        assert!(switch_clip_to_angle(&mut clip, &sources, "a3").unwrap());
+        assert_eq!(clip.media_id, "cam3");
+        assert!((clip.in_point - expected_in).abs() < 1e-9);
+        assert!((clip.out_point - expected_out).abs() < 1e-9);
+        assert!((clip.in_point - 999.5).abs() > 0.01);
+        assert!((clip.out_point - 1018.0).abs() > 0.01);
+        // Timeline duration preserved (web spreads the clip); the
+        // media span rescales by (1 - slope_B) = 1.00005 here.
+        assert_eq!(clip.duration, 18.5);
+        assert!(((clip.out_point - clip.in_point) - 18.5 * 1.00005).abs() < 1e-9);
+        // Both shared endpoints survive the round-trip to B's clock.
+        let to = &sources[0].angles[2];
+        assert!((shared_time_at_angle(to, clip.in_point) - 1000.0).abs() < 1e-9);
+        assert!((shared_time_at_angle(to, clip.out_point) - 1018.5).abs() < 1e-9);
+        let tag = clip_multicam_tag(clip.metadata.as_ref().unwrap()).unwrap();
+        assert_eq!(tag.angle_id, "a3");
+    }
+
+    #[test]
+    fn switch_drift_aware_sloped_source_to_clean_target() {
+        // A (a1) carries the -50 ppm stored slope, B (a3) is
+        // drift-free: the shared span comes from A's sloped clock,
+        // so B's media span is 18.5 / 1.00005, not 18.5.
+        let mut source = take1();
+        source.angles[0].duration = 4000.0;
+        source.angles[0].drift_seconds_per_second = -0.00005;
+        source.angles[2].duration = 4000.0;
+        let sources = vec![source];
+        let expected_in = media_time_at_angle(
+            &sources[0].angles[2],
+            shared_time_at_angle(&sources[0].angles[0], 1000.0),
+        );
+        let expected_out = media_time_at_angle(
+            &sources[0].angles[2],
+            shared_time_at_angle(&sources[0].angles[0], 1018.5),
+        );
+        assert!((expected_in - 999.4500024998749).abs() < 1e-9, "got {expected_in}");
+
+        let mut clip = tagged_clip("c1", "cam1", "a1", 1000.0, 1018.5, 0.0);
+        assert!(switch_clip_to_angle(&mut clip, &sources, "a3").unwrap());
+        assert!((clip.in_point - expected_in).abs() < 1e-9);
+        assert!((clip.out_point - expected_out).abs() < 1e-9);
+        assert!((clip.in_point - 999.5).abs() > 0.04);
+        assert_eq!(clip.duration, 18.5);
+        assert!(((clip.out_point - clip.in_point) - 18.5 / 1.00005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn switch_zero_drift_fast_path_matches_constant_offset_exactly() {
+        // Both angles drift-free: the drift-aware fn and the legacy
+        // signature both reproduce the pre-T2531 numbers exactly.
+        let source = take1();
+        let from = &source.angles[0];
+        let to = &source.angles[2];
+        let expected = SwitchedMedia {
+            media_id: "cam3".to_string(),
+            in_point: 1.0,
+            out_point: 19.5,
+        };
+        assert_eq!(
+            switch_angle_media_drift_aware(1.5, 20.0, from, to).unwrap(),
+            expected
+        );
+        assert_eq!(switch_angle_media(1.5, 20.0, from.offset, to).unwrap(), expected);
+        // The legacy signature's target-drift half agrees exactly
+        // with the both-angles fn when the source is drift-free.
+        let mut drifted_to = to.clone();
+        drifted_to.duration = 4000.0;
+        drifted_to.drift_intercept_seconds = -0.1;
+        drifted_to.drift_seconds_per_second = -0.00005;
+        assert_eq!(
+            switch_angle_media(1000.0, 1018.5, from.offset, &drifted_to).unwrap(),
+            switch_angle_media_drift_aware(1000.0, 1018.5, from, &drifted_to).unwrap()
+        );
+    }
+
+    #[test]
+    fn switch_drift_aware_refuses_when_mapped_out_exceeds_footage() {
+        // Constant-offset out would be 1018.0 (fits the 1018.02 s
+        // target); the drift-mapped out 1018.050925 does not, so
+        // web's refusal fires and the clip is untouched.
+        let mut source = take1();
+        source.angles[2].duration = 1018.02;
+        source.angles[2].drift_seconds_per_second = -0.00005;
+        let sources = vec![source];
+        let mut clip = tagged_clip("c1", "cam1", "a1", 1000.0, 1018.5, 0.0);
+        assert_eq!(
+            switch_clip_to_angle(&mut clip, &sources, "a3").unwrap_err(),
+            "Cam 3 has no footage for this part of the shot.".to_string()
+        );
+        assert_eq!(clip.in_point, 1000.0);
+        assert_eq!(clip.out_point, 1018.5);
+        assert_eq!(clip.media_id, "cam1");
+    }
+
     // --- tags: roundtrip + defensive parse (fixed-audio.ts:33-44) ---
 
     #[test]
@@ -3862,6 +4161,119 @@ mod tests {
             )
             .unwrap_err(),
             "Unlock the target track first.".to_string()
+        );
+    }
+
+    // --- drift-aware insert (T2531) ---
+
+    #[test]
+    fn insert_zero_drift_fast_path_matches_web_formulas_exactly() {
+        // No angle carries drift: web's constant-offset numbers
+        // (`source.ts:312-315,345,353`) reproduced exactly.
+        let sources = vec![created_take1()];
+        assert_eq!(
+            multicam_common_range(&sources[0].angles),
+            Some(CommonRange {
+                start: 1.5,
+                end: 20.0
+            })
+        );
+        let clip = insert_multicam_clip(
+            &sources,
+            &insert_options("mcsrc_1", 0.0, Some("a2")),
+            30.0,
+            "c",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.in_point, 1.5 - 1.5);
+        assert_eq!(clip.duration, 18.5);
+        assert_eq!(clip.out_point, clip.in_point + clip.duration);
+    }
+
+    #[test]
+    fn insert_drift_aware_range_in_out_from_primitives() {
+        // a2 carries stored intercept -0.1 / slope -50 ppm: its
+        // shared coverage starts at 1.4 / 1.00005 instead of the
+        // constant 1.5, moving the common-range start.
+        let mut source = created_take1();
+        source.angles[1].drift_intercept_seconds = -0.1;
+        source.angles[1].drift_seconds_per_second = -0.00005;
+        let sources = vec![source];
+        let angle = &sources[0].angles[1];
+        let range = multicam_common_range(&sources[0].angles).unwrap();
+        assert_eq!(range.start, shared_time_at_angle(angle, 0.0));
+        assert!((range.start - 1.3999300034998248).abs() < 1e-9, "got {}", range.start);
+        assert!((range.start - 1.5).abs() > 0.09);
+        assert_eq!(range.end, 20.0);
+
+        let expected_duration = ((range.end - range.start) * 30.0 + 1e-6).floor() / 30.0;
+        let expected_in = media_time_at_angle(angle, range.start);
+        let expected_out = media_time_at_angle(angle, range.start + expected_duration);
+        let clip = insert_multicam_clip(
+            &sources,
+            &insert_options("mcsrc_1", 0.0, Some("a2")),
+            30.0,
+            "c",
+            &target_track(false),
+        )
+        .unwrap();
+        assert_eq!(clip.media_id, "cam2");
+        assert_eq!(clip.duration, expected_duration);
+        assert!((clip.duration - 18.6).abs() < 1e-12, "got {}", clip.duration);
+        assert!((clip.in_point - expected_in).abs() < 1e-9);
+        assert!(clip.in_point.abs() < 1e-9);
+        assert!((clip.out_point - expected_out).abs() < 1e-9);
+        assert!((clip.out_point - 18.60093).abs() < 1e-9, "got {}", clip.out_point);
+        // Media span rescales by (1 - slope); timeline duration
+        // stays the frame-floored shared span (web `:351`).
+        assert!((clip.out_point - (clip.in_point + clip.duration)).abs() > 0.0005);
+    }
+
+    #[test]
+    fn insert_drifted_angle_clamps_to_drift_aware_range_then_refuses() {
+        // a2's stored intercept -10 moves its shared coverage to
+        // [-8.5, 11.5] (constant-offset coverage would be
+        // [1.5, 21.5]); the drift-aware common range is therefore
+        // [0.5, 11.5], not [1.5, 20].
+        let mut source = created_take1();
+        source.angles[1].drift_intercept_seconds = -10.0;
+        let sources = vec![source];
+        assert_eq!(
+            multicam_common_range(&sources[0].angles),
+            Some(CommonRange {
+                start: 0.5,
+                end: 11.5
+            })
+        );
+        // Clamp, per web: requested 3..19 places 3..11.5 on a2.
+        let mut options = insert_options("mcsrc_1", 0.0, Some("a2"));
+        options.shared_start = Some(3.0);
+        options.shared_end = Some(19.0);
+        let clip = insert_multicam_clip(&sources, &options, 30.0, "c", &target_track(false))
+            .unwrap();
+        assert_eq!(clip.duration, 8.5);
+        assert_eq!(clip.in_point, 11.5);
+        assert_eq!(clip.out_point, 20.0);
+        // A drift-free chosen angle keeps web's in/out formulas
+        // over the same drift-aware range.
+        let mut clean = insert_options("mcsrc_1", 0.0, Some("a1"));
+        clean.shared_start = Some(3.0);
+        clean.shared_end = Some(19.0);
+        let clip = insert_multicam_clip(&sources, &clean, 30.0, "c", &target_track(false))
+            .unwrap();
+        assert_eq!(clip.in_point, 3.0);
+        assert_eq!(clip.out_point, 11.5);
+        assert_eq!(clip.duration, 8.5);
+        // Refuse, per web: a start past the drift-aware end leaves
+        // no shared footage, though the constant range would place it.
+        let mut beyond = insert_options("mcsrc_1", 0.0, Some("a2"));
+        beyond.shared_start = Some(12.0);
+        beyond.shared_end = Some(19.0);
+        assert_eq!(
+            insert_multicam_clip(&sources, &beyond, 30.0, "c", &target_track(false))
+                .unwrap_err(),
+            "There is no footage shared by every angle in that range.".to_string()
         );
     }
 
