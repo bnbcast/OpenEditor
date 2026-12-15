@@ -78,6 +78,14 @@
 //! mono `f32` samples; decoding a file and writing
 //! `Timeline.beat_markers` / `Timeline.beat_analysis` is the app worker's
 //! job and is *not* done in this module.
+//!
+//! Beat snap (T2788 pure core): [`snap_time_to_nearest_beat`] finds the
+//! nearest stored beat within a sanitized window in the beats' own
+//! (file-relative, see above) domain, while [`beat_target_times`] /
+//! [`resolve_snap_target`] transform beats to timeline times at the
+//! consumer (`timeline_start + (beat.time - in_point)`). Wiring those
+//! targets into timeline move/trim/blade drags is the integrator's
+//! (STOP-report T2788); no timeline/app code changes in this slice.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1157,6 +1165,257 @@ pub fn beats_from_times(times: &[f64]) -> Vec<BeatMarker> {
             )
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Beat snap targets (T2788; T2785 audit slice A0, pure core only)
+// ---------------------------------------------------------------------------
+//
+// Coordinate warning (audit T2785 §2.2, load-bearing): native stored beats
+// are FILE-relative (whole-file decode), while drag/trim/blade consumers
+// need TIMELINE times. The web live flow avoids the mismatch by analyzing
+// only the trimmed range and re-basing (`beat + audioStartTime`,
+// `audio-text-sync-engine.ts:96,232-234`). Here the transform is applied
+// at the consumer: [`beat_target_times`] / [`resolve_snap_target`] map
+// each stored beat with `timeline_start + (beat.time - in_point)` (the
+// music clip's `start_time` / `in_point`). [`snap_time_to_nearest_beat`]
+// is domain-agnostic — it compares `time` against `beat.time` verbatim —
+// so feeding it a timeline time against file-relative beats does NOT
+// yield a timeline beat; use [`resolve_snap_target`] for that.
+//
+// Web snap windows read for the defaults below (audit §1B): legacy bridge
+// `snapThreshold = 0.1` (`beat-sync-bridge.ts:28-35`, engine default
+// `beat-detection-engine.ts:353`), `snapClipToNearestBeat` max snap
+// distance 0.2 (`audio-text-sync-engine.ts:214-218`). The native px
+// threshold at default zoom (8 px / 80 px-per-sec = 0.1 s, `timeline.rs`)
+// coincides with the 0.1 default. Nearest-wins with strict `<` scans and
+// an inclusive (`<=`) window mirror the web loops
+// (`beat-detection-engine.ts:350-369`, `beat-sync-bridge.ts:292-307`).
+
+/// Default beat-snap window in seconds: the web legacy bridge / engine
+/// default `snapThreshold` (0.1 s, see the section docs), which coincides
+/// with the native px snap threshold at default zoom. Used by
+/// [`SnapConfig::default`]; callers wired to `timeline.rs` drags may
+/// instead pass that zoom-derived threshold per frame.
+pub const DEFAULT_BEAT_SNAP_MAX_SEC: f64 = 0.1;
+
+/// Upper clamp for a beat-snap window in seconds. Finite windows above
+/// this are clamped down to it (see `sanitize_beat_snap_max_sec`); the
+/// largest web snap window is 0.2 s, so 1.0 s is a generous ceiling that
+/// still rejects absurd whole-timeline windows from corrupt config.
+pub const MAX_BEAT_SNAP_SEC: f64 = 1.0;
+
+/// Sanitize a beat-snap window: `Some(min(max_snap_sec, MAX_BEAT_SNAP_SEC))`
+/// for a finite, non-negative input (`-0.0` reads as `0.0`); `None` for a
+/// non-finite (`NaN`/`±inf`) or negative input — corrupt config fails
+/// closed (no snapping) rather than coercing to some invented window,
+/// mirroring `valid_time_sec`'s reject-don't-coerce rule. A `0.0` window
+/// is valid and matches only an exact-time beat (distance `<= 0.0`).
+fn sanitize_beat_snap_max_sec(max_snap_sec: f64) -> Option<f64> {
+    if !max_snap_sec.is_finite() || max_snap_sec < 0.0 {
+        None
+    } else {
+        Some(max_snap_sec.min(MAX_BEAT_SNAP_SEC))
+    }
+}
+
+/// Minimal beat-snap configuration (T2788): whether snapping is on, and
+/// the maximum distance in seconds a time may be from a beat and still
+/// snap to it. Stored verbatim (see [`SnapConfig::new`]); the effective
+/// window is [`SnapConfig::sanitized_max_distance_sec`].
+///
+/// `#[derive(Default)]` is deliberately *not* used: the manual default
+/// is disabled (see [`Default`]) — the web legacy default `snapToBeats:
+/// true` is dead code with zero callers (audit §1B), so native opts in
+/// explicitly (audit slice A1's default-off recommendation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapConfig {
+    /// Master gate: when `false`, [`should_snap`] is `false` and
+    /// [`resolve_snap_target`] is `None` regardless of beats/window.
+    /// Timeline wiring should additionally gate on the existing generic
+    /// `TimelineState::snap_enabled` (the `N`/Snap master toggle).
+    pub enabled: bool,
+    /// Maximum snap distance in seconds (inclusive). Sanitized per
+    /// `sanitize_beat_snap_max_sec`: non-finite/negative disables
+    /// snapping, finite values clamp to [`MAX_BEAT_SNAP_SEC`].
+    pub max_distance_sec: f64,
+}
+
+impl SnapConfig {
+    /// Config storing both fields verbatim (no sanitizing; see
+    /// [`Self::sanitized_max_distance_sec`] for the effective window).
+    pub fn new(enabled: bool, max_distance_sec: f64) -> Self {
+        Self {
+            enabled,
+            max_distance_sec,
+        }
+    }
+
+    /// Effective snap window: `Some` sanitized window (finite,
+    /// `0.0..=MAX_BEAT_SNAP_SEC`) or `None` when `max_distance_sec` is
+    /// non-finite or negative (snapping disabled, fail closed).
+    pub fn sanitized_max_distance_sec(&self) -> Option<f64> {
+        sanitize_beat_snap_max_sec(self.max_distance_sec)
+    }
+}
+
+impl Default for SnapConfig {
+    /// Disabled, with the web/native-coincident default window
+    /// ([`DEFAULT_BEAT_SNAP_MAX_SEC`]): snapping is opt-in (see the
+    /// struct docs on the dead web default).
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_distance_sec: DEFAULT_BEAT_SNAP_MAX_SEC,
+        }
+    }
+}
+
+/// Nearest beat to `time` within `max_snap_sec`, in the beats' own time
+/// domain (no transform — see the section docs' coordinate warning).
+/// Returns a clone of the winning beat (all fields preserved verbatim),
+/// or `None` when there is no candidate.
+///
+/// Rules (mirroring the web `snapTimeToNearestBeat`/`getNearestBeat`
+/// scans):
+///
+/// - candidates are beats whose stored time passes `valid_time_sec`
+///   (finite, `>= 0.0`); invalid stored times are skipped, never coerced
+///   to `0.0`. The query `time` must likewise pass `valid_time_sec`
+///   (`-0.0` queries `0.0`), else `None`.
+/// - the window is sanitized by `sanitize_beat_snap_max_sec`
+///   (non-finite/negative → `None`; finite above [`MAX_BEAT_SNAP_SEC`]
+///   clamps to it; `0.0` matches only an exact time). A beat at distance
+///   exactly equal to the window *does* snap (`<=`, inclusive edge).
+/// - nearest absolute distance wins. Ties go to the *earliest entry in
+///   slice order* (the scan only replaces the best on a strictly smaller
+///   distance) — for the normally sorted stored list that is the earlier
+///   beat time, but on unsorted input slice order, not time order,
+///   decides. Duplicate times likewise resolve to the first entry.
+/// - empty input (or no valid beat in window) → `None`.
+///
+/// Works on any slice order — no sorting assumption. Pure.
+pub fn snap_time_to_nearest_beat(
+    time: f64,
+    beats: &[BeatMarker],
+    max_snap_sec: f64,
+) -> Option<BeatMarker> {
+    let query_sec = valid_time_sec(time)?;
+    let max_snap_sec = sanitize_beat_snap_max_sec(max_snap_sec)?;
+    let mut best: Option<(&BeatMarker, f64)> = None;
+    for beat in beats {
+        let Some(beat_sec) = valid_time_sec(beat.time) else {
+            continue;
+        };
+        let distance = (beat_sec - query_sec).abs();
+        if distance.is_finite()
+            && distance <= max_snap_sec
+            && best.is_none_or(|(_, best_distance)| distance < best_distance)
+        {
+            best = Some((beat, distance));
+        }
+    }
+    best.map(|(beat, _)| beat.clone())
+}
+
+/// Timeline-domain snap targets for `beats` under
+/// `transform = (timeline_start, in_point)`: each stored beat maps to
+/// `timeline_start + (beat.time - in_point)` — the music clip's
+/// `start_time` + (file-relative beat − its `in_point`), per the
+/// section docs' coordinate warning. Results are sorted ascending with
+/// exact duplicates removed.
+///
+/// Filtering (all silent, pure):
+///
+/// - an invalid transform component (non-finite or negative per
+///   `valid_time_sec`; `-0.0` normalized) yields an empty vec;
+/// - beats whose stored time fails `valid_time_sec` are skipped;
+/// - beats with `beat.time < in_point` are dropped: trimmed out of the
+///   source range they never sound on the timeline, so mapping them
+///   would invent phantom targets before the music clip starts (this
+///   also covers negative mapped results);
+/// - mapped times failing `valid_time_sec` (negative, or non-finite via
+///   overflow) are dropped — only finite, `>= 0.0` timeline times are
+///   returned.
+///
+/// The tuple carries no out-point/duration, so beats past the clip's
+/// audible end (`beat.time > out_point`) still map to timeline times
+/// after the clip ends; a caller needing the audible span must
+/// pre-filter `beats` to `[in_point, out_point]` itself. Pure.
+pub fn beat_target_times(beats: &[BeatMarker], transform: (f64, f64)) -> Vec<f64> {
+    let (timeline_start, in_point) = transform;
+    let (Some(timeline_start), Some(in_point)) =
+        (valid_time_sec(timeline_start), valid_time_sec(in_point))
+    else {
+        return Vec::new();
+    };
+    let mut targets: Vec<f64> = beats
+        .iter()
+        .filter_map(|beat| {
+            let beat_sec = valid_time_sec(beat.time)?;
+            if beat_sec < in_point {
+                return None;
+            }
+            valid_time_sec(timeline_start + (beat_sec - in_point))
+        })
+        .collect();
+    targets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    targets.dedup();
+    targets
+}
+
+/// Whether `time` would snap to some beat in `beats` under `config`, in
+/// the beats' own time domain (no transform — the raw-domain companion
+/// of [`resolve_snap_target`]): `config.enabled` and
+/// [`snap_time_to_nearest_beat`] finding a candidate within the
+/// sanitized window. A disabled config, an invalid window
+/// (non-finite/negative), an invalid query time, or no beat in window
+/// is `false`. Pure.
+pub fn should_snap(config: &SnapConfig, time: f64, beats: &[BeatMarker]) -> bool {
+    config.enabled
+        && snap_time_to_nearest_beat(time, beats, config.max_distance_sec).is_some()
+}
+
+/// Timeline-domain snap target for a desired timeline `time` (a drag
+/// start, a trim edge, or a blade click): the nearest value of
+/// [`beat_target_times`] applied to `(beats, transform)` within
+/// `config`'s sanitized window, or `None` when snapping does not apply
+/// (the caller then uses `time` unmodified, subject to its own clamps).
+///
+/// This is the consumer-side entry point for the coordinate transform
+/// (`timeline_start + (beat.time - in_point)` — see the section docs):
+/// `time` is a timeline time and the returned target is a timeline
+/// time. Rules:
+///
+/// - `config.enabled == false`, an invalid query time (per
+///   `valid_time_sec`), an invalid window (non-finite/negative), an
+///   invalid transform, or no beats/targets → `None`;
+/// - nearest target within the window wins, window edge inclusive;
+///   ties go to the *earlier timeline target* (targets are sorted, and
+///   the scan only replaces on a strictly smaller distance) regardless
+///   of the input beat order. Pure.
+pub fn resolve_snap_target(
+    time: f64,
+    beats: &[BeatMarker],
+    config: &SnapConfig,
+    transform: (f64, f64),
+) -> Option<f64> {
+    if !config.enabled {
+        return None;
+    }
+    let query_sec = valid_time_sec(time)?;
+    let max_snap_sec = sanitize_beat_snap_max_sec(config.max_distance_sec)?;
+    let mut best: Option<(f64, f64)> = None;
+    for target in beat_target_times(beats, transform) {
+        let distance = (target - query_sec).abs();
+        if distance.is_finite()
+            && distance <= max_snap_sec
+            && best.is_none_or(|(_, best_distance)| distance < best_distance)
+        {
+            best = Some((target, distance));
+        }
+    }
+    best.map(|(target, _)| target)
 }
 
 // ---------------------------------------------------------------------------
@@ -3507,6 +3766,238 @@ mod tests {
 
         assert!(beats_from_times(&[]).is_empty());
         assert!(beats_from_times(&[f64::NAN, -1.0, f64::INFINITY]).is_empty());
+    }
+
+    // -- beat snap targets (T2788; T2785 audit slice A0) -------------------
+
+    #[test]
+    fn snap_time_to_nearest_beat_nearest_window_edge_and_ties() {
+        let beats = vec![
+            beat(1.0, 0.3, 10, false),
+            beat(2.0, 0.9, 20, true),
+            beat(4.0, 0.5, 30, false),
+        ];
+        // Nearest within window; the winning beat clones verbatim
+        // (strength/index/is_downbeat preserved). Window edge is
+        // inclusive: distance exactly 0.25 (binary-exact) snaps.
+        let hit = snap_time_to_nearest_beat(1.25, &beats, 0.25).unwrap();
+        assert_eq!(hit, beats[0], "edge-inclusive hit clones verbatim");
+        assert_eq!(
+            snap_time_to_nearest_beat(1.75, &beats, 0.25).unwrap().time,
+            2.0
+        );
+        assert_eq!(
+            snap_time_to_nearest_beat(0.75, &beats, 0.25).unwrap().index,
+            10
+        );
+        // Beyond the window: no snap.
+        assert_eq!(snap_time_to_nearest_beat(1.3, &beats, 0.25), None);
+        assert_eq!(snap_time_to_nearest_beat(3.0, &beats, 0.25), None);
+
+        // Tie (equidistant beats): earliest slice entry wins — on a
+        // sorted slice that is the earlier beat time.
+        let sorted = vec![beat(1.0, 1.0, 0, false), beat(2.0, 1.0, 1, false)];
+        assert_eq!(
+            snap_time_to_nearest_beat(1.5, &sorted, 0.5).unwrap().time,
+            1.0,
+            "sorted tie -> earlier time"
+        );
+        // On unsorted input slice order (not time order) decides.
+        let unsorted = vec![beat(2.0, 1.0, 21, true), beat(1.0, 1.0, 20, false)];
+        let hit = snap_time_to_nearest_beat(1.5, &unsorted, 0.5).unwrap();
+        assert_eq!((hit.time, hit.index), (2.0, 21), "unsorted tie -> first entry");
+        let unsorted = vec![beat(1.0, 1.0, 20, false), beat(2.0, 1.0, 21, true)];
+        assert_eq!(
+            snap_time_to_nearest_beat(1.5, &unsorted, 0.5).unwrap().index,
+            20
+        );
+        // Duplicate times resolve to the first entry.
+        let dupes = vec![beat(1.0, 0.3, 3, false), beat(1.0, 0.9, 4, false)];
+        assert_eq!(
+            snap_time_to_nearest_beat(1.0, &dupes, 0.1).unwrap().index,
+            3,
+            "duplicate time -> first entry"
+        );
+    }
+
+    #[test]
+    fn snap_time_to_nearest_beat_empty_invalid_and_sanitized_window() {
+        let one = vec![beat(1.0, 1.0, 0, false)];
+        assert_eq!(snap_time_to_nearest_beat(1.0, &[], 0.5), None, "empty beats");
+        // No valid stored beat: invalid times are skipped, not coerced
+        // to 0.0 (a coerced NaN would spuriously match this query).
+        let invalid = vec![
+            beat(f64::NAN, 1.0, 0, false),
+            beat(-1.0, 1.0, 1, false),
+            beat(f64::INFINITY, 1.0, 2, false),
+        ];
+        assert_eq!(snap_time_to_nearest_beat(0.0, &invalid, 0.5), None);
+        let mixed = vec![beat(f64::NAN, 1.0, 9, false), beat(2.0, 1.0, 1, false)];
+        assert_eq!(
+            snap_time_to_nearest_beat(0.1, &mixed, 0.1),
+            None,
+            "NaN beat skipped; 2.0 is out of window"
+        );
+        // Invalid query times never snap; -0.0 is a valid 0.0 query.
+        for bad_query in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                snap_time_to_nearest_beat(bad_query, &one, 0.5),
+                None,
+                "query {bad_query}"
+            );
+        }
+        let zero = vec![beat(0.0, 1.0, 0, false)];
+        assert_eq!(
+            snap_time_to_nearest_beat(-0.0, &zero, 0.1).unwrap().time,
+            0.0,
+            "-0.0 queries 0.0"
+        );
+
+        // Invalid windows fail closed even on an exact beat; a zero
+        // window is valid and matches only the exact time.
+        for bad_window in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            assert_eq!(
+                snap_time_to_nearest_beat(1.0, &one, bad_window),
+                None,
+                "window {bad_window}"
+            );
+        }
+        assert!(snap_time_to_nearest_beat(1.0, &one, 0.0).is_some(), "0 window, exact");
+        assert_eq!(snap_time_to_nearest_beat(1.25, &one, 0.0), None);
+        assert!(snap_time_to_nearest_beat(1.0, &one, -0.0).is_some(), "-0.0 window = 0");
+
+        // Finite windows clamp to MAX_BEAT_SNAP_SEC (1.0): distance 1.0
+        // snaps, 1.25 does not, however large the raw window.
+        let three = vec![beat(3.0, 1.0, 0, false)];
+        assert!(snap_time_to_nearest_beat(2.0, &three, 5.0).is_some());
+        assert_eq!(snap_time_to_nearest_beat(1.75, &three, 5.0), None);
+    }
+
+    #[test]
+    fn beat_target_times_transform_mapping_and_filtering() {
+        let b = |time: f64| beat(time, 1.0, 0, false);
+        // Unsorted input maps and sorts: start + (beat - in_point).
+        let beats = vec![b(2.5), b(0.5), b(1.5)];
+        assert_eq!(
+            beat_target_times(&beats, (10.0, 0.5)),
+            vec![10.0, 11.0, 12.0]
+        );
+        // Web-test shape (music at t=5, in=2): beats rebase onto 5, 6, 7.
+        let beats = vec![b(2.0), b(3.0), b(4.0)];
+        assert_eq!(beat_target_times(&beats, (5.0, 2.0)), vec![5.0, 6.0, 7.0]);
+        // Identity transform.
+        assert_eq!(beat_target_times(&beats, (0.0, 0.0)), vec![2.0, 3.0, 4.0]);
+
+        // Beats before in_point are trimmed out of the source: dropped
+        // even when they would map to a positive timeline time (7.0).
+        let beats = vec![b(2.0), b(5.0), b(6.0)];
+        assert_eq!(beat_target_times(&beats, (10.0, 5.0)), vec![10.0, 11.0]);
+        // Negative mapped results are dropped likewise; invalid stored
+        // beats are skipped.
+        let beats = vec![
+            b(f64::NAN),
+            b(-1.0),
+            b(f64::INFINITY),
+            b(4.0),
+            b(5.0),
+            b(6.0),
+        ];
+        assert_eq!(beat_target_times(&beats, (0.0, 5.0)), vec![0.0, 1.0]);
+
+        // Invalid transform components -> no targets at all.
+        let beats = vec![b(1.0)];
+        for bad in [
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (-1.0, 0.0),
+            (0.0, -1.0),
+        ] {
+            assert!(beat_target_times(&beats, bad).is_empty(), "transform {bad:?}");
+        }
+        // Non-finite mapped result (overflow) is dropped (finite only).
+        let beats = vec![b(f64::MAX)];
+        assert!(beat_target_times(&beats, (f64::MAX, 0.0)).is_empty());
+
+        // -0.0 normalizes to 0.0; exact duplicates collapse after sorting.
+        let beats = vec![b(-0.0)];
+        let targets = beat_target_times(&beats, (0.0, 0.0));
+        assert_eq!(targets, vec![0.0]);
+        assert!(!targets[0].is_sign_negative());
+        let beats = vec![b(1.0), b(1.0), b(2.0)];
+        assert_eq!(beat_target_times(&beats, (0.0, 0.0)), vec![1.0, 2.0]);
+        assert!(beat_target_times(&[], (5.0, 2.0)).is_empty());
+    }
+
+    #[test]
+    fn resolve_snap_target_and_should_snap_config_rules() {
+        let b = |time: f64| beat(time, 1.0, 0, false);
+        // Config plumbing: verbatim storage, sanitized accessor, default.
+        let cfg = SnapConfig::default();
+        assert!(!cfg.enabled, "default is opt-in");
+        assert_eq!(cfg.max_distance_sec, DEFAULT_BEAT_SNAP_MAX_SEC);
+        assert_eq!(
+            cfg.sanitized_max_distance_sec(),
+            Some(DEFAULT_BEAT_SNAP_MAX_SEC)
+        );
+        assert_eq!(SnapConfig::new(true, 5.0).max_distance_sec, 5.0);
+        assert_eq!(
+            SnapConfig::new(true, 5.0).sanitized_max_distance_sec(),
+            Some(MAX_BEAT_SNAP_SEC),
+            "finite window clamps to 1.0"
+        );
+        for bad in [f64::NAN, f64::INFINITY, -0.5] {
+            assert_eq!(SnapConfig::new(true, bad).sanitized_max_distance_sec(), None);
+        }
+
+        // should_snap is the raw-domain predicate (beats' own coords).
+        let beats = vec![b(1.0), b(2.0)];
+        let on = SnapConfig::new(true, 0.25);
+        assert!(should_snap(&on, 1.25, &beats), "edge-inclusive");
+        assert!(!should_snap(&on, 1.3, &beats));
+        assert!(!should_snap(&SnapConfig::new(false, 0.25), 1.0, &beats), "disabled");
+        assert!(!should_snap(&on, 1.0, &[]), "empty beats");
+
+        // resolve_snap_target works in timeline coords via the transform.
+        // Stored beats [4, 2, 3] (unsorted) with (start 5, in 2) target
+        // timeline [5, 6, 7].
+        let beats = vec![b(4.0), b(2.0), b(3.0)];
+        assert_eq!(
+            resolve_snap_target(5.25, &beats, &on, (5.0, 2.0)),
+            Some(5.0),
+            "window edge snaps"
+        );
+        assert_eq!(resolve_snap_target(5.5, &beats, &on, (5.0, 2.0)), None);
+        // Tie -> earlier timeline target, regardless of beat input order.
+        let tie_cfg = SnapConfig::new(true, 0.5);
+        assert_eq!(
+            resolve_snap_target(5.5, &beats, &tie_cfg, (5.0, 2.0)),
+            Some(5.0)
+        );
+        // Disabled / invalid config / invalid query / invalid transform.
+        assert_eq!(
+            resolve_snap_target(5.0, &beats, &SnapConfig::new(false, 0.25), (5.0, 2.0)),
+            None,
+            "disabled never snaps"
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            assert_eq!(
+                resolve_snap_target(5.0, &beats, &SnapConfig::new(true, bad), (5.0, 2.0)),
+                None,
+                "window {bad}"
+            );
+            assert!(!should_snap(&SnapConfig::new(true, bad), 2.0, &beats));
+        }
+        assert_eq!(resolve_snap_target(f64::NAN, &beats, &on, (5.0, 2.0)), None);
+        assert_eq!(resolve_snap_target(-1.0, &beats, &on, (5.0, 2.0)), None);
+        assert_eq!(resolve_snap_target(5.0, &beats, &on, (f64::NAN, 2.0)), None);
+        assert_eq!(resolve_snap_target(5.0, &[], &on, (5.0, 2.0)), None);
+        // Oversized finite window clamps to 1.0 through resolve too.
+        let wide = SnapConfig::new(true, 2.0);
+        let single = vec![b(2.0)]; // timeline target 5.0 under (5, 2)
+        assert_eq!(resolve_snap_target(6.0, &single, &wide, (5.0, 2.0)), Some(5.0));
+        assert_eq!(resolve_snap_target(6.5, &single, &wide, (5.0, 2.0)), None);
     }
 
     #[test]
