@@ -28323,8 +28323,8 @@ fn surface_expected_extent_px(viewport_pt: egui::Vec2, ppp: f32) -> Option<[u32;
         || !height.is_finite()
         || width < 1.0
         || height < 1.0
-        || width > f32::from(u32::MAX)
-        || height > f32::from(u32::MAX)
+        || width > u32::MAX as f32
+        || height > u32::MAX as f32
     {
         return None;
     }
