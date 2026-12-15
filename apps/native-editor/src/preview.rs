@@ -2787,7 +2787,7 @@ pub fn warp_preview_transform(
     }
     if analysis_motion
         .iter()
-        .any(|m| ![m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7].iter().any(|v| !v.is_finite()))
+        .any(|m| [m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7].iter().any(|v| !v.is_finite()))
     {
         return None;
     }

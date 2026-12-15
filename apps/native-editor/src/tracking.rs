@@ -47,6 +47,19 @@
 //! returns the application envelope plus a `ProjectMask` value, it
 //! does not insert anything into a project).
 //!
+//! Warp-analysis pure core (T2762, audit T2743 section 5): a
+//! per-frame homography (prev -> curr) decomposed into the web warp
+//! 8-tuple ([`decompose_homography_motion`], estimator-centre
+//! convention), gap-aligned series assembly
+//! ([`build_warp_motion_series`]) and the web v4 stored-value builder
+//! ([`assemble_warp_analysis_value`]). Shear is 0 from decomposition
+//! alone; a worker may fill it via
+//! [`warp_shear_from_inlier_residuals`]. Until that path is validated
+//! on rolling-shutter footage, downstream consumers must STOP-reject
+//! `rollingShutter != off` for natively analysed clips (preview
+//! already None-boundaries those modes) rather than silently
+//! degrading to centre-row motion (audit section 5.3).
+//!
 //! STOP (decode wiring, deferred to app slice): a future app worker must
 //! spawn ONE ffmpeg sequentially (the `waveform.rs` `decode_args` /
 //! streaming pattern), decoding at the 480 px analysis cap to 8-bit
@@ -4588,6 +4601,416 @@ pub fn get_planar_application(metadata: &Value) -> Option<PlanarApplication> {
     }
 }
 
+/* ----------------------- warp analysis core (T2762) -----------------------
+ * Pure decomposition of per-frame prev->curr homographies into the
+ * web warp stabilizer's stride-8 motion tuples, plus series and
+ * stored-value assembly (audit T2743 section 5.2). No decode, no
+ * feature tracking and no project wiring live here: the app worker
+ * (STOP-reported in the module docs) supplies homographies from
+ * `detect_planar_features` + `track_points_pair_with_config` +
+ * `ransac_homography` and merges the assembled value into a clip.
+ */
+
+/// Web warp analysis format version: `WARP_ANALYSIS_VERSION = 4`
+/// (`packages/core/src/video/stabilization/warp/types.ts:56`), mirrored
+/// by `crate::inspector::WARP_ANALYSIS_VERSION`. Defined locally so this
+/// pure core does not depend on the inspector module (the dependency
+/// runs inspector -> tracking); a test pins the two constants equal.
+pub const WARP_ANALYSIS_VERSION: u64 = 4;
+
+/// Motion values per analysed frame (`FRAME_STRIDE = 8`, web
+/// `types.ts:58`): `(dx, dy, rotation, logScale, perspectiveX,
+/// perspectiveY, shearX, shearY)`. This is the tuple stride, not a
+/// temporal stride: web stores one tuple per analysed frame
+/// (`analysis.ts:29-38`).
+pub const WARP_FRAME_STRIDE: usize = 8;
+
+/// The zero-motion tuple (`ZERO_MOTION`, `motion-estimate.ts:27`):
+/// frame 0 of every analysis, and the continuity fallback for a
+/// missing/invalid per-frame estimate (audit section 5.2.4).
+pub const WARP_ZERO_MOTION: [f64; 8] = [0.0; 8];
+
+// Web estimator bounds (`motion-estimate.ts:245-262`): beyond these
+// the estimator returns ZERO_MOTION wholesale, except px/py/shear
+// which it clamps. The translation limit is 30% of the analysis
+// *width* for both axes (web `limit = width * 0.3`), quirk included.
+const WARP_MAX_ABS_ROTATION_RAD: f64 = 0.4;
+const WARP_MAX_ABS_LOG_SCALE: f64 = 0.3;
+const WARP_MAX_ABS_PERSPECTIVE: f64 = 0.3;
+const WARP_MAX_TRANSLATION_FRACTION: f64 = 0.3;
+const WARP_MAX_SHEAR_FRACTION: f64 = 0.1;
+
+/// Normalise `-0.0` to `0.0` (preview's warp sanitisation does the
+/// same, so spellings that differ only by signed zero compare equal).
+fn warp_normalise_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Round to 1e-4 like web `analyzeSequence` (`analysis.ts:18,38`:
+/// `Math.round(v * 1e4) / 1e4`; Rust `.round()` is half-away-from-zero
+/// where JS rounds half toward +infinity — only exact-half inputs at
+/// the 5th decimal can differ). Non-finite reads as 0 (continuity).
+fn warp_round_1e4(value: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    warp_normalise_zero((value * 1e4).round() / 1e4)
+}
+
+/// Decompose a per-frame homography into the web warp 8-tuple
+/// `[dx, dy, rotation, logScale, perspectiveX, perspectiveY, shearX,
+/// shearY]` stored by the web estimator (`motion-estimate.ts`). This
+/// is the inverse of the estimator's `warpPoint`
+/// (`motion-estimate.ts:99-107`) with shear zeroed (see below):
+/// applying that point map to the returned tuple reproduces the
+/// similarity-plus-perspective part of `h` exactly (up to the
+/// discarding of affine anisotropy).
+///
+/// Conventions, fixed against the web estimator:
+///
+/// - Direction/sign: `h` maps a pixel in the *previous* analysed
+///   frame to its pixel in the *current* frame (the LK/RANSAC pair
+///   direction, audit section 5.2). The tuple is the motion of the
+///   *picture* from prev to curr (web `types.ts:61-64`), the same
+///   direction `warpPoint` samples prev -> cur. It is NOT camera
+///   motion: a camera pan right moves the picture left, so `dx` is
+///   negative — camera motion is the negation of the stored tuple.
+/// - Centre: the estimator centre `Ce = (W/2 - 0.5, H/2 - 0.5)`
+///   (`motion-estimate.ts:117-119`), not the plan's `(W/2, H/2)`
+///   (`plan.ts:243-244`). The stored tuple lives in estimator
+///   parameter space; web itself pairs the `-0.5` estimator centre
+///   with the plan centre, and matching the estimator reproduces web
+///   stored values from the same homography.
+/// - `dx, dy` are the *centre displacement* `h(Ce) - Ce` in analysis
+///   pixels (web `warp.test.ts:43-44`: rotation/scale act about the
+///   centre, so dx/dy are the centre displacement). They are not the
+///   raw translation column `h[2], h[5]`: that is the displacement of
+///   the origin (0,0) and would report a large spurious translation
+///   for a pure rotation about the centre. Algebraically `dx, dy` are
+///   the translation column of the centred homography
+///   `T(-Ce) * h * T(Ce)` after dividing by its `[8]` entry `wC`.
+/// - Rotation/logScale come from the similarity projection of the
+///   centred affine part. Writing the normalised centred coefficients
+///   `m00 = (h[0] - Ce.x*h[6]) / wC`, `m01 = (h[1] - Ce.x*h[7]) / wC`,
+///   `m10 = (h[3] - Ce.y*h[6]) / wC`, `m11 = (h[4] - Ce.y*h[7]) / wC`
+///   (i.e. the top-left 2x2 of `T(-Ce) * h * T(Ce)` divided by `wC`,
+///   the centre-normalised analogue of dividing `h`'s affine part by
+///   `h[8]`): `a = (m00 + m11) / 2`, `b = (m10 - m01) / 2`,
+///   `rotation = atan2(b, a)` (radians), `logScale = ln(hypot(a, b))`.
+///   The anisotropic remainder of the affine part is discarded here;
+///   it is not reported as shear (see next point).
+/// - Perspective is per analysis half-width with `wC`
+///   centre-normalisation (audit section 5.2.3):
+///   `wC = h[6]*Ce.x + h[7]*Ce.y + h[8]` (the centred homography's
+///   `[8]` entry; for an `h[8] = 1`-normalised homography this is
+///   `h[6]*Cx + h[7]*Cy + 1`), `px = (W/2) * h[6] / wC`,
+///   `py = (W/2) * h[7] / wC`, matching the estimator denominator
+///   `den = 1 + (px*xc + py*yc) / halfW` (`motion-estimate.ts:103`).
+///   The naive `px = h[6] * (W/2)` misses the `wC` division. All
+///   formulas are invariant to the overall scale of `h`.
+/// - Shear: `[0, 0]`. A single homography carries no inlier
+///   residuals, and its affine anisotropy is not rolling-shutter
+///   shear. A worker with inlier pairs may fill shear via
+///   [`warp_shear_from_inlier_residuals`]; until validated, consumers
+///   must STOP-reject `rollingShutter != off` for natively analysed
+///   clips (with shear 0 the plan's readout estimate is 0 and the
+///   rolling modes would silently degrade to centre-row).
+///
+/// Returns `None` for zero dimensions, any non-finite entry, a
+/// vanishing centre denominator (`|wC| < 1e-12`, the crate's
+/// homography denominator guard), a degenerate affine part
+/// (`hypot(a, b) == 0`, e.g. a reflection or collapse the similarity
+/// model cannot express), non-finite results, or a tuple outside the
+/// web estimator bounds (`|dx|, |dy| > 0.3 * width`,
+/// `|rotation| > 0.4`, `|logScale| > 0.3`; `motion-estimate.ts:
+/// 246-252`). `perspectiveX/Y` beyond the web clamp `0.3` are clamped
+/// like web `bounded` (`:253-262`), not rejected. Callers building a
+/// series map `None` to [`WARP_ZERO_MOTION`], exactly web's
+/// `ZERO_MOTION` fallback (audit section 5.2.4: one poisoned tuple
+/// would offset the whole cumulative path).
+pub fn decompose_homography_motion(h: [f64; 9], width: u32, height: u32) -> Option<[f64; 8]> {
+    if width == 0 || height == 0 || !h.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    let half_w = wf / 2.0;
+    // Estimator centre (`motion-estimate.ts:118-119`).
+    let cx = wf / 2.0 - 0.5;
+    let cy = hf / 2.0 - 0.5;
+    // Centre-normalising denominator `wC`: the `[8]` entry of the
+    // centred homography `T(-Ce) * h * T(Ce)` (audit section 5.2.3,
+    // written scale-free so an unnormalised `h` works too).
+    let wc = h[6] * cx + h[7] * cy + h[8];
+    if !wc.is_finite() || wc.abs() < 1e-12 {
+        return None;
+    }
+    // Centre displacement: `h(Ce) - Ce`.
+    let mx = (h[0] * cx + h[1] * cy + h[2]) / wc;
+    let my = (h[3] * cx + h[4] * cy + h[5]) / wc;
+    let dx = mx - cx;
+    let dy = my - cy;
+    // Centred affine coefficients (top-left 2x2 of the centred
+    // homography divided by `wC`).
+    let m00 = (h[0] - cx * h[6]) / wc;
+    let m01 = (h[1] - cx * h[7]) / wc;
+    let m10 = (h[3] - cy * h[6]) / wc;
+    let m11 = (h[4] - cy * h[7]) / wc;
+    // Similarity projection: `a = scale*cos(rotation)`,
+    // `b = scale*sin(rotation)` in the web model.
+    let a = (m00 + m11) / 2.0;
+    let b = (m10 - m01) / 2.0;
+    let scale = a.hypot(b);
+    if !dx.is_finite() || !dy.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let rotation = b.atan2(a);
+    let log_scale = scale.ln();
+    let px = half_w * h[6] / wc;
+    let py = half_w * h[7] / wc;
+    if !rotation.is_finite() || !log_scale.is_finite() || !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    // Web estimator wholesale bounds (`motion-estimate.ts:246-252`):
+    // translation is bounded against the width on both axes.
+    let limit = WARP_MAX_TRANSLATION_FRACTION * wf;
+    if dx.abs() > limit
+        || dy.abs() > limit
+        || rotation.abs() > WARP_MAX_ABS_ROTATION_RAD
+        || log_scale.abs() > WARP_MAX_ABS_LOG_SCALE
+    {
+        return None;
+    }
+    Some([
+        warp_normalise_zero(dx),
+        warp_normalise_zero(dy),
+        warp_normalise_zero(rotation),
+        warp_normalise_zero(log_scale),
+        warp_normalise_zero(px.clamp(-WARP_MAX_ABS_PERSPECTIVE, WARP_MAX_ABS_PERSPECTIVE)),
+        warp_normalise_zero(py.clamp(-WARP_MAX_ABS_PERSPECTIVE, WARP_MAX_ABS_PERSPECTIVE)),
+        0.0,
+        0.0,
+    ])
+}
+
+/// Estimate the rolling-shutter shear components (tuple indices 6, 7)
+/// by regressing inlier residuals on centred row position, per audit
+/// section 5.2.3: for each inlier pair, the model point is the web
+/// `warpPoint` (`motion-estimate.ts:99-107`) of `from` under
+/// `motion_without_shear` (its shear inputs are ignored, i.e. forced
+/// to 0), the residual is `to - model`, and
+/// `shear = sum(r * u) / sum(u^2)` with `u = (yc / height) / den`.
+/// The `/ den` is the exact web form (the shear term sits inside the
+/// perspective numerator, `motion-estimate.ts:105-106`); the audit's
+/// `yc / height` regressor is its `den ~ 1` approximation. `yc` is
+/// relative to the estimator centre `(W/2 - 0.5, H/2 - 0.5)`, so shear
+/// is in analysis pixels over the full height (top row to bottom
+/// row, `types.ts:63-64`). The result is clamped to the web bound
+/// `0.1 * width` (`motion-estimate.ts:261-262`).
+///
+/// Returns `[0, 0]` with fewer than 2 pairs, zero dimensions,
+/// non-finite model components (first six) or a (near-)zero
+/// regressor denominator (all inliers on the centre row: shear is
+/// then unidentifiable against dx/dy). Non-finite pairs and pairs
+/// whose model denominator vanishes are skipped.
+///
+/// Honest scope: this estimates only the residual shear component
+/// left after `motion_without_shear`. When that model came from
+/// [`decompose_homography_motion`], its similarity projection has
+/// already absorbed part of any affine-anisotropic (row-linear)
+/// signal, so the regression under-recovers a pure shear homography;
+/// on genuine rolling-shutter pairs (not a single homography) the
+/// residual is the row-dependent part the homography could not fit.
+/// Validating that signal — and only then letting consumers honour
+/// `rollingShutter != off` for natively analysed clips — is the app
+/// worker's slice (audit section 5.3); until then shear stays 0 in
+/// `decompose_homography_motion` output and rolling modes are
+/// STOP-rejected downstream.
+pub fn warp_shear_from_inlier_residuals(
+    pairs: &[PointPair],
+    motion_without_shear: [f64; 8],
+    width: u32,
+    height: u32,
+) -> [f64; 2] {
+    if pairs.len() < 2
+        || width == 0
+        || height == 0
+        || !motion_without_shear[..6].iter().all(|v| v.is_finite())
+    {
+        return [0.0, 0.0];
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    let half_w = wf / 2.0;
+    let cx = wf / 2.0 - 0.5;
+    let cy = hf / 2.0 - 0.5;
+    let scale_a = motion_without_shear[3].exp();
+    if !scale_a.is_finite() {
+        return [0.0, 0.0];
+    }
+    let c = scale_a * motion_without_shear[2].cos();
+    let s = scale_a * motion_without_shear[2].sin();
+    let (dx, dy, px, py) = (
+        motion_without_shear[0],
+        motion_without_shear[1],
+        motion_without_shear[4],
+        motion_without_shear[5],
+    );
+    let (mut suu, mut sux, mut suy) = (0.0f64, 0.0f64, 0.0f64);
+    for pair in pairs {
+        if !pair.from.is_finite() || !pair.to.is_finite() {
+            continue;
+        }
+        let xc = pair.from.x as f64 - cx;
+        let yc = pair.from.y as f64 - cy;
+        let den = 1.0 + (px * xc + py * yc) / half_w;
+        if !den.is_finite() || den == 0.0 {
+            continue;
+        }
+        let pred_x = (c * xc - s * yc + dx) / den + cx;
+        let pred_y = (s * xc + c * yc + dy) / den + cy;
+        if !pred_x.is_finite() || !pred_y.is_finite() {
+            continue;
+        }
+        let u = (yc / hf) / den;
+        suu += u * u;
+        sux += (pair.to.x as f64 - pred_x) * u;
+        suy += (pair.to.y as f64 - pred_y) * u;
+    }
+    if !suu.is_finite() || !sux.is_finite() || !suy.is_finite() || suu <= 1e-12 {
+        return [0.0, 0.0];
+    }
+    let bound = WARP_MAX_SHEAR_FRACTION * wf;
+    [
+        warp_normalise_zero((sux / suu).clamp(-bound, bound)),
+        warp_normalise_zero((suy / suu).clamp(-bound, bound)),
+    ]
+}
+
+/// Build the stored per-frame motion series (one `[f64; 8]` tuple per
+/// analysed frame) from per-transition homographies, aligned to
+/// analysed frames (audit section 5.2, web `analyzeSequence` in
+/// `analysis.ts:29-38`).
+///
+/// Each entry is `(frame_index, H)` where `frame_index` is the
+/// analysis-relative index (0-based, enumerated by the worker over
+/// the frames it fed) of the *destination* frame — the frame the
+/// tuple describes — and `H` (row-major `[f64; 9]`, e.g.
+/// `ransac_homography(...).homography.0`) maps the previous analysed
+/// frame to that frame. The output has one slot per analysed frame
+/// from frame 0 through the largest `frame_index`:
+///
+/// - slot 0 is always [`WARP_ZERO_MOTION`] (web seeds frame 0 with
+///   zeros, `analysis.ts:29`; an entry at index 0 is ignored);
+/// - a slot with an entry is that entry's
+///   [`decompose_homography_motion`] result, or
+///   [`WARP_ZERO_MOTION`] when decomposition returns `None` (web's
+///   `ZERO_MOTION` fallback for a rejected estimate,
+///   `motion-estimate.ts:246-252`);
+/// - a slot with no entry (a gap: lost features, a refused pair) is
+///   [`WARP_ZERO_MOTION`]. Web has no gaps — every fed frame pushes
+///   exactly one tuple, estimates and failures alike
+///   (`analysis.ts:36-40`) — so the zero fill is the native
+///   equivalent of web's per-frame rejection, and it preserves the
+///   cumulative path's continuity (audit section 5.2.4). It is not
+///   interpolation: a gap contributes no motion, like web's zero.
+///
+/// Entries may arrive in any order; a duplicate `frame_index` is
+/// overwritten by the later entry. An empty input yields an empty
+/// series (the worker must still feed/seed frame 0: web requires at
+/// least two frames, `analysis.ts:46`, and an empty series assembles
+/// to a value that fails the shape gate). A largest index above
+/// 1,000,000 also yields an empty series as a defensive bound (web
+/// fps-clamps analyses to ~9000 frames, `analysis-job.ts:14-19,42`;
+/// the bound only trips on a caller bug). The tuple stride is 8
+/// ([`WARP_FRAME_STRIDE`]); callers flatten the series when storing.
+pub fn build_warp_motion_series(
+    per_frame_homographies: &[(u32, [f64; 9])],
+    width: u32,
+    height: u32,
+) -> Vec<[f64; 8]> {
+    let Some(last) = per_frame_homographies.iter().map(|entry| entry.0).max() else {
+        return Vec::new();
+    };
+    if last > 1_000_000 {
+        return Vec::new();
+    }
+    let mut series = vec![WARP_ZERO_MOTION; last as usize + 1];
+    for &(frame_index, h) in per_frame_homographies {
+        if frame_index == 0 {
+            continue;
+        }
+        series[frame_index as usize] =
+            decompose_homography_motion(h, width, height).unwrap_or(WARP_ZERO_MOTION);
+    }
+    series
+}
+
+fn warp_analysis_number(value: f64) -> Value {
+    serde_json::Number::from_f64(value).map(Value::Number).unwrap_or(Value::Null)
+}
+
+/// Assemble the web-shaped stored warp analysis value
+/// (`WarpAnalysis`, `types.ts:66-79`; object written by
+/// `analyzeSequence`, `analysis.ts:47-56`): `{version: 4, fps,
+/// startTime, frameCount, width, height, motion, confidence}`, with
+/// `motion` flattened to `frameCount * 8` numbers (one
+/// [`WARP_FRAME_STRIDE`]-tuple per analysed frame, in series order)
+/// and every motion value rounded to 1e-4 (web `analysis.ts:18,38`).
+/// `frameCount` is `motion.len()` — `motion` here is the per-frame
+/// series ([`build_warp_motion_series`]), which already seeds frame
+/// 0 with [`WARP_ZERO_MOTION`].
+///
+/// Sanitisation mirrors the series builder's continuity rule:
+/// non-finite motion values store as 0, `-0.0` normalises to `0.0`,
+/// and `confidence` clamps to `0..=1` with non-finite reading as 0
+/// (web confidence is a mean alignment weight in `0..=1`,
+/// `motion-estimate.ts:24,180`; the native worker's semantic differs
+/// — inlier ratio x mean NCC, audit section 5.2.5 — and the plan
+/// never reads the field). `fps`/`startTime` pass through verbatim
+/// (a non-finite value stores as JSON null, so the result then fails
+/// the shape gate loudly instead of being silently repaired).
+///
+/// With finite `fps > 0`, a finite `startTime`, positive `width`/
+/// `height` and at least one tuple, the result passes
+/// `crate::inspector::warp_analysis_is_valid` (the native mirror of
+/// web `isWarpAnalysis`, `types.ts:104-119`) — asserted in tests.
+/// An empty series assembles to `frameCount: 0` and fails that gate,
+/// as it should. `width`/`height` are the analysis/decode picture
+/// the pixel values are in (`types.ts:73`) and must be stored
+/// truthfully: the plan rescales dx/dy by them (audit section 6).
+pub fn assemble_warp_analysis_value(
+    motion: &[[f64; 8]],
+    fps: f64,
+    start_time: f64,
+    width: u32,
+    height: u32,
+    confidence: f64,
+) -> Value {
+    let confidence = if confidence.is_finite() {
+        warp_normalise_zero(confidence.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let flat: Vec<Value> = motion
+        .iter()
+        .flat_map(|tuple| tuple.iter().map(|&v| warp_analysis_number(warp_round_1e4(v))))
+        .collect();
+    let mut object = Map::new();
+    // Field order follows the web interface/write shape; serde_json
+    // may reorder on storage depending on its `preserve_order`
+    // feature, which no consumer depends on (the gate reads by key).
+    object.insert("version".to_string(), Value::from(WARP_ANALYSIS_VERSION));
+    object.insert("fps".to_string(), warp_analysis_number(fps));
+    object.insert("startTime".to_string(), warp_analysis_number(start_time));
+    object.insert("frameCount".to_string(), Value::from(motion.len() as u64));
+    object.insert("width".to_string(), Value::from(width));
+    object.insert("height".to_string(), Value::from(height));
+    object.insert("motion".to_string(), Value::Array(flat));
+    object.insert("confidence".to_string(), warp_analysis_number(confidence));
+    Value::Object(object)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5935,5 +6358,299 @@ mod tests {
         disjoint.target_start_time = 100.0;
         let error = materialize_tracking_keyframes(&data, &disjoint).expect_err("no overlap");
         assert!(error.to_string().contains("do not overlap"), "{error}");
+    }
+
+    // --- T2762 warp analysis fixtures ---
+    // W=384 (web analysis width, `analysis-job.ts:13`) x H=270.
+    // Helpers rebuild homographies / points from tuples via the web
+    // estimator's own `warpPoint` model (`motion-estimate.ts:99-107`,
+    // centre `W/2-0.5, H/2-0.5`), so recovery assertions are golden
+    // against that model, not against the decomposition's algebra.
+
+    fn warp_test_homography_from_tuple(tuple: [f64; 8], width: u32, height: u32) -> [f64; 9] {
+        let wf = width as f64;
+        let hf = height as f64;
+        let half_w = wf / 2.0;
+        let cx = wf / 2.0 - 0.5;
+        let cy = hf / 2.0 - 0.5;
+        let scale = tuple[3].exp();
+        let c = scale * tuple[2].cos();
+        let s = scale * tuple[2].sin();
+        // Centred homography: shear enters the affine numerator
+        // (`motion-estimate.ts:105-106`), i.e. -s + shearX/H and
+        // c + shearY/H; perspective row is px/halfW, py/halfW.
+        let hc = Homography([
+            c,
+            -s + tuple[6] / hf,
+            tuple[0],
+            s,
+            c + tuple[7] / hf,
+            tuple[1],
+            tuple[4] / half_w,
+            tuple[5] / half_w,
+            1.0,
+        ]);
+        let to_centre = Homography([1.0, 0.0, cx, 0.0, 1.0, cy, 0.0, 0.0, 1.0]);
+        let from_centre = Homography([1.0, 0.0, -cx, 0.0, 1.0, -cy, 0.0, 0.0, 1.0]);
+        multiply_homography(&to_centre, &multiply_homography(&hc, &from_centre)).0
+    }
+
+    fn warp_test_apply_tuple(tuple: [f64; 8], x: f64, y: f64, width: u32, height: u32) -> (f64, f64) {
+        let wf = width as f64;
+        let hf = height as f64;
+        let half_w = wf / 2.0;
+        let cx = wf / 2.0 - 0.5;
+        let cy = hf / 2.0 - 0.5;
+        let a = tuple[3].exp();
+        let c = a * tuple[2].cos();
+        let s = a * tuple[2].sin();
+        let xc = x - cx;
+        let yc = y - cy;
+        let den = 1.0 + (tuple[4] * xc + tuple[5] * yc) / half_w;
+        (
+            (c * xc - s * yc + tuple[0] + tuple[6] * yc / hf) / den + cx,
+            (s * xc + c * yc + tuple[1] + tuple[7] * yc / hf) / den + cy,
+        )
+    }
+
+    fn warp_test_assert_tuple_close(actual: [f64; 8], expected: [f64; 8], tol: f64) {
+        for i in 0..8 {
+            assert!(
+                (actual[i] - expected[i]).abs() <= tol,
+                "component {i}: expected {}, got {} (tol {tol})",
+                expected[i],
+                actual[i]
+            );
+        }
+    }
+
+    #[test]
+    fn warp_decompose_identity_is_zero_tuple() {
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            decompose_homography_motion(identity, 384, 270),
+            Some(WARP_ZERO_MOTION)
+        );
+        // Overall homography scale must not matter.
+        let scaled = [2.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 2.5];
+        assert_eq!(
+            decompose_homography_motion(scaled, 384, 270),
+            Some(WARP_ZERO_MOTION)
+        );
+    }
+
+    #[test]
+    fn warp_decompose_pure_translation_is_picture_motion() {
+        // H maps prev -> curr: the picture moves (+3, -2), so the
+        // stored tuple is (+3, -2) (camera motion would be negated).
+        let h = [1.0, 0.0, 3.0, 0.0, 1.0, -2.0, 0.0, 0.0, 1.0];
+        let tuple = decompose_homography_motion(h, 384, 270).expect("translation decomposes");
+        warp_test_assert_tuple_close(tuple, [3.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+    }
+
+    #[test]
+    fn warp_decompose_small_rotation_and_scale_about_centre() {
+        // Rotation/scale about the estimator centre: dx/dy stay 0
+        // (centre displacement), where the raw translation column
+        // h[2], h[5] would report a large spurious translation.
+        let rotation = warp_test_homography_from_tuple(
+            [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+            384,
+            270,
+        );
+        let tuple = decompose_homography_motion(rotation, 384, 270).expect("rotation decomposes");
+        warp_test_assert_tuple_close(tuple, [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+
+        let scale = warp_test_homography_from_tuple(
+            [1.0, -1.0, 0.0, -0.07, 0.0, 0.0, 0.0, 0.0],
+            384,
+            270,
+        );
+        let tuple = decompose_homography_motion(scale, 384, 270).expect("scale decomposes");
+        warp_test_assert_tuple_close(tuple, [1.0, -1.0, 0.0, -0.07, 0.0, 0.0, 0.0, 0.0], 1e-9);
+    }
+
+    #[test]
+    fn warp_decompose_rotation_90deg_exceeds_web_bound() {
+        // 90deg = 1.57 rad is far outside the web estimator's
+        // |rotation| <= 0.4 acceptance (`motion-estimate.ts:249`):
+        // the estimator rejects such a fit wholesale (ZERO_MOTION),
+        // so decomposition returns None (series maps it to zero).
+        let quarter_turn = warp_test_homography_from_tuple(
+            [0.0, 0.0, std::f64::consts::FRAC_PI_2, 0.0, 0.0, 0.0, 0.0, 0.0],
+            384,
+            270,
+        );
+        assert_eq!(decompose_homography_motion(quarter_turn, 384, 270), None);
+    }
+
+    #[test]
+    fn warp_perspective_decomposition_round_trips() {
+        let truth = [3.4, -2.2, 0.02, 0.015, 0.05, -0.03, 0.0, 0.0];
+        let h = warp_test_homography_from_tuple(truth, 384, 270);
+        let recovered = decompose_homography_motion(h, 384, 270).expect("perspective decomposes");
+        warp_test_assert_tuple_close(recovered, truth, 1e-9);
+
+        // An unnormalised (scaled) copy of the same homography
+        // decomposes identically (the wC normalisation is
+        // scale-free).
+        let mut scaled = [0.0f64; 9];
+        for i in 0..9 {
+            scaled[i] = h[i] * 2.5;
+        }
+        let recovered_scaled =
+            decompose_homography_motion(scaled, 384, 270).expect("scaled perspective decomposes");
+        warp_test_assert_tuple_close(recovered_scaled, truth, 1e-7);
+
+        // Recompose: the tuple's web point map and the homography
+        // agree on sample points (corners + centre + interior).
+        let homography = Homography(h);
+        for &(x, y) in &[
+            (0.0, 0.0),
+            (191.5, 134.5),
+            (383.0, 269.0),
+            (50.0, 200.0),
+            (300.0, 40.0),
+        ] {
+            let via_h = apply_homography(&homography, Point2::new(x as f32, y as f32));
+            let via_tuple = warp_test_apply_tuple(recovered, x, y, 384, 270);
+            let err = (via_h.x as f64 - via_tuple.0).hypot(via_h.y as f64 - via_tuple.1);
+            assert!(err < 1e-3, "point ({x}, {y}): recompose error {err}");
+        }
+    }
+
+    #[test]
+    fn warp_decompose_rejects_out_of_bounds_and_degenerate() {
+        // |dx| beyond 0.3 * width (115.2 at 384): web rejects.
+        let big_dx = [1.0, 0.0, 116.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(decompose_homography_motion(big_dx, 384, 270), None);
+        // dy is bounded against the width too (web `limit`, both
+        // axes): dy = 100 is inside the width bound (115.2) but
+        // outside a height bound (81), pinning the web quirk.
+        let dy_100 = [1.0, 0.0, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0, 1.0];
+        let tuple = decompose_homography_motion(dy_100, 384, 270).expect("dy uses width limit");
+        assert!((tuple[1] - 100.0).abs() <= 1e-9, "dy {}", tuple[1]);
+
+        // |logScale| beyond 0.3: web rejects.
+        let big_scale = warp_test_homography_from_tuple(
+            [0.0, 0.0, 0.0, 0.31, 0.0, 0.0, 0.0, 0.0],
+            384,
+            270,
+        );
+        assert_eq!(decompose_homography_motion(big_scale, 384, 270), None);
+
+        // Non-finite entry, zero dimensions, zero homography.
+        let mut nan_h = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        nan_h[0] = f64::NAN;
+        assert_eq!(decompose_homography_motion(nan_h, 384, 270), None);
+        assert_eq!(
+            decompose_homography_motion([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], 0, 270),
+            None
+        );
+        assert_eq!(decompose_homography_motion([0.0; 9], 384, 270), None);
+    }
+
+    #[test]
+    fn warp_shear_regression_recovers_residual_shear() {
+        let truth = [2.0, -1.0, 0.01, 0.005, 0.02, -0.01, 4.0, -3.0];
+        let mut model = truth;
+        model[6] = 0.0;
+        model[7] = 0.0;
+        let pairs_for = |tuple: [f64; 8]| -> Vec<PointPair> {
+            let mut pairs = Vec::new();
+            for &y in &[15.0f64, 80.0, 150.0, 250.0] {
+                for &x in &[20.0f64, 100.0, 200.0, 340.0] {
+                    let q = warp_test_apply_tuple(tuple, x, y, 384, 270);
+                    pairs.push(PointPair {
+                        from: Point2::new(x as f32, y as f32),
+                        to: Point2::new(q.0 as f32, q.1 as f32),
+                    });
+                }
+            }
+            pairs
+        };
+        let shear = warp_shear_from_inlier_residuals(&pairs_for(truth), model, 384, 270);
+        assert!((shear[0] - 4.0).abs() < 1e-3, "shearX {}", shear[0]);
+        assert!((shear[1] + 3.0).abs() < 1e-3, "shearY {}", shear[1]);
+
+        // Web clamp: 0.1 * width = 38.4.
+        let extreme = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, -100.0];
+        let mut extreme_model = extreme;
+        extreme_model[6] = 0.0;
+        extreme_model[7] = 0.0;
+        let clamped = warp_shear_from_inlier_residuals(&pairs_for(extreme), extreme_model, 384, 270);
+        assert!((clamped[0] - 38.4).abs() < 1e-3, "clamped shearX {}", clamped[0]);
+        assert!((clamped[1] + 38.4).abs() < 1e-3, "clamped shearY {}", clamped[1]);
+
+        // Degenerate inputs read as no shear.
+        assert_eq!(warp_shear_from_inlier_residuals(&[], model, 384, 270), [0.0, 0.0]);
+        let one = pairs_for(truth);
+        assert_eq!(
+            warp_shear_from_inlier_residuals(&one[..1], model, 384, 270),
+            [0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn warp_series_aligns_to_analysed_frames_with_zero_gaps() {
+        let h_trans = |dx: f64, dy: f64| [1.0, 0.0, dx, 0.0, 1.0, dy, 0.0, 0.0, 1.0];
+        let mut bad = h_trans(0.0, 0.0);
+        bad[0] = f64::NAN;
+        // Out of order, a duplicate (later wins), a gap at frame 3,
+        // an invalid entry at frame 5, and a frame-0 entry (ignored:
+        // frame 0 is always the zero seed).
+        let entries: Vec<(u32, [f64; 9])> = vec![
+            (4, h_trans(5.0, 0.0)),
+            (0, h_trans(7.0, 7.0)),
+            (1, h_trans(3.0, -2.0)),
+            (2, h_trans(-1.0, 2.0)),
+            (2, h_trans(9.0, 9.0)),
+            (5, bad),
+        ];
+        let series = build_warp_motion_series(&entries, 384, 270);
+        assert_eq!(series.len(), 6);
+        assert_eq!(series[0], WARP_ZERO_MOTION);
+        warp_test_assert_tuple_close(series[1], [3.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+        warp_test_assert_tuple_close(series[2], [9.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+        assert_eq!(series[3], WARP_ZERO_MOTION, "gap at frame 3 must zero-fill");
+        warp_test_assert_tuple_close(series[4], [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+        assert_eq!(series[5], WARP_ZERO_MOTION, "invalid entry must zero-fill");
+        assert_eq!(series.len() * WARP_FRAME_STRIDE, 48);
+
+        assert!(build_warp_motion_series(&[], 384, 270).is_empty());
+    }
+
+    #[test]
+    fn warp_assembled_value_passes_inspector_gate() {
+        let motion = vec![
+            WARP_ZERO_MOTION,
+            [1.234567, -2.0, 0.02, 0.015, 0.05, -0.03, 0.0, 0.0],
+        ];
+        let value = assemble_warp_analysis_value(&motion, 30.0, 1.5, 384, 270, 0.75);
+        // Cross-module gate: inspector -> tracking is the existing
+        // dependency direction, so this test-only back-reference
+        // pins the two mirrors of the web shape together.
+        assert_eq!(WARP_ANALYSIS_VERSION, crate::inspector::WARP_ANALYSIS_VERSION);
+        assert!(crate::inspector::warp_analysis_is_valid(&value), "value: {value}");
+        assert_eq!(value["version"].as_u64(), Some(4));
+        assert_eq!(value["fps"].as_f64(), Some(30.0));
+        assert_eq!(value["startTime"].as_f64(), Some(1.5));
+        assert_eq!(value["frameCount"].as_u64(), Some(2));
+        assert_eq!(value["width"].as_u64(), Some(384));
+        assert_eq!(value["height"].as_u64(), Some(270));
+        assert_eq!(value["confidence"].as_f64(), Some(0.75));
+        let flat = value["motion"].as_array().expect("motion array");
+        assert_eq!(flat.len(), 2 * WARP_FRAME_STRIDE);
+        // Web rounding to 1e-4 at store time.
+        let first_dx = flat[WARP_FRAME_STRIDE].as_f64().expect("numeric motion");
+        assert!((first_dx - 1.2346).abs() < 1e-12, "rounded dx {first_dx}");
+
+        // Confidence clamps into 0..=1; empty series fails the gate
+        // (frameCount 0), matching web's at-least-one-frame shape.
+        let clamped = assemble_warp_analysis_value(&motion, 30.0, 0.0, 384, 270, 2.0);
+        assert_eq!(clamped["confidence"].as_f64(), Some(1.0));
+        let empty = assemble_warp_analysis_value(&[], 30.0, 0.0, 384, 270, 1.0);
+        assert_eq!(empty["frameCount"].as_u64(), Some(0));
+        assert!(!crate::inspector::warp_analysis_is_valid(&empty));
     }
 }

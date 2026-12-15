@@ -10493,10 +10493,11 @@ LUT_3D_SIZE 2
         assert!(sectors.is_identity());
         assert!(!sectors.sector_has_adjustment(0));
 
-        let mut wild = HslSectors::default();
-        wild.hue[0] = 400.0;
-        wild.saturation[1] = -5.0;
-        wild.luminance[2] = 5.0;
+        let mut wild = HslSectors {
+            hue: [400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, -5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            luminance: [0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         wild.sanitize();
         assert_eq!(wild.hue[0], 180.0);
         assert_eq!(wild.saturation[1], -1.0);
@@ -10508,10 +10509,11 @@ LUT_3D_SIZE 2
         assert!(!wild.sector_has_adjustment(3));
         assert!(!wild.sector_has_adjustment(HSL_SECTOR_COUNT));
 
-        let mut non_finite = HslSectors::default();
-        non_finite.hue[3] = f64::NAN;
-        non_finite.saturation[4] = f64::INFINITY;
-        non_finite.luminance[5] = f64::NEG_INFINITY;
+        let mut non_finite = HslSectors {
+            hue: [0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, 0.0, 0.0, 0.0, f64::INFINITY, 0.0, 0.0, 0.0],
+            luminance: [0.0, 0.0, 0.0, 0.0, 0.0, f64::NEG_INFINITY, 0.0, 0.0],
+        };
         non_finite.sanitize();
         assert_eq!(non_finite, HslSectors::default());
         assert!(non_finite.is_identity());
@@ -10567,30 +10569,39 @@ LUT_3D_SIZE 2
         );
 
         // Pure red is hue 0 -> reds sector: +120deg rotates to green.
-        let mut hue = HslSectors::default();
-        hue.hue[0] = 120.0;
+        let hue = HslSectors {
+            hue: [120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(apply_hsl_sectors_to_rgb01(1.0, 0.0, 0.0, &hue), [0.0, 1.0, 0.0]);
 
         // Reds saturation -1 desaturates red to mid-grey (l = 0.5).
-        let mut desat = HslSectors::default();
-        desat.saturation[0] = -1.0;
+        let desat = HslSectors {
+            saturation: [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(apply_hsl_sectors_to_rgb01(1.0, 0.0, 0.0, &desat), [0.5, 0.5, 0.5]);
 
         // Reds luminance +0.25 on red: hsl(0, 1, 0.75) = (1, 0.5, 0.5).
-        let mut lum = HslSectors::default();
-        lum.luminance[0] = 0.25;
+        let lum = HslSectors {
+            luminance: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(apply_hsl_sectors_to_rgb01(1.0, 0.0, 0.0, &lum), [1.0, 0.5, 0.5]);
 
         // Sector isolation: oranges/greens offsets do not touch red.
-        let mut other = HslSectors::default();
-        other.luminance[1] = 0.25;
-        other.luminance[3] = 0.5;
+        let other = HslSectors {
+            luminance: [0.0, 0.25, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(apply_hsl_sectors_to_rgb01(1.0, 0.0, 0.0, &other), [1.0, 0.0, 0.0]);
 
         // Achromatic hue is 0, so greys land in reds (web quirk):
         // hsl(0, 0.5, 0.5) = (0.75, 0.25, 0.25).
-        let mut grey = HslSectors::default();
-        grey.saturation[0] = 0.5;
+        let grey = HslSectors {
+            saturation: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(
             apply_hsl_sectors_to_rgb01(0.5, 0.5, 0.5, &grey),
             [0.75, 0.25, 0.25],
@@ -10598,11 +10609,15 @@ LUT_3D_SIZE 2
 
         // Pure yellow's hue is 1/6 turn (max==red branch) -> oranges
         // sector 1, exactly as the web shader: hsl(1/6, 1, 0.75).
-        let mut yellows = HslSectors::default();
-        yellows.luminance[1] = 0.25;
+        let yellows = HslSectors {
+            luminance: [0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(apply_hsl_sectors_to_rgb01(1.0, 1.0, 0.0, &yellows), [1.0, 1.0, 0.5]);
-        let mut wrong_sector = HslSectors::default();
-        wrong_sector.luminance[2] = 0.25;
+        let wrong_sector = HslSectors {
+            luminance: [0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_rgb(
             apply_hsl_sectors_to_rgb01(1.0, 1.0, 0.0, &wrong_sector),
             [1.0, 1.0, 0.0],
@@ -10611,8 +10626,10 @@ LUT_3D_SIZE 2
 
     #[test]
     fn apply_hsl_sectors_rgba_contract_and_hand_case() {
-        let mut sectors = HslSectors::default();
-        sectors.luminance[0] = 0.25;
+        let sectors = HslSectors {
+            luminance: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         let mut frame = vec![255_u8, 0, 0, 200];
         assert!(apply_hsl_sectors_rgba(&mut frame, 1, 1, &sectors));
         // hsl(0, 1, 0.75) -> (1, 0.5, 0.5); 0.5*255 rounds to 128.
@@ -10651,8 +10668,10 @@ LUT_3D_SIZE 2
             Lut3d::identity(HSL_SECTOR_LUT_SIZE)
         );
 
-        let mut sectors = HslSectors::default();
-        sectors.luminance[0] = 0.25;
+        let sectors = HslSectors {
+            luminance: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         let lut = hsl_sectors_to_lut3d_with_size(&sectors, 2).expect("size-2 lut");
         assert_eq!(lut.size, 2);
         assert_eq!(lut.data.len(), 2 * 2 * 2 * 3);
@@ -10684,10 +10703,11 @@ LUT_3D_SIZE 2
             1.000000 1.000000 1.000000\n";
         assert_eq!(Lut3d::identity(2).to_cube_text(), expected);
 
-        let mut sectors = HslSectors::default();
-        sectors.hue[5] = 30.0;
-        sectors.saturation[2] = -0.5;
-        sectors.luminance[0] = 0.25;
+        let sectors = HslSectors {
+            hue: [0.0, 0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0],
+            saturation: [0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            luminance: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let lut = hsl_sectors_to_lut3d_with_size(&sectors, 2).expect("size-2 lut");
         let parsed = Lut3d::from_cube_text(&lut.to_cube_text()).expect("cube round trip");
         assert_eq!(parsed, lut);
@@ -10744,10 +10764,11 @@ LUT_3D_SIZE 2
 
         // Merge overwrites only `hsl`, preserving top-level fields,
         // the top-level extra, and the HslValues extra.
-        let mut custom = HslSectors::default();
-        custom.hue[0] = 30.0;
-        custom.saturation[6] = -0.25;
-        custom.luminance[7] = 0.5;
+        let custom = HslSectors {
+            hue: [30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.25, 0.0],
+            luminance: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+        };
         let merged = with_hsl_sectors(&grading, &custom);
         assert_eq!(merged.temperature, Some(10.0));
         assert_eq!(merged.extra.get("futureTop"), Some(&serde_json::json!(true)));
@@ -10762,12 +10783,11 @@ LUT_3D_SIZE 2
 
     #[test]
     fn hsl_sectors_scalar_mean_matches_t2550_collapse() {
-        let mut sectors = HslSectors::default();
-        sectors.hue[0] = 16.0;
-        sectors.hue[1] = 8.0;
-        sectors.saturation[0] = 0.4;
-        sectors.saturation[1] = 0.2;
-        sectors.luminance[0] = -0.2;
+        let sectors = HslSectors {
+            hue: [16.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.4, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            luminance: [-0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
         let mean = sectors.scalar_mean();
         assert!((mean.hue_shift_deg - 3.0).abs() < 1e-12, "{}", mean.hue_shift_deg);
         assert!((mean.saturation - 0.075).abs() < 1e-12, "{}", mean.saturation);
@@ -10781,8 +10801,10 @@ LUT_3D_SIZE 2
             hsl_sectors_export_filter_chain(&HslSectors::default(), ""),
             Ok(None)
         );
-        let mut sectors = HslSectors::default();
-        sectors.luminance[0] = 0.25;
+        let sectors = HslSectors {
+            luminance: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..HslSectors::default()
+        };
         assert_eq!(
             hsl_sectors_export_filter_chain(&sectors, "look.cube"),
             Ok(Some("lut3d='look.cube'".to_string()))
@@ -10804,10 +10826,11 @@ LUT_3D_SIZE 2
         });
         assert_eq!(sectors, HslSectors::default());
 
-        let mut custom = HslSectors::default();
-        custom.hue[0] = 10.0;
-        custom.saturation[1] = 0.25;
-        custom.luminance[7] = -0.5;
+        let mut custom = HslSectors {
+            hue: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            saturation: [0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            luminance: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5],
+        };
         let expected = custom;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

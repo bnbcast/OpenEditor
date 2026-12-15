@@ -3684,18 +3684,22 @@ fn coach_clamp_axis(desired: f32, low: f32, high: f32) -> f32 {
 /// Mark -> anchor mapping (ids + bodies read from
 /// `crate::onboarding::COACH_MARKS`):
 ///
-/// - `"media_pool_intro"` -> media-pool panel: card inside the
-///   panel at `x = panel.min.x + 8`, `y = panel.min.y + 48`
-///   (below the panel heading). Width tradeoff (T2388, kept from
-///   T2296): the card is `COACH_TOOLTIP_WIDTH` (280px, read-only
-///   `onboarding.rs` — shrinking it would affect every mark)
-///   against the pool's 260px default, so left-anchoring inside
-///   the panel overflows its right edge by 28px into the preview
-///   edge — an acceptable float, short of the preview centre. The
-///   right-aligned alternative (`x = panel.max.x - card_w - 8`)
-///   is worse: with the rail before the pool (e.g. pool spanning
-///   ~60..320) it would sit at x=32, sticking left over the rail
-///   (and off-screen on the synthesized 260px fallback rect).
+/// - `"media_pool_intro"` -> beside the media-pool panel
+///   (T2763, R2/N4): `x = panel.max.x + 8`, `y = panel.min.y + 48`
+///   — in the preview's free space just right of the pool, at the
+///   same height as the old inside anchor. The pre-T2763 inside
+///   anchor (`x = panel.min.x + 8`) put the 280px card
+///   (`COACH_TOOLTIP_WIDTH`, read-only `onboarding.rs`) over the
+///   pool's own Search/Sort/View/Bin/Bins rows on first run (the
+///   card is also wider than the pool's 260px default). Beside
+///   placement only covers the preview's left edge, short of its
+///   centre — the web coach's beside-target placement
+///   (`placeCoachCard`, `CoachMarks.tsx`: beside the target,
+///   clamped into the viewport). Flip fallback: when the beside
+///   card would cross the screen's right inset (narrow window or
+///   oversized card), fall back to the old inside anchor
+///   (`x = panel.min.x + 8`) and let the screen clamp below pin
+///   the result — beside space is then genuinely unavailable.
 /// - `"inspector_intro"` -> inspector panel, mirrored:
 ///   `x = panel.max.x - card_w - 8`, `y = panel.min.y + 48`.
 /// - `"timeline_intro"` -> timeline panel, above it:
@@ -3774,11 +3778,23 @@ pub(crate) fn coach_anchor_pos(
             egui::vec2(screen.width(), COACH_TIMELINE_DEFAULT_HEIGHT),
         ),
     );
+    let margin_x = COACH_PANEL_INSET.min(screen.width() * 0.5);
+    let margin_y = COACH_PANEL_INSET.min(screen.height() * 0.5);
     let desired = match mark_id {
-        "media_pool_intro" => egui::Pos2::new(
-            media_pool.min.x + COACH_PANEL_INSET,
-            media_pool.min.y + COACH_PANEL_TOP_OFFSET,
-        ),
+        // T2763 (R2/N4): beside the pool in preview free space
+        // (`panel.max.x + 8`), never over the pool's own rows;
+        // flip back inside only when the beside card would cross
+        // the screen's right inset (see the fn doc).
+        "media_pool_intro" => {
+            let beside_x = media_pool.max.x + COACH_PANEL_INSET;
+            let beside_fits = beside_x + card_size.x <= screen.max.x - margin_x;
+            let x = if beside_fits {
+                beside_x
+            } else {
+                media_pool.min.x + COACH_PANEL_INSET
+            };
+            egui::Pos2::new(x, media_pool.min.y + COACH_PANEL_TOP_OFFSET)
+        }
         "inspector_intro" => egui::Pos2::new(
             inspector.max.x - card_size.x - COACH_PANEL_INSET,
             inspector.min.y + COACH_PANEL_TOP_OFFSET,
@@ -3804,8 +3820,6 @@ pub(crate) fn coach_anchor_pos(
             (screen.min.y + screen.max.y) * 0.5 - card_size.y * 0.5,
         ),
     };
-    let margin_x = COACH_PANEL_INSET.min(screen.width() * 0.5);
-    let margin_y = COACH_PANEL_INSET.min(screen.height() * 0.5);
     egui::Pos2::new(
         coach_clamp_axis(
             desired.x,
@@ -21078,10 +21092,11 @@ impl NativeEditorApp {
     /// seen ([`crate::onboarding::OnboardingState::mark_seen`]) and
     /// end the tour. T2296: the card is anchored to the panel the
     /// mark describes via [`coach_anchor_pos`] over the persisted
-    /// panel rects from [`coach_panel_rects`] (media pool /
-    /// inspector inside their panels, timeline card above its
-    /// panel; preview and menu/window marks sit top-centred below
-    /// the menu bar, T2388 — only unknown ids fall back to
+    /// panel rects from [`coach_panel_rects`] (media pool card
+    /// beside its panel in preview free space — T2763 — inspector
+    /// inside its panel, timeline card above its panel; preview
+    /// and menu/window marks sit top-centred below the menu bar,
+    /// T2388 — only unknown ids fall back to
     /// screen-centred) instead of always floating centred over
     /// the preview.
     ///
@@ -54264,8 +54279,13 @@ mod tests {
     #[test]
     fn coach_anchor_pos_table() {
         // T2296 pure placement: each mark anchors to the panel it
-        // describes (media pool/inspector inside the panel below
-        // its heading, timeline card above its panel). T2388: the
+        // describes (inspector inside the panel below its heading,
+        // timeline card above its panel). T2763 (R2/N4): the media
+        // pool card sits BESIDE its panel in preview free space
+        // (`panel.max.x + 8`, same +48 top), flipping back inside
+        // only when the beside card would cross the screen's
+        // right inset — a narrow-screen case is pinned below.
+        // T2388: the
         // preview mark anchors top-centre (+56) and the
         // export/templates/shortcuts menu marks top-centre (+40)
         // instead of screen-centred; only unknown ids stay
@@ -54288,8 +54308,8 @@ mod tests {
             timeline: Some(rect(0.0, 580.0, 1280.0, 800.0)),
         };
         for (mark, expected) in [
-            // media pool: panel.min + (8, 48)
-            ("media_pool_intro", egui::Pos2::new(8.0, 78.0)),
+            // T2763 media pool: beside the pool -> 300 + 8, top + 48
+            ("media_pool_intro", egui::Pos2::new(308.0, 78.0)),
             // inspector: right edge inset 8 -> 1280-280-8, top + 48
             ("inspector_intro", egui::Pos2::new(992.0, 78.0)),
             // timeline: above panel -> 580-176-8
@@ -54316,7 +54336,9 @@ mod tests {
         let screen = rect(0.0, 0.0, 1000.0, 600.0);
         let none = CoachPanelRects::default();
         for (mark, expected) in [
-            ("media_pool_intro", egui::Pos2::new(8.0, 48.0)),
+            // T2763 fallback pool is 260 wide at the left edge:
+            // beside -> 260 + 8, top + 48
+            ("media_pool_intro", egui::Pos2::new(268.0, 48.0)),
             ("inspector_intro", egui::Pos2::new(712.0, 48.0)),
             // timeline top = 600-220=380 -> 380-176-8
             ("timeline_intro", egui::Pos2::new(8.0, 196.0)),
@@ -54343,8 +54365,8 @@ mod tests {
         let screen = rect(0.0, 0.0, 1280.0, 800.0);
         assert_eq!(
             coach_anchor_pos("media_pool_intro", invalid, card, screen),
-            egui::Pos2::new(8.0, 48.0),
-            "non-finite pool rect -> fallback"
+            egui::Pos2::new(268.0, 48.0),
+            "non-finite pool rect -> fallback (beside the 260px-wide fallback pool)"
         );
         assert_eq!(
             coach_anchor_pos("inspector_intro", invalid, card, screen),
@@ -54361,7 +54383,8 @@ mod tests {
         // T2388 top offsets are relative to screen.min.y (50).
         let screen = rect(100.0, 50.0, 1100.0, 650.0);
         for (mark, expected) in [
-            ("media_pool_intro", egui::Pos2::new(108.0, 98.0)),
+            // T2763: beside the fallback pool (100 + 260 + 8), top + 48
+            ("media_pool_intro", egui::Pos2::new(368.0, 98.0)),
             ("inspector_intro", egui::Pos2::new(812.0, 98.0)),
             ("timeline_intro", egui::Pos2::new(108.0, 246.0)),
             ("preview_intro", egui::Pos2::new(460.0, 106.0)),
@@ -54374,6 +54397,17 @@ mod tests {
                 "offset-screen mark={mark}"
             );
         }
+        // T2763 flip fallback: on a 560px-wide screen the beside
+        // card (308 + 280 = 588) would cross the right inset
+        // (560 - 8 = 552), so the pool mark flips back to the old
+        // inside anchor (panel.min + 8) — still on-screen here, so
+        // the screen clamp does not move it further.
+        let screen = rect(0.0, 0.0, 560.0, 800.0);
+        assert_eq!(
+            coach_anchor_pos("media_pool_intro", panels, card, screen),
+            egui::Pos2::new(8.0, 78.0),
+            "beside overflows right inset -> inside flip fallback"
+        );
     }
 
     #[test]
@@ -54396,7 +54430,10 @@ mod tests {
         assert_eq!(
             coach_anchor_pos("media_pool_intro", panels, card, screen),
             egui::Pos2::new(12.0, 16.0),
-            "pool at bottom-right clamps inside"
+            // T2763: beside (308) crosses the right inset on this
+            // 300px screen, so the inside flip fallback (208, 198)
+            // is what the screen clamp then pins to (12, 16).
+            "pool at bottom-right flips inside, then clamps inside"
         );
         assert_eq!(
             coach_anchor_pos("inspector_intro", panels, card, screen),

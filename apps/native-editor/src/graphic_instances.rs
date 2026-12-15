@@ -1,13 +1,24 @@
 //! Graphics window (T2758, audit T2753 slice (a)): a read-only list
 //! of the project's placed graphic instances, derived purely from
-//! the typed carriers in `crate::model`.
+//! the typed carriers in `crate::model`; plus (T2761, audit T2753
+//! slice (b), scoped) the pure rest-state lowering of a text/shape
+//! instance into ordinary `model::TextClip`/`model::ShapeClip`
+//! side-array clips.
 //!
-//! Scope honesty: this is slice (a) only — a list, not a preview and
-//! not an editor. There is deliberately no expansion (instance ->
-//! ordinary text/shape/svg clips), no parameter editing and no
-//! instance ops here; those are later slices (T2753 §3 (b)/(c)) and
-//! must not be read into this module. Nothing in this file mutates
-//! a project, a clip, dirty state or undo state.
+//! Scope honesty: the list/render below stays read-only (no button
+//! yet — app apply is a STOP-report, see [`expand_instance`]), and
+//! expansion is deliberately narrower than web's
+//! `expandGraphicInstance` (`graphic-templates/expand.ts:558-698`):
+//! baked, svg/image, motion-, keyframe-, text-animation- and
+//! runs-bearing instances are refused whole by name instead of
+//! being approximated. `expand_instance` itself mutates nothing;
+//! the only mutators here are the explicit member-removal helpers
+//! ([`remove_member_clips`], [`replace_instance_members`],
+//! [`ungroup_member_clips`]) acting on a caller-supplied
+//! `&mut Project` (a clone at the app layer, with dirty/undo
+//! handling owned by the caller). Parameter editing is slice (c)
+//! and is not here (instance `values` are only *read*, as web
+//! expansion reads them).
 //!
 //! Web semantics this list reads (T2753 §1): a
 //! [`GraphicInstance`](crate::model::GraphicInstance) is the source
@@ -23,10 +34,16 @@
 //! web's `stripMembers` it makes no ownership claim (no
 //! `<instance>__<layer>` id-prefix check), so a stray copy with the
 //! marker still counts as present. That is the honest read-only
-//! reading of "member clips present in the file".
+//! reading of "member clips present in the file". (The removal
+//! helpers below *do* apply web's ownership rule — see
+//! [`member_clip_ids`].)
 
-use crate::model::{GraphicInstance, Project};
-use serde_json::Value;
+use crate::model::{
+    GraphicInstance, GraphicLayer, GraphicParameter, Point, Project, ShapeClip, TextClip,
+    TextStyle, Transform,
+};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The instance id named by a clip's verbatim `metadata` value, when
 /// it carries one: `metadata["graphicInstanceId"]` as a string (web
@@ -233,6 +250,1035 @@ pub fn graphic_instance_rows(project: &Project) -> Vec<GraphicInstanceRow> {
 /// offered here, so no insert affordance is promised. Pure.
 pub fn empty_graphic_instances_guidance() -> &'static str {
     "No graphic instances in this project. Graphic instances saved in the project file will appear here (read-only list)."
+}
+
+/// Metadata key naming the owning instance on an expanded member
+/// clip (web `GRAPHIC_LAYER_MEMBER_KEY`, `types.ts:272`).
+pub const GRAPHIC_LAYER_MEMBER_KEY: &str = "graphicInstanceId";
+
+/// Metadata key naming the layer an expanded member came from
+/// (web `GRAPHIC_LAYER_ID_KEY`, `types.ts:273`).
+pub const GRAPHIC_LAYER_ID_KEY: &str = "graphicLayerId";
+
+/// The layer id named by a clip's verbatim `metadata` value, when
+/// it carries one: `metadata["graphicLayerId"]` as a string.
+/// Mirrors [`metadata_graphic_instance_id`]. Pure.
+pub fn metadata_graphic_layer_id(metadata: Option<&Value>) -> Option<&str> {
+    metadata?.get("graphicLayerId")?.as_str()
+}
+
+/// Deterministic member clip id for one layer of an instance (web
+/// `graphicMemberId`, `expand.ts:33-34`):
+/// `` `<instance_id>__<layer_id>` ``. Pure.
+pub fn graphic_member_id(instance_id: &str, layer_id: &str) -> String {
+    format!("{instance_id}__{layer_id}")
+}
+
+/// Clips produced by [`expand_instance`], split by side array like
+/// web's `ExpandedGraphic` (`expand.ts:27-31`) minus the svg lane
+/// this slice refuses. Members are appended to
+/// `Project.text_clips`/`shape_clips` by
+/// [`replace_instance_members`]; layer interleaving between the
+/// two arrays is not preserved (nor is it on web — the arrays are
+/// separate there too).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Expansion {
+    pub text_clips: Vec<TextClip>,
+    pub shape_clips: Vec<ShapeClip>,
+}
+
+impl Expansion {
+    /// Whether the expansion would append no clips at all (an
+    /// instance whose visible layers all lack payloads, or that
+    /// has no visible layers). Pure.
+    pub fn is_empty(&self) -> bool {
+        self.text_clips.is_empty() && self.shape_clips.is_empty()
+    }
+
+    /// Member clip ids in append order (text array, then shape
+    /// array; layer order within each). Pure.
+    pub fn member_ids(&self) -> Vec<String> {
+        self.text_clips
+            .iter()
+            .map(|clip| clip.id.clone())
+            .chain(self.shape_clips.iter().map(|clip| clip.id.clone()))
+            .collect()
+    }
+}
+
+/// Design-frame geometry for one expansion (web `designFrame`,
+/// `expand.ts:237-240`, with `GRAPHIC_DESIGN_WIDTH = 1920`,
+/// `types.ts:19`): the design width is fixed and the height
+/// follows the project frame's aspect, so a 1920x1080 project is
+/// the identity frame.
+#[derive(Debug, Clone, Copy)]
+struct DesignFrame {
+    width: f64,
+    height: f64,
+    scale: f64,
+}
+
+fn design_frame(project: &Project) -> DesignFrame {
+    let frame_w = if project.settings.width > 0 {
+        project.settings.width as f64
+    } else {
+        1920.0
+    };
+    let frame_h = if project.settings.height > 0 {
+        project.settings.height as f64
+    } else {
+        1080.0
+    };
+    let scale = frame_w / 1920.0;
+    DesignFrame {
+        width: 1920.0,
+        height: frame_h / scale,
+        scale,
+    }
+}
+
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Web's `round` (`expand.ts:38`): six-decimal rounding so equal
+/// inputs fingerprint equal.
+fn round6(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
+}
+
+fn clamp01(value: f64) -> f64 {
+    finite_or(value, 1.0).clamp(0.0, 1.0)
+}
+
+/// One layer's resolved box in design pixels (web private
+/// `LayerBox`, `expand.ts:229-234`).
+#[derive(Debug, Clone, Copy)]
+struct LayerBox {
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+}
+
+fn pin_target_span(
+    to: &str,
+    horizontal: bool,
+    self_id: &str,
+    layers: &[GraphicLayer],
+    design: &DesignFrame,
+    boxes: &mut HashMap<String, LayerBox>,
+    visiting: &mut HashSet<String>,
+) -> (f64, f64) {
+    let frame_span = if horizontal {
+        (0.0, design.width)
+    } else {
+        (0.0, design.height)
+    };
+    if to == "frame" || to == self_id {
+        return frame_span;
+    }
+    let Some(other) = layers.iter().find(|layer| layer.id == to) else {
+        return frame_span;
+    };
+    let other_box = resolve_layer_box(other, layers, design, boxes, visiting);
+    if horizontal {
+        (other_box.cx - other_box.w / 2.0, other_box.cx + other_box.w / 2.0)
+    } else {
+        (other_box.cy - other_box.h / 2.0, other_box.cy + other_box.h / 2.0)
+    }
+}
+
+/// Resolve one layer's box, pins included (web `resolveLayerBoxes`
+/// inner `resolve`, `expand.ts:253-291`): unpinned axes keep their
+/// offset from the design-frame centre (base height 1080), pinned
+/// axes follow the frame/layer edge named by the pin, and a pin
+/// cycle falls back to the unpinned centre instead of looping.
+/// Recursive over the layer stack; depth is bounded by layer count.
+fn resolve_layer_box(
+    layer: &GraphicLayer,
+    layers: &[GraphicLayer],
+    design: &DesignFrame,
+    boxes: &mut HashMap<String, LayerBox>,
+    visiting: &mut HashSet<String>,
+) -> LayerBox {
+    if let Some(cached) = boxes.get(&layer.id) {
+        return *cached;
+    }
+    let w = finite_or(layer.width, 0.0).max(0.0);
+    let h = finite_or(layer.height, 0.0).max(0.0);
+    let mut cx = finite_or(layer.x, 0.0) - 1920.0 / 2.0 + design.width / 2.0;
+    let mut cy = finite_or(layer.y, 0.0) - 1080.0 / 2.0 + design.height / 2.0;
+    if visiting.insert(layer.id.clone()) {
+        if let Some(pin) = &layer.pin {
+            if let Some(horizontal) = &pin.horizontal {
+                let (start, end) = pin_target_span(
+                    &horizontal.to,
+                    true,
+                    &layer.id,
+                    layers,
+                    design,
+                    boxes,
+                    visiting,
+                );
+                if horizontal.edge == "start" {
+                    cx = start + horizontal.offset + w / 2.0;
+                } else if horizontal.edge == "end" {
+                    cx = end - horizontal.offset - w / 2.0;
+                } else {
+                    cx = (start + end) / 2.0 + horizontal.offset;
+                }
+            }
+            if let Some(vertical) = &pin.vertical {
+                let (start, end) = pin_target_span(
+                    &vertical.to,
+                    false,
+                    &layer.id,
+                    layers,
+                    design,
+                    boxes,
+                    visiting,
+                );
+                if vertical.edge == "start" {
+                    cy = start + vertical.offset + h / 2.0;
+                } else if vertical.edge == "end" {
+                    cy = end - vertical.offset - h / 2.0;
+                } else {
+                    cy = (start + end) / 2.0 + vertical.offset;
+                }
+            }
+        }
+        visiting.remove(&layer.id);
+    }
+    let resolved = LayerBox { cx, cy, w, h };
+    boxes.insert(layer.id.clone(), resolved);
+    resolved
+}
+
+fn resolve_layer_boxes(
+    layers: &[GraphicLayer],
+    design: &DesignFrame,
+) -> HashMap<String, LayerBox> {
+    let mut boxes = HashMap::new();
+    let mut visiting = HashSet::new();
+    for layer in layers {
+        resolve_layer_box(layer, layers, design, &mut boxes, &mut visiting);
+    }
+    boxes
+}
+
+/// Run `f` over a style/payload slot as a JSON object, replacing a
+/// missing or non-object slot with `{}` first (web's
+/// `{ ...style, ... }` spreads assume an object).
+fn with_object_value<F>(slot: &mut Option<Value>, f: F)
+where
+    F: FnOnce(&mut Map<String, Value>),
+{
+    if !matches!(slot, Some(Value::Object(_))) {
+        *slot = Some(Value::Object(Map::new()));
+    }
+    if let Some(Value::Object(map)) = slot {
+        f(map);
+    }
+}
+
+fn number_value(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// Colour-string acceptance for parameter coercion, mirroring the
+/// web regex (`expand.ts:62-65`) without a regex dependency:
+/// `#` plus 3-8 hex digits, or an `rgb(`/`rgba(`/`hsl(`/`hsla(`
+/// call closed by `)` whose body is digits, whitespace and
+/// `. , %` characters.
+fn is_web_color(raw: &str) -> bool {
+    let value = raw.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        return (3..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let lower = value.to_ascii_lowercase();
+    for prefix in ["rgba(", "rgb(", "hsla(", "hsl("] {
+        if let Some(body) = lower.strip_prefix(prefix).and_then(|r| r.strip_suffix(')')) {
+            return !body.is_empty()
+                && body
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '.' | ',' | '%'));
+        }
+    }
+    false
+}
+
+/// Coerce one raw parameter value to its parameter type's range
+/// (web `coerceParamValue`, `expand.ts:53-82`); `None` when the
+/// value cannot be used (the default then stands). Pure.
+fn coerce_param_value(parameter: &GraphicParameter, raw: &Value) -> Option<Value> {
+    match parameter.param_type.as_str() {
+        "text" => raw
+            .as_str()
+            .map(|s| Value::String(s.chars().take(2000).collect())),
+        "font" => match raw.as_str() {
+            Some(s) if !s.is_empty() && s.chars().count() <= 100 => Some(raw.clone()),
+            _ => None,
+        },
+        "color" => match raw.as_str() {
+            Some(s) if is_web_color(s) => Some(Value::String(s.trim().to_string())),
+            _ => None,
+        },
+        "checkbox" => raw.as_bool().map(Value::from),
+        "number" | "slider" => raw.as_f64().filter(|v| v.is_finite()).map(|v| {
+            let min = parameter.min.unwrap_or(-100000.0);
+            let max = parameter.max.unwrap_or(100000.0);
+            // Web's Math.min(max, Math.max(min, v)) (expand.ts:73):
+            // unlike f64::clamp this cannot panic on an inverted
+            // hand-made range.
+            number_value(v.max(min).min(max))
+        }),
+        "position" => {
+            let x = raw.get("x")?.as_f64().filter(|v| v.is_finite())?;
+            let y = raw.get("y")?.as_f64().filter(|v| v.is_finite())?;
+            Some(json!({ "x": x, "y": y }))
+        }
+        _ => None,
+    }
+}
+
+/// Instance values merged over parameter defaults, coerced (web
+/// `resolveParamValues`, `expand.ts:85-96`); unknown ids in
+/// `instance.values` are dropped. Pure.
+fn resolved_param_values(instance: &GraphicInstance) -> BTreeMap<String, Value> {
+    let mut resolved: BTreeMap<String, Value> = instance
+        .template
+        .parameters
+        .iter()
+        .map(|parameter| (parameter.id.clone(), parameter.default_value.clone()))
+        .collect();
+    for parameter in &instance.template.parameters {
+        if let Some(raw) = instance.values.get(&parameter.id) {
+            if let Some(coerced) = coerce_param_value(parameter, raw) {
+                resolved.insert(parameter.id.clone(), coerced);
+            }
+        }
+    }
+    resolved
+}
+
+/// Apply one resolved parameter value to its target layer (web
+/// `applyProperty`, `expand.ts:116-174`, restricted to the
+/// properties this slice expands — plus `tint`, whose svg layer
+/// is then refused whole anyway). A value of the wrong JSON type
+/// for the property leaves the layer untouched, as web's
+/// `str`/`num` guards do. Mutates only the cloned layer.
+fn apply_property(layer: &mut GraphicLayer, property: &str, value: &Value) {
+    let text = value.as_str();
+    let num = value.as_f64().filter(|v| v.is_finite());
+    match property {
+        "text" => {
+            if let Some(payload) = &mut layer.text {
+                if let Some(s) = text {
+                    payload.text = s.to_string();
+                }
+            }
+        }
+        "textColor" | "fontFamily" | "fontSize" | "fontWeight" => {
+            let key = match property {
+                "textColor" => "color",
+                "fontFamily" => "fontFamily",
+                "fontSize" => "fontSize",
+                _ => "fontWeight",
+            };
+            let inserted = match property {
+                "fontSize" | "fontWeight" => num.map(number_value),
+                _ => text.map(|s| Value::String(s.to_string())),
+            };
+            if let Some(inserted) = inserted {
+                if let Some(payload) = &mut layer.text {
+                    with_object_value(&mut payload.style, |style| {
+                        style.insert(key.to_string(), inserted);
+                    });
+                }
+            }
+        }
+        "fill" => {
+            if let Some(shape) = &mut layer.shape {
+                if let Some(color) = text {
+                    let color = color.to_string();
+                    with_object_value(&mut shape.style, |style| {
+                        if !matches!(style.get("fill"), Some(Value::Object(_))) {
+                            style.insert(
+                                "fill".to_string(),
+                                json!({ "type": "solid", "color": "#3b82f6", "opacity": 1 }),
+                            );
+                        }
+                        if let Some(Value::Object(fill)) = style.get_mut("fill") {
+                            fill.insert("type".to_string(), json!("solid"));
+                            fill.insert("color".to_string(), json!(color));
+                            fill.remove("gradient");
+                        }
+                    });
+                }
+            }
+        }
+        "strokeColor" | "strokeWidth" => {
+            let inserted = if property == "strokeColor" {
+                text.map(|s| Value::String(s.to_string()))
+            } else {
+                num.map(number_value)
+            };
+            if let Some(shape) = &mut layer.shape {
+                if let Some(inserted) = inserted {
+                    with_object_value(&mut shape.style, |style| {
+                        if !matches!(style.get("stroke"), Some(Value::Object(_))) {
+                            style.insert(
+                                "stroke".to_string(),
+                                json!({ "color": "#1d4ed8", "width": 2, "opacity": 1 }),
+                            );
+                        }
+                        if let Some(Value::Object(stroke)) = style.get_mut("stroke") {
+                            let key = if property == "strokeColor" {
+                                "color"
+                            } else {
+                                "width"
+                            };
+                            stroke.insert(key.to_string(), inserted);
+                        }
+                    });
+                }
+            }
+        }
+        "tint" => {
+            if let Some(color) = text {
+                let color = color.to_string();
+                with_object_value(&mut layer.svg, |svg| {
+                    svg.insert("tintColor".to_string(), json!(color));
+                });
+            }
+        }
+        "visible" => {
+            if let Some(visible) = value.as_bool() {
+                layer.visible = visible;
+            }
+        }
+        "x" => {
+            if let Some(n) = num {
+                layer.x = n;
+            }
+        }
+        "y" => {
+            if let Some(n) = num {
+                layer.y = n;
+            }
+        }
+        "position" => {
+            if let (Some(x), Some(y)) = (
+                value.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()),
+                value.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()),
+            ) {
+                layer.x = x;
+                layer.y = y;
+            }
+        }
+        "width" => {
+            if let Some(n) = num {
+                layer.width = n.max(1.0);
+            }
+        }
+        "height" => {
+            if let Some(n) = num {
+                layer.height = n.max(1.0);
+            }
+        }
+        "opacity" => {
+            if let Some(n) = num {
+                layer.opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        "rotation" => {
+            if let Some(n) = num {
+                layer.rotation = n;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The layer stack with every parameter value applied (web
+/// `applyParameters`, `expand.ts:99-114`), on clones — the
+/// instance's own template is never mutated. Pure.
+fn apply_parameters(instance: &GraphicInstance) -> Vec<GraphicLayer> {
+    let resolved = resolved_param_values(instance);
+    let mut layers = instance.template.layers.clone();
+    for parameter in &instance.template.parameters {
+        let Some(value) = resolved.get(&parameter.id) else {
+            continue;
+        };
+        for target in &parameter.targets {
+            if let Some(layer) = layers.iter_mut().find(|layer| layer.id == target.layer_id) {
+                apply_property(layer, &target.property, value);
+            }
+        }
+    }
+    layers
+}
+
+/// Whether a motion preset would actually animate (web
+/// `motionKeyframes` early return, `expand.ts:320`: no motion, a
+/// `"none"` type, or a non-positive duration produces no
+/// keyframes, so the rest state already matches web).
+fn motion_is_effective(motion: &crate::model::GraphicMotion) -> bool {
+    motion.motion_type != "none" && finite_or(motion.duration, 0.0) > 0.0
+}
+
+/// Whether a `runs` carrier holds any run at all. An absent slot,
+/// a JSON `null`, or an empty array carries no per-run styling
+/// (web emits no `runs` key then, `expand.ts:615-617`); anything
+/// else is refused by this slice.
+fn runs_are_effective(runs: Option<&Value>) -> bool {
+    match runs {
+        None => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Null) => false,
+        Some(_) => true,
+    }
+}
+
+/// Merged shape style Value (web `expand.ts:637-642`):
+/// `DEFAULT_SHAPE_STYLE` (`graphics/types.ts:279-290`) with the
+/// layer's partial style spread over it, `fill` sub-merged over
+/// the default fill, and `stroke` sub-merged over the default
+/// stroke with its width forced to 0 before the spread. A
+/// non-object partial style is carried verbatim — the model's
+/// `ShapeClip.style: Value` allows it, and there are no keys to
+/// merge. Other (unknown) keys of an object partial carry as-is.
+fn shape_style_from_partial(partial: Option<Value>) -> Value {
+    fn merge_object(base: Value, overlay: Value) -> Value {
+        match (base, overlay) {
+            (Value::Object(mut base_map), Value::Object(overlay_map)) => {
+                for (key, value) in overlay_map {
+                    base_map.insert(key, value);
+                }
+                Value::Object(base_map)
+            }
+            (_, overlay) => overlay,
+        }
+    }
+    let default_fill = json!({ "type": "solid", "color": "#3b82f6", "opacity": 1 });
+    let zero_width_stroke = json!({ "color": "#1d4ed8", "width": 0, "opacity": 1 });
+    match partial {
+        None => json!({ "fill": default_fill, "stroke": zero_width_stroke }),
+        Some(Value::Object(map)) => {
+            let mut merged = Map::new();
+            merged.insert("fill".to_string(), default_fill.clone());
+            merged.insert("stroke".to_string(), zero_width_stroke);
+            for (key, value) in map {
+                if key == "fill" {
+                    merged.insert(key, merge_object(default_fill.clone(), value));
+                } else if key == "stroke" {
+                    merged.insert(
+                        key,
+                        merge_object(
+                            json!({ "color": "#1d4ed8", "width": 0, "opacity": 1 }),
+                            value,
+                        ),
+                    );
+                } else {
+                    merged.insert(key, value);
+                }
+            }
+            Value::Object(merged)
+        }
+        Some(other) => other,
+    }
+}
+
+/// Typed text style from a layer's partial style (web
+/// `expand.ts:593-606`): the partial is deserialised into
+/// [`TextStyle`], whose per-field serde defaults fill absent keys
+/// from `DEFAULT_TEXT_STYLE` (`text/types.ts:279-291`) — with the
+/// web spread's two deliberate exceptions honoured: absent
+/// `strokeColor`/`strokeWidth` stay absent (web clears them
+/// before spreading; the model's `Option` fields do the same,
+/// and an absent partial altogether must not resurrect the
+/// model's serde `Default` stroke). Design-pixel lengths are
+/// then scaled by the design frame's `scale` and
+/// `verticalAlign` is forced to `"middle"`, exactly as web does.
+/// A non-object or mistyped partial is a named refusal, not a
+/// silent default.
+fn text_style_from_partial(
+    partial: Option<&Value>,
+    instance_id: &str,
+    layer_id: &str,
+    design: &DesignFrame,
+) -> Result<TextStyle, String> {
+    let mut style = match partial {
+        None => {
+            let mut style = TextStyle::default();
+            style.stroke_color = None;
+            style.stroke_width = None;
+            style
+        }
+        Some(Value::Object(_)) => serde_json::from_value(partial.cloned().unwrap_or(Value::Null))
+            .map_err(|err| {
+                format!(
+                    "expand instance {instance_id}: layer {layer_id} text style is invalid ({err})"
+                )
+            })?,
+        Some(_) => {
+            return Err(format!(
+                "expand instance {instance_id}: layer {layer_id} text style is not an object"
+            ));
+        }
+    };
+    style.font_size = round6(finite_or(style.font_size, 48.0) * design.scale);
+    if let Some(width) = style.stroke_width {
+        style.stroke_width = Some(round6(width * design.scale));
+    }
+    style.letter_spacing = round6(style.letter_spacing * design.scale);
+    if let Some(blur) = style.shadow_blur {
+        style.shadow_blur = Some(round6(blur * design.scale));
+    }
+    if let Some(offset) = style.shadow_offset_x {
+        style.shadow_offset_x = Some(round6(offset * design.scale));
+    }
+    if let Some(offset) = style.shadow_offset_y {
+        style.shadow_offset_y = Some(round6(offset * design.scale));
+    }
+    style.vertical_align = "middle".to_string();
+    Ok(style)
+}
+
+/// `Transform` for an expanded clip (web `buildTransform`,
+/// `expand.ts:467-475`): normalised position/scale, anchor at the
+/// centre, opacity clamped, rotation carried verbatim from the
+/// layer. The preview bridges drop rotation/opacity/transform
+/// (audit T2753 §2.2.5) — this lowering deliberately constructs
+/// [`model::TextClip`]/[`model::ShapeClip`] directly so the file
+/// carries them faithfully regardless of preview.
+fn build_transform(
+    position_x: f64,
+    position_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    rotation: f64,
+    opacity: f64,
+) -> Transform {
+    Transform {
+        position: Point {
+            x: round6(position_x),
+            y: round6(position_y),
+            extra: BTreeMap::new(),
+        },
+        scale: Point {
+            x: round6(scale_x),
+            y: round6(scale_y),
+            extra: BTreeMap::new(),
+        },
+        rotation: finite_or(rotation, 0.0),
+        anchor: Point {
+            x: 0.5,
+            y: 0.5,
+            extra: BTreeMap::new(),
+        },
+        opacity: round6(clamp01(opacity)),
+        border_radius: None,
+        fit_mode: None,
+        rotate_3d: None,
+        perspective: None,
+        transform_style: None,
+        crop: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Expand one instance's text/shape layers into ordinary clips
+/// (T2761, audit T2753 slice (b)): the scoped, rest-state subset
+/// of web `expandGraphicInstance` (`expand.ts:558-698`). Pure —
+/// reads `project.settings` as the design frame (web passes
+/// `project.settings` at `instances.ts:118`) and mutates nothing.
+///
+/// Per visible layer (visibility after parameters, as web):
+/// deterministic id [`graphic_member_id`], base times/track from
+/// the instance (`duration` floored at 0.01 as web `:572`),
+/// `metadata` `{graphicInstanceId, graphicLayerId}`, and a
+/// `Transform` built from the resolved layer box (pins via
+/// `resolve_layer_boxes`) carrying the layer's rotation and
+/// clamped opacity. Text layers lower to [`TextClip`] (scale
+/// 1x1, centre shifted for left/right alignment as web
+/// `:607-609`, partial style per `text_style_from_partial`);
+/// shape layers to [`ShapeClip`] scaled against web's
+/// `shapeSize = min(frame.w, frame.h) * 0.15` (`:573,645-646`),
+/// style per `shape_style_from_partial`. Layers with no
+/// payload for their kind, and unknown kinds, are skipped —
+/// web's fall-through (`:592,636,660,675`), not an error.
+///
+/// Named refusals (whole instance, `Err` — nothing partial is
+/// returned, so a caller applying only on `Ok` mutates nothing):
+/// baked instances (`expand baked instance …`, web returns an
+/// empty expansion at `:560` but a baked instance's live layers
+/// must not be silently re-expanded here); effective
+/// `paramKeyframes` (any non-empty entry); and — scanned over
+/// *all* layers, visible or not, per the audit's scope rule
+/// (T2753 §3 (b)) — effective `motionIn`/`motionOut`, non-empty
+/// raw `keyframes`, a non-`"none"` `textAnimation`, and effective
+/// text `runs`. Visible svg/image layers are refused by kind.
+/// "Effective" follows web's own no-op cases (`expand.ts:320`,
+/// `:620`): an inert `"none"` motion/animation, an empty
+/// keyframe/run list, or an empty `paramKeyframes` map lowers
+/// identically to the rest state and is not refused. Invisible
+/// layers produce no clip (web `:576`).
+pub fn expand_instance(project: &Project, instance: &GraphicInstance) -> Result<Expansion, String> {
+    if instance.bake.is_some() {
+        return Err(format!(
+            "expand baked instance {}: instance is baked (Render and Replace); \
+             expand only live layers from an unbaked instance",
+            instance.id
+        ));
+    }
+    if let Some(keyframed) = &instance.param_keyframes {
+        if keyframed.values().any(|keys| !keys.is_empty()) {
+            return Err(format!(
+                "expand instance {}: paramKeyframes present; rest-state expansion \
+                 cannot honour parameter keyframes",
+                instance.id
+            ));
+        }
+    }
+    let layers = apply_parameters(instance);
+    for layer in &layers {
+        if let Some(motion) = &layer.motion_in {
+            if motion_is_effective(motion) {
+                return Err(format!(
+                    "expand instance {}: layer {} has motionIn; \
+                     rest-state expansion cannot honour motion",
+                    instance.id, layer.id
+                ));
+            }
+        }
+        if let Some(motion) = &layer.motion_out {
+            if motion_is_effective(motion) {
+                return Err(format!(
+                    "expand instance {}: layer {} has motionOut; \
+                     rest-state expansion cannot honour motion",
+                    instance.id, layer.id
+                ));
+            }
+        }
+        if matches!(&layer.keyframes, Some(keys) if !keys.is_empty()) {
+            return Err(format!(
+                "expand instance {}: layer {} has keyframes; \
+                 rest-state expansion cannot honour keyframed layers",
+                instance.id, layer.id
+            ));
+        }
+        if let Some(animation) = &layer.text_animation {
+            if animation.preset != "none" {
+                return Err(format!(
+                    "expand instance {}: layer {} has textAnimation ({}); \
+                     rest-state expansion cannot honour text animation",
+                    instance.id, layer.id, animation.preset
+                ));
+            }
+        }
+        if let Some(text) = &layer.text {
+            if runs_are_effective(text.runs.as_ref()) {
+                return Err(format!(
+                    "expand instance {}: layer {} has text runs; \
+                     rest-state expansion cannot honour rich-text runs",
+                    instance.id, layer.id
+                ));
+            }
+        }
+    }
+
+    let design = design_frame(project);
+    let boxes = resolve_layer_boxes(&layers, &design);
+    let duration = if instance.duration.is_finite() {
+        instance.duration.max(0.01)
+    } else {
+        0.01
+    };
+    let shape_size = (project.settings.width.min(project.settings.height) as f64) * 0.15;
+    let mut expansion = Expansion::default();
+
+    for layer in &layers {
+        if !layer.visible {
+            continue;
+        }
+        let Some(box_) = boxes.get(&layer.id) else {
+            continue;
+        };
+        let opacity = clamp01(layer.opacity);
+        match layer.kind.as_str() {
+            "text" => {
+                let Some(content) = &layer.text else {
+                    continue;
+                };
+                let style = text_style_from_partial(
+                    content.style.as_ref(),
+                    &instance.id,
+                    &layer.id,
+                    &design,
+                )?;
+                let align = if style.text_align == "left" || style.text_align == "right" {
+                    style.text_align.as_str()
+                } else {
+                    "center"
+                };
+                let text_cx = if align == "left" {
+                    box_.cx - box_.w / 2.0
+                } else if align == "right" {
+                    box_.cx + box_.w / 2.0
+                } else {
+                    box_.cx
+                };
+                expansion.text_clips.push(TextClip {
+                    id: graphic_member_id(&instance.id, &layer.id),
+                    track_id: instance.track_id.clone(),
+                    start_time: instance.start_time,
+                    duration,
+                    text: content.text.clone(),
+                    style,
+                    transform: build_transform(
+                        text_cx / design.width,
+                        box_.cy / design.height,
+                        1.0,
+                        1.0,
+                        layer.rotation,
+                        opacity,
+                    ),
+                    animation: None,
+                    keyframes: Vec::new(),
+                    effects: None,
+                    blend_mode: None,
+                    blend_opacity: None,
+                    emphasis_animation: None,
+                    behind_subject: None,
+                    metadata: Some(
+                        json!({ "graphicInstanceId": instance.id, "graphicLayerId": layer.id }),
+                    ),
+                    text3d: None,
+                    scroll: None,
+                    runs: None,
+                    extra: BTreeMap::new(),
+                });
+            }
+            "shape" => {
+                let Some(content) = &layer.shape else {
+                    continue;
+                };
+                let (scale_x, scale_y) = if shape_size > 0.0 {
+                    (
+                        (box_.w * design.scale) / shape_size,
+                        (box_.h * design.scale) / shape_size,
+                    )
+                } else {
+                    (1.0, 1.0)
+                };
+                expansion.shape_clips.push(ShapeClip {
+                    id: graphic_member_id(&instance.id, &layer.id),
+                    track_id: instance.track_id.clone(),
+                    start_time: instance.start_time,
+                    duration,
+                    clip_type: "shape".to_string(),
+                    shape_type: content.shape_type.clone(),
+                    style: shape_style_from_partial(content.style.clone()),
+                    transform: build_transform(
+                        box_.cx / design.width,
+                        box_.cy / design.height,
+                        scale_x,
+                        scale_y,
+                        layer.rotation,
+                        opacity,
+                    ),
+                    keyframes: Vec::new(),
+                    effects: None,
+                    blend_mode: None,
+                    blend_opacity: None,
+                    emphasis_animation: None,
+                    metadata: Some(
+                        json!({ "graphicInstanceId": instance.id, "graphicLayerId": layer.id }),
+                    ),
+                    points: None,
+                    path_data: None,
+                    closed: None,
+                    extent: None,
+                    extra: BTreeMap::new(),
+                });
+            }
+            "svg" | "image" => {
+                return Err(format!(
+                    "expand instance {}: visible {} layer {} is not supported; \
+                     svg/image expansion is refused whole",
+                    instance.id, layer.kind, layer.id
+                ));
+            }
+            _ => continue,
+        }
+    }
+    Ok(expansion)
+}
+
+/// [`expand_instance`] for the instance stored under
+/// `instance_id`, looked up read-only in `project` (web
+/// `getGraphicInstance`, `instances.ts:52-54`); a named refusal
+/// when no such instance exists. Pure.
+pub fn expand_instance_by_id(
+    project: &Project,
+    instance_id: &str,
+) -> Result<Expansion, String> {
+    let Some(instance) = project.get_graphic_instance(instance_id) else {
+        return Err(format!(
+            "expand instance {instance_id}: no such graphic instance"
+        ));
+    };
+    expand_instance(project, instance)
+}
+
+/// Whether a side-array clip is (web-owned) member of
+/// `instance_id`: its metadata names the instance *and* its id
+/// starts with `` `<instance_id>__` `` (`stripMembers`,
+/// `instances.ts:85-93`). A copy elsewhere carrying the owner's
+/// metadata under a different id is not a member and survives
+/// removal. Pure.
+fn is_owned_member(id: &str, metadata: Option<&Value>, instance_id: &str) -> bool {
+    metadata_graphic_instance_id(metadata) == Some(instance_id)
+        && id.starts_with(&format!("{instance_id}__"))
+}
+
+/// Ids of the instance's owned member clips currently in the
+/// text/shape/svg side arrays, in scan order (text, shape, svg —
+/// web `stripMembers`' arrays, `instances.ts:96-98`). Timeline
+/// clips are never members for removal purposes. This is the
+/// "ids to remove" a delete/ungroup caller needs. Pure.
+pub fn member_clip_ids(project: &Project, instance_id: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for clip in project.text_clips.as_deref().unwrap_or(&[]) {
+        if is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id) {
+            ids.push(clip.id.clone());
+        }
+    }
+    for clip in project.shape_clips.as_deref().unwrap_or(&[]) {
+        if is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id) {
+            ids.push(clip.id.clone());
+        }
+    }
+    for clip in project.svg_clips.as_deref().unwrap_or(&[]) {
+        if is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id) {
+            ids.push(clip.id.clone());
+        }
+    }
+    ids
+}
+
+/// Remove the instance's owned member clips from the three side
+/// arrays (web `stripMembers` for one owner,
+/// `instances.ts:85-100`; the member half of `removeGraphic`,
+/// `instances.ts:320-329` — dropping the instance record itself
+/// is the caller's step). Returns the removed ids (see
+/// [`member_clip_ids`]). Mutates only the given project (callers
+/// pass their live project or a clone, and own dirty/undo).
+pub fn remove_member_clips(project: &mut Project, instance_id: &str) -> Vec<String> {
+    let removed = member_clip_ids(project, instance_id);
+    if let Some(clips) = &mut project.text_clips {
+        clips.retain(|clip| {
+            !is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id)
+        });
+    }
+    if let Some(clips) = &mut project.shape_clips {
+        clips.retain(|clip| {
+            !is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id)
+        });
+    }
+    if let Some(clips) = &mut project.svg_clips {
+        clips.retain(|clip| {
+            !is_owned_member(&clip.id, clip.metadata.as_ref(), instance_id)
+        });
+    }
+    removed
+}
+
+/// Replace the instance's members with `expansion`: remove the
+/// owned members first, then append the new clips to their side
+/// arrays (web `commitGraphicInstance`'s strip-then-append,
+/// `instances.ts:111-119`, minus the record write). Deterministic
+/// member ids make re-expansion idempotent — applying the same
+/// expansion twice removes and re-adds the same ids and leaves
+/// the arrays with exactly one copy of each member. Returns the
+/// removed ids. Mutates only the given project.
+pub fn replace_instance_members(
+    project: &mut Project,
+    instance_id: &str,
+    expansion: Expansion,
+) -> Vec<String> {
+    let removed = remove_member_clips(project, instance_id);
+    project
+        .text_clips
+        .get_or_insert_default()
+        .extend(expansion.text_clips);
+    project
+        .shape_clips
+        .get_or_insert_default()
+        .extend(expansion.shape_clips);
+    removed
+}
+
+fn release_member_metadata(metadata: &mut Option<Value>) {
+    let emptied = if let Some(Value::Object(map)) = metadata {
+        map.remove(GRAPHIC_LAYER_MEMBER_KEY);
+        map.remove(GRAPHIC_LAYER_ID_KEY);
+        map.is_empty()
+    } else {
+        false
+    };
+    if emptied {
+        *metadata = None;
+    }
+}
+
+/// Ungroup the instance's members in place: keep every member
+/// clip, but strip `graphicInstanceId`/`graphicLayerId` from its
+/// metadata (other metadata keys survive; an emptied object
+/// becomes `None`) so the clips are plain independently-editable
+/// clips (web `ungroupGraphic`'s release step,
+/// `instances.ts:352-375`). Unlike [`remove_member_clips`] this
+/// matches on the metadata owner alone, with no id-prefix
+/// ownership test — web's release does the same. Returns the
+/// affected clip ids in scan order. Dropping the instance record
+/// remains the caller's step. Mutates only the given project.
+pub fn ungroup_member_clips(project: &mut Project, instance_id: &str) -> Vec<String> {
+    let mut released = Vec::new();
+    if let Some(clips) = &mut project.text_clips {
+        for clip in clips.iter_mut() {
+            if metadata_graphic_instance_id(clip.metadata.as_ref()) == Some(instance_id) {
+                release_member_metadata(&mut clip.metadata);
+                released.push(clip.id.clone());
+            }
+        }
+    }
+    if let Some(clips) = &mut project.shape_clips {
+        for clip in clips.iter_mut() {
+            if metadata_graphic_instance_id(clip.metadata.as_ref()) == Some(instance_id) {
+                release_member_metadata(&mut clip.metadata);
+                released.push(clip.id.clone());
+            }
+        }
+    }
+    if let Some(clips) = &mut project.svg_clips {
+        for clip in clips.iter_mut() {
+            if metadata_graphic_instance_id(clip.metadata.as_ref()) == Some(instance_id) {
+                release_member_metadata(&mut clip.metadata);
+                released.push(clip.id.clone());
+            }
+        }
+    }
+    released
 }
 
 /// Render the read-only Graphics list (T2758 slice (a)): one block
@@ -520,6 +1566,325 @@ mod tests {
         let guidance = empty_graphic_instances_guidance();
         assert!(guidance.contains("No graphic instances"), "{guidance}");
         assert!(guidance.contains("read-only"), "{guidance}");
+    }
+
+    /// Text+shape instance on a 1920x1080 project (identity design
+    /// frame): a bar shape at centre, a left-aligned title whose
+    /// text comes from the `headline` parameter value, and a
+    /// hidden shape layer that must not expand.
+    fn expansion_instance() -> ModelGraphicInstance {
+        serde_json::from_value(json!({
+            "id": "g1", "name": "Lower third", "trackId": "trk-gfx",
+            "startTime": 2, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-1", "name": "Lower third",
+                "category": "lower-third", "description": "", "tags": [],
+                "duration": 5,
+                "layers": [
+                    {"id": "bar", "name": "bar", "kind": "shape", "visible": true,
+                     "x": 960, "y": 540, "width": 162, "height": 162,
+                     "rotation": 30, "opacity": 0.75,
+                     "shape": {"shapeType": "rectangle",
+                               "style": {"fill": {"color": "#ff0000"}}}},
+                    {"id": "title", "name": "title", "kind": "text", "visible": true,
+                     "x": 480, "y": 270, "width": 400, "height": 100,
+                     "rotation": -15, "opacity": 0.5,
+                     "text": {"text": "Hi",
+                              "style": {"fontSize": 48, "color": "#00ff88",
+                                        "textAlign": "left"}}},
+                    {"id": "hidden", "name": "hidden", "kind": "shape", "visible": false,
+                     "x": 0, "y": 0, "width": 10, "height": 10, "rotation": 0, "opacity": 1,
+                     "shape": {"shapeType": "ellipse", "style": {}}}
+                ],
+                "parameters": [
+                    {"id": "headline", "label": "Headline", "type": "text",
+                     "defaultValue": "Hi",
+                     "targets": [{"layerId": "title", "property": "text"}]}
+                ]
+            },
+            "values": {"headline": "Hello"}
+        }))
+        .expect("expansion instance JSON must parse")
+    }
+
+    fn approx(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() < 1e-6
+    }
+
+    fn assert_expand_refused(
+        project: &Project,
+        instance: &ModelGraphicInstance,
+        needle: &str,
+    ) {
+        let err = expand_instance(project, instance)
+            .expect_err("expansion must refuse this instance");
+        assert!(
+            err.contains(needle),
+            "refusal {err:?} must contain {needle:?}"
+        );
+    }
+
+    #[test]
+    fn expand_instance_lowers_text_and_shape_with_metadata_and_transforms() {
+        let project = fixture_project("[]");
+        let instance = expansion_instance();
+        let expansion = expand_instance(&project, &instance).expect("text/shape expands");
+
+        assert_eq!(expansion.member_ids(), ["g1__title", "g1__bar"]);
+
+        let text = &expansion.text_clips[0];
+        assert_eq!(text.id, "g1__title");
+        assert_eq!(text.track_id, "trk-gfx");
+        assert_eq!(text.start_time, 2.0);
+        assert_eq!(text.duration, 4.0);
+        // The instance `values` override the `headline` default (web
+        // applyParameters, expand.ts:99-114).
+        assert_eq!(text.text, "Hello");
+        assert_eq!(text.style.color, "#00ff88");
+        assert_eq!(text.style.font_size, 48.0);
+        assert_eq!(text.style.text_align, "left");
+        assert_eq!(text.style.vertical_align, "middle");
+        // Web clears the default stroke before spreading the layer
+        // style (expand.ts:594-597); the layer sets none.
+        assert_eq!(text.style.stroke_color, None);
+        assert_eq!(text.style.stroke_width, None);
+        assert!(text.keyframes.is_empty());
+        assert_eq!(text.runs, None);
+        // Left alignment shifts the centre by half the box width:
+        // (480 - 200) / 1920. Rotation/opacity carried from the layer.
+        assert!(approx(text.transform.position.x, 280.0 / 1920.0), "{:?}", text.transform.position);
+        assert!(approx(text.transform.position.y, 0.25));
+        assert_eq!(text.transform.rotation, -15.0);
+        assert_eq!(text.transform.opacity, 0.5);
+        assert_eq!(text.transform.scale.x, 1.0);
+        assert_eq!(
+            text.metadata,
+            Some(json!({"graphicInstanceId": "g1", "graphicLayerId": "title"}))
+        );
+        assert_eq!(metadata_graphic_layer_id(text.metadata.as_ref()), Some("title"));
+
+        let shape = &expansion.shape_clips[0];
+        assert_eq!(shape.id, "g1__bar");
+        assert_eq!(shape.clip_type, "shape");
+        assert_eq!(shape.shape_type, "rectangle");
+        assert_eq!(shape.track_id, "trk-gfx");
+        assert_eq!(shape.start_time, 2.0);
+        assert_eq!(shape.duration, 4.0);
+        // Partial fill merged over DEFAULT_SHAPE_STYLE; stroke width
+        // forced to 0 before the spread (expand.ts:637-642).
+        assert_eq!(
+            shape.style.get("fill").cloned(),
+            Some(json!({"type": "solid", "color": "#ff0000", "opacity": 1}))
+        );
+        assert_eq!(
+            shape.style.get("stroke").cloned(),
+            Some(json!({"color": "#1d4ed8", "width": 0, "opacity": 1}))
+        );
+        // 162 design px against shapeSize = 1080 * 0.15 = 162 -> 1.0.
+        assert!(approx(shape.transform.position.x, 0.5));
+        assert!(approx(shape.transform.position.y, 0.5));
+        assert!(approx(shape.transform.scale.x, 1.0));
+        assert!(approx(shape.transform.scale.y, 1.0));
+        assert_eq!(shape.transform.rotation, 30.0);
+        assert_eq!(shape.transform.opacity, 0.75);
+        assert_eq!(
+            shape.metadata,
+            Some(json!({"graphicInstanceId": "g1", "graphicLayerId": "bar"}))
+        );
+    }
+
+    #[test]
+    fn expand_instance_refusal_table() {
+        let project = fixture_project("[]");
+
+        let mut svg = expansion_instance();
+        svg.template.layers[0].kind = "svg".to_string();
+        svg.template.layers[0].shape = None;
+        svg.template.layers[0].svg = Some(json!({
+            "svgContent": "<svg/>", "viewBoxWidth": 10, "viewBoxHeight": 10
+        }));
+        assert_expand_refused(&project, &svg, "visible svg layer bar");
+
+        let mut image = expansion_instance();
+        image.template.layers[0].kind = "image".to_string();
+        image.template.layers[0].shape = None;
+        image.template.layers[0].image = Some(json!({"src": "data:,x", "aspect": 1}));
+        assert_expand_refused(&project, &image, "visible image layer bar");
+
+        let mut baked = expansion_instance();
+        baked.bake = Some(
+            serde_json::from_value(json!({
+                "mediaId": "m1", "clipId": "c1", "originalTrackId": "trk-gfx",
+                "createdTrack": false, "revision": 1
+            }))
+            .expect("bake JSON must parse"),
+        );
+        assert_expand_refused(&project, &baked, "expand baked instance");
+
+        let mut keyframed_params = expansion_instance();
+        keyframed_params.param_keyframes = Some(
+            serde_json::from_value(json!({
+                "headline": [{"id": "k1", "time": 0, "value": 1, "easing": "linear"}]
+            }))
+            .expect("param keyframes JSON must parse"),
+        );
+        assert_expand_refused(&project, &keyframed_params, "paramKeyframes");
+
+        let mut motion = expansion_instance();
+        motion.template.layers[0].motion_in = Some(
+            serde_json::from_value(json!({"type": "fade", "delay": 0, "duration": 0.5}))
+                .expect("motion JSON must parse"),
+        );
+        assert_expand_refused(&project, &motion, "motionIn");
+
+        let mut keyframed = expansion_instance();
+        keyframed.template.layers[1].keyframes = Some(
+            serde_json::from_value(json!([
+                {"time": 0, "anchor": "start", "property": "opacity",
+                 "value": 1, "easing": "linear"}
+            ]))
+            .expect("layer keyframes JSON must parse"),
+        );
+        assert_expand_refused(&project, &keyframed, "keyframes");
+
+        let mut runs = expansion_instance();
+        runs.template.layers[1]
+            .text
+            .as_mut()
+            .expect("text payload")
+            .runs = Some(json!([{"text": "H"}]));
+        assert_expand_refused(&project, &runs, "text runs");
+
+        let mut animated = expansion_instance();
+        animated.template.layers[1].text_animation = Some(
+            serde_json::from_value(json!({
+                "preset": "fade", "inDuration": 0.5, "outDuration": 0.5
+            }))
+            .expect("text animation JSON must parse"),
+        );
+        assert_expand_refused(&project, &animated, "textAnimation");
+    }
+
+    #[test]
+    fn expand_instance_skips_invisible_layers() {
+        let project = fixture_project("[]");
+        let mut instance = expansion_instance();
+        // An invisible svg layer is skipped, not refused (the refusal
+        // is for *visible* svg/image layers); the hidden shape layer
+        // in the base fixture likewise produces no clip.
+        instance.template.layers[2].kind = "svg".to_string();
+        instance.template.layers[2].shape = None;
+        instance.template.layers[2].svg = Some(json!({
+            "svgContent": "<svg/>", "viewBoxWidth": 10, "viewBoxHeight": 10
+        }));
+        let expansion = expand_instance(&project, &instance).expect("invisible skipped");
+        assert_eq!(expansion.member_ids(), ["g1__title", "g1__bar"]);
+        assert!(!expansion.member_ids().contains(&"g1__hidden".to_string()));
+    }
+
+    #[test]
+    fn expand_instance_allows_inert_animation_carriers() {
+        // Motion type "none", empty keyframes and empty runs produce
+        // no keyframes/clips on web either (expand.ts:320,615-617),
+        // so the rest state already matches.
+        let project = fixture_project("[]");
+        let mut instance = expansion_instance();
+        instance.template.layers[0].motion_in = Some(
+            serde_json::from_value(json!({"type": "none", "delay": 0, "duration": 0.5}))
+                .expect("motion JSON must parse"),
+        );
+        instance.template.layers[1].keyframes = Some(
+            serde_json::from_value(json!([])).expect("empty keyframes JSON must parse"),
+        );
+        instance.template.layers[1]
+            .text
+            .as_mut()
+            .expect("text payload")
+            .runs = Some(json!([]));
+        let expansion = expand_instance(&project, &instance).expect("inert carriers expand");
+        assert_eq!(expansion.member_ids(), ["g1__title", "g1__bar"]);
+    }
+
+    #[test]
+    fn re_expand_replaces_members_idempotently() {
+        let mut project = fixture_project("[]");
+        let instance = expansion_instance();
+        project.graphic_instances = Some(vec![instance.clone()]);
+        // The fixture already carries stale g1 members (same ids);
+        // replacing must remove-then-add, never duplicate.
+        let expansion = expand_instance(&project, &instance).expect("expands");
+
+        let removed = replace_instance_members(&mut project, "g1", expansion.clone());
+        assert_eq!(removed, ["g1__title", "g1__bar"]);
+        let text_ids: Vec<&str> = project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(text_ids, ["plain-text", "g1__title"]);
+        assert_eq!(
+            member_clip_ids(&project, "g1"),
+            ["g1__title", "g1__bar"]
+        );
+
+        // Second identical apply: same removals, same final arrays.
+        let removed_again = replace_instance_members(&mut project, "g1", expansion.clone());
+        assert_eq!(removed_again, removed);
+        assert_eq!(project.text_clips.as_deref().unwrap_or(&[]).len(), 2);
+        assert_eq!(project.shape_clips.as_deref().unwrap_or(&[]).len(), 1);
+        assert_eq!(
+            project.text_clips.as_deref().unwrap_or(&[])[1],
+            expansion.text_clips[0]
+        );
+
+        // Deterministic: re-expanding the stored instance is equal.
+        assert_eq!(expand_instance_by_id(&project, "g1"), Ok(expansion));
+        let err = expand_instance_by_id(&project, "no-such-instance")
+            .expect_err("unknown id must refuse");
+        assert!(err.contains("no such graphic instance"), "{err}");
+    }
+
+    #[test]
+    fn remove_and_ungroup_members_follow_web_ownership() {
+        // Delete: owned members are removed; a copy carrying the
+        // owner metadata under a non-prefixed id survives, as does
+        // the other instance's svg member.
+        let mut project = fixture_project("[]");
+        let mut copy = project.text_clips.as_deref().unwrap_or(&[])[0].clone();
+        copy.id = "copy-of-title".to_string();
+        project.text_clips.as_mut().expect("text clips").push(copy);
+        assert_eq!(member_clip_ids(&project, "g1"), ["g1__title", "g1__bar"]);
+        let removed = remove_member_clips(&mut project, "g1");
+        assert_eq!(removed, ["g1__title", "g1__bar"]);
+        assert!(member_clip_ids(&project, "g1").is_empty());
+        let text_ids: Vec<&str> = project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(text_ids, ["plain-text", "copy-of-title"]);
+        assert_eq!(
+            project.svg_clips.as_deref().unwrap_or(&[]).len(),
+            1,
+            "g2 svg member untouched"
+        );
+
+        // Ungroup: clips stay, member metadata keys are released.
+        let mut project = fixture_project("[]");
+        let released = ungroup_member_clips(&mut project, "g1");
+        assert_eq!(released, ["g1__title", "g1__bar"]);
+        assert_eq!(project.text_clips.as_deref().unwrap_or(&[]).len(), 2);
+        assert_eq!(project.shape_clips.as_deref().unwrap_or(&[]).len(), 1);
+        let title = &project.text_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(title.id, "g1__title");
+        assert_eq!(title.metadata, None);
+        let bar = &project.shape_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(bar.metadata, None);
+        assert_eq!(member_count(&project, "g1"), 1, "timeline marker clip is not released");
     }
 
     #[test]
