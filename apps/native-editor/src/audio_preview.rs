@@ -52,7 +52,13 @@
 //! (T2841/A1 meter tap, [`PeakRmsMeter`]) in block-local scalars and
 //! publishes them once per block — no allocation, no extra lock inside
 //! the ring hold — for UI polls to consume and clear via
-//! `AudioPreviewHandle::take_preview_meter_snapshot`. Pause is a **software gate** (the callback writes silence
+//! `AudioPreviewHandle::take_preview_meter_snapshot`. A second tap
+//! (T2854/A2 loudness, [`LoudnessSubblockAccumulator`]) runs closure-local
+//! K-weighting filters in the callback and publishes completed 100 ms
+//! `(sum_l, sum_r, frames)` energies to a bounded mailbox for
+//! `AudioPreviewHandle::take_loudness_subblocks` — it never calls
+//! `LoudnessMeter::push_block` in the callback (no Vec growth realtime).
+//! Pause is a **software gate** (the callback writes silence
 //! and does not advance); the stream itself is `pause()`d best-effort
 //! only on stop/unload/shutdown. Rate and volume bypass the command
 //! channel as atomic stores so they change glitch-free mid-block.
@@ -80,6 +86,7 @@
 //! `StreamError` in the shared error slot for the engine to report,
 //! and suppresses further renders until the stream is rebuilt.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -90,6 +97,10 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use crate::loudness_meter::{
+    k_weighting_coefficients, BiquadCoefficients, DEFAULT_SAMPLE_RATE_HZ, STEREO_WEIGHTS,
+    SUBBLOCK_SEC,
+};
 use crate::voiceover::{f32_to_i16_pcm, normalize_f32_sample};
 
 /// Sample rate every decoded preview temp targets (design section 5).
@@ -1557,6 +1568,382 @@ impl PeakRmsMeter {
 }
 
 // ---------------------------------------------------------------------------
+// Loudness tap (T2854, meters audit slice A2): callback-local K-filter
+// sumsq accumulator publishing completed 100 ms sub-block energies.
+//
+// T2851 STOP honoured: the cpal callback must NOT call
+// `LoudnessMeter::push_block` (its `block_energies: Vec` would grow in
+// realtime). Instead (design option (a), verified by code read):
+// `loudness_meter::k_weighting_coefficients` / `STEREO_WEIGHTS` /
+// `SUBBLOCK_SEC` are `pub`, but the biquad step itself
+// (`Biquad::process`) is private — so this module replicates that exact
+// direct-form-I step locally from the published coefficients. The
+// accumulator lives closure-locally in the cpal data callback (see
+// `build_typed_output_stream`), feeds post-gain stereo frames inside
+// the ring hold (no lock, no allocation), collects completed triples
+// into a fixed stack array, and publishes them after the ring guard
+// drops — like the A1 PeakRms publish — into a bounded mailbox mutex.
+// The UI thread drains via `AudioPreviewHandle::take_loudness_subblocks`
+// at ~10 Hz and feeds a `LoudnessMeter` there.
+//
+// STOP-report (parent, outside this file's confinement):
+// 1. `loudness_meter.rs` needs an energy entry point (none exists):
+//    `pub fn push_energies(&mut self, subblocks: &[(f64, f64, u32)])`
+//    folding each triple as one completed sub-block:
+//    energy = (sanitize(sum_l) + sanitize(sum_r)) / frames, pushed
+//    into the same recent-ring / momentary / short-term /
+//    block_energies bookkeeping as `close_subblock` (sanitize:
+//    finite-and-positive else 0.0; skip `frames == 0`). Do not mix
+//    `push_block` and `push_energies` on one meter instance. The
+//    sums published here are already channel-weighted with
+//    `STEREO_WEIGHTS` (currently [1.0, 1.0]) — do not re-weight.
+// 2. `app.rs` owns the `LoudnessMeter` field + ~100 ms poll draining
+//    `take_loudness_subblocks` into `push_energies` (anchors in the
+//    T2854 delivery note) and resets it on seek/load/stop.
+// 3. `mixer.rs::render_mixer_panel` gains the snapshot for its
+//    M/S/I labels (signature change; anchors in the delivery note).
+// ---------------------------------------------------------------------------
+
+/// App poll cadence for the loudness tap (100 ms; one sub-block per
+/// poll at the UI cadence, mirroring `loudness_meter::SUBBLOCK_SEC`).
+pub const LOUDNESS_POLL_INTERVAL_SEC: f64 = SUBBLOCK_SEC;
+
+/// Mailbox capacity in completed sub-blocks (64 x 100 ms = 6.4 s of
+/// energies). Beyond this the oldest sub-block is dropped and counted
+/// ([`LoudnessMailbox::dropped_subblocks`]) — dropping is honest, never
+/// silent: a stalled UI loses the oldest energies and the parent can
+/// see the count (and should treat integrated loudness as gapped).
+pub const LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS: usize = 64;
+
+/// One completed 100 ms sub-block: `(sum_l, sum_r, frames)` where the
+/// sums are channel-weighted sums of squared K-filtered samples
+/// accumulated over `frames` stereo frames (so the sub-block energy a
+/// `LoudnessMeter` derives is `(sum_l + sum_r) / frames as f64`).
+pub type LoudnessSubblock = (f64, f64, u32);
+
+/// Sanitize one sample exactly like `loudness_meter` (module deviation
+/// 3): finite passes through unclamped as `f64`, NaN/+/-inf is silence.
+/// Deliberately NOT `normalize_f32_sample` (which clamps infinities to
+/// +/-1): sanitize agreement with `LoudnessMeter::push_block` is the
+/// point of this tap (pinned by the equivalence test below).
+fn sanitize_loudness_sample(sample: f32) -> f64 {
+    if sample.is_finite() {
+        sample as f64
+    } else {
+        0.0
+    }
+}
+
+/// Direct-form-I biquad state replicating `loudness_meter::Biquad`'s
+/// (private) step exactly: `y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2`,
+/// then shift. Coefficients come from the published
+/// `loudness_meter` coefficient functions, never re-derived here.
+#[derive(Debug, Clone, Copy)]
+struct LoudnessBiquad {
+    coeffs: BiquadCoefficients,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl LoudnessBiquad {
+    fn new(coeffs: BiquadCoefficients) -> Self {
+        Self {
+            coeffs,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let c = &self.coeffs;
+        let y = c.b0 * x + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+}
+
+/// One channel's cascaded K pair (shelf, then RLB high-pass), mirroring
+/// `loudness_meter::KWeightingFilter` (private there).
+#[derive(Debug, Clone, Copy)]
+struct LoudnessChannelFilter {
+    shelf: LoudnessBiquad,
+    high_pass: LoudnessBiquad,
+}
+
+impl LoudnessChannelFilter {
+    fn new(coeffs: &crate::loudness_meter::KWeightingCoefficients) -> Self {
+        Self {
+            shelf: LoudnessBiquad::new(coeffs.shelf),
+            high_pass: LoudnessBiquad::new(coeffs.high_pass),
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let shelved = self.shelf.process(x);
+        self.high_pass.process(shelved)
+    }
+
+    fn reset(&mut self) {
+        self.shelf.reset();
+        self.high_pass.reset();
+    }
+}
+
+/// Generation sentinel for a fresh accumulator (a real generation
+/// collides with it only after `u64::MAX` flushes — unreachable).
+const LOUDNESS_GENERATION_UNSET: u64 = u64::MAX;
+
+/// Callback-local stereo K-filtered sum-of-squares accumulator
+/// (T2854). Fed one post-gain stereo frame at a time via
+/// [`Self::process_frame`]; every `subblock_len_frames` frames (100 ms
+/// at the construction rate — the *device* rate in the callback, the
+/// rate the K coefficients are derived for) it completes a
+/// [`LoudnessSubblock`] `(sum_l, sum_r, frames)` and resets the sums.
+/// Math mirrors `LoudnessMeter::push_block` exactly: same coefficients
+/// (via `loudness_meter::k_weighting_coefficients`), same DF-I step,
+/// same non-finite-to-silence sanitize, same `STEREO_WEIGHTS`
+/// weighting, same sub-block length rounding
+/// (`round(rate * SUBBLOCK_SEC).max(1)`). The per-channel sums are
+/// accumulated separately and only added by the consumer, so the
+/// combined energy matches the meter's single-sum accumulation up to
+/// floating-point associativity (pinned within 1e-6 LU by test).
+///
+/// This type is `!Sync`-by-convention realtime state: in production it
+/// is owned by the cpal callback closure and touched only there.
+/// Generation discipline: engine-thread flushes bump the shared
+/// loudness generation (see `SharedState::reset_loudness_for_flush`);
+/// the callback calls [`Self::sync_generation`] inside the ring lock
+/// each block, which zeroes filter state + open sums on a mismatch —
+/// a seek/load/stop can therefore never leak pre-jump audio (or a
+/// half-open sub-block) into the new generation. [`Self::reset`] is
+/// the unconditional form (pure/test use).
+#[derive(Debug, Clone, Copy)]
+pub struct LoudnessSubblockAccumulator {
+    sample_rate_hz: u32,
+    subblock_len_frames: u32,
+    filters: [LoudnessChannelFilter; 2],
+    sum_sq_l: f64,
+    sum_sq_r: f64,
+    fill_frames: u32,
+    generation: u64,
+}
+
+impl LoudnessSubblockAccumulator {
+    /// Accumulator for `sample_rate_hz` (0 falls back to
+    /// `loudness_meter::DEFAULT_SAMPLE_RATE_HZ`, like the meter).
+    /// In the callback this is the device rate; the completed triples
+    /// carry their frame count, so a consumer can form mean-square
+    /// energies without knowing the rate.
+    pub fn new(sample_rate_hz: u32) -> Self {
+        let sample_rate_hz = if sample_rate_hz == 0 {
+            DEFAULT_SAMPLE_RATE_HZ
+        } else {
+            sample_rate_hz
+        };
+        let coeffs = k_weighting_coefficients(sample_rate_hz);
+        let subblock_len_frames =
+            ((sample_rate_hz as f64 * SUBBLOCK_SEC).round() as u32).max(1);
+        Self {
+            sample_rate_hz,
+            subblock_len_frames,
+            filters: [
+                LoudnessChannelFilter::new(&coeffs),
+                LoudnessChannelFilter::new(&coeffs),
+            ],
+            sum_sq_l: 0.0,
+            sum_sq_r: 0.0,
+            fill_frames: 0,
+            generation: LOUDNESS_GENERATION_UNSET,
+        }
+    }
+
+    /// The (sanitized) rate the coefficients/sub-blocks assume.
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Frames per completed sub-block (100 ms at `sample_rate_hz`).
+    pub fn subblock_len_frames(&self) -> u32 {
+        self.subblock_len_frames
+    }
+
+    /// Frames accumulated into the currently open sub-block.
+    pub fn open_subblock_frames(&self) -> u32 {
+        self.fill_frames
+    }
+
+    /// Generation this accumulator last synced to
+    /// (`u64::MAX` until the first [`Self::sync_generation`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Zero filter state, sums and fill (generation label unchanged —
+    /// use [`Self::sync_generation`] for the flush-anchored form).
+    pub fn reset(&mut self) {
+        for filter in &mut self.filters {
+            filter.reset();
+        }
+        self.sum_sq_l = 0.0;
+        self.sum_sq_r = 0.0;
+        self.fill_frames = 0;
+    }
+
+    /// Sync to `generation`, resetting first on a mismatch. Returns
+    /// true when a reset happened (fresh accumulator: always true).
+    pub fn sync_generation(&mut self, generation: u64) -> bool {
+        if generation == self.generation {
+            return false;
+        }
+        self.reset();
+        self.generation = generation;
+        true
+    }
+
+    /// Fold one stereo frame; returns the completed sub-block when
+    /// this frame closes it (100 ms boundary), else `None`. No
+    /// allocation, no locking — the callback path.
+    pub fn process_frame(&mut self, left: f32, right: f32) -> Option<LoudnessSubblock> {
+        let y_left = self.filters[0].process(sanitize_loudness_sample(left));
+        let y_right = self.filters[1].process(sanitize_loudness_sample(right));
+        self.sum_sq_l += STEREO_WEIGHTS[0] * y_left * y_left;
+        self.sum_sq_r += STEREO_WEIGHTS[1] * y_right * y_right;
+        self.fill_frames += 1;
+        if self.fill_frames == self.subblock_len_frames {
+            let completed = (self.sum_sq_l, self.sum_sq_r, self.fill_frames);
+            self.sum_sq_l = 0.0;
+            self.sum_sq_r = 0.0;
+            self.fill_frames = 0;
+            Some(completed)
+        } else {
+            None
+        }
+    }
+
+    /// Fold an interleaved-stereo block, returning every sub-block it
+    /// completes. Allocates (one entry per completed sub-block) —
+    /// pure/test/UI-helper path, never the callback. A trailing
+    /// unpaired sample is ignored, like `LoudnessMeter::push_block`.
+    pub fn add_interleaved(&mut self, interleaved_stereo: &[f32]) -> Vec<LoudnessSubblock> {
+        let mut completed = Vec::new();
+        for pair in interleaved_stereo.chunks_exact(2) {
+            if let Some(subblock) = self.process_frame(pair[0], pair[1]) {
+                completed.push(subblock);
+            }
+        }
+        completed
+    }
+}
+
+/// Bounded FIFO mailbox for completed loudness sub-blocks
+/// ([`LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS`]). The callback publishes
+/// (after dropping the ring guard); the UI drains. When full, the
+/// oldest entry is dropped and counted in
+/// [`Self::dropped_subblocks`] (honest loss, surfaced on the handle);
+/// [`Self::take`] does not reset the counter — only [`Self::clear`]
+/// (generation reset) does.
+#[derive(Debug, Clone)]
+pub struct LoudnessMailbox {
+    queue: VecDeque<LoudnessSubblock>,
+    dropped_subblocks: u64,
+}
+
+impl Default for LoudnessMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoudnessMailbox {
+    /// Empty mailbox at [`LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS`],
+    /// preallocated to full capacity here (construction/handle
+    /// thread) so the callback publish path never allocates: at
+    /// capacity it overwrites via pop/push within the buffer.
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS),
+            dropped_subblocks: 0,
+        }
+    }
+
+    /// Maximum queued sub-blocks.
+    pub fn capacity(&self) -> usize {
+        LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS
+    }
+
+    /// Queued sub-blocks awaiting a drain.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Sub-blocks dropped (oldest-first) since construction/last
+    /// [`Self::clear`], plus any callback-side overflow the publisher
+    /// reported via `extra_dropped` (see `SharedState` publish).
+    pub fn dropped_subblocks(&self) -> u64 {
+        self.dropped_subblocks
+    }
+
+    /// Publish one completed sub-block (drop-oldest when full).
+    /// `frames == 0` triples are ignored (never produced by the
+    /// accumulator); non-finite/negative sums sanitize to silence
+    /// for that channel, mirroring the meter-side energy rules.
+    pub(crate) fn publish_one(&mut self, subblock: LoudnessSubblock) {
+        let (sum_l, sum_r, frames) = subblock;
+        if frames == 0 {
+            return;
+        }
+        let sum_l = if sum_l.is_finite() && sum_l > 0.0 { sum_l } else { 0.0 };
+        let sum_r = if sum_r.is_finite() && sum_r > 0.0 { sum_r } else { 0.0 };
+        if self.queue.len() >= LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS {
+            self.queue.pop_front();
+            self.dropped_subblocks = self.dropped_subblocks.saturating_add(1);
+        }
+        self.queue.push_back((sum_l, sum_r, frames));
+    }
+
+    /// Publish a slice of completed sub-blocks (callback path), plus
+    /// `extra_dropped` sub-blocks the callback could not stage
+    /// (fixed-array overflow — counted honestly, see
+    /// `render_output_block`).
+    pub(crate) fn publish(&mut self, subblocks: &[LoudnessSubblock], extra_dropped: u64) {
+        for &subblock in subblocks {
+            self.publish_one(subblock);
+        }
+        self.dropped_subblocks = self.dropped_subblocks.saturating_add(extra_dropped);
+    }
+
+    /// Drain every queued sub-block in FIFO order (UI poll).
+    pub fn take(&mut self) -> Vec<LoudnessSubblock> {
+        self.queue.drain(..).collect()
+    }
+
+    /// Drop every queued sub-block and zero the drop counter
+    /// (seek/load/stop generation reset).
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.dropped_subblocks = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared state (atomics read directly by the realtime callback)
 // ---------------------------------------------------------------------------
 
@@ -1587,6 +1974,19 @@ struct SharedState {
     // consumes via `take_preview_meter_snapshot`. No alloc in the
     // callback: stats arrive as scalars in block-local accumulators.
     preview_meter: Mutex<PeakRmsMeter>,
+    // T2854 loudness tap: completed-sub-block mailbox (separate small
+    // mutex; callback publishes after dropping the ring guard like the
+    // A1 tap, flush clears it under the ring lock — lock order
+    // ring -> mailbox everywhere, UI takes it alone). The generation
+    // counter anchors closure-local accumulator resets: flush bumps
+    // it (engine-thread only, like the ring generation) and the
+    // callback syncs its accumulator inside the ring lock per block.
+    loudness_mailbox: Mutex<LoudnessMailbox>,
+    loudness_generation: AtomicU64,
+    // Device rate of the most recently built stream (the rate the
+    // callback accumulator/K coefficients were built at); 0 until a
+    // stream exists. Store-only at stream build, load-only elsewhere.
+    loudness_rate: AtomicU32,
 }
 
 impl SharedState {
@@ -1607,6 +2007,9 @@ impl SharedState {
             device_name: Mutex::new(None),
             stream_error_slot: Arc::new(Mutex::new(None)),
             preview_meter: Mutex::new(PeakRmsMeter::new()),
+            loudness_mailbox: Mutex::new(LoudnessMailbox::new()),
+            loudness_generation: AtomicU64::new(0),
+            loudness_rate: AtomicU32::new(0),
         }
     }
 
@@ -1688,6 +2091,57 @@ impl SharedState {
     fn reset_preview_meter(&self) {
         lock_mutex(&self.preview_meter).reset();
     }
+
+    /// Current loudness generation (callback loads it inside the ring
+    /// lock; flush bumps it — see `reset_loudness_for_flush`).
+    fn loudness_generation(&self) -> u64 {
+        self.loudness_generation.load(Ordering::SeqCst)
+    }
+
+    /// Callback-side loudness publish (T2854): after the ring guard
+    /// drops. The generation check runs INSIDE the mailbox lock, and
+    /// flush bumps the generation before clearing under the same
+    /// lock, so a block rendered before a flush can never publish
+    /// stale triples into the new generation (either it publishes
+    /// first and the flush's clear wipes them, or it sees the new
+    /// generation and skips). No allocation on this path (the deque
+    /// is preallocated to mailbox capacity at construction).
+    fn publish_loudness_subblocks(
+        &self,
+        generation: u64,
+        subblocks: &[LoudnessSubblock],
+        extra_dropped: u64,
+    ) {
+        let mut mailbox = lock_mutex(&self.loudness_mailbox);
+        if generation != self.loudness_generation.load(Ordering::SeqCst) {
+            return;
+        }
+        mailbox.publish(subblocks, extra_dropped);
+    }
+
+    /// UI-side loudness drain (100 ms poll): FIFO completed
+    /// sub-blocks since the last take.
+    fn take_loudness_subblocks(&self) -> Vec<LoudnessSubblock> {
+        lock_mutex(&self.loudness_mailbox).take()
+    }
+
+    /// Sub-blocks dropped (mailbox overflow / callback staging
+    /// overflow) since the last flush reset.
+    fn loudness_dropped_subblocks(&self) -> u64 {
+        lock_mutex(&self.loudness_mailbox).dropped_subblocks()
+    }
+
+    /// Flush-time loudness reset (engine thread, under the ring lock
+    /// — lock order ring -> mailbox, matching the publish path which
+    /// never holds the mailbox while taking the ring): bump the
+    /// generation so the callback-local accumulator resets on its
+    /// next block, and clear the mailbox. Bump BEFORE the clear
+    /// (invariant documented on `publish_loudness_subblocks`).
+    fn reset_loudness_for_flush(&self) {
+        let next = next_generation(self.loudness_generation.load(Ordering::SeqCst));
+        self.loudness_generation.store(next, Ordering::SeqCst);
+        lock_mutex(&self.loudness_mailbox).clear();
+    }
 }
 
 /// Ring + the condvar the reader waits on when the ring is full (the
@@ -1719,7 +2173,11 @@ impl RingShared {
     /// only lock order involving the tap; the callback publishes
     /// after dropping the ring guard, the UI takes the meter alone),
     /// so a queued callback can never publish pre-seek stats into
-    /// the new generation's window.
+    /// the new generation's window. The T2854 loudness tap resets
+    /// under the same lock too (ring -> mailbox): its generation bump
+    /// makes the closure-local accumulator reset on its next block
+    /// (synced inside the ring lock), and the mailbox clear drops
+    /// already-completed pre-seek sub-blocks.
     fn flush_and_reposition(
         &self,
         at_frame: u64,
@@ -1733,6 +2191,7 @@ impl RingShared {
             shared.set_position_frames(position_frames);
             shared.ended.store(false, Ordering::SeqCst);
             shared.reset_preview_meter();
+            shared.reset_loudness_for_flush();
         }
         self.space_available.notify_all();
     }
@@ -2246,10 +2705,25 @@ pub(crate) fn guarded_render<T, F>(
 /// ring hold, no allocation) and publish once per block via
 /// `SharedState::publish_meter_block` after the ring guard drops;
 /// gated/paused/ended blocks publish nothing (the UI decays).
+/// Loudness tap (T2854): the closure-local `loudness` accumulator
+/// (built at `device_rate` in `build_typed_output_stream`) is fed the
+/// same post-gain `frame_stereo` per frame — K-filter step + sumsq,
+/// no lock/allocation inside the ring hold — and completed 100 ms
+/// triples are staged in a fixed stack array (at most one per ~100 ms
+/// of device audio; a block completing more than the array holds
+/// counts the excess as dropped instead of allocating) and published
+/// to the mailbox after the ring guard drops, generation-checked
+/// inside the mailbox lock. Gated/paused blocks feed nothing (the
+/// open sub-block freezes, exactly like an unfed `LoudnessMeter`);
+/// underrun silence frames ARE fed (as-heard output). Callback cost:
+/// ~20 flops/frame extra (4 biquads) + one atomic load per block +
+/// one short mailbox lock per completed sub-block (~10 Hz), no
+/// allocation, no I/O, no channel sends.
 fn render_output_block<T>(
     data: &mut [T],
     ring: &RingShared,
     shared: &SharedState,
+    loudness: &mut LoudnessSubblockAccumulator,
     channels: u16,
     device_rate: u32,
 ) where
@@ -2279,6 +2753,13 @@ fn render_output_block<T>(
     let mut tap_sum_sq_l = 0.0f64;
     let mut tap_sum_sq_r = 0.0f64;
     let mut tap_frames: u64 = 0;
+    // T2854 staging for completed loudness sub-blocks (stack only).
+    // 4 entries cover a >400 ms device block without overflow; excess
+    // completions are counted in `loudness_dropped` below.
+    let mut loudness_completed: [LoudnessSubblock; 4] = [(0.0, 0.0, 0); 4];
+    let mut loudness_completed_len: usize = 0;
+    let mut loudness_dropped: u64 = 0;
+    let mut loudness_generation: u64 = 0;
 
     {
         let mut guard = lock_mutex(&ring.inner);
@@ -2303,6 +2784,12 @@ fn render_output_block<T>(
             .start_frame()
             .saturating_add(guard.available_frames() as u64);
         let eof = guard.is_eof();
+        // T2854 generation anchor, inside the ring lock: a flush
+        // either already bumped the generation (reset the closure
+        // accumulator before feeding any new-generation frame) or
+        // runs after this block (publish-time check rejects).
+        loudness_generation = shared.loudness_generation();
+        loudness.sync_generation(loudness_generation);
         for frame in 0..frame_count {
             if total > 0 && pos >= total as f64 {
                 shared.ended.store(true, Ordering::SeqCst);
@@ -2323,6 +2810,15 @@ fn render_output_block<T>(
             tap_sum_sq_l += frame_stereo.0 as f64 * frame_stereo.0 as f64;
             tap_sum_sq_r += frame_stereo.1 as f64 * frame_stereo.1 as f64;
             tap_frames += 1;
+            // T2854 loudness tap, AFTER master gain (same frame).
+            if let Some(subblock) = loudness.process_frame(frame_stereo.0, frame_stereo.1) {
+                if loudness_completed_len < loudness_completed.len() {
+                    loudness_completed[loudness_completed_len] = subblock;
+                    loudness_completed_len += 1;
+                } else {
+                    loudness_dropped = loudness_dropped.saturating_add(1);
+                }
+            }
             for channel in 0..channel_count {
                 let index = frame * channel_count + channel;
                 data[index] = T::from_normalized_f32(map_stereo_to_channel(
@@ -2359,6 +2855,17 @@ fn render_output_block<T>(
             tap_frames,
         );
     }
+    // T2854: publish completed sub-blocks once per block, after the
+    // ring guard dropped (mailbox lock only; generation-checked
+    // inside it). Early-outs above never fed the accumulator, so
+    // they reach here with nothing staged.
+    if loudness_completed_len > 0 || loudness_dropped > 0 {
+        shared.publish_loudness_subblocks(
+            loudness_generation,
+            &loudness_completed[..loudness_completed_len],
+            loudness_dropped,
+        );
+    }
     if underrun {
         shared.underruns.fetch_add(1, Ordering::SeqCst);
     }
@@ -2383,6 +2890,12 @@ where
     // when no stream exists (`EngineState::ensure_stream`), so no
     // live callback can race this reset.
     shared.callback_failed.store(false, Ordering::SeqCst);
+    // T2854: closure-local K-filter accumulator at the device rate
+    // (fresh per stream build = fresh filter state; generation sync
+    // in the callback handles seek/load/stop resets thereafter).
+    // Record the rate for the handle so the app can size its meter.
+    shared.loudness_rate.store(device_rate, Ordering::SeqCst);
+    let mut loudness_acc = LoudnessSubblockAccumulator::new(device_rate);
     let ring_cb = ring.clone();
     let shared_cb = shared.clone();
     let stream_error_slot = shared.stream_error_slot.clone();
@@ -2395,7 +2908,14 @@ where
                     &shared_cb.callback_failed,
                     &shared_cb.stream_error_slot,
                     |data| {
-                        render_output_block::<T>(data, &ring_cb, &shared_cb, channels, device_rate)
+                        render_output_block::<T>(
+                            data,
+                            &ring_cb,
+                            &shared_cb,
+                            &mut loudness_acc,
+                            channels,
+                            device_rate,
+                        )
                     },
                 );
             },
@@ -3404,6 +3924,38 @@ impl AudioPreviewHandle {
     /// from "tap measured silence".
     pub fn preview_meter_frames_since_snapshot(&self) -> u64 {
         self.shared.preview_meter_frames_since_snapshot()
+    }
+
+    /// Drain completed loudness sub-blocks (T2854/A2) accumulated by
+    /// the callback since the last take: FIFO `(sum_l, sum_r, frames)`
+    /// triples, one per 100 ms of rendered post-gain device audio
+    /// (see [`LoudnessSubblock`]). Intended poll: every
+    /// [`LOUDNESS_POLL_INTERVAL_SEC`] while playing; feed each triple
+    /// to the app-owned `LoudnessMeter` (parent adds its
+    /// `push_energies` entry — see the loudness-tap section docs).
+    /// Empty while paused/gated or before the first 100 ms completes.
+    /// If the mailbox overflowed, the oldest triples were dropped
+    /// (see [`Self::loudness_dropped_subblocks`]) — the drained energies
+    /// have a gap; integrated loudness should be treated accordingly.
+    pub fn take_loudness_subblocks(&self) -> Vec<(f64, f64, u32)> {
+        self.shared.take_loudness_subblocks()
+    }
+
+    /// Loudness sub-blocks dropped since the last seek/load/stop
+    /// flush (mailbox overflow past
+    /// [`LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS`], plus any callback
+    /// staging overflow). `0` = no loss. Reset by flushes.
+    pub fn loudness_dropped_subblocks(&self) -> u64 {
+        self.shared.loudness_dropped_subblocks()
+    }
+
+    /// Device rate (Hz) the most recently built stream's loudness
+    /// accumulator/K coefficients run at; `0` until a stream has been
+    /// built. The app should (re)build its `LoudnessMeter` at this
+    /// rate when it becomes/changes nonzero. Completed triples carry
+    /// their frame counts, so energies remain mean-squares regardless.
+    pub fn loudness_sample_rate_hz(&self) -> u32 {
+        self.shared.loudness_rate.load(Ordering::SeqCst)
     }
 
     /// Drain pending events without blocking (egui-frame cadence).
@@ -4682,7 +5234,15 @@ mod tests {
             let shared_cb = shared.clone();
             let render = std::thread::spawn(move || {
                 let mut data = vec![0.0f32; 32];
-                render_output_block::<f32>(&mut data, &ring_cb, &shared_cb, 2, 48_000);
+                let mut loudness = LoudnessSubblockAccumulator::new(48_000);
+                render_output_block::<f32>(
+                    &mut data,
+                    &ring_cb,
+                    &shared_cb,
+                    &mut loudness,
+                    2,
+                    48_000,
+                );
                 data
             });
             std::thread::sleep(Duration::from_millis(100));
@@ -4865,7 +5425,7 @@ mod tests {
         meter.add_block(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25]);
         let (peak_l, peak_r, rms_l, rms_r) = meter.snapshot();
         assert_eq!((peak_l, peak_r), (1.0, 1.0));
-        assert_meter_approx(rms_l, 0.70710678, 1e-6); // sqrt((0+1)/2)
+        assert_meter_approx(rms_l, std::f32::consts::FRAC_1_SQRT_2, 1e-6); // sqrt((0+1)/2)
         assert_meter_approx(rms_r, 0.72886899, 1e-6); // sqrt((1+0.0625)/2)
 
         // Callback stats path: NaN peak -> 0, negative peak ->
@@ -4914,7 +5474,8 @@ mod tests {
         // (0.2, -0.1); the tap must measure the POST-gain values.
         let (ring, shared) = meter_test_shared(true);
         let mut data = vec![0.0f32; 32];
-        render_output_block::<f32>(&mut data, &ring, &shared, 2, 48_000);
+        let mut loudness = LoudnessSubblockAccumulator::new(48_000);
+        render_output_block::<f32>(&mut data, &ring, &shared, &mut loudness, 2, 48_000);
         assert_meter_approx(data[0], 0.2, 1e-6);
         assert_meter_approx(data[1], -0.1, 1e-6);
         assert_eq!(shared.preview_meter_frames_since_snapshot(), 16);
@@ -4928,7 +5489,8 @@ mod tests {
         // Gated (paused): silence out, nothing published.
         let (ring, shared) = meter_test_shared(false);
         let mut data = vec![0.0f32; 32];
-        render_output_block::<f32>(&mut data, &ring, &shared, 2, 48_000);
+        let mut loudness = LoudnessSubblockAccumulator::new(48_000);
+        render_output_block::<f32>(&mut data, &ring, &shared, &mut loudness, 2, 48_000);
         assert!(data.iter().all(|sample| *sample == 0.0));
         assert_eq!(shared.preview_meter_frames_since_snapshot(), 0);
         assert_eq!(shared.take_preview_meter_snapshot(), (0.0, 0.0, 0.0, 0.0));
@@ -4946,6 +5508,297 @@ mod tests {
 
         assert_eq!(shared.preview_meter_frames_since_snapshot(), 0);
         assert_eq!(shared.take_preview_meter_snapshot(), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    // --- A2 loudness tap (T2854) ---------------------------------------------
+
+    /// Stereo sine fixture mirroring `loudness_meter`'s own test helper.
+    fn loudness_sine(
+        peak: f64,
+        seconds: f64,
+        sample_rate_hz: u32,
+        freq_hz: f64,
+        left_only: bool,
+    ) -> Vec<f32> {
+        let frames = (seconds * sample_rate_hz as f64).round() as usize;
+        let mut out = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let v = (peak
+                * (2.0 * std::f64::consts::PI * freq_hz * n as f64 / sample_rate_hz as f64)
+                    .sin()) as f32;
+            out.push(v);
+            out.push(if left_only { 0.0 } else { v });
+        }
+        out
+    }
+
+    fn assert_loudness_close(actual: f64, expected: f64, tol: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{what}: actual {actual} expected {expected} (tol {tol})"
+        );
+    }
+
+    /// Reconstruct a meter snapshot purely from accumulator triples:
+    /// sub-block energies `(l+r)/frames`, momentary = mean of last 4,
+    /// short-term likewise over 30 (with the meter's absolute-gate
+    /// rule), integrated via the meter's own `gated_loudness` over
+    /// rolling 400 ms block energies. This is exactly the bookkeeping
+    /// the parent's `push_energies` entry must replicate.
+    fn snapshot_from_triples(
+        triples: &[LoudnessSubblock],
+    ) -> crate::loudness_meter::LoudnessSnapshot {
+        use crate::loudness_meter::{
+            energy_to_lufs, gated_loudness, lufs_to_energy, ABSOLUTE_GATE_LUFS,
+        };
+        let energies: Vec<f64> = triples
+            .iter()
+            .map(|(sum_l, sum_r, frames)| (sum_l + sum_r) / *frames as f64)
+            .collect();
+        let mean_last = |n: usize| -> f64 {
+            if energies.len() < n {
+                0.0
+            } else {
+                energies[energies.len() - n..].iter().sum::<f64>() / n as f64
+            }
+        };
+        let momentary = if energies.len() >= 4 {
+            energy_to_lufs(mean_last(4))
+        } else {
+            f64::NEG_INFINITY
+        };
+        let short_mean = mean_last(30);
+        let short_term = if energies.len() >= 30
+            && short_mean > lufs_to_energy(ABSOLUTE_GATE_LUFS)
+        {
+            energy_to_lufs(short_mean)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut blocks = Vec::new();
+        for end in 4..=energies.len() {
+            blocks.push(energies[end - 4..end].iter().sum::<f64>() / 4.0);
+        }
+        crate::loudness_meter::LoudnessSnapshot {
+            momentary,
+            short_term,
+            integrated: gated_loudness(&blocks),
+        }
+    }
+
+    #[test]
+    fn loudness_accumulator_matches_push_block_on_sine() {
+        // -23 dBFS-peak stereo 1 kHz sine, 4 s (the meter's golden
+        // fixture): accumulator triples must reproduce its snapshot.
+        let peak = 10f64.powf(-23.0 / 20.0);
+        let signal = loudness_sine(peak, 4.0, 48_000, 1000.0, false);
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        assert_eq!(acc.sample_rate_hz(), 48_000);
+        assert_eq!(acc.subblock_len_frames(), 4800);
+        let triples = acc.add_interleaved(&signal);
+        assert_eq!(triples.len(), 40, "4 s = 40 completed 100 ms sub-blocks");
+        assert!(triples.iter().all(|&(_, _, frames)| frames == 4800));
+        assert_eq!(acc.open_subblock_frames(), 0);
+
+        let mut meter = crate::loudness_meter::LoudnessMeter::new(48_000);
+        meter.push_block(&signal);
+        let expected = meter.snapshot();
+        let actual = snapshot_from_triples(&triples);
+        assert_loudness_close(actual.momentary, expected.momentary, 1e-6, "momentary");
+        assert_loudness_close(actual.short_term, expected.short_term, 1e-6, "short-term");
+        assert_loudness_close(
+            actual.integrated.expect("acc integrated"),
+            expected.integrated.expect("meter integrated"),
+            1e-6,
+            "integrated",
+        );
+        // And both sit on the -23 LUFS golden (meter test tolerance).
+        assert_loudness_close(actual.momentary, -23.0, 0.5, "golden -23 LUFS");
+
+        // Chunk-split invariance: framing via process_frame in odd
+        // chunks yields bit-identical triples (sequential per frame).
+        let mut chunked = LoudnessSubblockAccumulator::new(48_000);
+        let mut chunked_triples: Vec<LoudnessSubblock> = Vec::new();
+        let mut at_frames = 0usize;
+        let mut k = 0usize;
+        let sizes = [1usize, 7, 1024, 4800, 12345, 3, 999];
+        while at_frames * 2 < signal.len() {
+            let frames = sizes[k % sizes.len()];
+            k += 1;
+            let start = at_frames * 2;
+            let end = ((at_frames + frames) * 2).min(signal.len());
+            for pair in signal[start..end].chunks_exact(2) {
+                if let Some(sub) = chunked.process_frame(pair[0], pair[1]) {
+                    chunked_triples.push(sub);
+                }
+            }
+            at_frames = end / 2;
+        }
+        assert_eq!(chunked_triples, triples);
+        assert_eq!(chunked_triples.len(), 40);
+    }
+
+    #[test]
+    fn loudness_accumulator_channel_separation_and_silence() {
+        // Left-only sine: right sums stay exactly zero (no channel
+        // leak/swap), left sums positive; combined snapshot still
+        // matches a meter fed the same signal.
+        let peak = 10f64.powf(-23.0 / 20.0);
+        let signal = loudness_sine(peak, 1.0, 48_000, 1000.0, true);
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        let triples = acc.add_interleaved(&signal);
+        assert_eq!(triples.len(), 10);
+        assert!(triples.iter().all(|&(sum_l, sum_r, _)| sum_l > 0.0 && sum_r == 0.0));
+        let mut meter = crate::loudness_meter::LoudnessMeter::new(48_000);
+        meter.push_block(&signal);
+        assert_loudness_close(
+            snapshot_from_triples(&triples).momentary,
+            meter.snapshot().momentary,
+            1e-6,
+            "left-only momentary",
+        );
+
+        // Silence and non-finite samples are silence, like the meter
+        // (NaN/+/-inf -> 0, NOT clamped to full scale).
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        let mut junk = Vec::with_capacity(48_000);
+        for _ in 0..24_000 {
+            junk.push(f32::NAN);
+            junk.push(f32::INFINITY);
+        }
+        let triples = acc.add_interleaved(&junk);
+        assert_eq!(triples.len(), 5);
+        assert!(triples.iter().all(|&(sum_l, sum_r, _)| sum_l == 0.0 && sum_r == 0.0));
+        assert_eq!(snapshot_from_triples(&triples).momentary, f64::NEG_INFINITY);
+        // Zero rate sanitizes to the default, like the meter.
+        assert_eq!(
+            LoudnessSubblockAccumulator::new(0).sample_rate_hz(),
+            crate::loudness_meter::DEFAULT_SAMPLE_RATE_HZ
+        );
+        assert_eq!(
+            LoudnessSubblockAccumulator::new(0).subblock_len_frames(),
+            4800
+        );
+    }
+
+    #[test]
+    fn loudness_mailbox_drain_drop_oldest_and_clear() {
+        let mut mailbox = LoudnessMailbox::new();
+        assert_eq!(mailbox.capacity(), LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS);
+        assert!(mailbox.is_empty());
+        assert_eq!(mailbox.take(), Vec::<LoudnessSubblock>::new());
+
+        // Publish capacity + 5 distinct triples: oldest 5 drop.
+        for i in 0..(LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS + 5) {
+            mailbox.publish_one((i as f64, 0.0, 4800));
+        }
+        assert_eq!(mailbox.len(), LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS);
+        assert_eq!(mailbox.dropped_subblocks(), 5, "overflow counted honestly");
+        let drained = mailbox.take();
+        assert_eq!(drained.len(), LOUDNESS_MAILBOX_CAPACITY_SUBBLOCKS);
+        assert_eq!(drained.first().map(|t| t.0), Some(5.0), "FIFO, oldest surviving first");
+        assert_eq!(drained.last().map(|t| t.0), Some(68.0));
+        assert!(mailbox.is_empty());
+        assert_eq!(mailbox.take(), Vec::<LoudnessSubblock>::new(), "drain empties");
+        assert_eq!(mailbox.dropped_subblocks(), 5, "take does not reset the counter");
+
+        // frames == 0 triples are never queued/counted.
+        mailbox.publish_one((9.0, 9.0, 0));
+        assert!(mailbox.is_empty());
+        assert_eq!(mailbox.dropped_subblocks(), 5);
+
+        // clear() is the generation reset: queue + counter zeroed.
+        mailbox.publish_one((1.0, 2.0, 4800));
+        mailbox.clear();
+        assert!(mailbox.is_empty());
+        assert_eq!(mailbox.dropped_subblocks(), 0);
+    }
+
+    #[test]
+    fn loudness_flush_clears_mailbox_and_accumulator_generation() {
+        let ring = RingShared::new(16);
+        let shared = SharedState::new();
+        let gen0 = shared.loudness_generation();
+        shared.publish_loudness_subblocks(gen0, &[(1.0, 2.0, 4800)], 0);
+        assert_eq!(shared.take_loudness_subblocks(), vec![(1.0, 2.0, 4800)]);
+        shared.publish_loudness_subblocks(gen0, &[(3.0, 4.0, 4800)], 0);
+
+        // Accumulator synced to gen0 with a loud half-open sub-block.
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        assert!(acc.sync_generation(gen0), "fresh accumulator resets");
+        assert!(!acc.sync_generation(gen0), "same generation: no reset");
+        for _ in 0..100 {
+            assert!(acc.process_frame(0.9, 0.9).is_none());
+        }
+        assert_eq!(acc.open_subblock_frames(), 100);
+
+        // Flush: mailbox cleared, generation bumped.
+        ring.flush_and_reposition(0, 7, 0.0, &shared);
+        let gen1 = shared.loudness_generation();
+        assert_ne!(gen1, gen0);
+        assert!(shared.take_loudness_subblocks().is_empty(), "pre-seek triples dropped");
+        assert_eq!(shared.loudness_dropped_subblocks(), 0);
+
+        // Stale-generation publish is rejected inside the mailbox lock.
+        shared.publish_loudness_subblocks(gen0, &[(9.0, 9.0, 4800)], 3);
+        assert!(shared.take_loudness_subblocks().is_empty());
+        assert_eq!(shared.loudness_dropped_subblocks(), 0);
+        // Current-generation publish lands.
+        shared.publish_loudness_subblocks(gen1, &[(5.0, 6.0, 4800)], 0);
+        assert_eq!(shared.take_loudness_subblocks(), vec![(5.0, 6.0, 4800)]);
+
+        // Accumulator reset on sync: filter tail from the loud partial
+        // block must not leak into the next (silent) sub-block.
+        assert!(acc.sync_generation(gen1), "generation change resets");
+        assert_eq!(acc.open_subblock_frames(), 0);
+        let triples = acc.add_interleaved(&vec![0.0f32; 4800 * 2]);
+        assert_eq!(triples, vec![(0.0, 0.0, 4800)]);
+    }
+
+    #[test]
+    fn loudness_render_publishes_completed_subblock_and_gated_publishes_nothing() {
+        // 4800-frame stereo sine at unity gain renders one completed
+        // 100 ms sub-block into the mailbox; a paused render of the
+        // same rig publishes nothing (accumulator unfed).
+        let build = |playing: bool| -> (Arc<RingShared>, Arc<SharedState>, Vec<f32>) {
+            let ring = Arc::new(RingShared::new(96_000));
+            let shared = Arc::new(SharedState::new());
+            shared.playing.store(playing, Ordering::SeqCst);
+            shared.wav_rate.store(48_000, Ordering::SeqCst);
+            shared.total_frames.store(48_000, Ordering::SeqCst);
+            shared.volume_bits.store(1.0f32.to_bits(), Ordering::SeqCst);
+            let signal = loudness_sine(0.5, 1.0, 48_000, 1000.0, false);
+            {
+                let mut guard = lock_mutex(&ring.inner);
+                assert_eq!(guard.push(&signal[..4800 * 2], 0), 4800);
+            }
+            (ring, shared, signal)
+        };
+
+        let (ring, shared, signal) = build(true);
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        let mut data = vec![0.0f32; 4800 * 2];
+        render_output_block::<f32>(&mut data, &ring, &shared, &mut acc, 2, 48_000);
+        // Rendered samples equal the ring signal at step 1, gain 1.
+        assert_eq!(&data[..], &signal[..4800 * 2]);
+        let triples = shared.take_loudness_subblocks();
+        assert_eq!(triples.len(), 1, "one 100 ms sub-block published");
+        assert_eq!(triples[0].2, 4800);
+        assert!(triples[0].0 > 0.0 && triples[0].1 > 0.0);
+        // The published sums equal the pure accumulator's first triple
+        // for the same samples (post-gain, same frames).
+        let mut pure = LoudnessSubblockAccumulator::new(48_000);
+        let expected = pure.add_interleaved(&signal[..4800 * 2]);
+        assert_eq!(triples, expected);
+        assert!(shared.take_loudness_subblocks().is_empty(), "drain empties");
+
+        let (ring, shared, _signal) = build(false);
+        let mut acc = LoudnessSubblockAccumulator::new(48_000);
+        let mut data = vec![0.0f32; 4800 * 2];
+        render_output_block::<f32>(&mut data, &ring, &shared, &mut acc, 2, 48_000);
+        assert!(data.iter().all(|s| *s == 0.0), "gated render is silence");
+        assert!(shared.take_loudness_subblocks().is_empty(), "gated publishes nothing");
+        assert_eq!(acc.open_subblock_frames(), 0);
     }
 
     // --- F-03 bounded reply waits -------------------------------------------

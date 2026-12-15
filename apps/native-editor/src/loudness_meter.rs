@@ -454,6 +454,36 @@ impl LoudnessMeter {
         }
     }
 
+    /// Fold completed sub-block energies from the callback tap
+    /// (T2854): each `(sum_l, sum_r, frames)` triple is one
+    /// closed 100 ms sub-block whose sums are ALREADY
+    /// K-filtered and `STEREO_WEIGHTS`-weighted (the accumulator
+    /// replicated the filter chain callback-locally), so this
+    /// entry sums without re-weighting and applies the same
+    /// bookkeeping as [`Self::close_subblock`]. Sums sanitize
+    /// fail-closed (non-finite/non-positive → 0.0) and
+    /// `frames == 0` triples are skipped. Never mix `push_block`
+    /// and `push_energies` on one instance.
+    pub fn push_energies(&mut self, subblocks: &[(f64, f64, u32)]) {
+        for &(sum_l, sum_r, frames) in subblocks {
+            if frames == 0 {
+                continue;
+            }
+            let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+            let energy = (clean(sum_l) + clean(sum_r)) / f64::from(frames);
+            self.recent[(self.subblock_count as usize) % SUBBLOCKS_PER_SHORT_TERM] = energy;
+            self.subblock_count += 1;
+            self.total_frames += u64::from(frames);
+            if self.subblock_count >= SUBBLOCKS_PER_MOMENTARY as u64 {
+                self.momentary_energy = self.mean_of_last(SUBBLOCKS_PER_MOMENTARY);
+                self.block_energies.push(self.momentary_energy);
+            }
+            if self.subblock_count >= SUBBLOCKS_PER_SHORT_TERM as u64 {
+                self.short_term_energy = self.mean_of_last(SUBBLOCKS_PER_SHORT_TERM);
+            }
+        }
+    }
+
     fn close_subblock(&mut self) {
         let energy = self.subblock_sum / self.subblock_len_frames as f64;
         self.subblock_sum = 0.0;
@@ -670,6 +700,42 @@ mod tests {
             -16.98,
             0.5,
             "integrated -20 dBFS RMS",
+        );
+    }
+
+    #[test]
+    fn push_energies_matches_push_block_snapshot() {
+        // T2854 tap parity: energies accumulated through the same
+        // K filters (replicated callback-side) fed via
+        // push_energies must reproduce the push_block snapshot.
+        let signal = stereo_sine(10f64.powf(-23.0 / 20.0), 4.0, 48_000, 1000.0);
+        let mut direct = LoudnessMeter::new(48_000);
+        push_in_chunks(&mut direct, &signal, 1024);
+        let (mut fl, mut fr) = (KWeightingFilter::new(48_000), KWeightingFilter::new(48_000));
+        let sub_len = (48_000.0 * SUBBLOCK_SEC) as usize;
+        let mut triples = Vec::new();
+        for chunk in signal.chunks_exact(sub_len * 2) {
+            let (mut sl, mut sr) = (0.0f64, 0.0f64);
+            for pair in chunk.chunks_exact(2) {
+                let yl = fl.process(sanitize_sample(pair[0]));
+                let yr = fr.process(sanitize_sample(pair[1]));
+                sl += STEREO_WEIGHTS[0] * yl * yl;
+                sr += STEREO_WEIGHTS[1] * yr * yr;
+            }
+            triples.push((sl, sr, sub_len as u32));
+        }
+        let mut via_energies = LoudnessMeter::new(48_000);
+        via_energies.push_energies(&triples);
+        via_energies.push_energies(&[(f64::NAN, -1.0, 0)]); // frames==0 skipped
+        let want = direct.snapshot();
+        let got = via_energies.snapshot();
+        assert_close(got.momentary, want.momentary, 1e-9, "momentary parity");
+        assert_close(got.short_term, want.short_term, 1e-9, "short-term parity");
+        assert_close(
+            got.integrated.expect("integrated"),
+            want.integrated.expect("integrated"),
+            1e-9,
+            "integrated parity",
         );
     }
 
