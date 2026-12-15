@@ -4517,6 +4517,564 @@ fn run_loudness_measure_job(
     result
 }
 
+/// One motion-tracking job snapshot (T2666), cloned by value into
+/// the worker thread (the `LoudnessMeasureJob` precedent, T2586):
+/// the selected clip's source file + span in source-media seconds,
+/// the 480 px analysis geometry, and the web source signature the
+/// stored analysis must carry. Built purely by
+/// [`motion_tracking_job_for_clip`] (all refusals named there).
+#[derive(Debug, Clone, PartialEq)]
+struct MotionTrackingJob {
+    path: PathBuf,
+    clip_id: String,
+    track_id: String,
+    signature: String,
+    source_width: u32,
+    source_height: u32,
+    analysis_width: u32,
+    analysis_height: u32,
+    frame_rate: f64,
+    /// Frames to discard from the head of the sequential decode
+    /// (`round(inPoint * fps)`, tracking.rs STOP note), so
+    /// clip-local frame indexing is exact regardless of seek
+    /// behaviour. The decode argv itself carries no `-ss`.
+    skip_frames: u64,
+    /// Frames to emit after the skip (the clip span at `frame_rate`);
+    /// reaching it ends the source and kills the still-running
+    /// decode, bounding the worker to the clip span.
+    max_frames: u64,
+    /// Centre-region grid points in analysis pixels (see
+    /// [`motion_tracking_initial_points`]) — the default region
+    /// until the inspector section (STOP hunk) offers a picker.
+    initial_points: Vec<crate::tracking::Point2>,
+    /// Tracking region in source pixels, stored verbatim in the
+    /// analysis the worker builds.
+    region: crate::tracking::TrackingRegion,
+    /// Duration-scaled decode budget (editor-core DECODE constants,
+    /// the loudnorm scaling in [`run_loudness_measure_job`]).
+    timeout: Duration,
+    /// Shared cancel flag: set by the poll's rebuild/cancel path so
+    /// a superseded worker kills its ffmpeg between frames instead
+    /// of decoding to the end of the span.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Result of one motion-tracking worker (T2666): the job identity
+/// captured at spawn (snapshot token + mirror index + typed model
+/// id, so the poll can stale-drop — the `MulticamAnalysisResult` /
+/// `LoudnessMeasureOutcome` patterns) and the built analysis, or
+/// the named worker failure (`Err` text surfaces verbatim).
+#[derive(Debug, Clone, PartialEq)]
+struct MotionTrackingOutcome {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    result: Result<crate::tracking::TrackingAnalysis, String>,
+}
+
+/// In-flight motion-tracking snapshot (T2666): everything the poll
+/// needs to gate the worker result — the `token` the result must
+/// match (cancel/rebuild bump it), the spawn-time clip identity,
+/// and the cancel flag the worker's frame source polls.
+#[derive(Debug, Clone, PartialEq)]
+struct MotionTrackingPending {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Next motion-tracking snapshot token (T2666, mirroring
+/// `next_multicam_analysis_token`, T2594): wrapping increment,
+/// skipping 0 so a never-spawned `0` can never match a real
+/// request. Pure.
+pub(crate) fn next_motion_tracking_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Whether a worker result still belongs to the pending request
+/// (T2666 stale-drop gate, mirroring `multicam_analysis_is_current`,
+/// T2594): current only when a request is pending and its token
+/// equals the result's. Pure.
+pub(crate) fn motion_tracking_is_current(pending_token: Option<u64>, result_token: u64) -> bool {
+    pending_token == Some(result_token)
+}
+
+static MOTION_TRACKING_JOB_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Fresh `trackId` for one tracking run (T2666): counter-minted
+/// like the loudness temp-WAV counter; uniqueness is all the
+/// stored analysis requires of it.
+fn next_motion_tracking_track_id() -> String {
+    let n = MOTION_TRACKING_JOB_COUNTER
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    format!("motion-track-{n}")
+}
+
+/// Retime refusal for motion tracking (T2666, tracking.rs STOP
+/// note): the sequential gray decode assumes source frames in
+/// playback order at 1x, so a non-1x `speed`, `reversed`, speed
+/// keyframes, or freeze frames refuse by name. `None` when the
+/// clip's timing is plain 1x forward. Pure.
+fn motion_tracking_retime_refusal(clip: &model::Clip) -> Option<String> {
+    if clip
+        .speed_keyframes
+        .as_ref()
+        .map(|frames| !frames.is_empty())
+        .unwrap_or(false)
+    {
+        return Some(
+            "Motion tracking is unavailable for clips with speed keyframes".to_string(),
+        );
+    }
+    if let Some(speed) = clip.speed {
+        if !speed.is_finite() {
+            return Some("Motion tracking is unavailable: clip speed is not finite".to_string());
+        }
+        if speed != 1.0 {
+            return Some(format!(
+                "Motion tracking is unavailable for clips retimed to {speed}x speed (1x only)"
+            ));
+        }
+    }
+    if clip.reversed == Some(true) {
+        return Some("Motion tracking is unavailable for reversed clips".to_string());
+    }
+    if clip
+        .freeze_frames
+        .as_ref()
+        .map(|frames| !frames.is_empty())
+        .unwrap_or(false)
+    {
+        return Some("Motion tracking is unavailable for clips with freeze frames".to_string());
+    }
+    None
+}
+
+/// Default tracking points (T2666): a 3x3 grid over the centre
+/// region (35%..=65% of each axis) in analysis pixels, matching
+/// [`MotionTrackingJob::region`]. No region picker exists yet
+/// (inspector STOP hunk); the runner refuses honestly
+/// (`UntexturedRegion`) when too few points sit on texture. Pure.
+fn motion_tracking_initial_points(
+    analysis_width: u32,
+    analysis_height: u32,
+) -> Vec<crate::tracking::Point2> {
+    let max_x = analysis_width.saturating_sub(1) as f32;
+    let max_y = analysis_height.saturating_sub(1) as f32;
+    let mut points = Vec::with_capacity(9);
+    for &fy in &[0.35f32, 0.5, 0.65] {
+        for &fx in &[0.35f32, 0.5, 0.65] {
+            points.push(crate::tracking::Point2::new(
+                (fx * analysis_width as f32).clamp(0.0, max_x),
+                (fy * analysis_height as f32).clamp(0.0, max_y),
+            ));
+        }
+    }
+    points
+}
+
+/// Build one motion-tracking job from a typed clip (T2666): the
+/// factored validation behind
+/// `start_motion_tracking_for_selected_clip`. Refusals are the
+/// named status strings: retimed/freeze clips
+/// ([`motion_tracking_retime_refusal`], plus the web freeze shape
+/// `inPoint == outPoint`), missing source dimensions or frame
+/// rate, a degenerate span, or a signature the web builder refuses
+/// ([`crate::tracking::tracking_source_signature`]). `path`
+/// existence is the caller's check (the loudness consume pattern).
+/// The span follows `consume_loudness_measure_request` (T2586):
+/// model `in_point` (finite, `>= 0`, else `0`) to model
+/// `out_point` (finite, past the in-point, else in-point +
+/// `mirror_duration_sec`). Pure: no I/O, no spawn.
+fn motion_tracking_job_for_clip(
+    clip: &model::Clip,
+    path: PathBuf,
+    source_width: u32,
+    source_height: u32,
+    frame_rate: f64,
+    media_metadata: Value,
+    source_file: Option<Value>,
+    mirror_duration_sec: f64,
+    track_id: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<MotionTrackingJob, String> {
+    if track_id.is_empty() {
+        return Err("Motion tracking failed: trackId must not be empty".to_string());
+    }
+    if let Some(refusal) = motion_tracking_retime_refusal(clip) {
+        return Err(refusal);
+    }
+    if source_width == 0 || source_height == 0 {
+        return Err(
+            "Motion tracking failed: clip source dimensions are unknown (probe the media first)"
+                .to_string(),
+        );
+    }
+    if !(frame_rate.is_finite() && frame_rate > 0.0) {
+        return Err("Motion tracking failed: clip frame rate is unknown".to_string());
+    }
+    if clip.in_point.is_finite() && clip.out_point == clip.in_point {
+        return Err(
+            "Motion tracking is unavailable for freeze-frame clips (inPoint == outPoint)"
+                .to_string(),
+        );
+    }
+    let in_point_sec = if clip.in_point.is_finite() && clip.in_point >= 0.0 {
+        clip.in_point
+    } else {
+        0.0
+    };
+    let out_point_sec = if clip.out_point.is_finite() && clip.out_point > in_point_sec {
+        clip.out_point
+    } else if mirror_duration_sec.is_finite() && mirror_duration_sec > 0.0 {
+        in_point_sec + mirror_duration_sec
+    } else {
+        return Err("Motion tracking failed: clip has no trackable span".to_string());
+    };
+    let span_sec = out_point_sec - in_point_sec;
+    if !(span_sec.is_finite() && span_sec > 0.0) {
+        return Err("Motion tracking failed: clip has no trackable span".to_string());
+    }
+    let signature = crate::tracking::tracking_source_signature(
+        &crate::tracking::TrackingSourceSignatureParts {
+            media_id: clip.media_id.clone(),
+            source_file,
+            metadata: media_metadata,
+            frame_rate,
+            in_point: in_point_sec,
+            out_point: out_point_sec,
+            duration: span_sec,
+            speed: clip.speed,
+            reversed: clip.reversed,
+            speed_keyframes: clip
+                .speed_keyframes
+                .as_ref()
+                .map(|frames| serde_json::to_value(frames).unwrap_or(Value::Null)),
+            freeze_frames: clip
+                .freeze_frames
+                .as_ref()
+                .map(|frames| serde_json::to_value(frames).unwrap_or(Value::Null)),
+        },
+    )
+    .map_err(|error| format!("Motion tracking failed: {error}"))?;
+    let (analysis_width, analysis_height) =
+        crate::tracking::analysis_dimensions(source_width, source_height);
+    let frame_count = |seconds: f64| -> u64 {
+        let rounded = (seconds * frame_rate).round();
+        if rounded.is_finite() {
+            rounded.max(0.0) as u64
+        } else {
+            u64::MAX
+        }
+    };
+    let timeout = editor_core::ffmpeg::effective_timeout(
+        editor_core::ffmpeg::scaled_timeout(
+            editor_core::ffmpeg::DECODE_BASE_TIMEOUT,
+            editor_core::ffmpeg::DECODE_PER_MEDIA_MINUTE,
+            Some(span_sec),
+            editor_core::ffmpeg::DECODE_TIMEOUT_CAP,
+        ),
+        editor_core::ffmpeg::runner_timeout_override(),
+    );
+    Ok(MotionTrackingJob {
+        path,
+        clip_id: clip.id.clone(),
+        track_id: track_id.to_string(),
+        signature,
+        source_width,
+        source_height,
+        analysis_width,
+        analysis_height,
+        frame_rate,
+        skip_frames: frame_count(in_point_sec),
+        max_frames: frame_count(span_sec).max(1).min(u64::from(u32::MAX)),
+        initial_points: motion_tracking_initial_points(analysis_width, analysis_height),
+        region: crate::tracking::TrackingRegion {
+            x: 0.35 * source_width as f64,
+            y: 0.35 * source_height as f64,
+            width: 0.30 * source_width as f64,
+            height: 0.30 * source_height as f64,
+        },
+        timeout,
+        cancel,
+    })
+}
+
+/// Sequential gray-frame decode source (T2666): a
+/// [`crate::tracking::GrayFrameSource`] over `R` — in production
+/// the ffmpeg child's stdout ([`std::process::ChildStdout`]) —
+/// reading exactly `analysis_width * analysis_height` bytes per
+/// frame, discarding `skip_frames` head frames (the
+/// `round(inPoint * fps)` pre-inPoint discard, tracking.rs STOP
+/// note; the decode argv carries no `-ss`) and emitting at most
+/// `max_frames`. Cancel and the deadline are checked before every
+/// fill chunk; reaching the frame cap, a terminal error, or drop
+/// kills + reaps the child (waveform.rs's `kill_and_reap`
+/// pattern), so a bounded span never leaves a decoder running.
+struct MotionTrackingFrameSource<R: std::io::Read> {
+    reader: R,
+    child: Option<std::process::Child>,
+    width: u32,
+    height: u32,
+    frame_size: usize,
+    skip_remaining: u64,
+    remaining: u64,
+    deadline: Option<Instant>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    finished: bool,
+}
+
+impl<R: std::io::Read> MotionTrackingFrameSource<R> {
+    fn new(
+        reader: R,
+        child: Option<std::process::Child>,
+        width: u32,
+        height: u32,
+        skip_frames: u64,
+        max_frames: u64,
+        deadline: Option<Instant>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            reader,
+            child,
+            width,
+            height,
+            frame_size: width as usize * height as usize,
+            skip_remaining: skip_frames,
+            remaining: max_frames,
+            deadline,
+            cancel,
+            finished: false,
+        }
+    }
+
+    /// Kill (ignoring an already-exited child) and reap, at most
+    /// once: the child handle is taken, so drop after an explicit
+    /// kill is a no-op.
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// EOF reached: collect the child's exit status (`Ok` only on
+    /// a zero exit). A source under test carries no child and
+    /// reads as a clean EOF.
+    fn reap_at_eof(&mut self) -> Result<(), crate::tracking::TrackingError> {
+        match self.child.take() {
+            Some(mut child) => match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(crate::tracking::TrackingError::Source(format!(
+                    "ffmpeg tracking decode exited with {status}"
+                ))),
+                Err(error) => Err(crate::tracking::TrackingError::Source(format!(
+                    "waiting for ffmpeg tracking decode failed: {error}"
+                ))),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
+impl<R: std::io::Read> crate::tracking::GrayFrameSource for MotionTrackingFrameSource<R> {
+    fn next_frame(&mut self) -> Option<Result<crate::tracking::GrayFrame, crate::tracking::TrackingError>> {
+        use std::io::Read as _;
+
+        if self.finished {
+            return None;
+        }
+        if self.frame_size == 0 {
+            self.finished = true;
+            self.kill_and_reap();
+            return Some(Err(crate::tracking::TrackingError::InvalidFrame(
+                "tracking frame dimensions must be non-zero".into(),
+            )));
+        }
+        loop {
+            if self.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                self.finished = true;
+                self.kill_and_reap();
+                return Some(Err(crate::tracking::TrackingError::Source(
+                    "motion tracking cancelled".into(),
+                )));
+            }
+            if self.remaining == 0 {
+                self.finished = true;
+                self.kill_and_reap();
+                return None;
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.finished = true;
+                self.kill_and_reap();
+                return Some(Err(crate::tracking::TrackingError::Source(
+                    "motion tracking decode timed out".into(),
+                )));
+            }
+            // Fill exactly one frame, checking cancel/deadline
+            // between chunks (a chunk read itself blocks until
+            // the decoder writes or exits — the same bounded
+            // assumption as waveform's reader poll granularity).
+            let mut buffer = vec![0_u8; self.frame_size];
+            let mut filled = 0_usize;
+            let mut terminal: Option<crate::tracking::TrackingError> = None;
+            while filled < self.frame_size {
+                if self.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    terminal = Some(crate::tracking::TrackingError::Source(
+                        "motion tracking cancelled".into(),
+                    ));
+                    break;
+                }
+                if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                    terminal = Some(crate::tracking::TrackingError::Source(
+                        "motion tracking decode timed out".into(),
+                    ));
+                    break;
+                }
+                match self.reader.read(&mut buffer[filled..]) {
+                    Ok(0) => {
+                        self.finished = true;
+                        if filled == 0 {
+                            return match self.reap_at_eof() {
+                                Ok(()) => None,
+                                Err(error) => Some(Err(error)),
+                            };
+                        }
+                        self.kill_and_reap();
+                        return Some(Err(crate::tracking::TrackingError::InvalidFrame(
+                            "truncated tracking frame at end of decode".into(),
+                        )));
+                    }
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        terminal = Some(crate::tracking::TrackingError::Source(format!(
+                            "reading tracking frame failed: {error}"
+                        )));
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = terminal {
+                self.finished = true;
+                self.kill_and_reap();
+                return Some(Err(error));
+            }
+            if self.skip_remaining > 0 {
+                self.skip_remaining -= 1;
+                continue;
+            }
+            self.remaining -= 1;
+            let frame = crate::tracking::GrayFrame::from_gray_u8(self.width, self.height, &buffer);
+            if frame.is_err() {
+                self.finished = true;
+                self.kill_and_reap();
+            }
+            return Some(frame);
+        }
+    }
+}
+
+impl<R: std::io::Read> Drop for MotionTrackingFrameSource<R> {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// One motion-tracking job, run entirely off the UI thread
+/// (T2666): resolve ffmpeg like [`run_loudness_measure_job`],
+/// spawn ONE sequential decode with
+/// [`crate::tracking::tracking_decode_args`] (8-bit `gray`
+/// rawvideo at the 480 px analysis cap on stdout, stdin/stderr
+/// nulled, `CREATE_NO_WINDOW` on Windows — the waveform.rs
+/// spawn shape), and run the sequential tracker over
+/// [`MotionTrackingFrameSource`]. Any failure — spawn, decode,
+/// runner refusal, analysis build — yields its named message.
+/// Stats are stored as `None`: decode and tracking interleave
+/// in one pass, so no honest split exists to report.
+fn run_motion_tracking_job(
+    job: MotionTrackingJob,
+) -> Result<crate::tracking::TrackingAnalysis, String> {
+    use std::process::{Command, Stdio};
+
+    let program = editor_core::audio_probe::resolve_ffmpeg_program(None)
+        .unwrap_or_else(|_| PathBuf::from("ffmpeg"));
+    let args = crate::tracking::tracking_decode_args(
+        &job.path,
+        job.source_width,
+        job.source_height,
+    );
+    let mut command = Command::new(&program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like waveform's spawn: a console-less
+        // GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ffmpeg: {error}"))?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg tracking decode produced no stdout".to_string());
+        }
+    };
+    let deadline = Instant::now().checked_add(job.timeout);
+    let source = MotionTrackingFrameSource::new(
+        stdout,
+        Some(child),
+        job.analysis_width,
+        job.analysis_height,
+        job.skip_frames,
+        job.max_frames,
+        deadline,
+        job.cancel.clone(),
+    );
+    let config = crate::tracking::SequentialTrackingConfig {
+        track: crate::tracking::TrackConfig::default(),
+        centre: None,
+        start_frame: 0,
+    };
+    let result = crate::tracking::run_sequential_tracking_from_source(
+        source,
+        &job.initial_points,
+        &config,
+    )
+    .map_err(|error| error.to_string())?;
+    let scale_x = job.source_width as f64 / job.analysis_width as f64;
+    let scale_y = job.source_height as f64 / job.analysis_height as f64;
+    crate::tracking::build_tracking_analysis(
+        &job.track_id,
+        &job.clip_id,
+        &job.signature,
+        job.frame_rate,
+        job.region,
+        &result.samples,
+        scale_x,
+        scale_y,
+        None,
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// One angle row of the multicam create-source dialog (T2525):
 /// the chosen media id (`None` until picked) plus the per-method
 /// sync evidence. `offset_sec` (manual offsets, shared time of
@@ -5694,6 +6252,28 @@ pub struct NativeEditorApp {
     /// receiver on a project rebuild makes its send fail silently
     /// after it has deleted its temp WAV.
     loudness_measure_rx: Option<std::sync::mpsc::Receiver<LoudnessMeasureOutcome>>,
+    /// Result channel of the in-flight motion-tracking worker
+    /// (T2666): `Some` while a job runs (single-flight), spawned by
+    /// `start_motion_tracking_for_selected_clip` (the future
+    /// inspector section's entry point — that section + its
+    /// request flag are the STOP-reported `inspector.rs` hunk),
+    /// drained by `poll_motion_tracking` in `update()` (the
+    /// `poll_loudness_measure` pattern, T2586). The worker is
+    /// detached; dropping this receiver on a project rebuild makes
+    /// its send fail silently, and the pending cancel flag stops
+    /// its decode between frames.
+    motion_tracking_rx: Option<std::sync::mpsc::Receiver<MotionTrackingOutcome>>,
+    /// Spawn-time snapshot of the in-flight motion-tracking job
+    /// (T2666): `Some` exactly while `motion_tracking_rx` is
+    /// `Some`; its `token` gates the worker result (stale-drop)
+    /// and its `cancel` flag stops a superseded decode. Cleared on
+    /// completion, cancel, and `rebuild_from_project`.
+    motion_tracking_pending: Option<MotionTrackingPending>,
+    /// Last issued motion-tracking token (T2666): bumped by
+    /// [`next_motion_tracking_token`] on every spawn and on
+    /// cancel/rebuild (invalidation), so a late arrival can never
+    /// match a superseded request. Not persisted.
+    motion_tracking_token: u64,
     /// Async system-font loader receiver (T1651, MIGRATION 3.17.5):
     /// `Some` from [`Self::new`] until [`Self::poll_font`] consumes
     /// the single arrival in `update()` — registration, `None`, and
@@ -6641,6 +7221,10 @@ impl NativeEditorApp {
             waveform_for: None,
             // T2586: no loudness measure in flight at construction.
             loudness_measure_rx: None,
+            // T2666: no motion tracking in flight at construction.
+            motion_tracking_rx: None,
+            motion_tracking_pending: None,
+            motion_tracking_token: 0,
             font_rx: None,
             // T2323: disk-free seeds (see the field docs); `new`
             // overwrites the snapshot with the real stamp list.
@@ -19447,6 +20031,15 @@ impl NativeEditorApp {
         self.multicam_analysis_pending = None;
         self.multicam_analysis_token =
             next_multicam_analysis_token(self.multicam_analysis_token);
+        // T2666: likewise drop any in-flight motion tracking, flag
+        // its decoder to stop between frames, and invalidate its
+        // token (the detached worker's send then fails silently).
+        if let Some(pending) = self.motion_tracking_pending.take() {
+            pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.motion_tracking_rx = None;
+        self.motion_tracking_token =
+            next_motion_tracking_token(self.motion_tracking_token);
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -21644,6 +22237,323 @@ impl NativeEditorApp {
                 self.status_line = "Loudness measure failed".to_string();
             }
         }
+    }
+
+    /// Start motion tracking for the selected clip (T2666): the
+    /// entry point the future inspector Motion Tracking section's
+    /// Track button will call (that section, its props, and its
+    /// request flag are the STOP-reported `inspector.rs` hunk —
+    /// inspector code cannot call this fn directly, so the section
+    /// will latch a flag the app host consumes here, mirroring
+    /// `consume_loudness_measure_request`). Spawns the
+    /// single-flight worker ([`run_motion_tracking_job`]) over a
+    /// by-value snapshot built by [`motion_tracking_job_for_clip`]
+    /// — the `start_transcribe_worker` spawn pattern (T1293).
+    /// Returns `true` only when a worker was spawned; every
+    /// refusal is silent apart from its named `status_line` (no
+    /// selection, stale index, missing media file, no typed model
+    /// clip, unknown source dimensions/frame rate, retimed or
+    /// freeze clip, already in flight).
+    ///
+    /// Source geometry resolves pool-probe first, typed metadata
+    /// second (the `probed_clip_source_dimensions` verdict: typed
+    /// dims on pool-added items record the composition size, not a
+    /// probe result), then the project frame rate for fps; the web
+    /// signature embeds the typed media metadata when a library
+    /// item resolves, else a fingerprint built from the probed
+    /// values (tracking.rs signature-hazard note: a nested key
+    /// order web disagrees with reads back as stale, never corrupt).
+    pub(crate) fn start_motion_tracking_for_selected_clip(&mut self) -> bool {
+        if self.motion_tracking_rx.is_some() {
+            self.status_line = "Motion tracking already in progress".to_string();
+            return false;
+        }
+        let Some(idx) = self.selected_clip else {
+            self.status_line =
+                "Motion tracking failed: select a video clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Motion tracking failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line =
+                "Motion tracking failed: clip media file not found".to_string();
+            return false;
+        };
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Motion tracking failed: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Probed pool geometry first (owned snapshot; the pool
+        // borrow ends before the spawn below).
+        let pooled = self.media_pool.items().iter().find(|item| item.path == path);
+        let pooled_dims = pooled.and_then(|item| match (item.width, item.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+            _ => None,
+        });
+        let pooled_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let pooled_duration = pooled
+            .and_then(|item| item.duration_sec)
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        // Typed library item for this clip's media (dims fallback,
+        // frame rate, signature metadata/source-file).
+        let typed = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == model_clip.media_id)
+        });
+        let typed_dims = typed.and_then(|item| {
+            let width = u32::try_from(item.metadata.width).ok().filter(|w| *w > 0)?;
+            let height = u32::try_from(item.metadata.height).ok().filter(|h| *h > 0)?;
+            Some((width, height))
+        });
+        let typed_frame_rate = typed
+            .and_then(|item| Some(item.metadata.frame_rate))
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let Some((source_width, source_height)) = pooled_dims.or(typed_dims) else {
+            self.status_line =
+                "Motion tracking failed: clip source dimensions are unknown (probe the media first)"
+                    .to_string();
+            return false;
+        };
+        let Some(frame_rate) = pooled_frame_rate
+            .or(typed_frame_rate)
+            .or_else(|| {
+                let fps = self.transport.frame_rate();
+                fps.is_finite().then_some(fps).filter(|value| *value > 0.0)
+            })
+        else {
+            self.status_line =
+                "Motion tracking failed: clip frame rate is unknown".to_string();
+            return false;
+        };
+        let (media_metadata, source_file) = match typed {
+            Some(item) => (
+                serde_json::to_value(&item.metadata).unwrap_or_else(|_| serde_json::json!({})),
+                item.source_file
+                    .as_ref()
+                    .and_then(|source| serde_json::to_value(source).ok()),
+            ),
+            None => {
+                let file_size = std::fs::metadata(&path).map(|m| m.len() as f64).unwrap_or(0.0);
+                let fingerprint = crate::tracking::WebMediaMetadataFingerprint::new(
+                    pooled_duration.unwrap_or(0.0),
+                    source_width as f64,
+                    source_height as f64,
+                    frame_rate,
+                    String::new(),
+                    0.0,
+                    0.0,
+                    file_size,
+                );
+                (
+                    fingerprint
+                        .to_value()
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    None,
+                )
+            }
+        };
+        let mirror_duration = f64::from(self.timeline_clips[idx].duration_sec);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = match motion_tracking_job_for_clip(
+            &model_clip,
+            path,
+            source_width,
+            source_height,
+            frame_rate,
+            media_metadata,
+            source_file,
+            mirror_duration,
+            &next_motion_tracking_track_id(),
+            cancel.clone(),
+        ) {
+            Ok(job) => job,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let model_clip_id = Some(model_clip.id.clone());
+        let token = next_motion_tracking_token(self.motion_tracking_token);
+        self.motion_tracking_token = token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("motion-tracking".to_string())
+            .spawn(move || {
+                let result = run_motion_tracking_job(job);
+                let _ = tx.send(MotionTrackingOutcome {
+                    token,
+                    clip_index: idx,
+                    model_clip_id,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.motion_tracking_rx = Some(rx); // handle dropped, pool-style
+                self.motion_tracking_pending = Some(MotionTrackingPending {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: Some(model_clip.id),
+                    cancel,
+                });
+                self.status_line = "Tracking motion…".to_string();
+                true
+            }
+            Err(error) => {
+                self.status_line = format!(
+                    "Motion tracking failed: could not start worker thread: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Drain the motion-tracking worker (T2666), following the
+    /// `poll_loudness_measure` + `poll_multicam_audio_analysis`
+    /// patterns (T2586/T2594): `Empty` keeps the receiver and
+    /// schedules a repaint; a terminal arrival clears it. A
+    /// result is applied only when its token still matches the
+    /// pending snapshot AND the selection still resolves to the
+    /// very clip tracked — stale arrivals (selection moved,
+    /// rebuild/cancel invalidated the token) drop with the
+    /// changed-while-measuring status. Success stores the
+    /// analysis via [`crate::tracking::insert_tracking_analysis`]
+    /// into the typed clip's `metadata`
+    /// (`workspaceMotionTrackingAnalysis`), then marks dirty and
+    /// flushes the active sequence store; the status reports
+    /// tracked/total frames, mean confidence, and lost count
+    /// from the analysis data itself. Worker failures surface
+    /// their named message verbatim.
+    fn poll_motion_tracking(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.motion_tracking_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let pending = self.motion_tracking_pending.take();
+                let current = pending.as_ref().is_some_and(|p| {
+                    motion_tracking_is_current(Some(p.token), outcome.token)
+                        && p.clip_index == outcome.clip_index
+                        && p.model_clip_id == outcome.model_clip_id
+                }) && self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                if !current {
+                    self.status_line =
+                        "The clip changed while it was being tracked. Run motion tracking again."
+                            .to_string();
+                    return;
+                }
+                let outcome_clip_id = outcome.model_clip_id.clone();
+                match outcome.result {
+                    Ok(analysis) => {
+                        let total = analysis.data.keyframes.len();
+                        let lost = analysis.data.lost_frames.len();
+                        let mean_confidence = if analysis.data.confidence.is_empty() {
+                            0.0
+                        } else {
+                            analysis.data.confidence.iter().sum::<f64>()
+                                / analysis.data.confidence.len() as f64
+                        };
+                        let stored = self
+                            .store_motion_tracking_analysis(outcome_clip_id.as_deref(), analysis);
+                        if stored {
+                            self.status_line = format!(
+                                "Motion tracking stored: {} of {} frames tracked (mean confidence {:.2}, {} lost)",
+                                total.saturating_sub(lost),
+                                total,
+                                mean_confidence,
+                                lost
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        self.status_line = format!("Motion tracking failed: {message}");
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.motion_tracking_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(pending) = self.motion_tracking_pending.take() {
+                    pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.status_line = "Motion tracking failed".to_string();
+            }
+        }
+    }
+
+    /// Store one finished analysis on its typed clip (T2666):
+    /// insert under `workspaceMotionTrackingAnalysis` in the
+    /// clip's `metadata` object (a `Null`/absent metadata becomes
+    /// a fresh object inside the builder), then the commit tail —
+    /// `mark_dirty` (after the write, T1248 §0.2) +
+    /// `sync_active_sequence_to_store`. Returns `false` with the
+    /// named status when the typed clip no longer resolves or the
+    /// builder refuses the metadata shape.
+    fn store_motion_tracking_analysis(
+        &mut self,
+        model_clip_id: Option<&str>,
+        analysis: crate::tracking::TrackingAnalysis,
+    ) -> bool {
+        let Some(clip_id) = model_clip_id else {
+            self.status_line =
+                "Motion tracking failed: tracked clip has no typed model clip".to_string();
+            return false;
+        };
+        let Some(file) = self.project_file.as_mut() else {
+            self.status_line =
+                "Motion tracking failed: tracked clip is no longer available".to_string();
+            return false;
+        };
+        let mut stored = false;
+        let mut failure: Option<String> = None;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    let mut metadata = clip.metadata.clone().unwrap_or(Value::Null);
+                    match crate::tracking::insert_tracking_analysis(&mut metadata, &analysis) {
+                        Ok(()) => {
+                            clip.metadata = Some(metadata);
+                            stored = true;
+                        }
+                        Err(error) => failure = Some(error.to_string()),
+                    }
+                    break;
+                }
+            }
+            if stored || failure.is_some() {
+                break;
+            }
+        }
+        if let Some(message) = failure {
+            self.status_line = format!("Motion tracking failed: {message}");
+            return false;
+        }
+        if !stored {
+            self.status_line =
+                "Motion tracking failed: tracked clip is no longer available".to_string();
+            return false;
+        }
+        self.mark_dirty();
+        self.sync_active_sequence_to_store();
+        true
     }
 
     /// Normalize the selected clip's loudness to the Loudness
@@ -25251,6 +26161,23 @@ impl NativeEditorApp {
             // `poll_loudness_measure` (update-top drain). No-op
             // until the flag is latched.
             self.consume_loudness_measure_request();
+            // T2666: Motion Tracking Track-button request, consumed
+            // post-render beside the loudness consume above (flag
+            // always cleared); refusals/status are owned by
+            // `start_motion_tracking_for_selected_clip`.
+            let tracking_requested = self
+                .inspector_props
+                .as_mut()
+                .and_then(|props| props.motion_tracking.as_mut())
+                .map(|tracking| {
+                    let requested = tracking.track_requested;
+                    tracking.track_requested = false;
+                    requested
+                })
+                .unwrap_or(false);
+            if tracking_requested {
+                self.start_motion_tracking_for_selected_clip();
+            }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
             let normalize_requested = self
@@ -28649,6 +29576,11 @@ impl eframe::App for NativeEditorApp {
         // inspector is closed too). The worker itself starts at
         // the inspector host's post-render consume site.
         self.poll_loudness_measure(ctx);
+        // T2666: motion-tracking results poll beside the loudness
+        // drain (store the analysis on the typed clip; lands while
+        // the inspector is closed too). The worker itself starts
+        // from `start_motion_tracking_for_selected_clip`.
+        self.poll_motion_tracking(ctx);
         // T2594: dialog multicam audio-analysis results poll beside
         // the loudness drain; a landed result finishes the dialog
         // create from its snapshot even if the window was toggled
@@ -30645,6 +31577,341 @@ mod tests {
             "stale status: {}",
             app.status_line
         );
+    }
+
+    #[test]
+    fn motion_tracking_start_without_selection_spawns_nothing() {
+        // T2666: no selection refuses by name, no worker, no
+        // pending snapshot.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = None;
+        assert!(!app.start_motion_tracking_for_selected_clip());
+        assert!(app.motion_tracking_rx.is_none(), "no worker spawned");
+        assert!(app.motion_tracking_pending.is_none(), "no pending snapshot");
+        assert!(
+            app.status_line.contains("select a video clip"),
+            "refusal status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn motion_tracking_job_refuses_retimed_and_freeze_clips() {
+        // T2666 factored validation: plain 1x builds the expected
+        // skip/span/geometry/signature; every retime shape refuses
+        // by name before any spawn.
+        let mut clip = model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "T".to_string(),
+            0.0,
+            3.0,
+        );
+        clip.in_point = 0.5;
+        clip.out_point = 3.5;
+        let build = |clip: &model::Clip,
+                     width: u32,
+                     height: u32,
+                     fps: f64|
+         -> Result<MotionTrackingJob, String> {
+            motion_tracking_job_for_clip(
+                clip,
+                PathBuf::from("clip.mp4"),
+                width,
+                height,
+                fps,
+                serde_json::json!({"width": 1920, "height": 1080, "frameRate": 25}),
+                None,
+                3.0,
+                "track-1",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+        let job = build(&clip, 1920, 1080, 25.0).expect("plain 1x clip builds");
+        assert_eq!(job.skip_frames, 13, "round(0.5s * 25fps) head discard");
+        assert_eq!(job.max_frames, 75, "3s span at 25fps");
+        assert_eq!((job.analysis_width, job.analysis_height), (480, 270));
+        assert_eq!(job.initial_points.len(), 9, "centre 3x3 grid");
+        assert!(
+            job.initial_points
+                .iter()
+                .all(|p| (0.0..480.0).contains(&p.x) && (0.0..270.0).contains(&p.y)),
+            "points inside the analysis frame: {:?}",
+            job.initial_points
+        );
+        assert!(
+            job.signature.contains("\"mediaId\":\"media-1\""),
+            "web signature: {}",
+            job.signature
+        );
+        let mut retimed = clip.clone();
+        retimed.speed = Some(2.0);
+        assert!(
+            build(&retimed, 1920, 1080, 25.0)
+                .expect_err("2x refuses")
+                .contains("retimed to 2x"),
+            "speed refusal names the factor"
+        );
+        let mut explicit_1x = clip.clone();
+        explicit_1x.speed = Some(1.0);
+        assert!(build(&explicit_1x, 1920, 1080, 25.0).is_ok(), "explicit 1x builds");
+        let mut reversed = clip.clone();
+        reversed.reversed = Some(true);
+        assert!(
+            build(&reversed, 1920, 1080, 25.0)
+                .expect_err("reversed refuses")
+                .contains("reversed")
+        );
+        let mut keyframed = clip.clone();
+        keyframed.speed_keyframes = Some(vec![model::SpeedKeyframe {
+            id: "sk1".to_string(),
+            time: 0.0,
+            speed: 2.0,
+            easing: "linear".to_string(),
+            extra: BTreeMap::new(),
+        }]);
+        assert!(
+            build(&keyframed, 1920, 1080, 25.0)
+                .expect_err("speed keyframes refuse")
+                .contains("speed keyframes")
+        );
+        let mut frozen = clip.clone();
+        frozen.freeze_frames = Some(vec![model::FreezeFrame {
+            id: "ff1".to_string(),
+            clip_id: "clip-1".to_string(),
+            source_time: 1.0,
+            start_time: 0.0,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        }]);
+        assert!(
+            build(&frozen, 1920, 1080, 25.0)
+                .expect_err("freeze frames refuse")
+                .contains("freeze frames")
+        );
+        let mut freeze_shape = clip.clone();
+        freeze_shape.in_point = 1.0;
+        freeze_shape.out_point = 1.0;
+        assert!(
+            build(&freeze_shape, 1920, 1080, 25.0)
+                .expect_err("in == out refuses")
+                .contains("freeze-frame")
+        );
+        assert!(
+            build(&clip, 0, 1080, 25.0)
+                .expect_err("zero width refuses")
+                .contains("dimensions are unknown")
+        );
+        assert!(
+            build(&clip, 1920, 1080, 0.0)
+                .expect_err("zero fps refuses")
+                .contains("frame rate is unknown")
+        );
+    }
+
+    #[test]
+    fn poll_motion_tracking_stores_analysis_and_drops_stale() {
+        // T2666: a current arrival stores under
+        // `workspaceMotionTrackingAnalysis`, dirties, and reports
+        // tracked/total + mean confidence; a superseded-token
+        // arrival drops without touching the stored analysis.
+        let make_analysis = |confidence: f64| {
+            let samples = vec![
+                crate::tracking::FrameTransformSample {
+                    frame: 0,
+                    position: crate::tracking::Point2::new(50.0, 60.0),
+                    scale: 1.0,
+                    rotation_degrees: 0.0,
+                    confidence: confidence as f32,
+                    lost: false,
+                    tracked_points: 9,
+                },
+                crate::tracking::FrameTransformSample {
+                    frame: 1,
+                    position: crate::tracking::Point2::new(50.0, 60.0),
+                    scale: 1.0,
+                    rotation_degrees: 0.0,
+                    confidence: 0.6,
+                    lost: true,
+                    tracked_points: 0,
+                },
+            ];
+            crate::tracking::build_tracking_analysis(
+                "track-1",
+                "clip-insp",
+                "sig-test",
+                25.0,
+                crate::tracking::TrackingRegion {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                &samples,
+                1.0,
+                1.0,
+                None,
+            )
+            .expect("build analysis")
+        };
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        assert!(!app.dirty, "fixture starts clean");
+        let pending = |token: u64| MotionTrackingPending {
+            token,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(MotionTrackingOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_analysis(0.8)),
+        })
+        .expect("send outcome");
+        app.motion_tracking_pending = Some(pending(7));
+        app.motion_tracking_rx = Some(rx);
+        app.poll_motion_tracking(&egui::Context::default());
+        assert!(app.dirty, "store marks dirty");
+        assert!(app.motion_tracking_rx.is_none(), "receiver drained");
+        assert!(app.motion_tracking_pending.is_none(), "pending cleared");
+        let metadata = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .metadata
+            .clone()
+            .expect("metadata stored");
+        let stored = crate::tracking::get_tracking_analysis(&metadata)
+            .expect("analysis reads back from clip metadata");
+        assert_eq!(stored.data.keyframes.len(), 2);
+        // Sample confidences are f32 in tracking.rs; compare with
+        // tolerance rather than exact f64 equality.
+        assert!(
+            (stored.data.confidence[0] - 0.8).abs() < 1e-6
+                && (stored.data.confidence[1] - 0.6).abs() < 1e-6,
+            "stored confidences: {:?}",
+            stored.data.confidence
+        );
+        assert!(
+            app.status_line.contains("1 of 2 frames tracked"),
+            "tracked status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("mean confidence 0.70"),
+            "mean confidence status: {}",
+            app.status_line
+        );
+        // Stale arrival: pending token moved on (8) while an old
+        // worker (7) lands a different analysis.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(MotionTrackingOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_analysis(0.2)),
+        })
+        .expect("send stale outcome");
+        app.motion_tracking_pending = Some(pending(8));
+        app.motion_tracking_rx = Some(rx);
+        app.poll_motion_tracking(&egui::Context::default());
+        assert!(
+            app.status_line
+                .contains("changed while it was being tracked"),
+            "stale status: {}",
+            app.status_line
+        );
+        let metadata = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .metadata
+            .clone()
+            .expect("metadata retained");
+        let stored = crate::tracking::get_tracking_analysis(&metadata)
+            .expect("original analysis retained");
+        assert!(
+            (stored.data.confidence[0] - 0.8).abs() < 1e-6,
+            "stale result dropped: {:?}",
+            stored.data.confidence
+        );
+        // Token helpers (T2666, multicam mirror): wrapping skip-0.
+        assert_eq!(next_motion_tracking_token(0), 1);
+        assert_eq!(next_motion_tracking_token(u64::MAX), 1);
+        assert!(motion_tracking_is_current(Some(7), 7));
+        assert!(!motion_tracking_is_current(Some(8), 7));
+        assert!(!motion_tracking_is_current(None, 7));
+    }
+
+    #[test]
+    fn motion_tracking_frame_source_skips_caps_and_cancels() {
+        // T2666: the decoder source discards the skip head, emits
+        // at most the cap, then ends; a set cancel flag or a past
+        // deadline refuses instead of emitting.
+        use crate::tracking::GrayFrameSource as _;
+        use std::io::Cursor;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut source = MotionTrackingFrameSource::new(
+            Cursor::new(vec![10_u8, 20, 30, 40, 50, 60]),
+            None,
+            2,
+            1,
+            1,
+            1,
+            None,
+            cancel,
+        );
+        let first = source
+            .next_frame()
+            .expect("first frame arrives")
+            .expect("first frame decodes");
+        assert_eq!(first.data, vec![30.0, 40.0], "skip head discarded");
+        assert!(source.next_frame().is_none(), "cap reached: stream ends");
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut source = MotionTrackingFrameSource::new(
+            Cursor::new(vec![1_u8, 2]),
+            None,
+            2,
+            1,
+            0,
+            3,
+            None,
+            cancelled,
+        );
+        match source.next_frame() {
+            Some(Err(crate::tracking::TrackingError::Source(message))) => {
+                assert!(message.contains("cancelled"), "cancel named: {message}");
+            }
+            other => panic!("cancel must refuse, got {other:?}"),
+        }
+        let mut source = MotionTrackingFrameSource::new(
+            Cursor::new(vec![1_u8, 2]),
+            None,
+            2,
+            1,
+            0,
+            3,
+            Some(Instant::now() - Duration::from_secs(1)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        match source.next_frame() {
+            Some(Err(crate::tracking::TrackingError::Source(message))) => {
+                assert!(message.contains("timed out"), "timeout named: {message}");
+            }
+            other => panic!("past deadline must refuse, got {other:?}"),
+        }
     }
 
     #[test]

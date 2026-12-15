@@ -2171,6 +2171,14 @@ pub struct ClipPropsView {
     /// [`sanitize_loudness_props`] (target clamped `-40..=-5` LUFS,
     /// non-finite readouts dropped to `None`).
     pub loudness: Option<LoudnessProps>,
+    /// Motion-tracking snapshot (T2666): the Track-button request
+    /// flag only. The app host clears it spawning the decode/track
+    /// worker (`start_motion_tracking_for_selected_clip`); the
+    /// stored analysis lives on the typed clip's metadata, not
+    /// here. Preserved by sanitize like
+    /// [`LoudnessProps::measure_requested`]; not in `changed_fields`,
+    /// never written by `apply_to_model_clip`.
+    pub motion_tracking: Option<MotionTrackingProps>,
     /// Mask snapshot for the Masking section (T2599, migration
     /// 3.5.7): this clip's masks as a read-only readout (kind,
     /// path points, feathering / expansion / opacity, inverted,
@@ -2529,6 +2537,7 @@ impl ClipPropsView {
             multicam: None,
             crop: None,
             loudness: None,
+            motion_tracking: None,
             masks: None,
             greenscreen: None,
             blend: None,
@@ -3004,6 +3013,7 @@ impl ClipPropsView {
             // (see `loudness`); the app host replaces the readouts
             // from the source media item's measured `LoudnormStats`.
             loudness: loudness_props_from_model_clip(clip),
+            motion_tracking: motion_tracking_props_from_model_clip(clip),
             // Mask snapshot (T2599): seeded *unresolved* here —
             // masks are project-level data (the typed
             // `Project.masks` carrier) and this context has no
@@ -7015,6 +7025,44 @@ fn sanitize_loudness_readout(value: Option<f64>) -> Option<f64> {
         .map(|v| if v == 0.0 { 0.0 } else { v })
 }
 
+/// Motion-tracking snapshot (T2666): the Track-button request
+/// flag only. The app host clears it spawning the decode/track
+/// worker (`start_motion_tracking_for_selected_clip`); the stored
+/// analysis lives on the typed clip's metadata, not here.
+/// Preserved by sanitize like `LoudnessProps::measure_requested`;
+/// not in `changed_fields`, never written by `apply_to_model_clip`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionTrackingProps {
+    pub track_requested: bool,
+}
+
+impl Default for MotionTrackingProps {
+    fn default() -> Self {
+        Self {
+            track_requested: false,
+        }
+    }
+}
+
+pub fn motion_tracking_props_from_model_clip(_clip: &model::Clip) -> Option<MotionTrackingProps> {
+    Some(MotionTrackingProps::default())
+}
+
+pub const MOTION_TRACKING_APPLY_NOTE: &str =
+    "Tracks the centre region at 1x speed; results are stored on the clip. \
+     Retimed, reversed, and freeze-frame clips are refused.";
+
+pub fn render_motion_tracking_section(ui: &mut egui::Ui, tracking: &mut MotionTrackingProps) {
+    let _ = egui::CollapsingHeader::new("Motion Tracking")
+        .default_open(true)
+        .show(ui, |ui| {
+            if ui.button("Track motion").clicked() {
+                tracking.track_requested = true;
+            }
+            ui.label(egui::RichText::new(MOTION_TRACKING_APPLY_NOTE).small().weak());
+        });
+}
+
 /// Loudness snapshot for the Loudness section (T2582, migration
 /// 3.5.11): the measured readouts seeded for this clip (integrated
 /// loudness, true peak, loudness range — the
@@ -8574,6 +8622,16 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     if let Some(masks) = clip.masks.as_mut() {
                         render_mask_section(ui, masks);
                     }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Motion Tracking (T2666): after Masking; the Track
+            // button sets a one-shot flag the app host consumes to
+            // spawn the decode/track worker.
+            if clip.kind.is_visual() {
+                if let Some(tracking) = clip.motion_tracking.as_mut() {
+                    render_motion_tracking_section(ui, tracking);
                     ui.add_space(8.0);
                 }
             }

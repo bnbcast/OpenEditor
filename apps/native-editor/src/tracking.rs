@@ -31,6 +31,19 @@
 //! no ffmpeg spawn, no app/inspector wiring, no apply/materialization.
 //! The caller supplies decoded grayscale frames.
 //!
+//! Planar core (T2667): normalised-DLT homography estimation and
+//! seeded RANSAC ported from `planar-homography.ts:82-226`, a session
+//! runner ported from `PlanarTrackSession` in `planar-track.ts:224-308`
+//! (Shi-Tomasi anchor features inside the corner quad, per-step LK via
+//! [`track_points_pair_with_config`], anchor->current RANSAC, direct
+//! anchor-frame refinement/refit, feature replenishment, hold-last on
+//! loss), the `workspacePlanarTrackAnalysis` storage shape from
+//! `planar-track-edit.ts:10-20` / `planar-track.ts:313-328`, and a
+//! mask-mode-only application builder mirroring
+//! `maskFollow` in `planar-track-apply.ts:145-154` (builder only: it
+//! returns the application envelope plus a `ProjectMask` value, it
+//! does not insert anything into a project).
+//!
 //! STOP (decode wiring, deferred to app slice): a future app worker must
 //! spawn ONE ffmpeg sequentially (the `waveform.rs` `decode_args` /
 //! streaming pattern), decoding at the 480 px analysis cap to 8-bit
@@ -59,8 +72,10 @@
 //! web's insertion order, web treats the analysis as stale and returns
 //! null ("track again") rather than corrupting the project.
 
+use crate::model::{BezierPath, BezierPoint, MaskKeyframe, ProjectMask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
@@ -653,7 +668,7 @@ fn track_points_on_pyramids(
             config.max_iterations,
         );
         let fb_error = back.map(|b| b.pos.distance_to(point));
-        let quality = ncc_patch_score(prev_levels[0], cur_levels[0], point, fwd.pos, 3);
+        let quality = ncc_patch_score(&prev_levels[0], &cur_levels[0], point, fwd.pos, 3);
         let tracked = fwd.error <= config.max_mean_abs_err
             && fb_error.map(|e| e <= config.fb_tolerance).unwrap_or(false)
             && quality >= config.min_ncc;
@@ -1985,6 +2000,1866 @@ pub fn tracking_point_at(data: &TrackingData, frame: f64) -> Option<TrackingPoin
     })
 }
 
+/* ----------------------- planar homography core -----------------------
+ * Port of `packages/core/src/video/planar-homography.ts`: row-major
+ * 3x3 homographies stored as 9 numbers with h[8] normalised to 1
+ * where possible, Hartley-normalised DLT (`estimateHomography`
+ * 82-101), Gaussian elimination with partial pivoting (`solve`
+ * 54-76), quad helpers (115-148) and deterministic mulberry32-seeded
+ * RANSAC (`ransacHomography` 182-226, `seededRandom` 151-160).
+ */
+
+/// Four corners, clockwise from the top left: TL, TR, BR, BL
+/// (web `Quad`, `planar-homography.ts:11`).
+pub type Quad = [Point2; 4];
+
+/// A point correspondence `from -> to` (web `PointPair`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointPair {
+    pub from: Point2,
+    pub to: Point2,
+}
+
+/// Row-major 3x3 homography, 9 numbers, h[8] normalised to 1 where
+/// possible (web `Homography`, `planar-homography.ts:4-7`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Homography(pub [f64; 9]);
+
+impl Homography {
+    pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
+    pub fn new(m: [f64; 9]) -> Self {
+        normalised_homography(m)
+    }
+
+    pub fn apply(&self, point: Point2) -> Point2 {
+        apply_homography(self, point)
+    }
+
+    pub fn invert(&self) -> Option<Self> {
+        invert_homography(self)
+    }
+
+    pub fn multiply(&self, other: &Self) -> Self {
+        multiply_homography(self, other)
+    }
+}
+
+fn normalised_homography(r: [f64; 9]) -> Homography {
+    let s = if r[8].abs() > 1e-12 { r[8] } else { 1.0 };
+    let mut out = [0.0f64; 9];
+    for (i, v) in r.iter().enumerate() {
+        out[i] = v / s;
+    }
+    Homography(out)
+}
+
+/// Apply a homography to a point (web `applyHomography:15-19`; the
+/// web denominator guard maps |w| < 1e-12 to +1e-12). Result may be
+/// non-finite for points on the horizon line; callers check.
+pub fn apply_homography(h: &Homography, p: Point2) -> Point2 {
+    let (x, y) = (p.x as f64, p.y as f64);
+    let w = h.0[6] * x + h.0[7] * y + h.0[8];
+    let d = if w.abs() < 1e-12 { 1e-12 } else { w };
+    Point2::new(
+        ((h.0[0] * x + h.0[1] * y + h.0[2]) / d) as f32,
+        ((h.0[3] * x + h.0[4] * y + h.0[5]) / d) as f32,
+    )
+}
+
+/// Matrix product `a * b`, renormalised (web `multiplyHomography`).
+pub fn multiply_homography(a: &Homography, b: &Homography) -> Homography {
+    let mut r = [0.0f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            for k in 0..3 {
+                r[i * 3 + j] += a.0[i * 3 + k] * b.0[k * 3 + j];
+            }
+        }
+    }
+    normalised_homography(r)
+}
+
+/// Inverse homography (web `invertHomography:32-39`); `None` when the
+/// determinant vanishes (`|det| < 1e-14`, web does not threshold
+/// scale otherwise).
+pub fn invert_homography(h: &Homography) -> Option<Homography> {
+    let [a, b, c, d, e, f, g, i, j] = h.0;
+    let big_a = e * j - f * i;
+    let big_b = -(d * j - f * g);
+    let big_c = d * i - e * g;
+    let det = a * big_a + b * big_b + c * big_c;
+    if !det.is_finite() || det.abs() < 1e-14 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    Some(normalised_homography([
+        big_a * inv,
+        (c * i - b * j) * inv,
+        (b * f - c * e) * inv,
+        big_b * inv,
+        (a * j - c * g) * inv,
+        (c * d - a * f) * inv,
+        big_c * inv,
+        (b * g - a * i) * inv,
+        (a * e - b * d) * inv,
+    ]))
+}
+
+/// Hartley normalisation (web `similarity:42-51`): translate to the
+/// centroid and scale so the mean distance is sqrt(2).
+fn hartley_similarity(points: &[Point2]) -> ([f64; 9], Vec<(f64, f64)>) {
+    let n = points.len() as f64;
+    let (mut cx, mut cy) = (0.0f64, 0.0f64);
+    for p in points {
+        cx += p.x as f64 / n;
+        cy += p.y as f64 / n;
+    }
+    let mut mean = 0.0f64;
+    for p in points {
+        mean += ((p.x as f64 - cx).powi(2) + (p.y as f64 - cy).powi(2)).sqrt() / n;
+    }
+    let s = if mean > 1e-12 { std::f64::consts::SQRT_2 / mean } else { 1.0 };
+    (
+        [s, 0.0, -s * cx, 0.0, s, -s * cy, 0.0, 0.0, 1.0],
+        points.iter().map(|p| ((p.x as f64 - cx) * s, (p.y as f64 - cy) * s)).collect(),
+    )
+}
+
+/// Solve an 8x8 system by Gaussian elimination with partial pivoting
+/// (web `solve:54-76`); `None` when a pivot drops below 1e-12.
+fn solve_8x8(mut matrix: [[f64; 8]; 8], mut rhs: [f64; 8]) -> Option<[f64; 8]> {
+    let n = 8usize;
+    for col in 0..n {
+        let mut pivot = col;
+        for row in (col + 1)..n {
+            if matrix[row][col].abs() > matrix[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if matrix[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        matrix.swap(col, pivot);
+        rhs.swap(col, pivot);
+        for row in (col + 1)..n {
+            let f = matrix[row][col] / matrix[col][col];
+            if f == 0.0 {
+                continue;
+            }
+            for k in col..n {
+                matrix[row][k] -= f * matrix[col][k];
+            }
+            rhs[row] -= f * rhs[col];
+        }
+    }
+    let mut x = [0.0f64; 8];
+    for row in (0..n).rev() {
+        let mut sum = rhs[row];
+        for k in (row + 1)..n {
+            sum -= matrix[row][k] * x[k];
+        }
+        x[row] = sum / matrix[row][row];
+    }
+    Some(x)
+}
+
+fn accumulate_dlt_row(ata: &mut [[f64; 8]; 8], atb: &mut [f64; 8], row: [f64; 8], b: f64) {
+    for i in 0..8 {
+        atb[i] += row[i] * b;
+        for j in 0..8 {
+            ata[i][j] += row[i] * row[j];
+        }
+    }
+}
+
+/// Least-squares homography mapping `from` to `to` (exact for four
+/// points), web `estimateHomography:82-101`: Hartley-normalised DLT
+/// fixing h22 = 1 and solving the 8x8 normal equations. `None` for
+/// fewer than 4 pairs, non-finite input, or degenerate (collinear /
+/// repeated) point sets where the normal equations are singular.
+pub fn estimate_homography(pairs: &[PointPair]) -> Option<Homography> {
+    if pairs.len() < 4 {
+        return None;
+    }
+    if !pairs.iter().all(|p| p.from.is_finite() && p.to.is_finite()) {
+        return None;
+    }
+    let from_pts: Vec<Point2> = pairs.iter().map(|p| p.from).collect();
+    let to_pts: Vec<Point2> = pairs.iter().map(|p| p.to).collect();
+    let (src_t, src_points) = hartley_similarity(&from_pts);
+    let (dst_t, dst_points) = hartley_similarity(&to_pts);
+    let mut ata = [[0.0f64; 8]; 8];
+    let mut atb = [0.0f64; 8];
+    for k in 0..pairs.len() {
+        let (x, y) = src_points[k];
+        let (u, v) = dst_points[k];
+        accumulate_dlt_row(&mut ata, &mut atb, [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y], u);
+        accumulate_dlt_row(&mut ata, &mut atb, [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y], v);
+    }
+    let sol = solve_8x8(ata, atb)?;
+    if !sol.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let hn = Homography([sol[0], sol[1], sol[2], sol[3], sol[4], sol[5], sol[6], sol[7], 1.0]);
+    let inverse = invert_homography(&Homography(dst_t))?;
+    let h = multiply_homography(&multiply_homography(&inverse, &hn), &Homography(src_t));
+    if h.0.iter().all(|v| v.is_finite()) {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+/// Eight-number corner list to a quad (web `cornersToQuad:31-33`):
+/// `x0 y0 (TL) x1 y1 (TR) x2 y2 (BR) x3 y3 (BL)`.
+pub fn corners_to_quad(c: &[f64; 8]) -> Quad {
+    [
+        Point2::new(c[0] as f32, c[1] as f32),
+        Point2::new(c[2] as f32, c[3] as f32),
+        Point2::new(c[4] as f32, c[5] as f32),
+        Point2::new(c[6] as f32, c[7] as f32),
+    ]
+}
+
+/// Quad to its eight-number corner list (web `quadToCorners:34`).
+pub fn quad_to_corners(q: &Quad) -> [f64; 8] {
+    [
+        q[0].x as f64, q[0].y as f64, q[1].x as f64, q[1].y as f64, q[2].x as f64, q[2].y as f64,
+        q[3].x as f64, q[3].y as f64,
+    ]
+}
+
+/// Signed shoelace area (web `quadArea:120-124`).
+pub fn quad_area(quad: &Quad) -> f64 {
+    let mut a = 0.0f64;
+    for i in 0..4 {
+        let (p, q) = (quad[i], quad[(i + 1) % 4]);
+        a += p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64;
+    }
+    a / 2.0
+}
+
+/// True for a non-degenerate convex quad with consistent winding
+/// (web `isConvexQuad:127-137`; zero-cross tolerance 1e-9).
+pub fn is_convex_quad(quad: &Quad) -> bool {
+    let mut sign = 0.0f64;
+    for i in 0..4 {
+        let (a, b, c) = (quad[i], quad[(i + 1) % 4], quad[(i + 2) % 4]);
+        let cross = (b.x - a.x) as f64 * (c.y - b.y) as f64 - (b.y - a.y) as f64 * (c.x - b.x) as f64;
+        if !cross.is_finite() || cross.abs() < 1e-9 {
+            return false;
+        }
+        let s = cross.signum();
+        if sign == 0.0 {
+            sign = s;
+        } else if s != sign {
+            return false;
+        }
+    }
+    true
+}
+
+/// Point-in-quad test (web `pointInQuad:139-148`).
+pub fn point_in_quad(quad: &Quad, p: Point2) -> bool {
+    let mut sign = 0.0f64;
+    for i in 0..4 {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        let cross = (b.x - a.x) as f64 * (p.y - a.y) as f64 - (b.y - a.y) as f64 * (p.x - a.x) as f64;
+        if !cross.is_finite() {
+            return false;
+        }
+        let s = cross.signum();
+        if s != 0.0 {
+            if sign == 0.0 {
+                sign = s;
+            } else if s != sign {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Push a quad through a homography (web `transformQuad:115-117`).
+pub fn transform_quad(h: &Homography, quad: &Quad) -> Quad {
+    [
+        apply_homography(h, quad[0]),
+        apply_homography(h, quad[1]),
+        apply_homography(h, quad[2]),
+        apply_homography(h, quad[3]),
+    ]
+}
+
+/// Homography taking the unit square (0,0)(1,0)(1,1)(0,1) to `quad`
+/// (web `squareToQuad:104-109`).
+pub fn square_to_quad(quad: &Quad) -> Option<Homography> {
+    estimate_homography(&[
+        PointPair { from: Point2::new(0.0, 0.0), to: quad[0] },
+        PointPair { from: Point2::new(1.0, 0.0), to: quad[1] },
+        PointPair { from: Point2::new(1.0, 1.0), to: quad[2] },
+        PointPair { from: Point2::new(0.0, 1.0), to: quad[3] },
+    ])
+}
+
+/// Homography between two quads (web `homographyBetweenQuads:111-113`).
+pub fn homography_between_quads(from: &Quad, to: &Quad) -> Option<Homography> {
+    let pairs: Vec<PointPair> = from.iter().zip(to.iter()).map(|(&f, &t)| PointPair { from: f, to: t }).collect();
+    estimate_homography(&pairs)
+}
+
+/// Deterministic mulberry32 PRNG (web `seededRandom:151-160`), so a
+/// track is identical on every run and machine. Values in `0..1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeededRandom {
+    state: u32,
+}
+
+impl SeededRandom {
+    pub fn new(seed: u32) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x6d2b79f5);
+        let mut t = self.state;
+        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+        let add = (t ^ (t >> 7)).wrapping_mul(t | 61);
+        t ^= t.wrapping_add(add);
+        ((t ^ (t >> 14)) as f64) / 4294967296.0
+    }
+}
+
+/// Web-analog constructor for [`SeededRandom`] (`seededRandom(seed)`).
+pub fn seeded_random(seed: u32) -> SeededRandom {
+    SeededRandom::new(seed)
+}
+
+/// RANSAC tuning (web `RansacOptions:162-168` defaults: threshold 2,
+/// 200 iterations, seed 1, minInliers 6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RansacHomographyOptions {
+    /// Reprojection error (px, `to` space) under which a pair is an inlier.
+    pub threshold: f64,
+    pub iterations: usize,
+    pub seed: u32,
+    pub min_inliers: usize,
+}
+
+impl Default for RansacHomographyOptions {
+    fn default() -> Self {
+        Self { threshold: 2.0, iterations: 200, seed: 1, min_inliers: 6 }
+    }
+}
+
+/// RANSAC outcome (web `RansacResult:169`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RansacHomographyResult {
+    pub homography: Homography,
+    pub inliers: Vec<bool>,
+    pub inlier_count: usize,
+    /// RMS reprojection error over the final inliers, px.
+    pub rms_error: f64,
+}
+
+/// Reject near-degenerate minimal samples (web `spread:172-179`):
+/// pairwise distances and consecutive triples must not collapse.
+fn ransac_sample_spread(sample: &[Point2]) -> bool {
+    if sample.len() != 4 {
+        return false;
+    }
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if sample[i].distance_to(sample[j]) as f64 < 1e-3 {
+                return false;
+            }
+        }
+    }
+    for i in 0..4 {
+        let (a, b, c) = (sample[i], sample[(i + 1) % 4], sample[(i + 2) % 4]);
+        let cross = (b.x - a.x) as f64 * (c.y - a.y) as f64 - (b.y - a.y) as f64 * (c.x - a.x) as f64;
+        if cross.abs() < 1e-3 {
+            return false;
+        }
+    }
+    true
+}
+
+fn homography_inlier_flags(h: &Homography, pairs: &[PointPair], threshold_sq: f64) -> (usize, Vec<bool>) {
+    let mut flags = Vec::with_capacity(pairs.len());
+    let mut count = 0usize;
+    for p in pairs {
+        let q = apply_homography(h, p.from);
+        let dx = q.x as f64 - p.to.x as f64;
+        let dy = q.y as f64 - p.to.y as f64;
+        let ok = dx * dx + dy * dy <= threshold_sq;
+        flags.push(ok);
+        if ok {
+            count += 1;
+        }
+    }
+    (count, flags)
+}
+
+/// RANSAC over point pairs with a final least-squares refit on the
+/// inliers (web `ransacHomography:182-226`), deterministic for a
+/// given seed. Four pairs take the exact DLT; larger sets draw
+/// seeded minimal 4-subsets (spreads-checked), keep the largest
+/// consensus, and keep the refit only when it does not lose inliers.
+/// Iterations are bounded (capped at 2000). `None` below 4 pairs,
+/// when no sample is non-degenerate, or when the best consensus is
+/// under `min(min_inliers, n)`.
+pub fn ransac_homography(pairs: &[PointPair], options: &RansacHomographyOptions) -> Option<RansacHomographyResult> {
+    let n = pairs.len();
+    if n < 4 || !options.threshold.is_finite() || options.threshold < 0.0 {
+        return None;
+    }
+    if !pairs.iter().all(|p| p.from.is_finite() && p.to.is_finite()) {
+        return None;
+    }
+    let threshold_sq = options.threshold * options.threshold;
+    let iterations = options.iterations.min(2000);
+    let mut rand = seeded_random(options.seed);
+    let mut best: Option<(Homography, usize, Vec<bool>)> = None;
+    if n == 4 {
+        let h = estimate_homography(pairs)?;
+        let (count, flags) = homography_inlier_flags(&h, pairs, threshold_sq);
+        best = Some((h, count, flags));
+    } else {
+        for _ in 0..iterations {
+            let mut picks: Vec<usize> = Vec::with_capacity(4);
+            while picks.len() < 4 {
+                let idx = ((rand.next_f64() * n as f64).floor() as usize).min(n - 1);
+                if !picks.contains(&idx) {
+                    picks.push(idx);
+                }
+            }
+            let sample: Vec<PointPair> = picks.iter().map(|&i| pairs[i]).collect();
+            let from_pts: Vec<Point2> = sample.iter().map(|p| p.from).collect();
+            let to_pts: Vec<Point2> = sample.iter().map(|p| p.to).collect();
+            if !ransac_sample_spread(&from_pts) || !ransac_sample_spread(&to_pts) {
+                continue;
+            }
+            let Some(h) = estimate_homography(&sample) else { continue };
+            let (count, flags) = homography_inlier_flags(&h, pairs, threshold_sq);
+            if best.as_ref().map(|b| count > b.1).unwrap_or(true) {
+                best = Some((h, count, flags));
+            }
+            if best.as_ref().map(|b| b.1).unwrap_or(0) == n {
+                break;
+            }
+        }
+    }
+    let (mut h, mut count, mut flags) = best?;
+    if count < options.min_inliers.min(n) {
+        return None;
+    }
+    let inlier_pairs: Vec<PointPair> = pairs.iter().zip(flags.iter()).filter(|(_, &ok)| ok).map(|(p, _)| *p).collect();
+    if let Some(refit) = estimate_homography(&inlier_pairs) {
+        let (refit_count, refit_flags) = homography_inlier_flags(&refit, pairs, threshold_sq);
+        if refit_count >= count {
+            h = refit;
+            count = refit_count;
+            flags = refit_flags;
+        }
+    }
+    let mut sum = 0.0f64;
+    for (i, p) in pairs.iter().enumerate() {
+        if flags[i] {
+            let q = apply_homography(&h, p.from);
+            sum += (q.x as f64 - p.to.x as f64).powi(2) + (q.y as f64 - p.to.y as f64).powi(2);
+        }
+    }
+    Some(RansacHomographyResult {
+        rms_error: (sum / (count.max(1) as f64)).sqrt(),
+        homography: h,
+        inliers: flags,
+        inlier_count: count,
+    })
+}
+
+/* ------------------------- planar feature layer -------------------------
+ * Shi-Tomasi detection (`detectFeatures`, `planar-track.ts:67-110`),
+ * direct anchor-frame refinement (`refineToReference:171-208` with
+ * `jacobianAt:210-213`) and the session runner
+ * (`PlanarTrackSession:224-308`). Per-step point/corner propagation
+ * reuses the slice-1 pyramidal LK (`track_points_pair_with_config`:
+ * FB tolerance 1.2 px, mean-residual gate 24, NCC gate). Note the web
+ * model is NOT "track the 4 corners": anchor features inside the
+ * quad are tracked, RANSAC fits anchor->current, and the corners are
+ * the anchor quad pushed through that homography. The tracked-corner
+ * homography is kept only as a fallback below.
+ */
+
+/// Minimum anchor features for a fit (web `MIN_POINTS`, planar-track.ts:219).
+pub const PLANAR_MIN_POINTS: usize = 8;
+/// Replenishment target (web `TARGET_POINTS:218`).
+pub const PLANAR_TARGET_POINTS: usize = 100;
+/// Initial detection cap (web `detectFeatures` default maxPoints 160).
+pub const PLANAR_MAX_DETECT_POINTS: usize = 160;
+/// First-pass RANSAC threshold in px (web `RANSAC_THRESHOLD:222`).
+pub const PLANAR_RANSAC_THRESHOLD: f64 = 1.6;
+/// Anchor-refit RANSAC threshold in px (web refit call: threshold 1).
+pub const PLANAR_REFIT_THRESHOLD: f64 = 1.0;
+/// First-pass RANSAC iterations (web: 150).
+pub const PLANAR_RANSAC_ITERATIONS: usize = 150;
+/// Anchor-refit RANSAC iterations (web: 120).
+pub const PLANAR_REFIT_ITERATIONS: usize = 120;
+/// Mean-absolute-residual gates (web `MAX_ERR = 24`, planar-track.ts:221);
+/// the slice-1 TrackConfig default carries the same value.
+pub const PLANAR_MAX_ERR: f32 = 24.0;
+
+/// Shi-Tomasi features inside `quad`, at most one per grid cell so
+/// they spread over the surface (web `detectFeatures:67-110`):
+/// structure-tensor minimum eigenvalue over a 5x5 window, local-max
+/// 3x3 peaks above `quality` of the peak score, `pointInQuad` and
+/// avoid-radius filtering, best-per-cell, sorted by score desc then
+/// y then x. Deterministic. Integer pixel positions.
+pub fn detect_planar_features(
+    gray: &GrayFrame,
+    quad: &Quad,
+    max_points: usize,
+    quality: f64,
+    avoid: &[Point2],
+    avoid_radius: f32,
+) -> Vec<Point2> {
+    if max_points == 0 || gray.width == 0 || gray.height == 0 || !quality.is_finite() || quality < 0.0 {
+        return Vec::new();
+    }
+    if !quad.iter().all(|p| p.is_finite()) {
+        return Vec::new();
+    }
+    let margin = 9i64;
+    let min_x = quad.iter().map(|p| p.x.floor() as i64).min().unwrap_or(0);
+    let max_x = quad.iter().map(|p| p.x.ceil() as i64).max().unwrap_or(0);
+    let min_y = quad.iter().map(|p| p.y.floor() as i64).min().unwrap_or(0);
+    let max_y = quad.iter().map(|p| p.y.ceil() as i64).max().unwrap_or(0);
+    let x0 = margin.max(min_x);
+    let x1 = (gray.width as i64 - margin - 1).min(max_x);
+    let y0 = margin.max(min_y);
+    let y1 = (gray.height as i64 - margin - 1).min(max_y);
+    if x1 - x0 < 8 || y1 - y0 < 8 {
+        return Vec::new();
+    }
+    let bw = (x1 - x0 + 1) as usize;
+    let bh = (y1 - y0 + 1) as usize;
+    let Some(len) = bw.checked_mul(bh) else { return Vec::new() };
+    let w = gray.width as usize;
+    if gray.data.len() != w * gray.height as usize {
+        return Vec::new();
+    }
+    let mut gx_img = vec![0.0f32; len];
+    let mut gy_img = vec![0.0f32; len];
+    for yy in 0..bh {
+        for xx in 0..bw {
+            let (px, py) = ((x0 + xx as i64) as usize, (y0 + yy as i64) as usize);
+            let i = py * w + px;
+            gx_img[yy * bw + xx] = (gray.data[i + 1] - gray.data[i - 1]) * 0.5;
+            gy_img[yy * bw + xx] = (gray.data[i + w] - gray.data[i - w]) * 0.5;
+        }
+    }
+    let r = 2usize;
+    let mut score = vec![0.0f32; len];
+    let mut top = 0.0f32;
+    for yy in r..bh.saturating_sub(r) {
+        for xx in r..bw.saturating_sub(r) {
+            let (mut a, mut b, mut c) = (0.0f32, 0.0f32, 0.0f32);
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let j = ((yy as i32 + dy) as usize) * bw + (xx as i32 + dx) as usize;
+                    a += gx_img[j] * gx_img[j];
+                    b += gx_img[j] * gy_img[j];
+                    c += gy_img[j] * gy_img[j];
+                }
+            }
+            let tr = a + c;
+            let det = a * c - b * b;
+            let min_eig = tr / 2.0 - (tr * tr / 4.0 - det).max(0.0).sqrt();
+            score[yy * bw + xx] = min_eig;
+            if min_eig > top {
+                top = min_eig;
+            }
+        }
+    }
+    if top <= 0.0 {
+        return Vec::new();
+    }
+    let cell_f = ((bw * bh) as f64 / max_points as f64).sqrt().round();
+    let cell: i64 = if cell_f < 8.0 { 8 } else { cell_f as i64 }.max(1);
+    let mut best: BTreeMap<(i64, i64), (f32, Point2)> = BTreeMap::new();
+    for yy in r..bh.saturating_sub(r) {
+        for xx in r..bw.saturating_sub(r) {
+            let s = score[yy * bw + xx];
+            if (s as f64) < top as f64 * quality {
+                continue;
+            }
+            let mut peak = true;
+            'peak: for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    if score[((yy as i32 + dy) as usize) * bw + (xx as i32 + dx) as usize] > s {
+                        peak = false;
+                        break 'peak;
+                    }
+                }
+            }
+            if !peak {
+                continue;
+            }
+            let p = Point2::new((x0 + xx as i64) as f32, (y0 + yy as i64) as f32);
+            if !point_in_quad(quad, p) {
+                continue;
+            }
+            if avoid.iter().any(|a| a.distance_to(p) < avoid_radius) {
+                continue;
+            }
+            let key = ((yy as i64) / cell, (xx as i64) / cell);
+            match best.get(&key) {
+                Some(&(held, _)) if held >= s => {}
+                _ => {
+                    best.insert(key, (s, p));
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(f32, Point2)> = best.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.y.partial_cmp(&b.1.y).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.1.x.partial_cmp(&b.1.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    ranked.truncate(max_points);
+    ranked.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Regular `columns x rows` sampling of a quad by bilinear
+/// interpolation, inset 5% on each axis (keeps samples off the exact
+/// border). Native fallback seed set when Shi-Tomasi detection finds
+/// too few features; the web session itself has no grid stage.
+pub fn planar_quad_grid_points(quad: &Quad, columns: usize, rows: usize) -> Vec<Point2> {
+    if columns == 0 || rows == 0 || !quad.iter().all(|p| p.is_finite()) {
+        return Vec::new();
+    }
+    let frac = |i: usize, n: usize| -> f32 {
+        if n == 1 {
+            0.5
+        } else {
+            0.05 + 0.9 * i as f32 / (n - 1) as f32
+        }
+    };
+    let mut out = Vec::with_capacity(columns.saturating_mul(rows));
+    for iy in 0..rows {
+        let fy = frac(iy, rows);
+        for ix in 0..columns {
+            let fx = frac(ix, columns);
+            let top_x = quad[0].x + (quad[1].x - quad[0].x) * fx;
+            let top_y = quad[0].y + (quad[1].y - quad[0].y) * fx;
+            let bot_x = quad[3].x + (quad[2].x - quad[3].x) * fx;
+            let bot_y = quad[3].y + (quad[2].y - quad[3].y) * fx;
+            out.push(Point2::new(top_x + (bot_x - top_x) * fy, top_y + (bot_y - top_y) * fy));
+        }
+    }
+    out
+}
+
+/// Local Jacobian `[dhx/dx, dhx/dy, dhy/dx, dhy/dy]` of a homography
+/// at a point (web `jacobianAt:210-213`).
+pub fn homography_jacobian_at(h: &Homography, a: Point2) -> [f64; 4] {
+    let (x, y) = (a.x as f64, a.y as f64);
+    let w = h.0[6] * x + h.0[7] * y + h.0[8];
+    let mx = (h.0[0] * x + h.0[1] * y + h.0[2]) / w;
+    let my = (h.0[3] * x + h.0[4] * y + h.0[5]) / w;
+    [
+        (h.0[0] - mx * h.0[6]) / w,
+        (h.0[1] - mx * h.0[7]) / w,
+        (h.0[3] - my * h.0[6]) / w,
+        (h.0[4] - my * h.0[7]) / w,
+    ]
+}
+
+/// Align the anchor-frame patch around `anchor` directly to the
+/// current frame starting at `guess` (web `refineToReference:171-208`):
+/// 17x17 patch warped by the homography Jacobian, both patches
+/// mean-subtracted, 12 Gauss-Newton iterations on the current-frame
+/// gradients, rejection when the patch leaves the image, is flat
+/// (`det < 1e-3 * len`) or drifts > 6 px from the guess. `error` is
+/// the mean absolute residual of the last evaluated iteration.
+pub fn refine_to_reference(
+    reference: &GrayFrame,
+    current: &GrayFrame,
+    anchor: Point2,
+    guess: Point2,
+    jacobian: [f64; 4],
+) -> Option<LucasKanadeResult> {
+    const REF_HALF: f64 = 8.0;
+    if !anchor.is_finite() || !guess.is_finite() || !jacobian.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if reference.width == 0 || current.width == 0 {
+        return None;
+    }
+    let m = REF_HALF + 2.0;
+    if anchor.x < m
+        || anchor.y < m
+        || anchor.x > reference.width as f32 - m - 1.0
+        || anchor.y > reference.height as f32 - m - 1.0
+    {
+        return None;
+    }
+    let side = 17usize;
+    let len = side * side;
+    let mut tpl = vec![0.0f64; len];
+    let mut tm = 0.0f64;
+    let mut k = 0usize;
+    for wy in -8i32..=8 {
+        for wx in -8i32..=8 {
+            let v = bilinear_sample(reference, anchor.x + wx as f32, anchor.y + wy as f32).unwrap_or(0.0);
+            tpl[k] = v as f64;
+            tm += tpl[k];
+            k += 1;
+        }
+    }
+    tm /= len as f64;
+    let (j0, j1, j2, j3) = (jacobian[0], jacobian[1], jacobian[2], jacobian[3]);
+    let reach_of = |px: f64, py: f64| -> bool {
+        let reach = (REF_HALF + 1.0) * (j0.abs() + j1.abs() + j2.abs() + j3.abs()) + 3.0;
+        px >= reach
+            && py >= reach
+            && px <= current.width as f64 - reach - 1.0
+            && py <= current.height as f64 - reach - 1.0
+    };
+    let (mut px, mut py) = (guess.x as f64, guess.y as f64);
+    let mut err = 0.0f64;
+    let mut cv = vec![0.0f64; len];
+    let mut gxs = vec![0.0f64; len];
+    let mut gys = vec![0.0f64; len];
+    for _ in 0..12 {
+        if !reach_of(px, py) {
+            return None;
+        }
+        let mut cm = 0.0f64;
+        let mut k = 0usize;
+        for wy in -8i32..=8 {
+            for wx in -8i32..=8 {
+                let sx = px + j0 * wx as f64 + j1 * wy as f64;
+                let sy = py + j2 * wx as f64 + j3 * wy as f64;
+                let at = |dx: f64, dy: f64| {
+                    bilinear_sample(current, (sx + dx) as f32, (sy + dy) as f32).unwrap_or(0.0) as f64
+                };
+                cv[k] = at(0.0, 0.0);
+                cm += cv[k];
+                gxs[k] = (at(1.0, 0.0) - at(-1.0, 0.0)) * 0.5;
+                gys[k] = (at(0.0, 1.0) - at(0.0, -1.0)) * 0.5;
+                k += 1;
+            }
+        }
+        cm /= len as f64;
+        let (mut sxx, mut sxy, mut syy, mut bx, mut by, mut e) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for k in 0..len {
+            let diff = (tpl[k] - tm) - (cv[k] - cm);
+            sxx += gxs[k] * gxs[k];
+            sxy += gxs[k] * gys[k];
+            syy += gys[k] * gys[k];
+            bx += diff * gxs[k];
+            by += diff * gys[k];
+            e += diff.abs();
+        }
+        err = e / len as f64;
+        let det = sxx * syy - sxy * sxy;
+        if det < 1e-3 * len as f64 {
+            return None;
+        }
+        let ux = (syy * bx - sxy * by) / det;
+        let uy = (sxx * by - sxy * bx) / det;
+        px += ux;
+        py += uy;
+        if (px - guess.x as f64).hypot(py - guess.y as f64) > 6.0 {
+            return None;
+        }
+        if ux * ux + uy * uy < 1e-5 {
+            break;
+        }
+    }
+    if px.is_finite() && py.is_finite() {
+        Some(LucasKanadeResult { pos: Point2::new(px as f32, py as f32), error: err as f32 })
+    } else {
+        None
+    }
+}
+
+/// Per-frame state strings (web `PlanarStatus`, planar-track.ts:15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanarStatus {
+    Tracked,
+    Predicted,
+}
+
+impl PlanarStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tracked => "tracked",
+            Self::Predicted => "predicted",
+        }
+    }
+}
+
+/// Configuration for the planar runner, with the web session defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarTrackingConfig {
+    /// Slice-1 pyramidal LK tuning (FB 1.2 px, err gate 24, NCC 0.65).
+    pub track: TrackConfig,
+    /// Confidence below which a step counts lost (web default 0.5).
+    pub confidence_threshold: f64,
+    /// RANSAC seed base; each step uses `seed + frames_emitted`
+    /// (web `seed: this.seed + this.frames`, seed default 1).
+    pub seed: u32,
+    /// Clip-local frame index of the anchor (first) frame.
+    pub start_frame: u32,
+    /// Initial Shi-Tomasi cap (web 160).
+    pub max_detect_points: usize,
+    /// Replenishment target (web 100).
+    pub target_points: usize,
+    /// Minimum features for a fit (web 8).
+    pub min_points: usize,
+    /// Shi-Tomasi quality fraction (web 0.02).
+    pub detect_quality: f64,
+}
+
+impl Default for PlanarTrackingConfig {
+    fn default() -> Self {
+        Self {
+            track: TrackConfig::default(),
+            confidence_threshold: 0.5,
+            seed: 1,
+            start_frame: 0,
+            max_detect_points: PLANAR_MAX_DETECT_POINTS,
+            target_points: PLANAR_TARGET_POINTS,
+            min_points: PLANAR_MIN_POINTS,
+            detect_quality: 0.02,
+        }
+    }
+}
+
+/// One per-frame planar sample (web `PlanarStep` plus the winning
+/// homography for inspection).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarFrameSample {
+    pub frame: u32,
+    /// Corners in analysis pixels, TL TR BR BL.
+    pub corners: Quad,
+    pub confidence: f64,
+    pub inliers: usize,
+    pub status: PlanarStatus,
+    /// Web lost semantics: a held predicted frame (confidence 0), or
+    /// a tracked frame whose confidence fell below the threshold.
+    pub lost: bool,
+    /// Winning anchor->current homography; on a held frame, the last
+    /// accepted homography.
+    pub homography: Option<Homography>,
+    /// True when the direct anchor-frame refit replaced the fit.
+    pub anchor_refit: bool,
+}
+
+/// Output of a planar run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanarTrackingResult {
+    pub samples: Vec<PlanarFrameSample>,
+    pub anchor_corners: Quad,
+    /// Anchor-frame feature positions the run was seeded with.
+    pub anchor_points: Vec<Point2>,
+    pub start_frame: u32,
+}
+
+impl PlanarTrackingResult {
+    pub fn lost_frames(&self) -> Vec<u32> {
+        self.samples.iter().filter(|s| s.lost).map(|s| s.frame).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlanarTrackPoint {
+    anchor: Point2,
+    current: Point2,
+}
+
+fn planar_quad_acceptable(candidate: &Quad, last: &Quad) -> bool {
+    if !is_convex_quad(candidate) {
+        return false;
+    }
+    let prev_area = quad_area(last).abs();
+    let area = quad_area(candidate).abs();
+    // Web: reject outside [prevArea * 0.5, prevArea * 2] (planar-track.ts:275).
+    area >= prev_area * 0.5 && area <= prev_area * 2.0
+}
+
+fn run_planar_core<F>(
+    mut next: F,
+    anchor_corners: &Quad,
+    config: &PlanarTrackingConfig,
+) -> Result<PlanarTrackingResult, TrackingError>
+where
+    F: FnMut() -> Option<Result<GrayFrame, TrackingError>>,
+{
+    let bad_point = |m: &str| TrackingError::InvalidPoint(m.to_string());
+    if !(config.confidence_threshold.is_finite() && (0.0..=1.0).contains(&config.confidence_threshold)) {
+        return Err(bad_point("planar confidence threshold must be within 0..=1"));
+    }
+    if config.min_points < 4 || config.target_points < config.min_points || config.max_detect_points == 0 {
+        return Err(bad_point("planar point counts are invalid"));
+    }
+    if !anchor_corners.iter().all(|p| p.is_finite()) {
+        return Err(bad_point("planar anchor corners must be finite"));
+    }
+    // Web anchor-frame refusals (planar-track.ts:253): convex quad of
+    // at least 400 px^2 at analysis scale.
+    if !is_convex_quad(anchor_corners) || quad_area(anchor_corners).abs() < 400.0 {
+        return Err(bad_point("Place the four corners around a visible surface"));
+    }
+
+    let first = next().ok_or_else(|| TrackingError::NoFrames)??;
+    first.validate()?;
+
+    let mut initial_points = detect_planar_features(
+        &first,
+        anchor_corners,
+        config.max_detect_points,
+        config.detect_quality,
+        &[],
+        6.0,
+    );
+    if initial_points.len() < config.min_points {
+        // Native grid fallback (web has none): textured quad samples.
+        for p in planar_quad_grid_points(anchor_corners, 10, 10) {
+            if initial_points.len() >= config.target_points {
+                break;
+            }
+            let textured = patch_variance(&first, p, 3).map(|v| v >= 16.0).unwrap_or(false);
+            if textured && !initial_points.iter().any(|q| q.distance_to(p) < 3.0) {
+                initial_points.push(p);
+            }
+        }
+    }
+    if initial_points.len() < config.min_points {
+        return Err(TrackingError::UntexturedRegion);
+    }
+
+    let anchor_points = initial_points.clone();
+    let mut tracks: Vec<PlanarTrackPoint> =
+        initial_points.iter().map(|&p| PlanarTrackPoint { anchor: p, current: p }).collect();
+    let mut corner_positions: Vec<Point2> = anchor_corners.to_vec();
+    let mut last_quad = *anchor_corners;
+    let mut last_homography = Homography::IDENTITY;
+    let reference = first.clone();
+    let mut prev_good = first;
+    let mut samples: Vec<PlanarFrameSample> = vec![PlanarFrameSample {
+        frame: config.start_frame,
+        corners: *anchor_corners,
+        confidence: 1.0,
+        inliers: initial_points.len(),
+        status: PlanarStatus::Tracked,
+        lost: 1.0 < config.confidence_threshold,
+        homography: Some(Homography::IDENTITY),
+        anchor_refit: false,
+    }];
+
+    while let Some(frame) = next() {
+        let frame = frame?;
+        frame.validate()?;
+        if frame.width != prev_good.width || frame.height != prev_good.height {
+            return Err(TrackingError::DimensionMismatch {
+                expected: (prev_good.width, prev_good.height),
+                got: (frame.width, frame.height),
+            });
+        }
+        let frame_index = config.start_frame.saturating_add(samples.len() as u32);
+        // Web RANSAC seed: `this.seed + this.frames`, frames = emitted count.
+        let step_seed = config.seed.wrapping_add(samples.len() as u32);
+
+        // Tracked-corner subset -> initial H (fallback candidate).
+        // Corner positions are re-derived from the accepted quad each
+        // frame, never chained corner-to-corner indefinitely.
+        let corner_results = track_points_pair_with_config(&prev_good, &frame, &corner_positions, &config.track);
+        let corner_candidate = if corner_results.iter().all(|r| r.is_tracked()) {
+            let pairs: Vec<PointPair> = anchor_corners
+                .iter()
+                .zip(corner_results.iter())
+                .map(|(&a, r)| PointPair { from: a, to: r.pos })
+                .collect();
+            estimate_homography(&pairs).and_then(|h| {
+                let q = transform_quad(&h, anchor_corners);
+                if planar_quad_acceptable(&q, &last_quad) {
+                    let mean_q = corner_results.iter().map(|r| r.quality as f64).sum::<f64>() / 4.0;
+                    Some((h, q, mean_q))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        // Sequential LK over the anchor features (prev good -> cur).
+        let current_positions: Vec<Point2> = tracks.iter().map(|t| t.current).collect();
+        let step_source = tracks.clone();
+        let results = track_points_pair_with_config(&prev_good, &frame, &current_positions, &config.track);
+        let mut next_tracks: Vec<PlanarTrackPoint> = Vec::new();
+        for (t, r) in step_source.iter().zip(results.iter()) {
+            if r.is_tracked() {
+                next_tracks.push(PlanarTrackPoint { anchor: t.anchor, current: r.pos });
+            }
+        }
+
+        let fit = if next_tracks.len() >= config.min_points {
+            let pairs: Vec<PointPair> =
+                next_tracks.iter().map(|t| PointPair { from: t.anchor, to: t.current }).collect();
+            ransac_homography(
+                &pairs,
+                &RansacHomographyOptions {
+                    threshold: PLANAR_RANSAC_THRESHOLD,
+                    iterations: PLANAR_RANSAC_ITERATIONS,
+                    seed: step_seed,
+                    min_inliers: config.min_points,
+                },
+            )
+        } else {
+            None
+        };
+
+        let mut accepted = false;
+        let mut corner_fallback = false;
+        let mut corner_mean_quality = 0.0f64;
+        let mut kept: Vec<PlanarTrackPoint> = Vec::new();
+        let mut model_h = last_homography;
+        let mut model_inliers = 0usize;
+        let mut model_rms = 0.0f64;
+        let mut ratio_numerator = fit.as_ref().map(|f| f.inlier_count).unwrap_or(0);
+        let mut quad = last_quad;
+        if let Some(f) = &fit {
+            let q0 = transform_quad(&f.homography, anchor_corners);
+            if planar_quad_acceptable(&q0, &last_quad) {
+                accepted = true;
+                model_h = f.homography;
+                model_inliers = f.inlier_count;
+                model_rms = f.rms_error;
+                quad = q0;
+                kept = next_tracks
+                    .iter()
+                    .zip(f.inliers.iter())
+                    .filter(|(_, &ok)| ok)
+                    .map(|(t, _)| *t)
+                    .collect();
+            }
+        }
+        if !accepted {
+            if let Some((h, q, mean_q)) = corner_candidate {
+                accepted = true;
+                corner_fallback = true;
+                corner_mean_quality = mean_q;
+                model_h = h;
+                model_inliers = next_tracks.len();
+                ratio_numerator = next_tracks.len();
+                quad = q;
+                kept = next_tracks.clone();
+            }
+        }
+        if !accepted {
+            // Surface not found: hold the last good corners/frame/
+            // points so the next frame can re-acquire (web :275-278).
+            samples.push(PlanarFrameSample {
+                frame: frame_index,
+                corners: last_quad,
+                confidence: 0.0,
+                inliers: fit.as_ref().map(|f| f.inlier_count).unwrap_or(0),
+                status: PlanarStatus::Predicted,
+                lost: true,
+                homography: Some(last_homography),
+                anchor_refit: false,
+            });
+            continue;
+        }
+
+        // Anchor refit (web :281-294): re-match surviving inliers
+        // directly against the ANCHOR frame, refit at threshold 1.0.
+        let mut anchor_refit = false;
+        if kept.len() >= config.min_points {
+            let kept_before = kept.len();
+            let mut direct: Vec<PlanarTrackPoint> = Vec::new();
+            for t in &kept {
+                let guess = apply_homography(&model_h, t.anchor);
+                let jac = homography_jacobian_at(&model_h, t.anchor);
+                if let Some(got) = refine_to_reference(&reference, &frame, t.anchor, guess, jac) {
+                    if got.error < PLANAR_MAX_ERR {
+                        direct.push(PlanarTrackPoint { anchor: t.anchor, current: got.pos });
+                    }
+                }
+            }
+            if direct.len() >= config.min_points {
+                let pairs: Vec<PointPair> =
+                    direct.iter().map(|t| PointPair { from: t.anchor, to: t.current }).collect();
+                let refit = ransac_homography(
+                    &pairs,
+                    &RansacHomographyOptions {
+                        threshold: PLANAR_REFIT_THRESHOLD,
+                        iterations: PLANAR_REFIT_ITERATIONS,
+                        seed: step_seed,
+                        min_inliers: config.min_points,
+                    },
+                );
+                if let Some(r) = refit {
+                    let refit_quad = transform_quad(&r.homography, anchor_corners);
+                    let needed = config.min_points.min((kept_before as f64 * 0.5).round() as usize);
+                    if is_convex_quad(&refit_quad) && r.inlier_count >= needed {
+                        model_h = r.homography;
+                        model_inliers = r.inlier_count;
+                        model_rms = r.rms_error;
+                        quad = refit_quad;
+                        kept = direct
+                            .iter()
+                            .zip(r.inliers.iter())
+                            .filter(|(_, &ok)| ok)
+                            .map(|(t, _)| *t)
+                            .collect();
+                        anchor_refit = true;
+                    }
+                }
+            }
+        }
+
+        // Web confidence (:295-297); the corner fallback has no RANSAC
+        // consensus, so it reports its mean corner NCC quality.
+        let confidence = if corner_fallback && !anchor_refit {
+            corner_mean_quality.clamp(0.0, 1.0)
+        } else {
+            let ratio = if next_tracks.is_empty() {
+                0.0
+            } else {
+                (ratio_numerator as f64 / next_tracks.len() as f64).min(1.0)
+            };
+            let support = (model_inliers as f64 / 15.0).min(1.0);
+            let rms_penalty = (model_rms / PLANAR_RANSAC_THRESHOLD * 0.25).min(0.5);
+            (ratio * support * (1.0 - rms_penalty)).clamp(0.0, 1.0)
+        };
+
+        // Replenish thinned features (web :299-305): fresh detections
+        // in the current quad, anchored through the inverse model.
+        if (kept.len() as f64) < config.target_points as f64 * 0.6 {
+            if let Some(inverse) = invert_homography(&model_h) {
+                let avoid: Vec<Point2> = kept.iter().map(|t| t.current).collect();
+                let room = config.target_points.saturating_sub(kept.len());
+                if room > 0 {
+                    let fresh = detect_planar_features(
+                        &frame,
+                        &quad,
+                        room,
+                        config.detect_quality,
+                        &avoid,
+                        6.0,
+                    );
+                    for p in fresh {
+                        kept.push(PlanarTrackPoint { anchor: apply_homography(&inverse, p), current: p });
+                    }
+                }
+            }
+        }
+
+        last_quad = quad;
+        last_homography = model_h;
+        corner_positions = quad.to_vec();
+        tracks = kept;
+        prev_good = frame;
+        samples.push(PlanarFrameSample {
+            frame: frame_index,
+            corners: quad,
+            confidence,
+            inliers: model_inliers,
+            status: PlanarStatus::Tracked,
+            lost: confidence < config.confidence_threshold,
+            homography: Some(model_h),
+            anchor_refit,
+        });
+    }
+
+    Ok(PlanarTrackingResult {
+        samples,
+        anchor_corners: *anchor_corners,
+        anchor_points,
+        start_frame: config.start_frame,
+    })
+}
+
+/// Run the planar tracker over an iterator of decoded grayscale
+/// frames. The first frame is the anchor frame (where
+/// `anchor_corners` are defined). Refusals mirror the web session:
+/// invalid/non-convex/<400px^2 anchor quad, untextured surface
+/// (< `min_points` features), no frames, invalid frames, mid-stream
+/// dimension changes. A vanished surface is a held predicted sample
+/// (confidence 0), not an error.
+pub fn run_planar_tracking<I>(
+    frames: I,
+    anchor_corners: &Quad,
+    config: &PlanarTrackingConfig,
+) -> Result<PlanarTrackingResult, TrackingError>
+where
+    I: Iterator<Item = GrayFrame>,
+{
+    run_planar_tracking_from_source(GrayFrameSourceAdapter::new(frames), anchor_corners, config)
+}
+
+/// [`run_planar_tracking`] over a [`GrayFrameSource`].
+pub fn run_planar_tracking_from_source<S: GrayFrameSource>(
+    mut source: S,
+    anchor_corners: &Quad,
+    config: &PlanarTrackingConfig,
+) -> Result<PlanarTrackingResult, TrackingError> {
+    run_planar_core(|| source.next_frame(), anchor_corners, config)
+}
+
+/// Web default planar track id (`planar-track.ts:379`):
+/// `planar-{clipId}-{anchorFrame}-f` (or `-b` backward).
+pub fn planar_track_id(clip_id: &str, anchor_frame: u32, backward: bool) -> String {
+    format!("planar-{clip_id}-{anchor_frame}-{}", if backward { "b" } else { "f" })
+}
+
+/* --------------------- planar storage (web shapes) ---------------------
+ * `PlanarTrackData` (`planar-track.ts:313-328`) inside the
+ * `{version: 1, signature, data}` envelope stored on the source clip
+ * under `workspacePlanarTrackAnalysis` (`planar-track-edit.ts:10-20`;
+ * its `validAnalysis` is the validation mirrored below). The
+ * signature is the same web source signature slice 1 already builds
+ * ([`tracking_source_signature`]). No homography matrices are stored:
+ * per-frame corners are the canonical samples.
+ */
+
+/// Clip metadata key carrying the planar analysis
+/// (`workspacePlanarTrackAnalysis`, `planar-track-edit.ts:10`).
+pub const PLANAR_TRACKING_ANALYSIS_KEY: &str = "workspacePlanarTrackAnalysis";
+/// Clip metadata key carrying a planar application on a target clip
+/// (`workspacePlanarTrackApplication`, `planar-track-apply.ts:18`).
+pub const PLANAR_TRACKING_APPLICATION_KEY: &str = "workspacePlanarTrackApplication";
+
+/// Web planar keyframe (`planar-track.ts:313`): `{frame, corners}`
+/// with 8 finite source-pixel numbers (TL TR BR BL).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanarTrackKeyframe {
+    pub frame: i64,
+    pub corners: Vec<f64>,
+}
+
+/// Web planar stats (`planar-track.ts:327`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanarTrackStats {
+    pub frames: u64,
+    pub elapsed_ms: f64,
+    pub frames_per_second: f64,
+}
+
+/// Web `PlanarTrackData` (`planar-track.ts:314-328`), field order as
+/// the interface. `stats` omitted when absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanarTrackData {
+    pub version: u32,
+    pub track_id: String,
+    pub clip_id: String,
+    pub frame_rate: f64,
+    pub anchor_frame: i64,
+    pub anchor_corners: Vec<f64>,
+    pub keyframes: Vec<PlanarTrackKeyframe>,
+    pub confidence: Vec<f64>,
+    pub lost_frames: Vec<i64>,
+    pub manual_frames: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<PlanarTrackStats>,
+}
+
+/// Stored planar analysis envelope (`planar-track-edit.ts:11`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanarTrackAnalysis {
+    pub version: u32,
+    pub signature: String,
+    pub data: PlanarTrackData,
+}
+
+/// Mirror of web planar `validAnalysis` (`planar-track-edit.ts:13-20`):
+/// version 1 envelope and data, clip match, positive frame rate,
+/// 8-number finite anchor corners, strictly increasing non-negative
+/// integer keyframe frames with 8 finite corners each. Adds the
+/// builder invariant that `confidence` parallels `keyframes`.
+pub fn validate_planar_track_data(data: &PlanarTrackData) -> Result<(), TrackingError> {
+    let bad = |m: &str| TrackingError::InvalidAnalysis(m.to_string());
+    if data.version != 1 {
+        return Err(bad("planar data version must be 1"));
+    }
+    if data.track_id.is_empty() || data.clip_id.is_empty() {
+        return Err(bad("planar trackId/clipId must not be empty"));
+    }
+    if !(data.frame_rate.is_finite() && data.frame_rate > 0.0) {
+        return Err(bad("planar frameRate must be positive"));
+    }
+    if data.anchor_frame < 0 {
+        return Err(bad("planar anchorFrame must be >= 0"));
+    }
+    if data.anchor_corners.len() != 8 || !data.anchor_corners.iter().all(|v| v.is_finite()) {
+        return Err(bad("planar anchorCorners must be 8 finite numbers"));
+    }
+    if data.keyframes.is_empty() {
+        return Err(bad("planar keyframes must not be empty"));
+    }
+    if data.confidence.len() != data.keyframes.len() {
+        return Err(bad("planar confidence must parallel keyframes"));
+    }
+    if !data.confidence.iter().all(|c| c.is_finite()) {
+        return Err(bad("planar confidence values must be finite"));
+    }
+    if data.lost_frames.iter().any(|f| *f < 0) || data.manual_frames.iter().any(|f| *f < 0) {
+        return Err(bad("planar lost/manual frames must be >= 0"));
+    }
+    for (i, key) in data.keyframes.iter().enumerate() {
+        if key.frame < 0 {
+            return Err(bad("planar keyframe frames must be >= 0"));
+        }
+        if i > 0 && key.frame <= data.keyframes[i - 1].frame {
+            return Err(bad("planar keyframe frames must strictly increase"));
+        }
+        if key.corners.len() != 8 || !key.corners.iter().all(|c| c.is_finite()) {
+            return Err(bad("planar keyframe corners must be 8 finite numbers"));
+        }
+    }
+    if let Some(st) = &data.stats {
+        if !(st.elapsed_ms.is_finite() && st.frames_per_second.is_finite()) {
+            return Err(bad("planar stats values must be finite"));
+        }
+    }
+    Ok(())
+}
+
+/// [`validate_planar_track_data`] plus the envelope version, as in web
+/// `validAnalysis` (minus the signature equality check, which needs
+/// the caller's current source parts).
+pub fn validate_planar_track_analysis(analysis: &PlanarTrackAnalysis) -> Result<(), TrackingError> {
+    if analysis.version != 1 {
+        return Err(TrackingError::InvalidAnalysis("planar analysis version must be 1".into()));
+    }
+    validate_planar_track_data(&analysis.data)
+}
+
+/// True when the analysis is valid, names `clip_id`, and its signature
+/// equals the expected web signature (web `readPlanarTrackAnalysis`
+/// freshness check, `planar-track-edit.ts:31`).
+pub fn validate_planar_track_analysis_signature(
+    analysis: &PlanarTrackAnalysis,
+    clip_id: &str,
+    expected_signature: &str,
+) -> bool {
+    analysis.data.clip_id == clip_id
+        && analysis.signature == expected_signature
+        && validate_planar_track_analysis(analysis).is_ok()
+}
+
+/// Build a stored [`PlanarTrackAnalysis`] from runner samples.
+/// Sample corners are analysis pixels scaled to source pixels by
+/// `analysis_scale_x/y` (web divides the analysis scale back out in
+/// `PlanarTrackSession::step` emit); lost samples become
+/// `lostFrames`, confidences clamp to `0..=1`, `manualFrames` starts
+/// empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_planar_track_analysis(
+    track_id: &str,
+    clip_id: &str,
+    signature: &str,
+    frame_rate: f64,
+    anchor_frame: u32,
+    anchor_corners: &Quad,
+    samples: &[PlanarFrameSample],
+    analysis_scale_x: f64,
+    analysis_scale_y: f64,
+    stats: Option<PlanarTrackStats>,
+) -> Result<PlanarTrackAnalysis, TrackingError> {
+    let bad = |m: &str| TrackingError::InvalidAnalysis(m.to_string());
+    if track_id.is_empty() || clip_id.is_empty() {
+        return Err(bad("trackId/clipId must not be empty"));
+    }
+    if signature.is_empty() {
+        return Err(bad("signature must not be empty"));
+    }
+    if !(frame_rate.is_finite() && frame_rate > 0.0) {
+        return Err(bad("frameRate must be positive"));
+    }
+    if !anchor_corners.iter().all(|p| p.is_finite()) {
+        return Err(bad("anchor corners must be finite"));
+    }
+    if !(analysis_scale_x.is_finite() && analysis_scale_x > 0.0 && analysis_scale_y.is_finite() && analysis_scale_y > 0.0) {
+        return Err(bad("analysis scales must be positive"));
+    }
+    if samples.is_empty() {
+        return Err(bad("planar tracking path is empty"));
+    }
+    let scaled = |q: &Quad| -> Vec<f64> {
+        quad_to_corners(q)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * if i % 2 == 0 { analysis_scale_x } else { analysis_scale_y })
+            .collect()
+    };
+    let anchor_scaled = scaled(anchor_corners);
+    if !anchor_scaled.iter().all(|v| v.is_finite()) {
+        return Err(bad("scaled anchor corners must be finite"));
+    }
+    let mut keyframes = Vec::with_capacity(samples.len());
+    let mut confidence = Vec::with_capacity(samples.len());
+    let mut lost_frames = Vec::new();
+    let mut prev_frame: Option<u32> = None;
+    for s in samples {
+        if let Some(p) = prev_frame {
+            if s.frame <= p {
+                return Err(bad("sample frames must strictly increase"));
+            }
+        }
+        prev_frame = Some(s.frame);
+        if !s.corners.iter().all(|c| c.is_finite()) || !s.confidence.is_finite() {
+            return Err(bad("sample corners/confidence must be finite"));
+        }
+        let corners = scaled(&s.corners);
+        if !corners.iter().all(|v| v.is_finite()) {
+            return Err(bad("scaled sample corners must be finite"));
+        }
+        keyframes.push(PlanarTrackKeyframe { frame: s.frame as i64, corners });
+        confidence.push(s.confidence.clamp(0.0, 1.0));
+        if s.lost {
+            lost_frames.push(s.frame as i64);
+        }
+    }
+    let analysis = PlanarTrackAnalysis {
+        version: 1,
+        signature: signature.to_string(),
+        data: PlanarTrackData {
+            version: 1,
+            track_id: track_id.to_string(),
+            clip_id: clip_id.to_string(),
+            frame_rate,
+            anchor_frame: anchor_frame as i64,
+            anchor_corners: anchor_scaled,
+            keyframes,
+            confidence,
+            lost_frames,
+            manual_frames: Vec::new(),
+            stats,
+        },
+    };
+    validate_planar_track_analysis(&analysis)?;
+    Ok(analysis)
+}
+
+/// [`build_planar_track_analysis`] straight from a
+/// [`PlanarTrackingResult`] (anchor frame/corners taken from it).
+#[allow(clippy::too_many_arguments)]
+pub fn build_planar_track_analysis_from_result(
+    result: &PlanarTrackingResult,
+    track_id: &str,
+    clip_id: &str,
+    signature: &str,
+    frame_rate: f64,
+    analysis_scale_x: f64,
+    analysis_scale_y: f64,
+    stats: Option<PlanarTrackStats>,
+) -> Result<PlanarTrackAnalysis, TrackingError> {
+    build_planar_track_analysis(
+        track_id,
+        clip_id,
+        signature,
+        frame_rate,
+        result.start_frame,
+        &result.anchor_corners,
+        &result.samples,
+        analysis_scale_x,
+        analysis_scale_y,
+        stats,
+    )
+}
+
+/// Insert `analysis` into a clip metadata value under
+/// [`PLANAR_TRACKING_ANALYSIS_KEY`] (a `Null` metadata becomes a fresh
+/// object). Pure value op: the app commit path owns the model write.
+pub fn insert_planar_track_analysis(
+    metadata: &mut Value,
+    analysis: &PlanarTrackAnalysis,
+) -> Result<(), TrackingError> {
+    validate_planar_track_analysis(analysis)?;
+    let value = serde_json::to_value(analysis).map_err(|e| TrackingError::InvalidAnalysis(e.to_string()))?;
+    metadata_object_mut(metadata)?.insert(PLANAR_TRACKING_ANALYSIS_KEY.to_string(), value);
+    Ok(())
+}
+
+/// Read and validate the stored planar analysis from a clip metadata
+/// value. Signature freshness is the caller's check
+/// ([`validate_planar_track_analysis_signature`]).
+pub fn get_planar_track_analysis(metadata: &Value) -> Option<PlanarTrackAnalysis> {
+    let raw = metadata.as_object()?.get(PLANAR_TRACKING_ANALYSIS_KEY)?;
+    let analysis: PlanarTrackAnalysis = serde_json::from_value(raw.clone()).ok()?;
+    validate_planar_track_analysis(&analysis).ok()?;
+    Some(analysis)
+}
+
+/// Corners at a (possibly fractional) frame, linearly interpolated
+/// between samples — web `planarCornersAt` (`planar-track.ts:402-413`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanarCornersAt {
+    pub corners: Vec<f64>,
+    pub confidence: f64,
+    pub exact: bool,
+    pub manual: bool,
+}
+
+/// [`PlanarCornersAt`] lookup; `None` for an empty path. Frames at or
+/// beyond either end clamp to the end sample (web behaviour).
+pub fn planar_corners_at(data: &PlanarTrackData, frame: f64) -> Option<PlanarCornersAt> {
+    if data.keyframes.is_empty() || !frame.is_finite() {
+        return None;
+    }
+    let mut next = data
+        .keyframes
+        .iter()
+        .position(|k| (k.frame as f64) >= frame)
+        .unwrap_or(data.keyframes.len() - 1);
+    let after = &data.keyframes[next];
+    let manual = data.manual_frames.contains(&after.frame);
+    if after.frame as f64 == frame || next == 0 || (after.frame as f64) < frame {
+        return Some(PlanarCornersAt {
+            corners: after.corners.clone(),
+            confidence: data.confidence.get(next).copied().unwrap_or(1.0),
+            exact: after.frame as f64 == frame,
+            manual: manual && after.frame as f64 == frame,
+        });
+    }
+    let before = &data.keyframes[next - 1];
+    let t = (frame - before.frame as f64) / ((after.frame - before.frame).max(1) as f64);
+    let corners: Vec<f64> = before
+        .corners
+        .iter()
+        .zip(after.corners.iter())
+        .map(|(&b, &a)| b + (a - b) * t)
+        .collect();
+    next -= 1;
+    Some(PlanarCornersAt {
+        corners,
+        confidence: data
+            .confidence
+            .get(next)
+            .copied()
+            .unwrap_or(1.0)
+            .min(data.confidence.get(next + 1).copied().unwrap_or(1.0)),
+        exact: false,
+        manual: false,
+    })
+}
+
+/* ------------------- planar application (mask mode) -------------------
+ * Web `PlanarApplication` (`planar-track-apply.ts:19-32`) and the
+ * mask builder `maskFollow` (:145-154). Scope here: mask mode only,
+ * builder only. It produces the application envelope plus the
+ * four-point mask (as a native `ProjectMask` value whose keyframed
+ * paths are preview/export capable); it does NOT insert the mask
+ * into a project, strip a previous application, or handle the
+ * corner-pin/transform modes (those need the project canvas mapping
+ * `projectedQuadSamples`/`projectTrackedPoint`, planar-track-apply.ts:
+ * 49-76 — a future app slice). Mask keyframe ids follow web
+ * `planar-mk-{trackId}-{index}`, times are absolute timeline
+ * seconds (web sample time), paths are composition fractions.
+ */
+
+/// Web planar apply mode (`planar-track-apply.ts:19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanarApplyMode {
+    CornerPin,
+    Mask,
+    Transform,
+}
+
+impl PlanarApplyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CornerPin => "corner-pin",
+            Self::Mask => "mask",
+            Self::Transform => "transform",
+        }
+    }
+}
+
+/// Web planar apply options (`planar-track-apply.ts:20`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanarApplyOptions {
+    pub smoothing: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PlanarApplyMode>,
+}
+
+/// Web `PlanarApplication` (`planar-track-apply.ts:21-32`), field
+/// order as the interface. `mode`/`maskId`/`maskCreated`/
+/// `replacedKeys` are omitted when absent, as web writers omit them;
+/// a missing `mode` reads as corner-pin via
+/// [`planar_application_mode`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanarApplication {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PlanarApplyMode>,
+    pub source_clip_id: String,
+    pub effect_id: String,
+    pub effect_created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_created: Option<bool>,
+    pub generated_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_keys: Option<Vec<Value>>,
+    pub options: PlanarApplyOptions,
+}
+
+/// Web `planarEffectId` (`planar-track-apply.ts:36`).
+pub fn planar_effect_id(source_id: &str) -> String {
+    format!("planar-pin-{source_id}")
+}
+
+/// Web `planarMaskId` (`planar-track-apply.ts:37`).
+pub fn planar_mask_id(source_id: &str, target_id: &str) -> String {
+    format!("planar-mask-{source_id}-{target_id}")
+}
+
+/// Effective application mode (web `applicationMode:38`: a missing
+/// mode means corner-pin for older projects).
+pub fn planar_application_mode(application: &PlanarApplication) -> PlanarApplyMode {
+    application.mode.unwrap_or(PlanarApplyMode::CornerPin)
+}
+
+/// One already-projected mask sample: absolute timeline time
+/// (seconds) and the tracked quad in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarMaskSample {
+    pub time: f64,
+    pub corners: Quad,
+}
+
+/// Output of the mask builder: the application envelope plus the
+/// mask value a future apply slice inserts into the project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanarMaskBuilt {
+    pub application: PlanarApplication,
+    pub mask: ProjectMask,
+}
+
+fn planar_mask_path(corners: &Quad, canvas_width: f64, canvas_height: f64) -> BezierPath {
+    BezierPath {
+        points: corners
+            .iter()
+            .map(|p| BezierPoint {
+                x: p.x as f64 / canvas_width,
+                y: p.y as f64 / canvas_height,
+                handle_in: None,
+                handle_out: None,
+                extra: BTreeMap::new(),
+            })
+            .collect(),
+        closed: true,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Build a mask-mode planar application (web `maskFollow` shape).
+/// `samples` must already be projected to canvas pixels (the web
+/// `projectTrackedPoint` step is the app slice's job); `smoothing`
+/// applies the web moving-average radius `round(clamp(smoothing,
+/// 0, 10))` per corner coordinate (`projectedQuadSamples:57-61` —
+/// for the affine part of projection this commutes with smoothing).
+/// `mask_created` is the web `maskCreated` flag (whether this
+/// feature created the mask vs reusing a pre-existing one); the
+/// caller knows, the builder only records it. Web mask apps carry
+/// `effectId = planar-pin-{source}`, `effectCreated = false` and an
+/// empty `generatedIds` (the mask keyframes live on the mask).
+pub fn build_planar_mask_application(
+    source_clip_id: &str,
+    target_clip_id: &str,
+    track_id: &str,
+    samples: &[PlanarMaskSample],
+    canvas_width: f64,
+    canvas_height: f64,
+    smoothing: f64,
+    mask_created: bool,
+) -> Result<PlanarMaskBuilt, TrackingError> {
+    let bad = |m: &str| TrackingError::InvalidApplication(m.to_string());
+    if source_clip_id.is_empty() || target_clip_id.is_empty() || track_id.is_empty() {
+        return Err(bad("source/target clip ids and trackId must not be empty"));
+    }
+    if !(canvas_width.is_finite() && canvas_width > 0.0 && canvas_height.is_finite() && canvas_height > 0.0) {
+        return Err(bad("canvas size must be positive"));
+    }
+    if !smoothing.is_finite() {
+        return Err(bad("smoothing must be finite"));
+    }
+    if samples.is_empty() {
+        return Err(bad("planar mask samples must not be empty"));
+    }
+    let mut prev_time: Option<f64> = None;
+    for s in samples {
+        if !s.time.is_finite() {
+            return Err(bad("mask sample times must be finite"));
+        }
+        if let Some(p) = prev_time {
+            if s.time <= p {
+                return Err(bad("mask sample times must strictly increase"));
+            }
+        }
+        prev_time = Some(s.time);
+        if !s.corners.iter().all(|c| c.is_finite()) {
+            return Err(bad("mask sample corners must be finite"));
+        }
+    }
+    let radius = smoothing.clamp(0.0, 10.0).round() as i64;
+    let smoothed: Vec<Quad> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let lo = ((i as i64 - radius).max(0)) as usize;
+            let hi = ((i as i64 + radius + 1).min(samples.len() as i64)) as usize;
+            let mut out = [Point2::new(0.0, 0.0); 4];
+            for c in 0..4 {
+                let (mut sx, mut sy) = (0.0f64, 0.0f64);
+                for s in &samples[lo..hi] {
+                    sx += s.corners[c].x as f64;
+                    sy += s.corners[c].y as f64;
+                }
+                let n = (hi - lo) as f64;
+                out[c] = Point2::new((sx / n) as f32, (sy / n) as f32);
+            }
+            out
+        })
+        .collect();
+    let keyframes: Vec<MaskKeyframe> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| MaskKeyframe {
+            id: format!("planar-mk-{track_id}-{i}"),
+            time: s.time,
+            path: planar_mask_path(&smoothed[i], canvas_width, canvas_height),
+            easing: "linear".to_string(),
+            extra: BTreeMap::new(),
+        })
+        .collect();
+    let first_path = keyframes.first().map(|k| k.path.clone()).unwrap_or_default();
+    let mask_id = planar_mask_id(source_clip_id, target_clip_id);
+    let mask = ProjectMask {
+        id: mask_id.clone(),
+        clip_id: target_clip_id.to_string(),
+        mask_type: "drawn".to_string(),
+        path: first_path,
+        feathering: 0.0,
+        inverted: false,
+        expansion: 0.0,
+        opacity: 1.0,
+        keyframes,
+        source_clip_id: None,
+        matte_source: None,
+        combine: None,
+        applies_to: None,
+        space: None,
+        extra: BTreeMap::new(),
+    };
+    let application = PlanarApplication {
+        version: 1,
+        mode: Some(PlanarApplyMode::Mask),
+        source_clip_id: source_clip_id.to_string(),
+        effect_id: planar_effect_id(source_clip_id),
+        effect_created: false,
+        mask_id: Some(mask_id),
+        mask_created: Some(mask_created),
+        generated_ids: Vec::new(),
+        replaced_keys: None,
+        options: PlanarApplyOptions { smoothing, mode: Some(PlanarApplyMode::Mask) },
+    };
+    Ok(PlanarMaskBuilt { application, mask })
+}
+
+/// [`build_planar_mask_application`] from stored track data: sample
+/// times are `base_time + frame / frameRate` (pass the source clip's
+/// timeline start as `base_time`, matching the web absolute mask
+/// keyframe times), corners are taken as canvas pixels verbatim (the
+/// source->canvas projection remains the app slice's job).
+pub fn build_planar_mask_application_from_data(
+    data: &PlanarTrackData,
+    target_clip_id: &str,
+    base_time: f64,
+    canvas_width: f64,
+    canvas_height: f64,
+    smoothing: f64,
+    mask_created: bool,
+) -> Result<PlanarMaskBuilt, TrackingError> {
+    validate_planar_track_data(data)?;
+    if !base_time.is_finite() {
+        return Err(TrackingError::InvalidApplication("base time must be finite".into()));
+    }
+    let samples: Vec<PlanarMaskSample> = data
+        .keyframes
+        .iter()
+        .map(|k| {
+            let mut arr = [0.0f64; 8];
+            arr.copy_from_slice(&k.corners);
+            PlanarMaskSample {
+                time: base_time + k.frame as f64 / data.frame_rate,
+                corners: corners_to_quad(&arr),
+            }
+        })
+        .collect();
+    build_planar_mask_application(
+        &data.clip_id,
+        target_clip_id,
+        &data.track_id,
+        &samples,
+        canvas_width,
+        canvas_height,
+        smoothing,
+        mask_created,
+    )
+}
+
+/// Insert `application` into a clip metadata value under
+/// [`PLANAR_TRACKING_APPLICATION_KEY`].
+pub fn insert_planar_application(
+    metadata: &mut Value,
+    application: &PlanarApplication,
+) -> Result<(), TrackingError> {
+    let bad = |m: &str| TrackingError::InvalidApplication(m.to_string());
+    if application.version != 1 || application.source_clip_id.is_empty() || application.effect_id.is_empty() {
+        return Err(bad("planar application is not well-formed"));
+    }
+    if !application.options.smoothing.is_finite() {
+        return Err(bad("planar application smoothing must be finite"));
+    }
+    let value = serde_json::to_value(application).map_err(|e| TrackingError::InvalidApplication(e.to_string()))?;
+    metadata_object_mut(metadata)?.insert(PLANAR_TRACKING_APPLICATION_KEY.to_string(), value);
+    Ok(())
+}
+
+/// Read the stored planar application from a clip metadata value
+/// (web `readApplication` shape check, `planar-track-apply.ts:41-44`:
+/// version 1 with an array `generatedIds`).
+pub fn get_planar_application(metadata: &Value) -> Option<PlanarApplication> {
+    let raw = metadata.as_object()?.get(PLANAR_TRACKING_APPLICATION_KEY)?;
+    let application: PlanarApplication = serde_json::from_value(raw.clone()).ok()?;
+    if application.version == 1 {
+        Some(application)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2103,7 +3978,7 @@ mod tests {
     fn static_frames_give_identity_similarity() {
         let f = shifted_frame(0.0, 0.0);
         let result = run_sequential_tracking(
-            vec![f.clone(), f],
+            vec![f.clone(), f].into_iter(),
             &grid_points(),
             &SequentialTrackingConfig::default(),
         )
@@ -2150,7 +4025,7 @@ mod tests {
     fn blank_frame_is_lost_sample_with_held_transform() {
         let tex = shifted_frame(0.0, 0.0);
         let result = run_sequential_tracking(
-            vec![tex, blank_frame(90.0)],
+            vec![tex, blank_frame(90.0)].into_iter(),
             &grid_points(),
             &SequentialTrackingConfig::default(),
         )
@@ -2225,17 +4100,17 @@ mod tests {
         let f = shifted_frame(0.0, 0.0);
         let cfg = SequentialTrackingConfig::default();
         assert!(matches!(
-            run_sequential_tracking(vec![f.clone()], &[], &cfg),
+            run_sequential_tracking(vec![f.clone()].into_iter(), &[], &cfg),
             Err(TrackingError::TooFewPoints { .. })
         ));
         let two = vec![Point2::new(60.0, 60.0), Point2::new(120.0, 120.0)];
         assert!(matches!(
-            run_sequential_tracking(vec![f.clone()], &two, &cfg),
+            run_sequential_tracking(vec![f.clone()].into_iter(), &two, &cfg),
             Err(TrackingError::TooFewPoints { .. })
         ));
         // Flat first frame: honest textured-region refusal.
         assert!(matches!(
-            run_sequential_tracking(vec![blank_frame(128.0)], &grid_points(), &cfg),
+            run_sequential_tracking(vec![blank_frame(128.0)].into_iter(), &grid_points(), &cfg),
             Err(TrackingError::UntexturedRegion)
         ));
         // Robust fit refuses < 3 correspondences.
@@ -2455,7 +4330,7 @@ mod tests {
         let prev = shifted_frame(0.0, 0.0);
         let cur = shifted_frame(3.0, -2.0);
         let result = run_sequential_tracking(
-            vec![prev, cur],
+            vec![prev, cur].into_iter(),
             &grid_points(),
             &SequentialTrackingConfig::default(),
         )
@@ -2467,5 +4342,389 @@ mod tests {
         assert!((s.scale - 1.0).abs() <= 0.02);
         assert!(s.rotation_degrees.abs() <= 1.0);
         assert!(s.confidence > 0.7, "confidence {}", s.confidence);
+    }
+
+    /* ------------------- planar (T2667) test fixtures ------------------- */
+
+    // Web planar-homography fixture truth (`planar-homography.test.ts:7`).
+    const PLANAR_TRUTH: Homography = Homography([1.1, 0.12, 14.0, -0.08, 0.95, -6.0, 0.0004, -0.0002, 1.0]);
+
+    fn planar_grid_points(n: usize) -> Vec<Point2> {
+        let mut pts = Vec::new();
+        for iy in 0..n {
+            for ix in 0..n {
+                pts.push(Point2::new(20.0 + ix as f32 * 31.0, 15.0 + iy as f32 * 27.0));
+            }
+        }
+        pts
+    }
+
+    /// Warp a gray frame by a known homography via bilinear inverse
+    /// mapping (dst pixel -> inverse-H -> src sample), background 25.
+    fn warped_frame_by_homography(base: &GrayFrame, h: &Homography) -> GrayFrame {
+        let inv = invert_homography(h).expect("pose inverts");
+        let mut data = Vec::with_capacity(base.width as usize * base.height as usize);
+        for y in 0..base.height {
+            for x in 0..base.width {
+                let src = apply_homography(&inv, Point2::new(x as f32, y as f32));
+                data.push(bilinear_sample(base, src.x, src.y).unwrap_or(25.0));
+            }
+        }
+        GrayFrame { width: base.width, height: base.height, data }
+    }
+
+    fn planar_max_corner_error(actual: &Quad, expected: &Quad) -> f32 {
+        actual.iter().zip(expected.iter()).map(|(a, e)| a.distance_to(*e)).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn planar_homography_recovers_truth_and_refuses_degenerate() {
+        let grid = planar_grid_points(6);
+        // Exact from 4 points.
+        let four = [
+            Point2::new(0.0, 0.0),
+            Point2::new(100.0, 0.0),
+            Point2::new(100.0, 80.0),
+            Point2::new(0.0, 80.0),
+        ];
+        let pairs4: Vec<PointPair> =
+            four.iter().map(|&p| PointPair { from: p, to: apply_homography(&PLANAR_TRUTH, p) }).collect();
+        let h4 = estimate_homography(&pairs4).expect("exact 4-point fit");
+        for &p in &grid {
+            let (a, b) = (apply_homography(&h4, p), apply_homography(&PLANAR_TRUTH, p));
+            assert!(a.distance_to(b) <= 0.01, "{p:?}: {a:?} vs {b:?}");
+        }
+        // Least squares over deterministically noisy points.
+        let noisy: Vec<PointPair> = planar_grid_points(8)
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let q = apply_homography(&PLANAR_TRUTH, p);
+                let off = ((i % 5) as f32 - 2.0) * 0.1;
+                PointPair { from: p, to: Point2::new(q.x + off, q.y - off) }
+            })
+            .collect();
+        let hls = estimate_homography(&noisy).expect("least-squares fit");
+        for &p in &planar_grid_points(5) {
+            let (a, b) = (apply_homography(&hls, p), apply_homography(&PLANAR_TRUTH, p));
+            assert!(a.distance_to(b) <= 0.6, "{p:?}: {a:?} vs {b:?}");
+        }
+        // Inverse composes to identity; singular matrix refuses.
+        let inv = invert_homography(&PLANAR_TRUTH).expect("invert truth");
+        let id = multiply_homography(&PLANAR_TRUTH, &inv);
+        for &p in &planar_grid_points(4) {
+            assert!(apply_homography(&id, p).distance_to(p) <= 0.01);
+        }
+        assert!(invert_homography(&Homography([1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 0.0, 0.0, 1.0])).is_none());
+        // Degenerate: collinear, repeated and too-few inputs.
+        let collinear: Vec<PointPair> = (0..5)
+            .map(|i| PointPair {
+                from: Point2::new(i as f32 * 10.0, i as f32 * 10.0),
+                to: Point2::new(i as f32 * 20.0, i as f32 * 20.0),
+            })
+            .collect();
+        assert!(estimate_homography(&collinear).is_none(), "collinear must refuse");
+        let repeated: Vec<PointPair> =
+            (0..6).map(|_| PointPair { from: Point2::new(5.0, 5.0), to: Point2::new(9.0, 9.0) }).collect();
+        assert!(estimate_homography(&repeated).is_none(), "repeated must refuse");
+        assert!(estimate_homography(&pairs4[..3]).is_none());
+        // Quad helpers round-trip.
+        let quad = [Point2::new(10.0, 10.0), Point2::new(50.0, 10.0), Point2::new(50.0, 40.0), Point2::new(10.0, 40.0)];
+        assert_eq!(quad_area(&quad), 1200.0);
+        assert!(is_convex_quad(&quad));
+        assert!(!is_convex_quad(&[quad[0], quad[2], quad[1], quad[3]]));
+        assert!(point_in_quad(&quad, Point2::new(25.0, 20.0)));
+        assert!(!point_in_quad(&quad, Point2::new(90.0, 20.0)));
+        let hq = homography_between_quads(&quad, &transform_quad(&PLANAR_TRUTH, &quad)).expect("quad H");
+        assert!(apply_homography(&hq, quad[2]).distance_to(apply_homography(&PLANAR_TRUTH, quad[2])) <= 0.01);
+        let sq = square_to_quad(&quad).expect("square to quad");
+        assert!(apply_homography(&sq, Point2::new(1.0, 1.0)).distance_to(quad[2]) <= 0.01);
+        assert_eq!(corners_to_quad(&quad_to_corners(&quad)), quad);
+    }
+
+    #[test]
+    fn planar_ransac_rejects_outliers_deterministically() {
+        let grid = planar_grid_points(9);
+        let pairs: Vec<PointPair> = grid
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                if i % 4 == 0 {
+                    PointPair {
+                        from: p,
+                        to: Point2::new(((i * 37) % 400) as f32, ((i * 53) % 300) as f32),
+                    }
+                } else {
+                    PointPair { from: p, to: apply_homography(&PLANAR_TRUTH, p) }
+                }
+            })
+            .collect();
+        let options = RansacHomographyOptions { threshold: 1.0, seed: 5, ..Default::default() };
+        let r = ransac_homography(&pairs, &options).expect("ransac fit");
+        // 21 of 81 are gross outliers; consensus must keep the rest.
+        assert!(r.inlier_count >= 59, "inliers {}", r.inlier_count);
+        assert!(r.rms_error < 0.05, "rms {}", r.rms_error);
+        for &p in &planar_grid_points(5) {
+            let (a, b) = (apply_homography(&r.homography, p), apply_homography(&PLANAR_TRUTH, p));
+            assert!(a.distance_to(b) <= 0.05, "{p:?}: {a:?} vs {b:?}");
+        }
+        // Every flagged outlier really is far from the model.
+        for (pair, &ok) in pairs.iter().zip(r.inliers.iter()) {
+            let err = apply_homography(&r.homography, pair.from).distance_to(pair.to);
+            assert_eq!(ok, err <= 1.0, "flag mismatch err {err}");
+        }
+        // Seeded determinism: identical inputs + seed, identical result.
+        let again = ransac_homography(&pairs, &options).expect("second ransac");
+        assert_eq!(r, again);
+        // Seeded RNG sanity: in-range and seed-dependent.
+        let mut a = seeded_random(7);
+        let mut b = seeded_random(8);
+        let (va, vb): (Vec<f64>, Vec<f64>) =
+            ((0..8).map(|_| a.next_f64()).collect(), (0..8).map(|_| b.next_f64()).collect());
+        assert!(va.iter().all(|v| *v >= 0.0 && *v < 1.0));
+        assert_ne!(va, vb);
+        // Too few / no consensus refuse.
+        assert!(ransac_homography(&pairs[..3], &options).is_none());
+        let noise_options = RansacHomographyOptions { threshold: 0.5, min_inliers: 20, ..options };
+        assert!(ransac_homography(&pairs, &noise_options).is_none());
+    }
+
+    #[test]
+    fn planar_runner_recovers_translation_and_perspective_warps() {
+        let base = shifted_frame(0.0, 0.0);
+        let anchor: Quad =
+            [Point2::new(50.0, 50.0), Point2::new(205.0, 50.0), Point2::new(205.0, 190.0), Point2::new(50.0, 190.0)];
+        let h1 = Homography([1.0, 0.0, 3.0, 0.0, 1.0, -2.0, 0.0002, -0.0001, 1.0]);
+        let h2 = Homography([1.02, -0.02, 7.0, 0.03, 0.98, -4.0, 0.00035, -0.0002, 1.0]);
+        let frames = vec![base.clone(), warped_frame_by_homography(&base, &h1), warped_frame_by_homography(&base, &h2)];
+        let result = run_planar_tracking(frames.into_iter(), &anchor, &PlanarTrackingConfig::default())
+            .expect("planar run over warped frames");
+        assert_eq!(result.samples.len(), 3);
+        assert_eq!(result.samples[0].corners, anchor);
+        assert!(result.anchor_points.len() >= PLANAR_MIN_POINTS);
+        for (sample, h) in result.samples.iter().zip([Homography::IDENTITY, h1, h2].iter()) {
+            let truth = transform_quad(h, &anchor);
+            let err = planar_max_corner_error(&sample.corners, &truth);
+            assert!(err <= 2.0, "frame {} corner err {err}", sample.frame);
+            assert!(!sample.lost, "frame {} must not be lost (conf {})", sample.frame, sample.confidence);
+            assert!(sample.confidence > 0.5, "frame {} confidence {}", sample.frame, sample.confidence);
+            // Winner homography reproduces the emitted corners.
+            let via_h = transform_quad(&sample.homography.expect("H"), &anchor);
+            assert!(planar_max_corner_error(&via_h, &sample.corners) <= 0.01);
+        }
+        // Degenerate anchor quads refuse before tracking.
+        let collinear: Quad =
+            [Point2::new(10.0, 10.0), Point2::new(60.0, 10.0), Point2::new(110.0, 10.0), Point2::new(160.0, 10.0)];
+        assert!(run_planar_tracking(vec![base.clone()].into_iter(), &collinear, &PlanarTrackingConfig::default()).is_err());
+        // Textureless surface refuses honestly.
+        assert!(matches!(
+            run_planar_tracking(vec![blank_frame(128.0)].into_iter(), &anchor, &PlanarTrackingConfig::default()),
+            Err(TrackingError::UntexturedRegion)
+        ));
+    }
+
+    #[test]
+    fn planar_runner_holds_last_corners_when_surface_vanishes() {
+        let base = shifted_frame(0.0, 0.0);
+        let anchor: Quad =
+            [Point2::new(50.0, 50.0), Point2::new(205.0, 50.0), Point2::new(205.0, 190.0), Point2::new(50.0, 190.0)];
+        let h1 = Homography([1.0, 0.0, 3.0, 0.0, 1.0, -2.0, 0.0002, -0.0001, 1.0]);
+        let h2 = Homography([1.0, 0.005, 6.0, -0.005, 1.0, -3.5, 0.00025, -0.00015, 1.0]);
+        let frames = vec![
+            base.clone(),
+            warped_frame_by_homography(&base, &h1),
+            blank_frame(90.0),
+            warped_frame_by_homography(&base, &h2),
+        ];
+        let result = run_planar_tracking(frames.into_iter(), &anchor, &PlanarTrackingConfig::default())
+            .expect("blank frame is a held sample, not an error");
+        assert_eq!(result.samples.len(), 4);
+        let (before, gone, back) = (result.samples[1], result.samples[2], result.samples[3]);
+        assert!(!before.lost);
+        assert!(gone.lost);
+        assert_eq!(gone.status, PlanarStatus::Predicted);
+        assert_eq!(gone.confidence, 0.0);
+        assert_eq!(gone.corners, before.corners, "held corners equal last good");
+        assert_eq!(result.lost_frames(), vec![2]);
+        assert!(!back.lost, "re-acquires after the blank frame");
+        let truth = transform_quad(&h2, &anchor);
+        assert!(planar_max_corner_error(&back.corners, &truth) <= 2.5);
+    }
+
+    #[test]
+    fn planar_storage_round_trips_web_shape() {
+        // Web fixture shape from `PlanarTrackData` (planar-track.ts:314-328)
+        // inside the envelope of planar-track-edit.ts:11.
+        let fixture = r#"{
+          "version": 1,
+          "signature": "sig-planar",
+          "data": {
+            "version": 1,
+            "trackId": "planar-clip-1-0-f",
+            "clipId": "clip-1",
+            "frameRate": 24.0,
+            "anchorFrame": 0,
+            "anchorCorners": [36.0, 36.0, 96.0, 36.0, 96.0, 96.0, 36.0, 96.0],
+            "keyframes": [
+              {"frame": 0, "corners": [36.0, 36.0, 96.0, 36.0, 96.0, 96.0, 36.0, 96.0]},
+              {"frame": 2, "corners": [44.0, 32.0, 104.0, 32.0, 104.0, 92.0, 44.0, 92.0]}
+            ],
+            "confidence": [1.0, 0.0],
+            "lostFrames": [2],
+            "manualFrames": [],
+            "stats": {"frames": 2, "elapsedMs": 12.0, "framesPerSecond": 166.5}
+          }
+        }"#;
+        let parsed: PlanarTrackAnalysis = serde_json::from_str(fixture).expect("web fixture parses");
+        validate_planar_track_analysis(&parsed).expect("web fixture validates");
+        assert_eq!(parsed.data.anchor_corners[4], 96.0);
+        assert_eq!(parsed.data.lost_frames, vec![2]);
+        let text = serde_json::to_string(&parsed).expect("serialize");
+        let reparsed: PlanarTrackAnalysis = serde_json::from_str(&text).expect("reparse");
+        assert_eq!(parsed, reparsed);
+        let value = serde_json::to_value(&parsed).expect("to value");
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["data"]["keyframes"][1]["corners"][0], 44.0);
+        assert_eq!(value["data"]["anchorFrame"], 0);
+        // Interpolator matches web planarCornersAt (midpoint of 36->44, 36->32).
+        let at = planar_corners_at(&parsed.data, 1.0).expect("at");
+        assert!(!at.exact);
+        assert_eq!(at.corners[0], 40.0);
+        assert_eq!(at.corners[1], 34.0);
+        assert_eq!(at.confidence, 0.0);
+        assert!(planar_corners_at(&parsed.data, 2.0).expect("exact").exact);
+
+        // Builder: analysis samples scaled x2 to source pixels, stored
+        // under the web key and read back; signature gate works.
+        let samples = vec![
+            PlanarFrameSample {
+                frame: 0,
+                corners: [Point2::new(18.0, 18.0), Point2::new(48.0, 18.0), Point2::new(48.0, 48.0), Point2::new(18.0, 48.0)],
+                confidence: 1.0,
+                inliers: 100,
+                status: PlanarStatus::Tracked,
+                lost: false,
+                homography: Some(Homography::IDENTITY),
+                anchor_refit: false,
+            },
+            PlanarFrameSample {
+                frame: 1,
+                corners: [Point2::new(20.0, 17.0), Point2::new(50.0, 17.0), Point2::new(50.0, 47.0), Point2::new(20.0, 47.0)],
+                confidence: 0.0,
+                inliers: 0,
+                status: PlanarStatus::Predicted,
+                lost: true,
+                homography: Some(Homography::IDENTITY),
+                anchor_refit: false,
+            },
+        ];
+        let built = build_planar_track_analysis(
+            "planar-clip-1-0-f",
+            "clip-1",
+            "sig-built",
+            24.0,
+            0,
+            &samples[0].corners,
+            &samples,
+            2.0,
+            2.0,
+            None,
+        )
+        .expect("build planar analysis");
+        assert_eq!(built.data.keyframes[0].corners[2], 96.0);
+        assert_eq!(built.data.keyframes[1].corners[0], 40.0);
+        assert_eq!(built.data.lost_frames, vec![1]);
+        assert_eq!(built.data.manual_frames, Vec::<i64>::new());
+        let mut metadata = Value::Null;
+        insert_planar_track_analysis(&mut metadata, &built).expect("insert");
+        assert!(metadata[PLANAR_TRACKING_ANALYSIS_KEY].is_object());
+        let read = get_planar_track_analysis(&metadata).expect("read back");
+        assert_eq!(read, built);
+        assert!(validate_planar_track_analysis_signature(&read, "clip-1", "sig-built"));
+        assert!(!validate_planar_track_analysis_signature(&read, "clip-1", "stale"));
+        assert!(!validate_planar_track_analysis_signature(&read, "other", "sig-built"));
+    }
+
+    #[test]
+    fn planar_mask_application_builder_matches_web_mask_follow() {
+        let samples = vec![
+            PlanarMaskSample {
+                time: 10.0,
+                corners: [Point2::new(50.0, 25.0), Point2::new(150.0, 25.0), Point2::new(150.0, 75.0), Point2::new(50.0, 75.0)],
+            },
+            PlanarMaskSample {
+                time: 10.5,
+                corners: [Point2::new(60.0, 20.0), Point2::new(160.0, 20.0), Point2::new(160.0, 70.0), Point2::new(60.0, 70.0)],
+            },
+        ];
+        let built = build_planar_mask_application("src-clip", "target-clip", "track-9", &samples, 200.0, 100.0, 1.0, false)
+            .expect("mask application");
+        let app = &built.application;
+        assert_eq!(app.version, 1);
+        assert_eq!(app.mode, Some(PlanarApplyMode::Mask));
+        assert_eq!(planar_application_mode(app), PlanarApplyMode::Mask);
+        assert_eq!(app.source_clip_id, "src-clip");
+        assert_eq!(app.effect_id, "planar-pin-src-clip");
+        assert!(!app.effect_created);
+        assert_eq!(app.mask_id.as_deref(), Some("planar-mask-src-clip-target-clip"));
+        assert_eq!(app.mask_created, Some(false));
+        assert!(app.generated_ids.is_empty(), "web mask apps carry no generated keyframe ids");
+        assert_eq!(app.replaced_keys, None);
+        assert_eq!(app.options, PlanarApplyOptions { smoothing: 1.0, mode: Some(PlanarApplyMode::Mask) });
+        // Mask value: drawn, target clip, linear keyframed quad paths
+        // in composition fractions; smoothing radius 1 averages the
+        // first sample with the second (50->60 gives 55 => 0.275).
+        let mask = &built.mask;
+        assert_eq!(mask.id, "planar-mask-src-clip-target-clip");
+        assert_eq!(mask.clip_id, "target-clip");
+        assert_eq!(mask.mask_type, "drawn");
+        assert_eq!(mask.opacity, 1.0);
+        assert!(!mask.inverted);
+        assert_eq!(mask.keyframes.len(), 2);
+        assert_eq!(mask.keyframes[0].id, "planar-mk-track-9-0");
+        assert_eq!(mask.keyframes[0].time, 10.0);
+        assert_eq!(mask.keyframes[0].easing, "linear");
+        assert!(mask.keyframes[0].path.closed);
+        assert_eq!(mask.keyframes[0].path.points.len(), 4);
+        assert_eq!(mask.keyframes[0].path.points[0].x, 0.275);
+        assert_eq!(mask.keyframes[0].path.points[0].y, 0.225);
+        assert_eq!(mask.keyframes[0].path.points[2].x, 0.775);
+        assert_eq!(mask.path, mask.keyframes[0].path);
+        // Envelope round-trips through clip metadata (builder only:
+        // nothing was inserted into any project/mask list).
+        let mut metadata = serde_json::json!({"keep": true});
+        insert_planar_application(&mut metadata, app).expect("insert application");
+        let read = get_planar_application(&metadata).expect("read application");
+        assert_eq!(read, *app);
+        assert_eq!(metadata["workspacePlanarTrackApplication"]["mode"], serde_json::json!("mask"));
+        assert_eq!(metadata["keep"], true);
+        // Old-style application without mode defaults to corner-pin.
+        let mut legacy = app.clone();
+        legacy.mode = None;
+        assert_eq!(planar_application_mode(&legacy), PlanarApplyMode::CornerPin);
+
+        // From-data builder: times are base + frame/frameRate.
+        let data_samples = vec![PlanarFrameSample {
+            frame: 12,
+            corners: [Point2::new(50.0, 25.0), Point2::new(150.0, 25.0), Point2::new(150.0, 75.0), Point2::new(50.0, 75.0)],
+            confidence: 1.0,
+            inliers: 10,
+            status: PlanarStatus::Tracked,
+            lost: false,
+            homography: Some(Homography::IDENTITY),
+            anchor_refit: false,
+        }];
+        let anchor = data_samples[0].corners;
+        let analysis = build_planar_track_analysis("t-1", "src-clip", "sig", 24.0, 12, &anchor, &data_samples, 1.0, 1.0, None)
+            .expect("analysis");
+        let from_data = build_planar_mask_application_from_data(&analysis.data, "target-clip", 5.0, 200.0, 100.0, 0.0, true)
+            .expect("mask from data");
+        assert_eq!(from_data.mask.keyframes[0].time, 5.5);
+        assert_eq!(from_data.application.mask_created, Some(true));
+        assert_eq!(from_data.mask.keyframes[0].path.points[2].y, 0.75);
+        // Refusals.
+        assert!(build_planar_mask_application("", "t", "tr", &samples, 200.0, 100.0, 0.0, false).is_err());
+        assert!(build_planar_mask_application("s", "t", "tr", &[], 200.0, 100.0, 0.0, false).is_err());
+        assert!(build_planar_mask_application("s", "t", "tr", &samples, 0.0, 100.0, 0.0, false).is_err());
     }
 }
