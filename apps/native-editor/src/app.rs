@@ -3497,12 +3497,13 @@ impl NativeEditorApp {
             speed_open: false,
             color_open: false,
             ai_chat_state: {
-                let mut state = crate::ai_chat::ChatState::default();
                 // T1490 panel-send seam: this app owns a worker, so
                 // panel Send records a request for the drain in
                 // `ai_chat_window` instead of the legacy local path.
-                state.send_mode = crate::ai_chat::ChatSendMode::Worker;
-                state
+                crate::ai_chat::ChatState {
+                    send_mode: crate::ai_chat::ChatSendMode::Worker,
+                    ..Default::default()
+                }
             },
             ai_chat_open: false,
             ai_settings: crate::ai_settings::AiSettings::default(),
@@ -17223,10 +17224,12 @@ mod tests {
             (1600.5, 950.25, false, (1600.0, 950.0, false)),
         ];
         for (width, height, maximized, expected) in cases {
-            let mut settings = settings::Settings::default();
-            settings.window_width = width;
-            settings.window_height = height;
-            settings.window_maximized = maximized;
+            let settings = settings::Settings {
+                window_width: width,
+                window_height: height,
+                window_maximized: maximized,
+                ..Default::default()
+            };
             assert_eq!(
                 window_size_from_settings(&settings),
                 expected,
@@ -17369,9 +17372,11 @@ mod tests {
             (false, false, true, false),
             (false, false, false, false),
         ] {
-            let mut settings = settings::Settings::default();
-            settings.theme_auto = theme_auto;
-            settings.theme_dark = theme_dark;
+            let settings = settings::Settings {
+                theme_auto,
+                theme_dark,
+                ..Default::default()
+            };
             assert_eq!(
                 NativeEditorApp::applied_theme_dark(&settings, system_dark),
                 expected,
@@ -20459,11 +20464,13 @@ mod tests {
     fn blank_seeds_welcome_pins_from_settings() {
         // T1694/T1652: `blank()` seeds `welcome.pinned` from
         // `settings.pinned_recent_projects` via `pin()`.
-        let mut settings = settings::Settings::default();
-        settings.pinned_recent_projects = vec![
-            PathBuf::from("pinned.oreel"),
-            PathBuf::from("also-pinned.oreel"),
-        ];
+        let settings = settings::Settings {
+            pinned_recent_projects: vec![
+                PathBuf::from("pinned.oreel"),
+                PathBuf::from("also-pinned.oreel"),
+            ],
+            ..Default::default()
+        };
         let app = NativeEditorApp::blank(settings);
         assert!(app.welcome.is_pinned(&PathBuf::from("pinned.oreel")));
         assert!(app.welcome.is_pinned(&PathBuf::from("also-pinned.oreel")));
@@ -26532,16 +26539,20 @@ mod tests {
             !export_grab_uses_effects(&[crate::effects::EffectState::default()]),
             "blank/neutral effect_state: plain grab"
         );
-        let mut disabled = crate::effects::EffectState::default();
-        disabled.brightness = 50.0;
-        disabled.enabled = false;
+        let disabled = crate::effects::EffectState {
+            brightness: 50.0,
+            enabled: false,
+            ..Default::default()
+        };
         assert!(
             !export_grab_uses_effects(&[disabled]),
             "disabled brightness is inert: plain grab"
         );
 
-        let mut bright = crate::effects::EffectState::default();
-        bright.brightness = 25.0;
+        let bright = crate::effects::EffectState {
+            brightness: 25.0,
+            ..Default::default()
+        };
         assert!(
             export_grab_uses_effects(std::slice::from_ref(&bright)),
             "enabled brightness yields a chain: effected grab"
