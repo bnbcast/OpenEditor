@@ -5861,9 +5861,16 @@ mod tests {
         let generated_id_refs: Vec<&str> =
             built.generated_keyframes.iter().map(|key| key.id.as_str()).collect();
         assert_eq!(merged_ids[3..], generated_id_refs[..]);
-        for gone in ["authored-pos", "authored-old", "tracking-track-1-position.x-0"] {
+        for gone in ["authored-pos", "authored-old"] {
             assert!(!merged_ids.contains(&gone), "{gone} must not survive the merge");
         }
+        // The first generated id legitimately reappears: generated
+        // keys remint deterministically (`tracking-{track}-{prop}-{i}`),
+        // so id-string survival is not replacement failure — the old
+        // generated VALUE/TIME must be gone instead (asserted via the
+        // merged_ids[3..] == generated equality above plus value checks
+        // in the materialization goldens).
+        assert!(merged_ids.contains(&"tracking-track-1-position.x-0"));
     }
 
     #[test]

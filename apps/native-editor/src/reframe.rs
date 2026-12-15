@@ -813,10 +813,12 @@ pub fn aspect_ratio(width: f64, height: f64) -> Result<f64, ReframeError> {
     }
 }
 
-/// Canvas pixel dims for a target aspect, keeping the canvas's
-/// long side (legacy `getTargetConfig` custom-ratio shape,
+/// Canvas pixel dims for a target aspect (legacy
+/// `getTargetConfig` custom-ratio shape,
 /// `auto-reframe-engine.ts:317-335`): portrait aspects keep the
-/// canvas height, landscape/square keep the canvas width.
+/// canvas HEIGHT, landscape/square keep the canvas WIDTH — the
+/// kept side is the canvas's own dimension, not its long side
+/// (1920x1080 canvas at 9:16 yields 607.5x1080, height kept).
 pub fn canvas_dimensions_for_aspect(
     aspect: f64,
     canvas_width: f64,
@@ -1823,7 +1825,9 @@ mod tests {
     fn aspect_conversions() {
         assert!((aspect_ratio(1080.0, 1920.0).unwrap() - 9.0 / 16.0).abs() < 1e-12);
         let (w, h) = canvas_dimensions_for_aspect(9.0 / 16.0, 1920.0, 1080.0).unwrap();
-        assert!((w - 1080.0).abs() < 1e-9 && (h - 1920.0).abs() < 1e-9);
+        // Portrait keeps canvas height (1080), width derives:
+        // 1080 * 9/16 = 607.5 (web `getTargetConfig`).
+        assert!((w - 607.5).abs() < 1e-9 && (h - 1080.0).abs() < 1e-9);
         let (vw, vh) = cover_visible_fractions(16.0 / 9.0, 9.0 / 16.0).unwrap();
         assert!((vw - 81.0 / 256.0).abs() < 1e-12 && vh == 1.0);
         let (vw, vh) = cover_visible_fractions(9.0 / 16.0, 16.0 / 9.0).unwrap();

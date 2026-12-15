@@ -5434,6 +5434,310 @@ fn run_motion_tracking_job(
     .map_err(|error| error.to_string())
 }
 
+/// One auto-reframe job snapshot (T2749, the T2742 STOP tail in
+/// `reframe.rs`): the selected clip's source file + span, the
+/// clip-local sample times, the proportional grab geometry, and
+/// the sanitized reframe settings + preset canvas dims the apply
+/// geometry rebuilds from. Built purely by
+/// [`reframe_job_for_clip`] (all refusals named there); the worker
+/// ([`run_reframe_job`]) takes it by value like
+/// [`MotionTrackingJob`].
+#[derive(Debug, Clone)]
+struct ReframeJob {
+    ffmpeg: PathBuf,
+    path: PathBuf,
+    clip_id: String,
+    source_width: u32,
+    source_height: u32,
+    grab_width: u32,
+    grab_height: u32,
+    in_point: f64,
+    out_point: f64,
+    speed: f64,
+    reversed: bool,
+    sample_times: Vec<f64>,
+    settings: crate::reframe::ReframeSettings,
+    canvas_width: f64,
+    canvas_height: f64,
+}
+
+/// Result of one auto-reframe worker (T2749): the job identity
+/// captured at spawn (snapshot token + mirror index + typed model
+/// clip id, so the poll can stale-drop — the
+/// `MotionTrackingOutcome` pattern, T2666), the subject samples
+/// the worker built from its successful grabs, the grab counts
+/// (successful vs skipped), and the spawn-time geometry/settings
+/// the apply rebuilds its `ReframeGeometry` from.
+#[derive(Debug, Clone, PartialEq)]
+struct ReframeOutcome {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    samples: Vec<crate::reframe::SubjectSample>,
+    grabs_ok: usize,
+    grabs_failed: usize,
+    source_width: u32,
+    source_height: u32,
+    canvas_width: f64,
+    canvas_height: f64,
+    settings: crate::reframe::ReframeSettings,
+}
+
+/// In-flight auto-reframe snapshot (T2749): everything the poll
+/// needs to gate the worker result — the `token` and clip
+/// identity the result must match (the `MotionTrackingPending`
+/// shape, T2666, minus the cancel flag: a still grab has no
+/// cancel hook, so superseding relies on the token alone, the
+/// beat-detection precedent T2732).
+#[derive(Debug, Clone, PartialEq)]
+struct ReframePending {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+}
+
+/// Next auto-reframe generation token (T2749, mirroring
+/// `next_motion_tracking_token`, T2666): wrapping increment,
+/// skipping 0 so a never-spawned `0` can never match a real
+/// request. Pure.
+pub(crate) fn next_reframe_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Whether a reframe worker result still belongs to the pending
+/// request (T2749 stale-drop gate, mirroring
+/// `motion_tracking_is_current`, T2666): current only when a
+/// request is pending and its token equals the result's. Pure.
+pub(crate) fn reframe_is_current(pending_token: Option<u64>, result_token: u64) -> bool {
+    pending_token == Some(result_token)
+}
+
+/// What one auto-reframe outcome may do at the poll (T2749,
+/// factored pure core of `poll_reframe`): apply its samples
+/// (with the sample/detected counts for the status line), refuse
+/// because no frame could be grabbed, refuse because every
+/// grabbed frame missed the subject (heuristic-only detection —
+/// never a centred fallback write, per the T2742 decision), or
+/// drop as stale (superseded token / wrong clip).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReframeDecision {
+    Apply { samples: usize, detected: usize },
+    ZeroGrabs,
+    AllMiss,
+    Stale,
+}
+
+/// Decide one auto-reframe outcome (T2749): current only when a
+/// request is pending and the outcome's token + clip identity
+/// (mirror index and typed model clip id) match the pending
+/// snapshot exactly — any mismatch is `Stale`. A current outcome
+/// with zero successful grabs is `ZeroGrabs`; with grabs but no
+/// detected subject in any sample is `AllMiss`; otherwise
+/// `Apply` with the counts. Pure: no I/O, no project access.
+pub(crate) fn reframe_apply_decision(
+    pending: Option<&ReframePending>,
+    outcome: &ReframeOutcome,
+) -> ReframeDecision {
+    let Some(pending) = pending else {
+        return ReframeDecision::Stale;
+    };
+    if pending.token != outcome.token
+        || pending.clip_index != outcome.clip_index
+        || pending.model_clip_id != outcome.model_clip_id
+    {
+        return ReframeDecision::Stale;
+    }
+    if outcome.grabs_ok == 0 || outcome.samples.is_empty() {
+        return ReframeDecision::ZeroGrabs;
+    }
+    let detected = outcome
+        .samples
+        .iter()
+        .filter(|sample| sample.subject.is_some())
+        .count();
+    if detected == 0 {
+        return ReframeDecision::AllMiss;
+    }
+    ReframeDecision::Apply {
+        samples: outcome.samples.len(),
+        detected,
+    }
+}
+
+/// Proportional grab geometry for reframe stills (T2749): the
+/// thumbnail precedent's 320-wide grab (`poll_thumbnails`, 320x180
+/// fixed there) made proportional to the probed source dims, so
+/// subject fractions are undistorted at any source aspect. Height
+/// is rounded and clamped to at least 1. Pure.
+fn reframe_grab_dimensions(source_width: u32, source_height: u32) -> (u32, u32) {
+    let width = 320u32;
+    if source_width == 0 || source_height == 0 {
+        return (width, 1);
+    }
+    let height = (f64::from(width) * f64::from(source_height) / f64::from(source_width))
+        .round()
+        .max(1.0) as u32;
+    (width, height)
+}
+
+/// Build one auto-reframe job from a typed clip (T2749): the
+/// factored validation behind `start_reframe_for_selected_clip`.
+/// Refusals are the named status strings: unknown source
+/// dimensions, the web freeze shape `inPoint == outPoint`, or a
+/// degenerate span. Unlike motion tracking, retimed clips are
+/// NOT refused — sample times are clip-local
+/// ([`crate::reframe::reframe_sample_times`] over the clip-local
+/// duration) and mapped to source-media times through
+/// [`crate::reframe::clip_local_to_source_time`] (speed/reverse
+/// honoured at grab time). The span follows
+/// `motion_tracking_job_for_clip` (model `in_point` finite
+/// `>= 0` else `0`; model `out_point` finite past it, else
+/// in-point + the mirror duration). Pure: no I/O, no spawn.
+fn reframe_job_for_clip(
+    clip: &model::Clip,
+    ffmpeg: PathBuf,
+    path: PathBuf,
+    source_width: u32,
+    source_height: u32,
+    mirror_duration_sec: f64,
+    props: &inspector::ReframeProps,
+) -> Result<ReframeJob, String> {
+    if source_width == 0 || source_height == 0 {
+        return Err(
+            "Auto-reframe failed: clip source dimensions are unknown (probe the media first)"
+                .to_string(),
+        );
+    }
+    if clip.in_point.is_finite() && clip.out_point == clip.in_point {
+        return Err(
+            "Auto-reframe is unavailable for freeze-frame clips (inPoint == outPoint)"
+                .to_string(),
+        );
+    }
+    let in_point = if clip.in_point.is_finite() && clip.in_point >= 0.0 {
+        clip.in_point
+    } else {
+        0.0
+    };
+    let out_point = if clip.out_point.is_finite() && clip.out_point > in_point {
+        clip.out_point
+    } else if mirror_duration_sec.is_finite() && mirror_duration_sec > 0.0 {
+        in_point + mirror_duration_sec
+    } else {
+        return Err("Auto-reframe failed: clip has no reframmable span".to_string());
+    };
+    let span_sec = out_point - in_point;
+    if !(span_sec.is_finite() && span_sec > 0.0) {
+        return Err("Auto-reframe failed: clip has no reframmable span".to_string());
+    }
+    let speed = clip.speed.unwrap_or(1.0);
+    let speed_for_duration = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    let local_duration = if clip.duration.is_finite() && clip.duration > 0.0 {
+        clip.duration
+    } else if mirror_duration_sec.is_finite() && mirror_duration_sec > 0.0 {
+        mirror_duration_sec
+    } else {
+        span_sec / speed_for_duration
+    };
+    let (grab_width, grab_height) = reframe_grab_dimensions(source_width, source_height);
+    let source_aspect = source_width as f64 / source_height as f64;
+    let (canvas_width, canvas_height) = props.canvas_dims();
+    Ok(ReframeJob {
+        ffmpeg,
+        path,
+        clip_id: clip.id.clone(),
+        source_width,
+        source_height,
+        grab_width,
+        grab_height,
+        in_point,
+        out_point,
+        speed,
+        reversed: clip.reversed.unwrap_or(false),
+        sample_times: crate::reframe::reframe_sample_times(local_duration),
+        settings: props.settings(source_aspect),
+        canvas_width,
+        canvas_height,
+    })
+}
+
+/// Pure plan+build+merge for one auto-reframe apply (T2749,
+/// factored core of `poll_reframe`): plan the smoothed transforms
+/// for the samples at the geometry canvas aspect, build the
+/// reframe keyframes over the clip's existing lanes, and merge
+/// (web `mergeReframeKeyframes`: current lanes except the four
+/// reframe properties, then the computed lanes). Any
+/// `ReframeError` propagates verbatim and no keyframes are
+/// returned — the caller writes nothing on `Err`.
+pub(crate) fn reframe_keyframes_for_samples(
+    clip_id: &str,
+    samples: &[crate::reframe::SubjectSample],
+    geometry: &crate::reframe::ReframeGeometry,
+    settings: &crate::reframe::ReframeSettings,
+    existing: &[model::Keyframe],
+) -> Result<Vec<model::Keyframe>, crate::reframe::ReframeError> {
+    let canvas_aspect =
+        crate::reframe::aspect_ratio(geometry.canvas_width, geometry.canvas_height)?;
+    let planned = crate::reframe::plan_reframe_transforms(samples, canvas_aspect, settings)?;
+    let built =
+        crate::reframe::build_reframe_keyframes(clip_id, &planned, geometry, 1, existing)?;
+    Ok(crate::reframe::merge_reframe_keyframes(existing, &built))
+}
+
+/// Run one auto-reframe job on its worker thread (T2749): grab a
+/// proportional still at every clip-local sample time (mapped to
+/// source-media time through `clip_local_to_source_time`) via
+/// `preview::grab_frame_rgba_with`, skipping failed grabs (counted,
+/// never fabricated), then run the heuristic subject sampler over
+/// the successful grabs inside the worker. Returns the samples
+/// plus the ok/failed grab counts.
+fn run_reframe_job(job: &ReframeJob) -> (Vec<crate::reframe::SubjectSample>, usize, usize) {
+    let mut frames: Vec<(f64, Vec<u8>)> = Vec::with_capacity(job.sample_times.len());
+    let mut grabs_failed = 0usize;
+    for &local_time in &job.sample_times {
+        let source_time = crate::reframe::clip_local_to_source_time(
+            job.in_point,
+            job.out_point,
+            job.speed,
+            job.reversed,
+            local_time,
+        );
+        match crate::preview::grab_frame_rgba_with(
+            &job.ffmpeg,
+            &job.path,
+            source_time,
+            job.grab_width,
+            job.grab_height,
+        ) {
+            Ok(rgba) => frames.push((local_time, rgba)),
+            Err(_) => grabs_failed += 1,
+        }
+    }
+    let grabs_ok = frames.len();
+    let refs: Vec<(f64, &[u8], u32, u32)> = frames
+        .iter()
+        .map(|(time, rgba)| {
+            (
+                *time,
+                rgba.as_slice(),
+                job.grab_width,
+                job.grab_height,
+            )
+        })
+        .collect();
+    let samples = crate::reframe::sample_subjects_with_settings(&refs, &job.settings);
+    (samples, grabs_ok, grabs_failed)
+}
+
 /// One planar-tracking job snapshot (T2673), cloned by value into
 /// the worker thread (the [`MotionTrackingJob`] precedent, T2666):
 /// the selected clip's source file + span in source-media seconds,
@@ -6970,6 +7274,26 @@ pub struct NativeEditorApp {
     /// ([`planar_anchor_quad_default`]). Not persisted; cleared on
     /// consumption at spawn and on `rebuild_from_project`.
     planar_anchor_override: Option<[f32; 8]>,
+    /// Result channel of the in-flight auto-reframe worker
+    /// (T2749): `Some` while a job runs (single-flight), spawned by
+    /// `start_reframe_for_selected_clip` when the inspector
+    /// Auto-reframe section's button latches
+    /// `ReframeProps::reframe_requested`, drained by
+    /// `poll_reframe` in `update()` (the `poll_motion_tracking`
+    /// pattern, T2666). The worker is detached; dropping this
+    /// receiver on a project rebuild makes its send fail silently.
+    reframe_rx: Option<std::sync::mpsc::Receiver<ReframeOutcome>>,
+    /// Spawn-time snapshot of the in-flight auto-reframe job
+    /// (T2749): `Some` exactly while `reframe_rx` is `Some`; its
+    /// token + clip identity gate the worker result (stale-drop in
+    /// `reframe_apply_decision`). Cleared on completion and
+    /// `rebuild_from_project`.
+    reframe_pending: Option<ReframePending>,
+    /// Last issued auto-reframe token (T2749): bumped by
+    /// [`next_reframe_token`] on every spawn and on rebuild
+    /// (invalidation), so a late arrival can never match a
+    /// superseded request. Not persisted.
+    reframe_token: u64,
     /// Async system-font loader receiver (T1651, MIGRATION 3.17.5):
     /// `Some` from [`Self::new`] until [`Self::poll_font`] consumes
     /// the single arrival in `update()` — registration, `None`, and
@@ -7930,6 +8254,10 @@ impl NativeEditorApp {
             planar_track_pending: None,
             planar_track_token: 0,
             planar_anchor_override: None,
+            // T2749: no auto-reframe in flight at construction.
+            reframe_rx: None,
+            reframe_pending: None,
+            reframe_token: 0,
             font_rx: None,
             // T2323: disk-free seeds (see the field docs); `new`
             // overwrites the snapshot with the real stamp list.
@@ -19435,6 +19763,22 @@ impl NativeEditorApp {
                 )));
             }
         }
+        // T2723: two-pass loudnorm honours the inspector target
+        // (clamped) with the normalize TP ceiling when the dialog
+        // loudnorm toggle is on; absent → legacy -16/-1.5 defaults.
+        if self.export_dialog.loudnorm {
+            if let Some(target) = self
+                .inspector_props
+                .as_ref()
+                .and_then(|p| p.loudness.as_ref())
+                .map(|l| l.target_lufs)
+            {
+                plan = plan.with_loudness_target(
+                    Some(inspector::clamp_target_lufs(target)),
+                    Some(LOUDNESS_NORMALIZE_TP_CEILING_DBTP),
+                );
+            }
+        }
         let burn_in_on = plan.burn_in.is_some();
         // §9 start-status counts, computed before `plan` moves into
         // the worker call: "{n} clips{, with audio}{, captions
@@ -19945,13 +20289,18 @@ impl NativeEditorApp {
     /// drains jobs queued via the queue API in-session and jobs
     /// restored from the snapshot once a later in-session job ends.
     fn drain_next_queued_export(&mut self) {
-        let (next_id, next_settings) = {
+        let (next_id, next_settings, job_target_lufs, job_true_peak) = {
             let queue = self
                 .export_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match queue.next_queued() {
-                Some(job) => (job.id, job.settings.clone()),
+                Some(job) => (
+                    job.id,
+                    job.settings.clone(),
+                    job.loudness_target_lufs,
+                    job.loudness_true_peak,
+                ),
                 None => return,
             }
         };
@@ -20101,6 +20450,10 @@ impl NativeEditorApp {
                 )));
             }
         }
+        // T2723: queued re-export restores the job-recorded
+        // loudnorm target (job intent wins per leg; runner
+        // defaults -16/-1.5 apply only when both legs are None).
+        plan = plan.with_loudness_target(job_target_lufs, job_true_peak);
         let clip_scope = if plan.audio_clips.is_empty() {
             format!("{} clips", plan.video_clips.len())
         } else {
@@ -21241,6 +21594,12 @@ impl NativeEditorApp {
         self.planar_track_token =
             next_motion_tracking_token(self.planar_track_token);
         self.planar_anchor_override = None;
+        // T2749: likewise drop any in-flight auto-reframe and
+        // invalidate its token (the detached worker's send then
+        // fails silently; a racing arrival is stale-dropped).
+        self.reframe_rx = None;
+        self.reframe_pending = None;
+        self.reframe_token = next_reframe_token(self.reframe_token);
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -24411,6 +24770,363 @@ impl NativeEditorApp {
         }
         self.status_line = status;
         true
+    }
+
+    /// Start auto-reframe for the selected clip (T2749, the T2742
+    /// STOP tail): the entry point the inspector Auto-reframe
+    /// section's button reaches through its latched
+    /// `reframe_requested` flag (_the inspector cannot call this fn
+    /// directly — the app host consumes the flag beside the
+    /// tracking consumes and passes the sanitized snapshot here_).
+    /// Spawns the single-flight worker ([`run_reframe_job`]) over a
+    /// by-value snapshot built by [`reframe_job_for_clip`] — the
+    /// `start_motion_tracking_for_selected_clip` pattern (T2666).
+    /// Returns `true` only when a worker was spawned; every refusal
+    /// is silent apart from its named `status_line` and writes
+    /// nothing (already in flight, no project, no selection, stale
+    /// index, missing media file, no typed model clip, a locked
+    /// owning track, unknown source dimensions, or a freeze-frame
+    /// clip). Source dims resolve pool-probe first, typed metadata
+    /// second (the motion-tracking verdict); no frame rate is
+    /// needed (samples are time-based, not frame-based).
+    pub(crate) fn start_reframe_for_selected_clip(
+        &mut self,
+        props: inspector::ReframeProps,
+    ) -> bool {
+        if self.reframe_rx.is_some() {
+            self.status_line = "Auto-reframe already in progress".to_string();
+            return false;
+        }
+        if self.project_file.is_none() {
+            self.status_line = "Auto-reframe failed: auto-reframe needs a project".to_string();
+            return false;
+        }
+        let Some(idx) = self.selected_clip else {
+            self.status_line = "Auto-reframe failed: select a video clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Auto-reframe failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line = "Auto-reframe failed: clip media file not found".to_string();
+            return false;
+        };
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Auto-reframe failed: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Locked guard (the motion-apply shape): the owning typed
+        // track by the clip it contains; the timeline widget lock
+        // mirror for the same track index refuses too.
+        let owning_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == model_clip.id))
+                .map(|(track_idx, track)| (track_idx, track.name.clone(), track.locked))
+        });
+        if let Some((track_idx, track_name, track_locked)) = owning_track {
+            if track_locked || self.timeline.track_locked(track_idx) {
+                self.status_line = format!(
+                    "The track \"{track_name}\" is locked. Unlock it to auto-reframe."
+                );
+                return false;
+            }
+        }
+        // Probed pool geometry first (owned snapshot), typed
+        // metadata second — the motion-tracking resolution.
+        let pooled = self.media_pool.items().iter().find(|item| item.path == path);
+        let pooled_dims = pooled.and_then(|item| match (item.width, item.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+            _ => None,
+        });
+        let typed = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == model_clip.media_id)
+        });
+        let typed_dims = typed.and_then(|item| {
+            let width = u32::try_from(item.metadata.width).ok().filter(|w| *w > 0)?;
+            let height = u32::try_from(item.metadata.height).ok().filter(|h| *h > 0)?;
+            Some((width, height))
+        });
+        let Some((source_width, source_height)) = pooled_dims.or(typed_dims) else {
+            self.status_line =
+                "Auto-reframe failed: clip source dimensions are unknown (probe the media first)"
+                    .to_string();
+            return false;
+        };
+        let mirror_duration = f64::from(self.timeline_clips[idx].duration_sec);
+        let job = match reframe_job_for_clip(
+            &model_clip,
+            PathBuf::from(crate::export::ffmpeg_program()),
+            path,
+            source_width,
+            source_height,
+            mirror_duration,
+            &props,
+        ) {
+            Ok(job) => job,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let outcome_clip_id = Some(model_clip.id.clone());
+        let pending_clip_id = outcome_clip_id.clone();
+        let (canvas_width, canvas_height) = (job.canvas_width, job.canvas_height);
+        let (settings, outcome_source_width, outcome_source_height) =
+            (job.settings.clone(), job.source_width, job.source_height);
+        let token = next_reframe_token(self.reframe_token);
+        self.reframe_token = token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("auto-reframe".to_string())
+            .spawn(move || {
+                let (samples, grabs_ok, grabs_failed) = run_reframe_job(&job);
+                let _ = tx.send(ReframeOutcome {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: outcome_clip_id,
+                    samples,
+                    grabs_ok,
+                    grabs_failed,
+                    source_width: outcome_source_width,
+                    source_height: outcome_source_height,
+                    canvas_width,
+                    canvas_height,
+                    settings,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.reframe_rx = Some(rx); // handle dropped, pool-style
+                self.reframe_pending = Some(ReframePending {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: pending_clip_id,
+                });
+                self.status_line = "Auto-reframing…".to_string();
+                true
+            }
+            Err(error) => {
+                self.status_line =
+                    format!("Auto-reframe failed: could not start worker thread: {error}");
+                false
+            }
+        }
+    }
+
+    /// Drain the auto-reframe worker (T2749), following the
+    /// `poll_motion_tracking` pattern (T2666): `Empty` keeps the
+    /// receiver and schedules a repaint; a terminal arrival clears
+    /// receiver + pending. The verdict comes from
+    /// [`reframe_apply_decision`] (token + clip identity) plus the
+    /// selection-still-current check — stale arrivals drop with
+    /// the changed-while-applied status and write nothing.
+    /// `ZeroGrabs` / `AllMiss` refuse by status with no mutation
+    /// (an all-miss result never applies the centred fallback).
+    /// `Apply` re-resolves the typed clip by id, re-checks the
+    /// freeze shape and the owning track's lock, rebuilds the
+    /// geometry (spawn-time source dims, preset canvas dims,
+    /// `fitMode` from the model clip), plans + builds + merges
+    /// the keyframes ([`reframe_keyframes_for_samples`]; a
+    /// `ReframeError` surfaces verbatim with no write), then
+    /// commits: timeline snapshot BEFORE the write, one
+    /// `SnapshotCommand` ("Auto-reframe") executed after it,
+    /// dirty + active-sequence flush after the model write
+    /// (§0.2), and a status reporting sample / detected /
+    /// keyframe counts with the heuristic-only label.
+    fn poll_reframe(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.reframe_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let pending = self.reframe_pending.take();
+                let still_current = self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                let decision = reframe_apply_decision(pending.as_ref(), &outcome);
+                if decision == ReframeDecision::Stale || !still_current {
+                    self.status_line =
+                        "The clip changed while it was being auto-reframed. Run Auto-reframe again."
+                            .to_string();
+                    return;
+                }
+                match &decision {
+                    ReframeDecision::Apply { .. } => {}
+                    ReframeDecision::ZeroGrabs => {
+                        self.status_line =
+                            "Auto-reframe failed: could not grab frames from the selected clip"
+                                .to_string();
+                        return;
+                    }
+                    ReframeDecision::AllMiss => {
+                        self.status_line =
+                            "Auto-reframe found no subject in the selected clip (heuristic-only detection) — no keyframes written"
+                                .to_string();
+                        return;
+                    }
+                    ReframeDecision::Stale => unreachable!("handled above"),
+                }
+                let ReframeDecision::Apply { samples, detected } = decision else {
+                    unreachable!("non-Apply decisions returned above")
+                };
+                self.apply_reframed_samples(outcome, samples, detected);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.reframe_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.reframe_pending = None;
+                self.status_line = "Auto-reframe failed".to_string();
+            }
+        }
+    }
+
+    /// Commit one current auto-reframe outcome's samples onto
+    /// their typed clip (T2749, factored tail of `poll_reframe`):
+    /// every refusal (clip gone, freeze shape, locked track,
+    /// plan/build error verbatim) leaves the clip untouched; the
+    /// write itself is `clip.keyframes = merged` between the
+    /// before-snapshot and the "Auto-reframe" undo step, with
+    /// dirty + store sync after the write.
+    fn apply_reframed_samples(
+        &mut self,
+        outcome: ReframeOutcome,
+        sample_count: usize,
+        detected_count: usize,
+    ) {
+        let Some(clip_id) = outcome.model_clip_id.clone() else {
+            self.status_line =
+                "Auto-reframe failed: selected clip has no typed model clip".to_string();
+            return;
+        };
+        // Re-resolve the typed clip (and its lock/freeze state) by
+        // id at apply time — the spawn-time snapshot may be stale
+        // in everything except identity.
+        let resolved = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find_map(|(track_idx, track)| {
+                    track
+                        .clips
+                        .iter()
+                        .find(|clip| clip.id == clip_id)
+                        .map(|clip| {
+                            (
+                                track_idx,
+                                track.name.clone(),
+                                track.locked,
+                                clip.clone(),
+                            )
+                        })
+                })
+        });
+        let Some((track_idx, track_name, track_locked, model_clip)) = resolved else {
+            self.status_line =
+                "Auto-reframe failed: selected clip is no longer available".to_string();
+            return;
+        };
+        if model_clip.in_point.is_finite() && model_clip.out_point == model_clip.in_point {
+            self.status_line =
+                "Auto-reframe is unavailable for freeze-frame clips (inPoint == outPoint)"
+                    .to_string();
+            return;
+        }
+        if track_locked || self.timeline.track_locked(track_idx) {
+            self.status_line =
+                format!("The track \"{track_name}\" is locked. Unlock it to auto-reframe.");
+            return;
+        }
+        let geometry = crate::reframe::ReframeGeometry {
+            source_width: f64::from(outcome.source_width),
+            source_height: f64::from(outcome.source_height),
+            canvas_width: outcome.canvas_width,
+            canvas_height: outcome.canvas_height,
+            fit_mode: crate::reframe::ReframeFitMode::from_model_str(
+                model_clip.transform.fit_mode.as_deref(),
+            ),
+        };
+        let merged = match reframe_keyframes_for_samples(
+            &clip_id,
+            &outcome.samples,
+            &geometry,
+            &outcome.settings,
+            &model_clip.keyframes,
+        ) {
+            Ok(merged) => merged,
+            Err(error) => {
+                // Verbatim, no mutation (the write below has not
+                // run).
+                self.status_line = error.to_string();
+                return;
+            }
+        };
+        let keyframe_count = merged
+            .iter()
+            .filter(|keyframe| {
+                crate::reframe::REFRAME_PROPERTIES.contains(&keyframe.property.as_str())
+            })
+            .count();
+        // Snapshot the timeline mirror BEFORE the model write
+        // (motion-apply precedent); executed after it below.
+        let before_timeline = self.timeline_clips.clone();
+        let mut stored = false;
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Auto-reframe failed: selected clip is no longer available".to_string();
+                return;
+            };
+            for track in &mut file.project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if clip.id == clip_id {
+                        clip.keyframes = merged.clone();
+                        stored = true;
+                        break;
+                    }
+                }
+                if stored {
+                    break;
+                }
+            }
+        }
+        if !stored {
+            self.status_line =
+                "Auto-reframe failed: selected clip is no longer available".to_string();
+            return;
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Auto-reframe",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.sync_active_sequence_to_store();
+        self.status_line = format!(
+            "Auto-reframe applied (heuristic-only): {sample_count} samples, {detected_count} detected, {keyframe_count} keyframes written ({} grabs skipped)",
+            outcome.grabs_failed
+        );
     }
 
     /// Start planar tracking for the selected clip (T2673): the
@@ -28537,6 +29253,25 @@ impl NativeEditorApp {
                 self.planar_anchor_override = Some(fractions);
                 self.start_planar_tracking_for_selected_clip();
             }
+            // T2749: Auto-reframe button request, consumed
+            // post-render beside the tracking consumes above (flag
+            // always cleared; the sanitized settings snapshot rides
+            // along). Refusals/status are owned by
+            // `start_reframe_for_selected_clip` — the inspector
+            // cannot know whether a subject will be detected, so it
+            // never disables the button.
+            let reframe_request = self
+                .inspector_props
+                .as_mut()
+                .and_then(|props| props.reframe.as_mut())
+                .map(|reframe| {
+                    let requested = reframe.reframe_requested;
+                    reframe.reframe_requested = false;
+                    (requested, reframe.clone())
+                });
+            if let Some((true, props)) = reframe_request {
+                self.start_reframe_for_selected_clip(props);
+            }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
             let normalize_requested = self
@@ -32208,6 +32943,11 @@ impl eframe::App for NativeEditorApp {
         // worker itself starts from
         // `start_planar_tracking_for_selected_clip`.
         self.poll_planar_tracking(ctx);
+        // T2749: auto-reframe results poll beside the planar
+        // drain (plan + build + keyframe write on the typed clip;
+        // lands while the inspector is closed too). The worker
+        // itself starts from `start_reframe_for_selected_clip`.
+        self.poll_reframe(ctx);
         // T2594: dialog multicam audio-analysis results poll beside
         // the loudness drain; a landed result finishes the dialog
         // create from its snapshot even if the window was toggled
@@ -34535,6 +35275,408 @@ mod tests {
         assert!(motion_tracking_is_current(Some(7), 7));
         assert!(!motion_tracking_is_current(Some(8), 7));
         assert!(!motion_tracking_is_current(None, 7));
+    }
+
+    #[test]
+    fn reframe_decision_table_and_tokens() {
+        // T2749 factored verdict table: stale token / clip, zero
+        // grabs, all-miss, and apply-with-counts.
+        let detected = crate::reframe::SubjectSample {
+            time: 0.0,
+            subject: Some(crate::reframe::SubjectBox {
+                x: 0.4,
+                y: 0.4,
+                w: 0.2,
+                h: 0.3,
+                confidence: 0.9,
+            }),
+        };
+        let miss = crate::reframe::SubjectSample {
+            time: 1.0,
+            subject: None,
+        };
+        let outcome = |token: u64,
+                       clip_id: Option<&str>,
+                       samples: Vec<crate::reframe::SubjectSample>,
+                       grabs_ok: usize| {
+            ReframeOutcome {
+                token,
+                clip_index: 0,
+                model_clip_id: clip_id.map(str::to_string),
+                samples,
+                grabs_ok,
+                grabs_failed: 0,
+                source_width: 1920,
+                source_height: 1080,
+                canvas_width: 1080.0,
+                canvas_height: 1920.0,
+                settings: crate::reframe::ReframeSettings::default(),
+            }
+        };
+        let pending = ReframePending {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+        };
+        // Current + detected -> Apply with counts.
+        assert_eq!(
+            reframe_apply_decision(
+                Some(&pending),
+                &outcome(7, Some("clip-insp"), vec![detected, miss], 2)
+            ),
+            ReframeDecision::Apply {
+                samples: 2,
+                detected: 1
+            }
+        );
+        // Current + grabs but every frame missed -> AllMiss
+        // (never a centred fallback write).
+        assert_eq!(
+            reframe_apply_decision(
+                Some(&pending),
+                &outcome(7, Some("clip-insp"), vec![miss, miss], 2)
+            ),
+            ReframeDecision::AllMiss
+        );
+        // Current + zero successful grabs -> ZeroGrabs.
+        assert_eq!(
+            reframe_apply_decision(
+                Some(&pending),
+                &outcome(7, Some("clip-insp"), vec![], 0)
+            ),
+            ReframeDecision::ZeroGrabs
+        );
+        // Superseded token -> Stale even with a detected subject.
+        assert_eq!(
+            reframe_apply_decision(
+                Some(&pending),
+                &outcome(8, Some("clip-insp"), vec![detected.clone()], 1)
+            ),
+            ReframeDecision::Stale
+        );
+        // Wrong clip id -> Stale.
+        assert_eq!(
+            reframe_apply_decision(
+                Some(&pending),
+                &outcome(7, Some("clip-other"), vec![detected.clone()], 1)
+            ),
+            ReframeDecision::Stale
+        );
+        // No pending request -> Stale.
+        assert_eq!(
+            reframe_apply_decision(None, &outcome(7, Some("clip-insp"), vec![detected], 1)),
+            ReframeDecision::Stale
+        );
+        // Token helpers (T2749, motion mirror): wrapping skip-0.
+        assert_eq!(next_reframe_token(0), 1);
+        assert_eq!(next_reframe_token(u64::MAX), 1);
+        assert!(reframe_is_current(Some(7), 7));
+        assert!(!reframe_is_current(Some(8), 7));
+        assert!(!reframe_is_current(None, 7));
+    }
+
+    #[test]
+    fn reframe_job_refusals_and_grab_geometry() {
+        // T2749 factored validation: plain clip builds sample
+        // times + proportional grab geometry; freeze shape and
+        // unknown dims refuse by name before any spawn.
+        let mut clip = model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "T".to_string(),
+            0.0,
+            3.0,
+        );
+        clip.in_point = 0.5;
+        clip.out_point = 3.5;
+        let props = inspector::ReframeProps::default();
+        let job = reframe_job_for_clip(
+            &clip,
+            PathBuf::from("ffmpeg"),
+            PathBuf::from("clip.mp4"),
+            1920,
+            1080,
+            3.0,
+            &props,
+        )
+        .expect("plain clip builds");
+        assert_eq!(job.sample_times.len(), 10, "3s at 3fps incl. end");
+        assert_eq!(job.sample_times.first(), Some(&0.0));
+        assert_eq!(job.sample_times.last(), Some(&3.0));
+        assert_eq!((job.grab_width, job.grab_height), (320, 180));
+        assert_eq!((job.canvas_width, job.canvas_height), (1080.0, 1920.0));
+        assert!((job.settings.target_aspect - 9.0 / 16.0).abs() < 1e-12);
+        assert!((job.settings.source_aspect - 16.0 / 9.0).abs() < 1e-12);
+        // Proportional portrait grab (thumb width, source ratio).
+        assert_eq!(reframe_grab_dimensions(1080, 1920), (320, 569));
+        assert_eq!(reframe_grab_dimensions(100, 100), (320, 320));
+        let mut frozen = clip.clone();
+        frozen.in_point = 1.0;
+        frozen.out_point = 1.0;
+        assert!(
+            reframe_job_for_clip(
+                &frozen,
+                PathBuf::from("ffmpeg"),
+                PathBuf::from("clip.mp4"),
+                1920,
+                1080,
+                3.0,
+                &props,
+            )
+            .expect_err("in == out refuses")
+            .contains("freeze-frame")
+        );
+        assert!(
+            reframe_job_for_clip(
+                &clip,
+                PathBuf::from("ffmpeg"),
+                PathBuf::from("clip.mp4"),
+                0,
+                1080,
+                3.0,
+                &props,
+            )
+            .expect_err("zero width refuses")
+            .contains("dimensions are unknown")
+        );
+        // Retimed clips are NOT refused (unlike motion tracking):
+        // clip-local times map through speed/reverse at grab time.
+        let mut retimed = clip.clone();
+        retimed.speed = Some(2.0);
+        retimed.reversed = Some(true);
+        let retimed_job = reframe_job_for_clip(
+            &retimed,
+            PathBuf::from("ffmpeg"),
+            PathBuf::from("clip.mp4"),
+            1920,
+            1080,
+            3.0,
+            &props,
+        )
+        .expect("retimed clip builds");
+        assert_eq!(retimed_job.speed, 2.0);
+        assert!(retimed_job.reversed);
+    }
+
+    #[test]
+    fn reframe_keyframes_helper_applies_and_errors_verbatim() {
+        // T2749 pure plan+build+merge: detected samples produce
+        // reframe lanes and keep unrelated lanes; invalid sample
+        // times error verbatim with no keyframes returned.
+        let existing = vec![model::Keyframe {
+            id: "opacity-0".to_string(),
+            time: 0.0,
+            property: "opacity".to_string(),
+            value: serde_json::json!(0.8),
+            easing: "linear".to_string(),
+            bezier_handles: None,
+            roving: None,
+            interpolation_in: None,
+            interpolation_out: None,
+            spatial_mode: None,
+            spatial_in: None,
+            spatial_out: None,
+            extra: BTreeMap::new(),
+        }];
+        let geometry = crate::reframe::ReframeGeometry {
+            source_width: 1920.0,
+            source_height: 1080.0,
+            canvas_width: 1080.0,
+            canvas_height: 1920.0,
+            fit_mode: crate::reframe::ReframeFitMode::None,
+        };
+        let settings = inspector::ReframeProps::default().settings(16.0 / 9.0);
+        let subject = crate::reframe::SubjectBox {
+            x: 0.4,
+            y: 0.4,
+            w: 0.2,
+            h: 0.3,
+            confidence: 0.9,
+        };
+        let samples: Vec<_> = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|&time| crate::reframe::SubjectSample {
+                time,
+                subject: Some(subject),
+            })
+            .collect();
+        let merged =
+            reframe_keyframes_for_samples("clip-1", &samples, &geometry, &settings, &existing)
+                .expect("detected samples plan");
+        assert!(
+            merged
+                .iter()
+                .any(|k| k.property == "opacity" && k.id == "opacity-0"),
+            "unrelated lane kept: {:?}",
+            merged.iter().map(|k| k.property.as_str()).collect::<Vec<_>>()
+        );
+        for property in crate::reframe::REFRAME_PROPERTIES {
+            assert!(
+                merged.iter().any(|k| k.property == property),
+                "reframe lane {property} written"
+            );
+        }
+        let bad_samples = vec![
+            crate::reframe::SubjectSample {
+                time: 0.0,
+                subject: Some(subject),
+            },
+            crate::reframe::SubjectSample {
+                time: 0.0,
+                subject: Some(subject),
+            },
+        ];
+        let error = reframe_keyframes_for_samples(
+            "clip-1",
+            &bad_samples,
+            &geometry,
+            &settings,
+            &existing,
+        )
+        .expect_err("non-increasing times refuse");
+        assert!(
+            error.to_string().contains("strictly increasing"),
+            "verbatim plan error: {error}"
+        );
+    }
+
+    #[test]
+    fn reframe_start_without_selection_or_busy_spawns_nothing() {
+        // T2749: no selection refuses by name with no worker;
+        // a busy job refuses as already-in-progress.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = None;
+        assert!(!app.start_reframe_for_selected_clip(inspector::ReframeProps::default()));
+        assert!(app.reframe_rx.is_none(), "no worker spawned");
+        assert!(app.reframe_pending.is_none(), "no pending snapshot");
+        assert!(
+            app.status_line.contains("select a video clip"),
+            "refusal status: {}",
+            app.status_line
+        );
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.reframe_rx = Some(rx);
+        assert!(!app.start_reframe_for_selected_clip(inspector::ReframeProps::default()));
+        assert!(
+            app.status_line.contains("already in progress"),
+            "busy status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn poll_reframe_applies_keyframes_and_refuses_all_miss() {
+        // T2749 headless poll: a current detected outcome writes
+        // reframe keyframes, dirties, and reports counts with the
+        // heuristic-only label; an all-miss outcome writes nothing.
+        let subject = crate::reframe::SubjectBox {
+            x: 0.4,
+            y: 0.4,
+            w: 0.2,
+            h: 0.3,
+            confidence: 0.9,
+        };
+        let make_outcome = |samples: Vec<crate::reframe::SubjectSample>| ReframeOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            grabs_ok: samples.len(),
+            grabs_failed: 0,
+            samples,
+            source_width: 1920,
+            source_height: 1080,
+            canvas_width: 1080.0,
+            canvas_height: 1920.0,
+            settings: inspector::ReframeProps::default().settings(16.0 / 9.0),
+        };
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        assert!(!app.dirty, "fixture starts clean");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let samples: Vec<_> = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|&time| crate::reframe::SubjectSample {
+                time,
+                subject: Some(subject),
+            })
+            .collect();
+        tx.send(make_outcome(samples)).expect("send outcome");
+        app.reframe_pending = Some(ReframePending {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+        });
+        app.reframe_rx = Some(rx);
+        app.poll_reframe(&egui::Context::default());
+        assert!(app.reframe_rx.is_none(), "receiver drained");
+        assert!(app.reframe_pending.is_none(), "pending cleared");
+        assert!(app.dirty, "apply marks dirty");
+        let keyframes = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project.timeline.tracks[0].clips[0]
+            .keyframes
+            .clone();
+        assert!(
+            keyframes
+                .iter()
+                .all(|k| crate::reframe::REFRAME_PROPERTIES.contains(&k.property.as_str())),
+            "only reframe lanes present (fixture had none): {:?}",
+            keyframes.iter().map(|k| k.property.as_str()).collect::<Vec<_>>()
+        );
+        assert!(!keyframes.is_empty(), "reframe keyframes written");
+        assert!(
+            app.status_line.contains("3 samples, 3 detected"),
+            "count status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("heuristic-only"),
+            "heuristic label: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("keyframes written"),
+            "keyframe count status: {}",
+            app.status_line
+        );
+
+        // All-miss refusal: no centred fallback write, no dirty.
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let misses: Vec<_> = [0.0, 1.0]
+            .iter()
+            .map(|&time| crate::reframe::SubjectSample {
+                time,
+                subject: None,
+            })
+            .collect();
+        tx.send(make_outcome(misses)).expect("send all-miss outcome");
+        app.reframe_pending = Some(ReframePending {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+        });
+        app.reframe_rx = Some(rx);
+        app.poll_reframe(&egui::Context::default());
+        assert!(!app.dirty, "all-miss must not dirty");
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project.timeline.tracks[0].clips[0]
+                .keyframes
+                .is_empty(),
+            "all-miss writes no keyframes"
+        );
+        assert!(
+            app.status_line.contains("no subject"),
+            "all-miss status: {}",
+            app.status_line
+        );
     }
 
     /// Fixture for motion-tracking apply (T2699): the inspector

@@ -441,6 +441,29 @@
 //! `changed_fields` list reports it, so warp edits alone never
 //! dirty the view — the crop/blend app-boundary seam.
 //!
+//! Auto-reframe section (T2749, the T2742 app job):
+//! [`render_reframe_section`] mounts in [`render_inspector`] after
+//! Warp Stabilizer for video kinds whenever the view carries a
+//! [`ClipPropsView::reframe`] snapshot, mirroring the web AI-tab
+//! `AutoReframeSection.tsx` at minimal scope (target aspect preset
+//! `9:16`/`1:1`/`16:9`/`4:5`, padding, motion preset, smoothing
+//! mode — web defaults `9:16` / padding `0.1` / motion `default`).
+//! There is no reframe props struct or model carrier to seed from
+//! (web keeps the settings in section state), so `from_model_clip*`
+//! seeds the web defaults via [`reframe_props_from_model_clip`];
+//! the clip's `transform.fitMode` is read later, at apply time, by
+//! the app host. App-boundary seam (like
+//! [`motion_tracking`](ClipPropsView::motion_tracking)): the
+//! "Auto-reframe" button latches
+//! [`ReframeProps::reframe_requested`], sanitize preserves it,
+//! [`apply_to_model_clip`] never writes the snapshot anywhere and
+//! neither `changed_fields` list reports it
+//! ([`reframe_props_differ_from_model`] always `false`); the app
+//! host clears the flag and runs the grab/sample/apply worker
+//! (`start_reframe_for_selected_clip` in `app.rs`, the T2742 STOP
+//! tail in `reframe.rs`). Detection is heuristic-only (skin-tone
+//! fallback; no person matte exists natively).
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -3125,6 +3148,39 @@ pub struct ClipPropsView {
     /// (percents `0..=100` with the web `50` fallback, analysis
     /// scalars finite-or-zeroed as documented there).
     pub warp: Option<WarpProps>,
+    /// Auto-reframe snapshot for the Auto-reframe section (T2749,
+    /// the T2742 app job): the one-shot `reframe_requested` flag
+    /// plus the target settings (aspect preset / padding / motion /
+    /// smoothing — see [`ReframeProps`]); `None` only on unseeded
+    /// views ([`ClipPropsView::new`] — no clip to read). Only shown
+    /// for video kinds when `Some` (see [`render_inspector`], after
+    /// Warp Stabilizer — like Motion Tracking it has no tab-bar
+    /// title).
+    ///
+    /// Seeding verdict (read-first, T2749): there is NO reframe
+    /// props struct or typed model carrier (web keeps the settings
+    /// in `AutoReframeSection` state, defaults `9:16` / padding
+    /// `0.1` / motion `default` / smoothing `0.8`), so
+    /// `from_model_clip*` seeds the web defaults resolved via
+    /// [`reframe_props_from_model_clip`]; the clip's
+    /// `transform.fitMode` stays on the model and is read by the
+    /// app host at apply time for the reframe geometry.
+    ///
+    /// App-boundary seam (like [`motion_tracking`](Self::motion_tracking)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere and
+    /// neither `changed_fields` list reports it, so flag/settings
+    /// edits never dirty the view
+    /// ([`reframe_props_differ_from_model`] always `false`);
+    /// `refreshed_from_model` likewise preserves it untouched. The
+    /// section's "Auto-reframe" button sets
+    /// [`ReframeProps::reframe_requested`]; the app host clears
+    /// the flag after handling it by spawning the grab/sample
+    /// worker (`start_reframe_for_selected_clip` — see
+    /// `reframe_props_from_model_clip`). Sanitized by
+    /// [`sanitize`](Self::sanitize) via [`sanitize_reframe_props`]
+    /// (padding `0..=1`; the request flag is preserved).
+    pub reframe: Option<ReframeProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -3283,6 +3339,7 @@ impl ClipPropsView {
             blend: None,
             anchor: None,
             warp: None,
+            reframe: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -3410,6 +3467,14 @@ impl ClipPropsView {
         // with no analysis — is a meaningful honest state).
         if let Some(warp) = self.warp.as_mut() {
             sanitize_warp_props(warp);
+        }
+        // Auto-reframe snapshot (T2749): padding clamped to
+        // `0..=1` via `sanitize_reframe_props`. `Some` stays
+        // `Some`. `reframe_requested` is deliberately preserved:
+        // the app host clears it after handling an Auto-reframe
+        // click (see `reframe`).
+        if let Some(reframe) = self.reframe.as_mut() {
+            sanitize_reframe_props(reframe);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -3814,6 +3879,12 @@ impl ClipPropsView {
             // data is clip-local, so no app-host resolution is
             // needed.
             warp: warp_props_from_model_clip(clip),
+            // Auto-reframe snapshot (T2749): seeded at the web
+            // defaults here — `model::Clip` carries no reframe
+            // settings storage (see `reframe`); the clip's
+            // `transform.fitMode` is read at apply time by the
+            // app host, not seeded into the snapshot.
+            reframe: reframe_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -8146,6 +8217,324 @@ pub fn render_motion_tracking_section(ui: &mut egui::Ui, tracking: &mut MotionTr
         });
 }
 
+/// Auto-reframe target aspect preset (T2749): the four web
+/// `ASPECT_RATIO_PRESETS` the minimal native section offers
+/// (`auto-reframe-engine.ts:40-48` subset — `4:3`/`21:9`/`custom`
+/// are not offered). Default `9:16` (web `DEFAULT_REFRAME_SETTINGS`
+/// `targetAspectRatio`, `auto-reframe-engine.ts:159`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReframeAspectPreset {
+    /// `"9:16"` portrait (web preset `1080x1920`).
+    Portrait9x16,
+    /// `"1:1"` square (web preset `1080x1080`).
+    Square1x1,
+    /// `"16:9"` landscape (web preset `1920x1080`).
+    Landscape16x9,
+    /// `"4:5"` portrait (web preset `1080x1350`).
+    Portrait4x5,
+}
+
+impl Default for ReframeAspectPreset {
+    fn default() -> Self {
+        Self::Portrait9x16
+    }
+}
+
+impl ReframeAspectPreset {
+    /// Every preset offered by the section, in web order.
+    pub const ALL: &'static [Self; 4] = &[
+        Self::Portrait9x16,
+        Self::Square1x1,
+        Self::Landscape16x9,
+        Self::Portrait4x5,
+    ];
+
+    /// Display label (the web preset spelling).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Portrait9x16 => "9:16",
+            Self::Square1x1 => "1:1",
+            Self::Landscape16x9 => "16:9",
+            Self::Portrait4x5 => "4:5",
+        }
+    }
+
+    /// Canvas aspect (w/h): `9/16`, `1`, `16/9`, `4/5`.
+    pub fn ratio(self) -> f64 {
+        match self {
+            Self::Portrait9x16 => 9.0 / 16.0,
+            Self::Square1x1 => 1.0,
+            Self::Landscape16x9 => 16.0 / 9.0,
+            Self::Portrait4x5 => 4.0 / 5.0,
+        }
+    }
+
+    /// Web preset canvas dims (w, h) in pixels.
+    pub fn canvas_dims(self) -> (f64, f64) {
+        match self {
+            Self::Portrait9x16 => (1080.0, 1920.0),
+            Self::Square1x1 => (1080.0, 1080.0),
+            Self::Landscape16x9 => (1920.0, 1080.0),
+            Self::Portrait4x5 => (1080.0, 1350.0),
+        }
+    }
+
+    /// Nearest preset to a stored aspect ratio (non-finite ->
+    /// the `9:16` default). Kept for seeding/tests; the section
+    /// itself only ever sets exact presets.
+    pub fn from_ratio(value: f64) -> Self {
+        if !(value.is_finite() && value > 0.0) {
+            return Self::default();
+        }
+        Self::ALL
+            .iter()
+            .min_by(|a, b| {
+                (a.ratio() - value)
+                    .abs()
+                    .partial_cmp(&(b.ratio() - value).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// Auto-reframe snapshot (T2749, the T2742 app job): the
+/// Auto-reframe-button request flag plus the minimal target
+/// settings mirroring web `ReframeSettings`
+/// (`auto-reframe-engine.ts:142-154` subset: target aspect,
+/// padding, motion, smoothing — subject mode is fixed to the
+/// heuristic fallback natively, tracking speed / center bias /
+/// follow-subject ride the `crate::reframe::ReframeSettings`
+/// defaults). The app host clears the flag after handling it —
+/// it spawns the single-flight grab/sample worker
+/// (`start_reframe_for_selected_clip` in `app.rs`, consuming
+/// [`settings`](Self::settings) + [`canvas_dims`](Self::canvas_dims));
+/// the written transform keyframes live on the typed clip, not
+/// here. Preserved by sanitize like
+/// `MotionTrackingProps::track_requested`; not in
+/// `changed_fields`, never written by `apply_to_model_clip`, and
+/// [`reframe_props_differ_from_model`] excludes it entirely (no
+/// model carrier exists to differ against).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReframeProps {
+    /// One-shot Auto-reframe request set by the section's
+    /// "Auto-reframe" button; the app host clears it after
+    /// spawning the worker.
+    pub reframe_requested: bool,
+    /// Target aspect preset (web `targetAspectRatio`, default
+    /// [`Portrait9x16`](ReframeAspectPreset::Portrait9x16)).
+    pub aspect: ReframeAspectPreset,
+    /// Per-side subject margin as a fraction of the subject size
+    /// (web `padding`, default
+    /// [`crate::reframe::DEFAULT_PADDING`] `0.1`), clamped to
+    /// `0..=1` by sanitize (non-finite -> the default).
+    pub padding: f64,
+    /// How eagerly the camera follows (web `motion`, default
+    /// [`Default`](crate::reframe::ReframeMotionPreset::Default)).
+    pub motion: crate::reframe::ReframeMotionPreset,
+    /// Transform-series smoothing (web live path is the
+    /// exponential ease; the causal box is the legacy engine's
+    /// trailing moving average — see
+    /// [`crate::reframe::ReframeSmoothing`]). Default
+    /// [`Exponential`](crate::reframe::ReframeSmoothing::Exponential).
+    pub smoothing: crate::reframe::ReframeSmoothing,
+}
+
+impl Default for ReframeProps {
+    /// Web section defaults (`DEFAULT_REFRAME_SETTINGS` subset):
+    /// `9:16`, padding `0.1`, motion `default`, exponential
+    /// smoothing, no pending request.
+    fn default() -> Self {
+        Self {
+            reframe_requested: false,
+            aspect: ReframeAspectPreset::default(),
+            padding: crate::reframe::DEFAULT_PADDING,
+            motion: crate::reframe::ReframeMotionPreset::Default,
+            smoothing: crate::reframe::ReframeSmoothing::Exponential,
+        }
+    }
+}
+
+impl ReframeProps {
+    /// Sanitize in place (see [`sanitize_reframe_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_reframe_props(self);
+    }
+
+    /// Target canvas aspect (w/h) of the chosen preset.
+    pub fn target_aspect(&self) -> f64 {
+        self.aspect.ratio()
+    }
+
+    /// Web preset canvas dims (w, h) for the chosen aspect — the
+    /// geometry canvas the app host builds its
+    /// `crate::reframe::ReframeGeometry` with (the project canvas
+    /// itself is not resized by the auto-reframe apply).
+    pub fn canvas_dims(&self) -> (f64, f64) {
+        self.aspect.canvas_dims()
+    }
+
+    /// The `crate::reframe::ReframeSettings` for the app host,
+    /// sanitized (see [`sanitize_reframe_props`]): a pure
+    /// conversion of a sanitized copy over the defaults, with
+    /// `source_aspect` supplied by the caller (the clip's probed /
+    /// stored source dims; an invalid value sanitizes to the
+    /// reframe default inside `ReframeSettings::sanitize`).
+    pub fn settings(&self, source_aspect: f64) -> crate::reframe::ReframeSettings {
+        let mut clean = self.clone();
+        clean.sanitize();
+        let mut settings = crate::reframe::ReframeSettings::default();
+        settings.target_aspect = clean.aspect.ratio();
+        settings.source_aspect = source_aspect;
+        settings.padding = clean.padding;
+        settings.smoothing = clean.smoothing;
+        settings.motion = clean.motion;
+        settings.sanitize()
+    }
+}
+
+/// Sanitize an [`ReframeProps`] snapshot in place (T2749):
+/// padding clamped to `0..=1` (non-finite falls back to
+/// [`crate::reframe::DEFAULT_PADDING`], `-0.0` normalises), a
+/// zero causal-box window reseeds the legacy default window and
+/// oversized windows clamp to `64` (the
+/// `ReframeSettings::sanitize` bounds).
+/// [`reframe_requested`](ReframeProps::reframe_requested), the
+/// aspect preset, and the motion preset are left untouched (a
+/// pending request must survive sanitizes until the app host
+/// handles it).
+pub fn sanitize_reframe_props(props: &mut ReframeProps) {
+    props.padding = if props.padding.is_finite() {
+        let clamped = props.padding.clamp(0.0, 1.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        crate::reframe::DEFAULT_PADDING
+    };
+    if let crate::reframe::ReframeSmoothing::CausalBox { window } = props.smoothing {
+        let window = if window == 0 {
+            crate::reframe::legacy_box_window(crate::reframe::DEFAULT_LEGACY_SMOOTHING)
+        } else {
+            window.min(64)
+        };
+        props.smoothing = crate::reframe::ReframeSmoothing::CausalBox { window };
+    }
+}
+
+/// Seed the auto-reframe snapshot for a clip (T2749): always the
+/// web-default snapshot — `model::Clip` carries no reframe
+/// settings storage to read (web keeps them in section state),
+/// so there is nothing clip-specific to resolve here; the clip's
+/// `transform.fitMode` is consumed by the app host at apply time
+/// for the reframe geometry, never seeded into the snapshot.
+pub fn reframe_props_from_model_clip(_clip: &model::Clip) -> Option<ReframeProps> {
+    Some(ReframeProps::default())
+}
+
+/// Whether an [`ReframeProps`] snapshot differs from its model
+/// clip (T2749): always `false` — there is no model carrier for
+/// reframe settings, so the snapshot has nothing to differ
+/// against (the app-boundary exclusion the motion-tracking flags
+/// get via absence from both `changed_fields` lists). The app
+/// host consumes [`ReframeProps::reframe_requested`] directly,
+/// never through a diff. The flag and every settings field are
+/// excluded by construction.
+pub fn reframe_props_differ_from_model(
+    _props: &ReframeProps,
+    _clip: &model::Clip,
+) -> bool {
+    false
+}
+
+pub const REFRAME_APPLY_NOTE: &str =
+    "Heuristic-only: skin-tone subject detection (no person matte). \
+     Writes position/scale keyframes to this clip; native preview \
+     evaluation of transform keyframes is unverified — export renders them.";
+
+/// Render the Auto-reframe section (T2749): target-aspect preset,
+/// motion, and smoothing combos plus the padding slider over the
+/// snapshot, and the always-enabled "Auto-reframe" button that
+/// latches [`ReframeProps::reframe_requested`] (the inspector
+/// cannot know whether a subject will be found or the media can
+/// be grabbed, so the app host refuses honestly when it cannot —
+/// all-miss results write nothing, never a centred fallback).
+pub fn render_reframe_section(ui: &mut egui::Ui, reframe: &mut ReframeProps) {
+    sanitize_reframe_props(reframe);
+    let _ = egui::CollapsingHeader::new("Auto-reframe")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ComboBox::from_label("Target aspect")
+                .selected_text(reframe.aspect.label())
+                .show_ui(ui, |ui| {
+                    for preset in ReframeAspectPreset::ALL {
+                        ui.selectable_value(&mut reframe.aspect, *preset, preset.label());
+                    }
+                });
+            egui::ComboBox::from_label("Motion")
+                .selected_text(match reframe.motion {
+                    crate::reframe::ReframeMotionPreset::Slower => "Slower",
+                    crate::reframe::ReframeMotionPreset::Default => "Default",
+                    crate::reframe::ReframeMotionPreset::Faster => "Faster",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut reframe.motion,
+                        crate::reframe::ReframeMotionPreset::Slower,
+                        "Slower",
+                    );
+                    ui.selectable_value(
+                        &mut reframe.motion,
+                        crate::reframe::ReframeMotionPreset::Default,
+                        "Default",
+                    );
+                    ui.selectable_value(
+                        &mut reframe.motion,
+                        crate::reframe::ReframeMotionPreset::Faster,
+                        "Faster",
+                    );
+                });
+            egui::ComboBox::from_label("Smoothing")
+                .selected_text(match reframe.smoothing {
+                    crate::reframe::ReframeSmoothing::Exponential => "Exponential",
+                    crate::reframe::ReframeSmoothing::CausalBox { .. } => "Causal box",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut reframe.smoothing,
+                        crate::reframe::ReframeSmoothing::Exponential,
+                        "Exponential",
+                    );
+                    ui.selectable_value(
+                        &mut reframe.smoothing,
+                        crate::reframe::ReframeSmoothing::CausalBox {
+                            window: crate::reframe::legacy_box_window(
+                                crate::reframe::DEFAULT_LEGACY_SMOOTHING,
+                            ),
+                        },
+                        "Causal box",
+                    );
+                });
+            sanitize_reframe_props(reframe);
+            ui.horizontal(|ui| {
+                ui.label("Padding");
+                ui.add(
+                    DragValue::new(&mut reframe.padding)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                );
+            });
+            sanitize_reframe_props(reframe);
+            if ui.button("Auto-reframe").clicked() {
+                reframe.reframe_requested = true;
+            }
+            ui.label(egui::RichText::new(REFRAME_APPLY_NOTE).small().weak());
+        });
+}
+
 /// Planar-tracking apply mode (T2674): web offers three modes
 /// (`PlanarTrackingSection.tsx` `MODES` — `"corner-pin"`,
 /// `"transform"`, `"mask"`); v1 natively applies mask mode only
@@ -11199,6 +11588,20 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     if let Some(warp) = clip.warp.as_mut() {
                         render_warp_section_with_stabilization_enabled(ui, warp, warp_enabled);
                     }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Auto-reframe (T2749, the T2742 app job): after Warp
+            // Stabilizer (its stabilization/AI neighbour); the
+            // "Auto-reframe" button sets a one-shot flag the app
+            // host consumes to spawn the grab/sample worker. Like
+            // Motion Tracking it has no tab-bar title (no
+            // `pending_inspector_tab_scroll` and no
+            // `INSPECTOR_SECTION_TITLES` entry) — see `reframe`.
+            if clip.kind.is_video() {
+                if let Some(reframe) = clip.reframe.as_mut() {
+                    render_reframe_section(ui, reframe);
                     ui.add_space(8.0);
                 }
             }
@@ -19028,6 +19431,184 @@ mod tests {
             });
         }
         assert_eq!(props, expected);
+    }
+
+    #[test]
+    fn reframe_props_sanitize_seed_and_exclusion() {
+        // T2749: seed is the web-default snapshot (no model
+        // storage to read) in the free helper and in
+        // `from_model_clip*`; `new()` (no clip) and `Default`
+        // views stay `None`.
+        let plain = sample_model_clip();
+        let seeded = reframe_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(seeded, ReframeProps::default());
+        assert!(!seeded.reframe_requested);
+        assert_eq!(seeded.aspect, ReframeAspectPreset::Portrait9x16);
+        assert_eq!(seeded.aspect.label(), "9:16");
+        assert!((seeded.target_aspect() - 9.0 / 16.0).abs() < 1e-12);
+        assert_eq!(seeded.canvas_dims(), (1080.0, 1920.0));
+        assert_eq!(seeded.padding, crate::reframe::DEFAULT_PADDING);
+        assert_eq!(
+            seeded.motion,
+            crate::reframe::ReframeMotionPreset::Default
+        );
+        assert_eq!(
+            seeded.smoothing,
+            crate::reframe::ReframeSmoothing::Exponential
+        );
+        // Preset table (web ASPECT_RATIO_PRESETS subset).
+        let table = [
+            (ReframeAspectPreset::Portrait9x16, 9.0 / 16.0, (1080.0, 1920.0), "9:16"),
+            (ReframeAspectPreset::Square1x1, 1.0, (1080.0, 1080.0), "1:1"),
+            (ReframeAspectPreset::Landscape16x9, 16.0 / 9.0, (1920.0, 1080.0), "16:9"),
+            (ReframeAspectPreset::Portrait4x5, 4.0 / 5.0, (1080.0, 1350.0), "4:5"),
+        ];
+        for (preset, ratio, dims, label) in table {
+            let mut props = ReframeProps {
+                aspect: preset,
+                ..ReframeProps::default()
+            };
+            assert_eq!(props.aspect.label(), label);
+            assert!((props.target_aspect() - ratio).abs() < 1e-12);
+            assert_eq!(props.canvas_dims(), dims);
+            assert_eq!(ReframeAspectPreset::from_ratio(ratio), preset);
+            props.sanitize();
+            let settings = props.settings(16.0 / 9.0);
+            assert!((settings.target_aspect - ratio).abs() < 1e-12);
+            assert!((settings.source_aspect - 16.0 / 9.0).abs() < 1e-12);
+        }
+        assert_eq!(
+            ReframeAspectPreset::from_ratio(f64::NAN),
+            ReframeAspectPreset::default()
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).reframe,
+            Some(seeded.clone())
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&plain, ClipKind::Video).reframe,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").reframe, None);
+        assert_eq!(ClipPropsView::default().reframe, None);
+
+        // Sanitize: padding clamped to `0..=1` (non-finite ->
+        // default, `-0.0` normalised), zero causal window reseeds,
+        // oversized windows clamp; the request flag, aspect, and
+        // motion are preserved.
+        let mut props = ReframeProps {
+            reframe_requested: true,
+            aspect: ReframeAspectPreset::Square1x1,
+            padding: f64::NAN,
+            motion: crate::reframe::ReframeMotionPreset::Faster,
+            smoothing: crate::reframe::ReframeSmoothing::CausalBox { window: 0 },
+        };
+        sanitize_reframe_props(&mut props);
+        assert_eq!(props.padding, crate::reframe::DEFAULT_PADDING);
+        assert_eq!(
+            props.smoothing,
+            crate::reframe::ReframeSmoothing::CausalBox {
+                window: crate::reframe::legacy_box_window(
+                    crate::reframe::DEFAULT_LEGACY_SMOOTHING
+                )
+            }
+        );
+        assert!(props.reframe_requested, "flag survives sanitize");
+        assert_eq!(props.aspect, ReframeAspectPreset::Square1x1);
+        assert_eq!(props.motion, crate::reframe::ReframeMotionPreset::Faster);
+        props.padding = 5.0;
+        props.smoothing = crate::reframe::ReframeSmoothing::CausalBox { window: 500 };
+        sanitize_reframe_props(&mut props);
+        assert_eq!(props.padding, 1.0);
+        assert_eq!(
+            props.smoothing,
+            crate::reframe::ReframeSmoothing::CausalBox { window: 64 }
+        );
+        props.padding = -0.0;
+        sanitize_reframe_props(&mut props);
+        assert_eq!(props.padding, 0.0);
+        assert!(props.padding.is_sign_positive());
+        props.padding = f64::INFINITY;
+        sanitize_reframe_props(&mut props);
+        assert_eq!(props.padding, crate::reframe::DEFAULT_PADDING);
+
+        // `settings()` conversion: sanitized copy over the
+        // reframe defaults with the caller's source aspect.
+        let props = ReframeProps {
+            aspect: ReframeAspectPreset::Landscape16x9,
+            padding: 0.25,
+            motion: crate::reframe::ReframeMotionPreset::Slower,
+            smoothing: crate::reframe::ReframeSmoothing::Exponential,
+            ..ReframeProps::default()
+        };
+        let settings = props.settings(4.0 / 3.0);
+        assert!((settings.target_aspect - 16.0 / 9.0).abs() < 1e-12);
+        assert!((settings.source_aspect - 4.0 / 3.0).abs() < 1e-12);
+        assert_eq!(settings.padding, 0.25);
+        assert_eq!(settings.motion, crate::reframe::ReframeMotionPreset::Slower);
+        assert_eq!(
+            settings.smoothing,
+            crate::reframe::ReframeSmoothing::Exponential
+        );
+        assert!(settings.validate().is_ok());
+
+        // View-level sanitize reaches the snapshot and preserves
+        // the pending flag for the app-host consume.
+        let mut view = ClipPropsView::from_model_clip(&plain);
+        view.reframe = Some(ReframeProps {
+            reframe_requested: true,
+            padding: 42.0,
+            ..ReframeProps::default()
+        });
+        view.sanitize();
+        let sanitized = view.reframe.as_ref().expect("snapshot");
+        assert!(sanitized.reframe_requested, "flag survives view sanitize");
+        assert_eq!(sanitized.padding, 1.0);
+
+        // Seam (T2749): the flag + settings have no model storage
+        // written by `apply_to_model_clip`, the differ excludes
+        // them entirely, and neither changed-fields list reports
+        // them — a flag/settings-only edit never dirties the view.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.reframe = Some(ReframeProps {
+            reframe_requested: true,
+            aspect: ReframeAspectPreset::Landscape16x9,
+            padding: 0.5,
+            motion: crate::reframe::ReframeMotionPreset::Faster,
+            smoothing: crate::reframe::ReframeSmoothing::CausalBox { window: 3 },
+        });
+        let snapshot = view.reframe.as_ref().expect("snapshot").clone();
+        assert!(!reframe_props_differ_from_model(&snapshot, &clip));
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        view.apply_to_model_clip(&mut clip);
+
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+
+        // Headless section render: no click is simulated, so the
+        // request flag does not latch and the default snapshot
+        // survives untouched (sanitize is idempotent on it) — the
+        // motion-tracking headless latch pattern.
+        let expected = ReframeProps::default();
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_reframe_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+        assert!(!props.reframe_requested);
     }
 
     #[test]

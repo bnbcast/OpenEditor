@@ -67,7 +67,15 @@
 //!   T2551 for both the concat and the xfade graphs -- lut3d
 //!   spliced before `subtitles` -- and the queue selects them
 //!   here, T2561, so xfade+burn-in and xfade+LUT compose instead
-//!   of hard-failing) -- mux, finish) for one extracted plan
+//!   of hard-failing), and with per-sector HSL on any plan spec
+//!   detected via `crate::export::clip_uses_hsl_sectors` (T2748:
+//!   generated `.cube` files written beside the mask writes,
+//!   `lut3d` probe-gated pre-stage, observed sector/`_with_masks`
+//!   sector runners selected by the pure
+//!   `native_video_runner_kind` matrix; a resolved queue LUT
+//!   combined with sectors rejects by name, since the sector
+//!   builders carry no queue-level segment) -- mux, finish) for
+//!   one extracted plan
 //!   under one temp dir, maps
 //!   observer-reported stage-local fractions (plus stage-endpoint
 //!   floors) onto `Running{progress01}` with the spec weights
@@ -3152,6 +3160,24 @@ impl ExportRunner {
                     .to_string());
             }
         }
+        // Per-sector HSL detection before any stage/spawn (T2748):
+        // any plan spec carrying non-identity `hsl_sectors` (the
+        // `crate::export::clip_uses_hsl_sectors` predicate the
+        // builders and the `.cube` writer key on) selects the
+        // observed sector runners at stage `'video'` below -- the
+        // plain observed runners would reject such specs by name
+        // (`validate_hsl_sectors_dir` lives in `crate::export`).
+        // Detection reads the plan specs here (stage `'stabilize'`
+        // only rewrites `source`, preserving sector presence), so
+        // the `lut3d` probe gate below fires before any stage
+        // exactly like the burn-in/LUT gates; the cube files
+        // themselves are written beside the mask writes just
+        // before stage `'video'`. Absent/identity sectors skip
+        // every sector gate (no spawn) -- byte-identical legacy.
+        let plan_has_hsl_sectors = plan
+            .video_clips
+            .iter()
+            .any(|clip| crate::export::clip_uses_hsl_sectors(clip));
         // LUT validation before any stage/spawn (T2548; same
         // spec §8/§10.4 discipline): resolve the carrier through
         // `crate::color::lut_export_filter_chain_for_path` -- the
@@ -3189,6 +3215,22 @@ impl ExportRunner {
             lut_segment =
                 crate::color::lut_export_filter_chain_for_path(&lut.lut_path, lut.intensity)
                     .map_err(|e| format!("stage 'video': {e}"))?;
+            // T2748: the sector builders carry no queue-level LUT
+            // segment (their per-input `lut3d` splices are the
+            // generated sector cubes), so a resolved full-strength
+            // queue LUT combined with non-identity sectors rejects
+            // by name here -- before the probe -- rather than
+            // silently dropping either grade at runner selection.
+            // An identity (intensity-`0`) carrier resolves to `None`
+            // above and never reaches this reject.
+            if lut_segment.is_some() && plan_has_hsl_sectors {
+                return Err(
+                    "stage 'video': per-sector HSL (hsl_sectors) cannot be combined \
+                     with a queue LUT yet: the sector builders carry no queue-level \
+                     lut3d segment (remove the LUT or the per-sector HSL adjustments)"
+                        .to_string(),
+                );
+            }
             if lut_segment.is_some() {
                 let lut3d_available = editor_core::ffmpeg::lut3d_available(&ffmpeg);
                 if !lut3d_available {
@@ -3197,6 +3239,26 @@ impl ExportRunner {
                             .to_string(),
                     );
                 }
+            }
+        }
+        // Per-sector HSL `lut3d` probe gate before any stage/spawn
+        // (T2748): each sector spec splices its generated `.cube`
+        // through exactly the `lut3d` filter the queue LUT gate
+        // above probe-gates (`editor_core::ffmpeg::lut3d_available`,
+        // the `has_filter(names, "lut3d")` convenience -- the probe
+        // exists-checks the program itself, so a missing ffmpeg
+        // lands on the same named error). Skipped entirely (no
+        // spawn) when no plan spec carries non-identity sectors;
+        // when a resolved queue LUT is also present the combined
+        // reject above has already fired, so this gate covers the
+        // sector-only case (an identity LUT carrier included).
+        if plan_has_hsl_sectors {
+            let lut3d_available = editor_core::ffmpeg::lut3d_available(&ffmpeg);
+            if !lut3d_available {
+                return Err(
+                    "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
+                        .to_string(),
+                );
             }
         }
         // Shared progress sink: every per-stage observer and every
@@ -3296,19 +3358,21 @@ impl ExportRunner {
                 index,
                 Arc::clone(&progress_sink),
             );
+            // T2723/T2748: the plan's target wins over the runner's
+            // per leg; either may be None, resolved to the legacy
+            // defaults by `resolve_native_loudness_target`.
+            let (loudness_target_lufs, loudness_true_peak) = resolve_native_loudness_target(
+                plan.loudness_target_lufs,
+                plan.loudness_true_peak,
+                self.loudness_target_lufs,
+                self.loudness_true_peak,
+            );
             match crate::export::run_loudnorm_two_pass_stage_observed_with_target(
                 &ffmpeg,
                 &temp.wav_path(),
                 &temp.loudnorm_wav_path(),
-                // T2723: the plan's target wins over the runner's;
-                // either may be None, resolved to the legacy
-                // defaults here at the call site.
-                plan.loudness_target_lufs
-                    .or(self.loudness_target_lufs)
-                    .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS),
-                plan.loudness_true_peak
-                    .or(self.loudness_true_peak)
-                    .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP),
+                loudness_target_lufs,
+                loudness_true_peak,
                 &observer,
             ) {
                 Ok(()) => loudnorm_produced = true,
@@ -3384,8 +3448,97 @@ impl ExportRunner {
             crate::export::write_clip_mask_raw_files(&video_clips, &temp)
                 .map_err(stage_error_or_cancelled)?;
         }
-        if has_masks && crate::export::xfade_joins_active(&plan.xfade_joins) {
-            if lut_segment.is_some() || burn_in_ass_path.is_some() {
+        // T2748: sector specs select the observed sector runners;
+        // their generated `.cube` files are written beside the
+        // mask writes above (same temp dir, same lifecycle --
+        // `temp.path()` is the `hsl_sectors_dir` argument) and
+        // discarded with `temp`'s Drop like every other scratch
+        // file. Absent sectors write nothing and keep the legacy
+        // selection below byte-identically.
+        let has_hsl_sectors = video_clips
+            .iter()
+            .any(|clip| crate::export::clip_uses_hsl_sectors(clip));
+        if has_hsl_sectors {
+            crate::export::write_clip_hsl_sectors_cube_files(&video_clips, &temp)
+                .map_err(stage_error_or_cancelled)?;
+        }
+        // Runner selection is factored into the pure
+        // `native_video_runner_kind` matrix (xfade x LUT x burn-in
+        // x masks x sectors): sector rows take the T2748 observed
+        // twins (burn-in rides as their `Option`), every
+        // sector-free row is the pre-T2748 selection verbatim, and
+        // the sectors+LUT row is the named reject the pre-stage
+        // gate above already fired (kept here so the match stays
+        // exhaustive over the matrix).
+        let runner_kind = native_video_runner_kind(
+            crate::export::xfade_joins_active(&plan.xfade_joins),
+            lut_segment.is_some(),
+            burn_in_ass_path.is_some(),
+            has_masks,
+            has_hsl_sectors,
+        );
+        match runner_kind {
+            NativeVideoRunnerKind::HslSectorsWithLutUnsupported => {
+                return Err(
+                    "stage 'video': per-sector HSL (hsl_sectors) cannot be combined \
+                     with a queue LUT yet: the sector builders carry no queue-level \
+                     lut3d segment (remove the LUT or the per-sector HSL adjustments)"
+                        .to_string(),
+                );
+            }
+            NativeVideoRunnerKind::ConcatHslSectorsBurnin => {
+                crate::export::run_concat_stage_observed_with_hsl_sectors_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    temp.path(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::XfadeHslSectorsBurnin => {
+                crate::export::run_xfade_stage_observed_with_hsl_sectors_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    temp.path(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::ConcatMasksHslSectorsBurnin => {
+                crate::export::run_concat_stage_observed_with_masks_hsl_sectors_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    temp.path(),
+                    temp.path(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::XfadeMasksHslSectorsBurnin => {
+                crate::export::run_xfade_stage_observed_with_masks_hsl_sectors_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    temp.path(),
+                    temp.path(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::XfadeMasksLutBurnin => {
                 crate::export::run_xfade_stage_observed_with_masks_lut_burnin(
                     &ffmpeg,
                     &video_clips,
@@ -3398,7 +3551,8 @@ impl ExportRunner {
                     plan.duration_sec,
                 )
                 .map_err(stage_error_or_cancelled)?;
-            } else {
+            }
+            NativeVideoRunnerKind::XfadeMasks => {
                 crate::export::run_xfade_stage_observed_with_masks(
                     &ffmpeg,
                     &video_clips,
@@ -3410,41 +3564,43 @@ impl ExportRunner {
                 )
                 .map_err(stage_error_or_cancelled)?;
             }
-        } else if has_masks && lut_segment.is_some() {
-            crate::export::run_concat_stage_observed_with_masks_lut_burnin(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                temp.path(),
-                lut_segment.as_deref(),
-                burn_in_ass_path.as_deref(),
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
-        } else if has_masks && burn_in_ass_path.is_some() {
-            crate::export::run_concat_stage_observed_with_masks_burnin(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                temp.path(),
-                burn_in_ass_path.as_deref(),
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
-        } else if has_masks {
-            crate::export::run_concat_stage_observed_with_masks(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                temp.path(),
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
-        } else if crate::export::xfade_joins_active(&plan.xfade_joins) {
-            if lut_segment.is_some() || burn_in_ass_path.is_some() {
+            NativeVideoRunnerKind::ConcatMasksLutBurnin => {
+                crate::export::run_concat_stage_observed_with_masks_lut_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    temp.path(),
+                    lut_segment.as_deref(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::ConcatMasksBurnin => {
+                crate::export::run_concat_stage_observed_with_masks_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    temp.path(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::ConcatMasks => {
+                crate::export::run_concat_stage_observed_with_masks(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    temp.path(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::XfadeLutBurnin => {
                 crate::export::run_xfade_stage_observed_with_lut_burnin(
                     &ffmpeg,
                     &video_clips,
@@ -3456,7 +3612,8 @@ impl ExportRunner {
                     plan.duration_sec,
                 )
                 .map_err(stage_error_or_cancelled)?;
-            } else {
+            }
+            NativeVideoRunnerKind::XfadePlain => {
                 crate::export::run_xfade_stage_observed(
                     &ffmpeg,
                     &video_clips,
@@ -3467,36 +3624,39 @@ impl ExportRunner {
                 )
                 .map_err(stage_error_or_cancelled)?;
             }
-        } else if lut_segment.is_some() {
-            crate::export::run_concat_stage_observed_with_lut_burnin(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                lut_segment.as_deref(),
-                burn_in_ass_path.as_deref(),
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
-        } else if let Some(burn_in_ass) = burn_in_ass_path.as_deref() {
-            crate::export::run_concat_stage_observed_with_burnin(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                Some(burn_in_ass),
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
-        } else {
-            crate::export::run_concat_stage_observed(
-                &ffmpeg,
-                &video_clips,
-                &video_path,
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
+            NativeVideoRunnerKind::ConcatLutBurnin => {
+                crate::export::run_concat_stage_observed_with_lut_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    lut_segment.as_deref(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::ConcatBurnin => {
+                crate::export::run_concat_stage_observed_with_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
+            NativeVideoRunnerKind::ConcatPlain => {
+                crate::export::run_concat_stage_observed(
+                    &ffmpeg,
+                    &video_clips,
+                    &video_path,
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
         }
         forward_sink_progress(&progress_sink, &stages_run, video_index, 1.0);
 
@@ -4327,6 +4487,141 @@ fn stage_error_or_cancelled(error: String) -> String {
         EXPORT_CANCELLED_ERROR.to_string()
     } else {
         error
+    }
+}
+
+/// Resolve the loudness target pair stage `'loudness'` applies
+/// (T2723, factored for T2748 verification): per leg, the plan's
+/// target wins over the runner's ([`ExportRunner::loudness_target_lufs`]
+/// / `loudness_true_peak`), and a leg neither carries resolves to
+/// the legacy editor-core default at this call site -- deliberately
+/// `Option`-first, never a derived `0.0` (the sanitize clamp would
+/// read that as a `-5` LUFS / `0` dBTP target instead of "unset").
+/// Pure.
+fn resolve_native_loudness_target(
+    plan_target_lufs: Option<f64>,
+    plan_true_peak: Option<f64>,
+    runner_target_lufs: Option<f64>,
+    runner_true_peak: Option<f64>,
+) -> (f64, f64) {
+    (
+        plan_target_lufs
+            .or(runner_target_lufs)
+            .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS),
+        plan_true_peak
+            .or(runner_true_peak)
+            .unwrap_or(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP),
+    )
+}
+
+/// Which observed stage-`'video'` runner `execute_native` selects
+/// (T2748): the pure selection matrix over xfade-active, resolved
+/// queue-LUT segment present, burn-in sidecar present, any masked
+/// spec, and any non-identity per-sector-HSL spec. The sector rows
+/// are the T2748 `crate::export` observed twins (burn-in rides as
+/// their `Option<Path>` argument); every sector-free row is the
+/// pre-T2748 selection verbatim, so absent sectors keep the
+/// legacy runners byte-identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeVideoRunnerKind {
+    /// No sectors, no masks, no xfade, no LUT, no burn-in:
+    /// `run_concat_stage_observed`.
+    ConcatPlain,
+    /// Burn-in only: `run_concat_stage_observed_with_burnin`.
+    ConcatBurnin,
+    /// Resolved LUT segment (burn-in rides as `Option`):
+    /// `run_concat_stage_observed_with_lut_burnin`.
+    ConcatLutBurnin,
+    /// Active xfade joins only: `run_xfade_stage_observed`.
+    XfadePlain,
+    /// Xfade with a LUT segment and/or burn-in (both `Option`s):
+    /// `run_xfade_stage_observed_with_lut_burnin`.
+    XfadeLutBurnin,
+    /// Masked concat only: `run_concat_stage_observed_with_masks`.
+    ConcatMasks,
+    /// Masked concat + burn-in:
+    /// `run_concat_stage_observed_with_masks_burnin`.
+    ConcatMasksBurnin,
+    /// Masked concat + resolved LUT segment (burn-in `Option`):
+    /// `run_concat_stage_observed_with_masks_lut_burnin`.
+    ConcatMasksLutBurnin,
+    /// Masked xfade only: `run_xfade_stage_observed_with_masks`.
+    XfadeMasks,
+    /// Masked xfade with a LUT segment and/or burn-in (both
+    /// `Option`s): `run_xfade_stage_observed_with_masks_lut_burnin`.
+    XfadeMasksLutBurnin,
+    /// Sector concat (burn-in `Option`):
+    /// `run_concat_stage_observed_with_hsl_sectors_burnin`.
+    ConcatHslSectorsBurnin,
+    /// Sector xfade (burn-in `Option`):
+    /// `run_xfade_stage_observed_with_hsl_sectors_burnin`.
+    XfadeHslSectorsBurnin,
+    /// Masked sector concat (burn-in `Option`):
+    /// `run_concat_stage_observed_with_masks_hsl_sectors_burnin`.
+    ConcatMasksHslSectorsBurnin,
+    /// Masked sector xfade (burn-in `Option`):
+    /// `run_xfade_stage_observed_with_masks_hsl_sectors_burnin`.
+    XfadeMasksHslSectorsBurnin,
+    /// Non-identity sectors + a resolved queue LUT segment: no
+    /// sector builder carries a queue-level `lut3d` segment, so
+    /// `execute_native` rejects this row by name (pre-stage)
+    /// rather than silently dropping either grade.
+    HslSectorsWithLutUnsupported,
+}
+
+/// The stage-`'video'` runner-selection matrix (T2748): pure map
+/// from `(xfade_active, has_lut_segment, has_burn_in, has_masks,
+/// has_hsl_sectors)` to [`NativeVideoRunnerKind`]. Sectors are
+/// outermost after the unsupported sectors+LUT row (their
+/// observed twins take burn-in as an `Option`, so burn-in never
+/// splits a sector row); with no sectors the rows reproduce the
+/// pre-T2748 `execute_native` if-chain exactly -- masked xfade
+/// collapses LUT-or-burn-in into the combined runner, masked
+/// concat splits LUT (combined runner, burn-in `Option`) from
+/// burn-in-only, and plain xfade collapses LUT-or-burn-in the
+/// same way. Pure: no filesystem, process, or environment access.
+fn native_video_runner_kind(
+    xfade_active: bool,
+    has_lut_segment: bool,
+    has_burn_in: bool,
+    has_masks: bool,
+    has_hsl_sectors: bool,
+) -> NativeVideoRunnerKind {
+    if has_hsl_sectors && has_lut_segment {
+        return NativeVideoRunnerKind::HslSectorsWithLutUnsupported;
+    }
+    if has_hsl_sectors {
+        return match (xfade_active, has_masks) {
+            (true, true) => NativeVideoRunnerKind::XfadeMasksHslSectorsBurnin,
+            (true, false) => NativeVideoRunnerKind::XfadeHslSectorsBurnin,
+            (false, true) => NativeVideoRunnerKind::ConcatMasksHslSectorsBurnin,
+            (false, false) => NativeVideoRunnerKind::ConcatHslSectorsBurnin,
+        };
+    }
+    if has_masks && xfade_active {
+        if has_lut_segment || has_burn_in {
+            NativeVideoRunnerKind::XfadeMasksLutBurnin
+        } else {
+            NativeVideoRunnerKind::XfadeMasks
+        }
+    } else if has_masks && has_lut_segment {
+        NativeVideoRunnerKind::ConcatMasksLutBurnin
+    } else if has_masks && has_burn_in {
+        NativeVideoRunnerKind::ConcatMasksBurnin
+    } else if has_masks {
+        NativeVideoRunnerKind::ConcatMasks
+    } else if xfade_active {
+        if has_lut_segment || has_burn_in {
+            NativeVideoRunnerKind::XfadeLutBurnin
+        } else {
+            NativeVideoRunnerKind::XfadePlain
+        }
+    } else if has_lut_segment {
+        NativeVideoRunnerKind::ConcatLutBurnin
+    } else if has_burn_in {
+        NativeVideoRunnerKind::ConcatBurnin
+    } else {
+        NativeVideoRunnerKind::ConcatPlain
     }
 }
 
@@ -7396,7 +7691,9 @@ mod tests {
     #[test]
     fn loudnorm_timed_missing_ffmpeg_fails_fast_with_not_found_not_timeout() {
         // T1632 timeout classification, deterministic leg (T1642: via
-        // the `*_with_timeout_and_cancel` runners `execute` now calls):
+        // the `*_with_timeout_and_cancel` runners `execute` now calls;
+        // T2723: the apply leg is the targeted variant at the legacy
+        // defaults, exactly as `execute` resolves its None target):
         // with a missing ffmpeg program the `exists()` check fires
         // before any spawn, deadline or cancel poll -- proven here by
         // passing a SET cancel flag, which would otherwise yield the
@@ -7429,11 +7726,13 @@ mod tests {
             target_offset: 0.0,
         };
         assert_eq!(
-            editor_core::audio_probe::apply_loudnorm_to_wav_with_timeout_and_cancel(
+            editor_core::audio_probe::apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
                 missing,
                 wav,
                 Path::new("loudnorm.wav"),
                 &measured,
+                editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+                editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
                 budget,
                 Some(&cancelled),
             )
@@ -9232,6 +9531,224 @@ mod tests {
                 "stage 'video': partial LUT intensity requires blend path"
             ),
             other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_video_runner_kind_selection_matrix_table() {
+        // T2748: the pure stage-'video' selection matrix over
+        // (xfade_active, has_lut_segment, has_burn_in, has_masks,
+        // has_hsl_sectors). Sector rows collapse burn-in into the
+        // observed twins' `Option`; every sector-free row is the
+        // pre-T2748 selection verbatim; sectors + a resolved LUT
+        // segment is the named unsupported row.
+        use NativeVideoRunnerKind::*;
+        let cases: &[(bool, bool, bool, bool, bool, NativeVideoRunnerKind)] = &[
+            // Legacy concat rows (no sectors).
+            (false, false, false, false, false, ConcatPlain),
+            (false, false, true, false, false, ConcatBurnin),
+            (false, true, false, false, false, ConcatLutBurnin),
+            (false, true, true, false, false, ConcatLutBurnin),
+            (false, false, false, true, false, ConcatMasks),
+            (false, false, true, true, false, ConcatMasksBurnin),
+            (false, true, false, true, false, ConcatMasksLutBurnin),
+            (false, true, true, true, false, ConcatMasksLutBurnin),
+            // Legacy xfade rows (LUT-or-burn-in collapses).
+            (true, false, false, false, false, XfadePlain),
+            (true, false, true, false, false, XfadeLutBurnin),
+            (true, true, false, false, false, XfadeLutBurnin),
+            (true, true, true, false, false, XfadeLutBurnin),
+            (true, false, false, true, false, XfadeMasks),
+            (true, false, true, true, false, XfadeMasksLutBurnin),
+            (true, true, false, true, false, XfadeMasksLutBurnin),
+            (true, true, true, true, false, XfadeMasksLutBurnin),
+            // Sector rows (burn-in is the twins' `Option`).
+            (false, false, false, false, true, ConcatHslSectorsBurnin),
+            (false, false, true, false, true, ConcatHslSectorsBurnin),
+            (false, false, false, true, true, ConcatMasksHslSectorsBurnin),
+            (false, false, true, true, true, ConcatMasksHslSectorsBurnin),
+            (true, false, false, false, true, XfadeHslSectorsBurnin),
+            (true, false, true, false, true, XfadeHslSectorsBurnin),
+            (true, false, false, true, true, XfadeMasksHslSectorsBurnin),
+            (true, false, true, true, true, XfadeMasksHslSectorsBurnin),
+            // Sectors + resolved queue LUT: unsupported on every
+            // xfade/burn-in/masks combination.
+            (false, true, false, false, true, HslSectorsWithLutUnsupported),
+            (false, true, true, true, true, HslSectorsWithLutUnsupported),
+            (true, true, false, true, true, HslSectorsWithLutUnsupported),
+            (true, true, true, false, true, HslSectorsWithLutUnsupported),
+        ];
+        for &(xfade, lut, burnin, masks, sectors, expected) in cases {
+            assert_eq!(
+                native_video_runner_kind(xfade, lut, burnin, masks, sectors),
+                expected,
+                "xfade={xfade} lut={lut} burnin={burnin} masks={masks} sectors={sectors}"
+            );
+        }
+        // The sector leg is fed by the same predicate the builders
+        // key on: a fabricated non-identity spec selects a sector
+        // row, absent/identity specs keep the legacy row.
+        let mut sector_clip = native_video_clip();
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[0] = 120.0;
+        sector_clip.hsl_sectors = Some(sectors);
+        assert!(crate::export::clip_uses_hsl_sectors(&sector_clip));
+        assert_eq!(
+            native_video_runner_kind(
+                false,
+                false,
+                false,
+                false,
+                crate::export::clip_uses_hsl_sectors(&sector_clip)
+            ),
+            ConcatHslSectorsBurnin
+        );
+        let mut identity_clip = native_video_clip();
+        identity_clip.hsl_sectors = Some(crate::color::HslSectors::default());
+        assert!(!crate::export::clip_uses_hsl_sectors(&identity_clip));
+        assert_eq!(
+            native_video_runner_kind(
+                false,
+                false,
+                false,
+                false,
+                crate::export::clip_uses_hsl_sectors(&identity_clip)
+            ),
+            ConcatPlain
+        );
+    }
+
+    #[test]
+    fn resolve_native_loudness_target_precedence_per_leg() {
+        // T2723/T2748 verification: plan wins over runner per leg,
+        // each leg independently falls back to the other carrier
+        // and then to the legacy editor-core defaults -- never a
+        // derived `0.0`.
+        assert_eq!(
+            resolve_native_loudness_target(
+                Some(-14.0),
+                Some(-1.0),
+                Some(-23.0),
+                Some(-3.0)
+            ),
+            (-14.0, -1.0)
+        );
+        assert_eq!(
+            resolve_native_loudness_target(None, None, Some(-23.0), Some(-3.0)),
+            (-23.0, -3.0)
+        );
+        assert_eq!(
+            resolve_native_loudness_target(Some(-14.0), None, Some(-23.0), Some(-3.0)),
+            (-14.0, -3.0)
+        );
+        assert_eq!(
+            resolve_native_loudness_target(None, Some(-1.0), Some(-23.0), None),
+            (-23.0, -1.0)
+        );
+        assert_eq!(
+            resolve_native_loudness_target(None, None, None, None),
+            (
+                editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS,
+                editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+            )
+        );
+        assert_eq!(
+            resolve_native_loudness_target(None, None, None, None),
+            (-16.0, -1.5)
+        );
+    }
+
+    #[test]
+    fn native_hsl_sectors_without_lut3d_filter_fails_before_stages_and_preserves_output() {
+        // T2748: a fabricated non-identity sector spec reaches the
+        // sector `lut3d` probe gate in `execute_native` pre-stage
+        // validation -- it does NOT fall through to a plain
+        // observed runner, which would reject it by name
+        // (`clips[0].hsl_sectors requires an hsl_sectors temp
+        // directory`). The audio plan would otherwise fail at
+        // `'mixdown'` against the missing ffmpeg, so the probe
+        // error pins the gate's before-any-stage position (the
+        // T2548 LUT-gate test pattern), and the sentinel output
+        // is untouched. (Runner selection itself -- sector twin
+        // vs legacy -- is pinned by
+        // `native_video_runner_kind_selection_matrix_table`.)
+        let output = native_sentinel_output("hsl-sectors");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let mut clip = native_video_clip();
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.saturation[1] = 0.5;
+        clip.hsl_sectors = Some(sectors);
+        assert!(crate::export::clip_uses_hsl_sectors(&clip));
+        let plan = NativeExportPlan::new(vec![clip], vec![native_audio_clip()], 2.0);
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
+            ),
+            other => panic!("expected Failed at sector lut3d probe, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_hsl_sectors_with_lut_rejected_by_name_before_stages() {
+        // T2748: non-identity sectors + a resolved full-strength
+        // queue LUT segment reject by name in pre-stage validation
+        // (before the `lut3d` probe and any stage) -- the sector
+        // builders carry no queue-level `lut3d` segment, so
+        // selecting a sector runner would silently drop the LUT
+        // (and vice versa). The sentinel output is untouched.
+        let output = native_sentinel_output("hsl-sectors-lut");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let mut clip = native_video_clip();
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[2] = -30.0;
+        clip.hsl_sectors = Some(sectors);
+        let plan = NativeExportPlan::new(vec![clip], vec![native_audio_clip()], 2.0)
+            .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': per-sector HSL (hsl_sectors) cannot be combined \
+                 with a queue LUT yet: the sector builders carry no queue-level \
+                 lut3d segment (remove the LUT or the per-sector HSL adjustments)"
+            ),
+            other => panic!("expected Failed at sectors+LUT reject, got {other:?}"),
         }
         assert_eq!(
             std::fs::read(&output).expect("sentinel output still reads"),

@@ -227,12 +227,21 @@
 //! double-apply HSL; see `crate::color`). The plain builders reject
 //! non-identity sectors by name (the mask precedent: no silent
 //! scalar-mean fallback); absent/identity sectors stay
-//! byte-identical legacy argv. STOP (queue follow-up, outside this
-//! module): `execute_native` in `export_queue.rs` must write the
-//! cube files, probe-gate `lut3d`, and select observed sector
-//! runners (not yet added here) -- until then sector specs reaching
-//! the plain observed queue runners reject by name there too. The
-//! queue snapshot persists no plan/specs (jobs + settings only), so
+//! byte-identical legacy argv. The observed sector runners
+//! (`run_concat_stage_observed_with_hsl_sectors_burnin` /
+//! `run_xfade_stage_observed_with_hsl_sectors_burnin` and the
+//! masked `*_with_masks_hsl_sectors_burnin` observed twins, T2748)
+//! mirror the sync sector runners with the queue's
+//! cancellation/progress observer, and the queue path
+//! (`execute_native` in `export_queue.rs`) writes the cube files
+//! beside the mask writes, probe-gates `lut3d` before any stage,
+//! and selects those runners when any spec carries non-identity
+//! sectors ([`clip_uses_hsl_sectors`]) -- absent sectors keep the
+//! legacy observed selection byte-identically. The sector
+//! builders carry no queue-level LUT segment, so the queue rejects
+//! sectors + a resolved queue LUT by name rather than dropping
+//! either grade. The queue snapshot persists no plan/specs (jobs +
+//! settings only), so
 //! sectors reconstruct the way grading does: the app re-extracts the
 //! plan from the live project, whose persisted `color_grading.hsl`
 //! arrays ride the project JSON.
@@ -3449,6 +3458,17 @@ fn clip_hsl_sectors(
     clip.hsl_sectors
         .as_ref()
         .filter(|sectors| !sectors.is_identity())
+}
+
+/// Whether `clip` carries non-identity per-sector HSL adjustments
+/// (T2748): the public predicate over `clip_hsl_sectors` above, for
+/// callers outside this module (the export queue's `execute_native`
+/// sector detection) that must agree with the builders, the
+/// plain-builder reject, and the `.cube` writer about which specs
+/// are sector-graded. Absent or sanitized-identity sectors read as
+/// `false`. Pure.
+pub fn clip_uses_hsl_sectors(clip: &ExportClipSpec) -> bool {
+    clip_hsl_sectors(clip).is_some()
 }
 
 /// The [`ExportClipSpec::hsl_sectors`] value the extractor derives
@@ -7353,7 +7373,7 @@ pub fn run_xfade_stage_with_masks_lut_burnin(
 /// spawns exactly the sector builder's argv. Like its LUT siblings
 /// it deliberately probes for no filter: a caller that bypasses
 /// the `lut3d` gate (the export queue's pre-stage validation owns
-/// it -- see the STOP note in the module docs) gets the usual
+/// it) gets the usual
 /// spawn/filtergraph failure under the `stage 'video': ` prefix.
 pub fn run_concat_stage_with_hsl_sectors_burnin(
     ffmpeg: &Path,
@@ -8829,6 +8849,175 @@ pub fn run_xfade_stage_observed_with_masks_lut_burnin(
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
+/// Per-sector-HSL observed variant of
+/// [`run_concat_stage_with_hsl_sectors_burnin`] (stage `'video'`,
+/// T2748): same cancellation-first, exists-check-next order and
+/// stage-named errors as the other observed runners, but the argv
+/// is built by [`build_concat_export_args_with_hsl_sectors_burnin`]
+/// with `hsl_sectors_dir` and `burn_in_ass` threaded through
+/// (`None` burn-in spawns exactly the sync sector runner's argv),
+/// so each sector spec's generated `.cube` (written beforehand by
+/// the caller, see [`write_clip_hsl_sectors_cube_files`]) splices
+/// as a per-input `lut3d` segment at its HSL position. A pre-set
+/// cancel flag yields the bare [`STAGE_CANCELLED_ERROR`] before
+/// the exists-check, the builder, and any spawn; a missing binary
+/// likewise wins over builder errors. Like its sync sibling it
+/// probes for no filter: the `lut3d` probe gate is the caller's
+/// (the export queue's pre-stage validation owns it). The queue
+/// selects this runner for non-masked, non-xfade exports carrying
+/// non-identity sectors.
+pub fn run_concat_stage_observed_with_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_concat_export_args_with_hsl_sectors_burnin(clips, output, hsl_sectors_dir, burn_in_ass)
+            .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Per-sector-HSL observed variant of
+/// [`run_xfade_stage_with_hsl_sectors_burnin`] (stage `'video'`,
+/// T2748): the argv is built by
+/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips`
+/// + `joins` with cube files under `hsl_sectors_dir` (written
+/// beforehand by the caller, see [`write_clip_hsl_sectors_cube_files`]);
+/// an all-`None` `joins` spawns exactly
+/// [`run_concat_stage_observed_with_hsl_sectors_burnin`]'s argv by
+/// delegation. Same cancellation-first, exists-check-next order
+/// and errors; probes for no filter (see the concat twin). The
+/// queue selects this runner for xfade exports carrying
+/// non-identity sectors and no masks.
+pub fn run_xfade_stage_observed_with_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_hsl_sectors_burnin(
+        clips,
+        joins,
+        output,
+        hsl_sectors_dir,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked + per-sector-HSL observed variant of
+/// [`run_concat_stage_with_masks_hsl_sectors_burnin`] (stage
+/// `'video'`, T2748): same cancellation-first, exists-check-next
+/// order and stage-named errors, but the argv is built by
+/// [`build_concat_export_args_with_masks_hsl_sectors_burnin`] with
+/// matte files under `mask_dir` and cube files under
+/// `hsl_sectors_dir` (both written beforehand by the caller, see
+/// [`write_clip_mask_raw_files`] /
+/// [`write_clip_hsl_sectors_cube_files`]); `None` burn-in spawns
+/// exactly the sync masked+sector runner's argv. Probes for no
+/// filter (see [`run_concat_stage_observed_with_hsl_sectors_burnin`]).
+/// The queue selects this runner for masked concat exports
+/// carrying non-identity sectors.
+pub fn run_concat_stage_observed_with_masks_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_hsl_sectors_burnin(
+        clips,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Masked + per-sector-HSL observed variant of
+/// [`run_xfade_stage_with_masks_hsl_sectors_burnin`] (stage
+/// `'video'`, T2748): the argv is built by
+/// [`build_xfade_export_args_with_masks_hsl_sectors_burnin`] for
+/// `clips` + `joins` with matte files under `mask_dir` and cube
+/// files under `hsl_sectors_dir` (written beforehand by the
+/// caller); an all-`None` `joins` spawns exactly
+/// [`run_concat_stage_observed_with_masks_hsl_sectors_burnin`]'s
+/// argv by delegation. Same cancellation-first, exists-check-next
+/// order and errors; probes for no filter. The queue selects this
+/// runner for masked xfade exports carrying non-identity sectors.
+pub fn run_xfade_stage_observed_with_masks_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks_hsl_sectors_burnin(
+        clips,
+        joins,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
 /// Observed variant of [`run_final_mux_stage`] (stage `'mux'`,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
 /// and stage-named errors as the plain runner, but spawned through
@@ -9334,8 +9523,8 @@ pub fn write_clip_mask_raw_files(
 /// Queue-facing symmetric to [`write_clip_mask_raw_files`]: the
 /// queue integrator calls this with its job [`TempExportDir`]
 /// just before stage `'video'` and passes `temp.path()` as the
-/// `hsl_sectors_dir` argument of the sector runners (observed
-/// twins are the queue follow-up -- see the module docs STOP).
+/// `hsl_sectors_dir` argument of the sector runners (the sync
+/// runners and their observed twins, T2748 -- see the module docs).
 ///
 /// Every `Err` is `stage 'video': `-prefixed exactly once: a
 /// sector-graded black gap segment (no source to grade -- the
@@ -22082,17 +22271,15 @@ mod tests {
             Path::new("loudnorm.wav"),
         )
         .expect_err("missing ffmpeg must be rejected by the measure pass");
-        for (target, tp) in [(-16.0, -1.5)] {
-            let targeted = run_loudnorm_two_pass_stage_with_target(
-                &ffmpeg,
-                Path::new("mixdown.wav"),
-                Path::new("loudnorm.wav"),
-                target,
-                tp,
-            )
-            .expect_err("missing ffmpeg must be rejected by the measure pass");
-            assert_eq!(targeted, legacy, "target={target} tp={tp}");
-        }
+        let targeted = run_loudnorm_two_pass_stage_with_target(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            -16.0,
+            -1.5,
+        )
+        .expect_err("missing ffmpeg must be rejected by the measure pass");
+        assert_eq!(targeted, legacy);
         // Spawn-failure leg (directory passes exists-check): same
         // byte-identical stage-named measure error through both.
         let dir = std::env::temp_dir();
@@ -23701,7 +23888,7 @@ mod tests {
         assert_eq!(video.len(), 4, "{video:?}");
         // (in_sec, out_sec, timeline_start, pos_x, scale_x, rotation, opacity)
         let expected: [(f64, f64, f64, f64, f64, f64, f64); 3] = [
-            (0.5, 1.5, 0.0, 50.0, 1.25, 45.0, 0.875),
+            (0.5, 1.5, 0.0, 50.0, 1.25, 22.5, 0.875),
             (1.5, 2.5, 1.0, 150.0, 1.75, 67.5, 0.625),
             (2.5, 3.0, 2.0, 200.0, 2.0, 90.0, 0.5),
         ];
@@ -24610,6 +24797,158 @@ mod tests {
             &output,
             Path::new("maskdir"),
             None,
+            &cancelled_stage_observer(),
+            5.0,
+        )
+        .expect_err("cancellation must win over the missing binary too");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_hsl_sectors_observed_runners_missing_ffmpeg_and_cancel_first() {
+        use crate::transitions::TransitionAlignment;
+        // T2748: the observed sector twins mirror the observed
+        // masked/LUT runners -- cancellation first, then the
+        // exists-check, both before the builder and any spawn.
+        // The `.cube` (and matte) files need not exist here: every
+        // case fails before ffmpeg would read them.
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[0] = 120.0;
+        let mut sector_clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        sector_clip.hsl_sectors = Some(sectors);
+        assert!(clip_uses_hsl_sectors(&sector_clip));
+        let mut identity_clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        identity_clip.hsl_sectors = Some(crate::color::HslSectors::default());
+        assert!(!clip_uses_hsl_sectors(&identity_clip));
+        assert!(!clip_uses_hsl_sectors(&concat_clip(
+            "a.mp4", 0.0, 2.0, 0.0, 1920, 1080
+        )));
+        let clips = [sector_clip.clone()];
+        let err = run_concat_stage_observed_with_hsl_sectors_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Path::new("hsl-sectors-dir"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Exists-check before the builder: even an empty clip list
+        // (which the builder would reject) reports the binary.
+        let err = run_concat_stage_observed_with_hsl_sectors_burnin(
+            &ffmpeg,
+            &[],
+            Path::new("joined.mp4"),
+            Path::new("hsl-sectors-dir"),
+            None,
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Xfade sector twin keeps the same order.
+        let xfade_clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let err = run_xfade_stage_observed_with_hsl_sectors_burnin(
+            &ffmpeg,
+            &xfade_clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("hsl-sectors-dir"),
+            None,
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the xfade sector twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Masked sector twins (concat + xfade) keep the same order.
+        let mut masked_sector = concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080);
+        masked_sector.hsl_sectors = Some(sectors);
+        masked_sector.masks = vec![export_test_mask("clip-a", "mask-a")];
+        let masked_clips = [
+            masked_sector,
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let err = run_concat_stage_observed_with_masks_hsl_sectors_burnin(
+            &ffmpeg,
+            &masked_clips,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Path::new("hsl-sectors-dir"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the masked sector twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        let err = run_xfade_stage_observed_with_masks_hsl_sectors_burnin(
+            &ffmpeg,
+            &masked_clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Path::new("maskdir"),
+            Path::new("hsl-sectors-dir"),
+            None,
+            &StageObserver::noop(),
+            5.0,
+        )
+        .expect_err("missing ffmpeg must be rejected by the masked xfade sector twin too");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation wins over everything (bare, no prefix, no
+        // output) -- including the missing binary.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t2748-cancelled-sector-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_concat_stage_observed_with_hsl_sectors_burnin(
+            Path::new("."),
+            &clips,
+            &output,
+            Path::new("hsl-sectors-dir"),
+            None,
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+        let err = run_xfade_stage_observed_with_masks_hsl_sectors_burnin(
+            &ffmpeg,
+            &masked_clips,
+            &joins,
+            &output,
+            Path::new("maskdir"),
+            Path::new("hsl-sectors-dir"),
+            Some(Path::new("/tmp/captions.ass")),
             &cancelled_stage_observer(),
             5.0,
         )

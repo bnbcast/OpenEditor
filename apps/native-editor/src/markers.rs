@@ -3920,9 +3920,11 @@ mod tests {
         }
 
         // Snap tolerance is strict (web `dist < tolerance`): at 60 bpm
-        // the tolerance is 0.3 * 1.0 s; onsets exactly 0.3 s from the
-        // grid do not snap...
-        let beats = beats_from_tempo(60.0, 2.5, &[0.0, 1.3, 2.3]);
+        // the tolerance is 0.3 * 1.0 s; onsets 0.3 s from the grid do
+        // not snap... (2.31, not 2.3: f64 |2.3 - 2| = 0.2999... < 0.3
+        // would snap — same arithmetic as JS/web; the strict `<`
+        // implementation is faithful, only this premise needed care.)
+        let beats = beats_from_tempo(60.0, 2.5, &[0.0, 1.3, 2.31]);
         let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
         assert_eq!(times, vec![0.0, 1.0, 2.0]);
         let strengths: Vec<f64> = beats.iter().map(|b| b.strength).collect();
