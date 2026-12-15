@@ -1791,6 +1791,7 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
         minimum_reader_version: None,
         capabilities: None,
         project: model::Project {
+            linked_compositions: None,
             multicam_sources: Vec::new(),
             id: format!("native-{}-{now}", std::process::id()),
             name: spec.name.clone(),

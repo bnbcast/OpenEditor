@@ -3448,6 +3448,7 @@ mod tests {
             minimum_reader_version: None,
             capabilities: None,
             project: model::Project {
+            linked_compositions: None,
                 multicam_sources: Vec::new(),
                 id: "project-1".to_string(),
                 name: "Project".to_string(),

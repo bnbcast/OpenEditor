@@ -32,6 +32,9 @@
 //!   `serde_json::Value` so they round-trip verbatim until they earn a
 //!   real struct. Colour grading earned its typed carrier at T2550
 //!   ([`ClipColorGrading`]); only its LUT tables stay `Value` inside it.
+//!   Likewise `Project.linkedCompositions` (T2598) is an explicit
+//!   field with a verbatim `Value` payload (`GraphicTemplate` is not
+//!   ported), matching `graphicInstances`/`compoundClips`.
 //! - Open-ended TS string unions (effect/transition/easing/blend types,
 //!   labels, roles) are `String`; closed two-to-five-member unions that
 //!   select behaviour (`MediaType`, `TrackType`) are enums.
@@ -44,7 +47,15 @@
 //! - Legacy load-time normalisation in
 //!   `storage/project-serializer.ts` (sequence ensuring,
 //!   keyframe/easing rewrites) is NOT ported yet; this model targets
-//!   the current `1.2.0` shape the fixtures use. The evidenced text
+//!   the current `1.2.0` shape the fixtures use. The T2598 sequence
+//!   carrier ports only the per-entry drop half of web
+//!   `ensureSequences` (`timeline/sequences.ts:162-172`): malformed
+//!   `sequences` entries drop at load (see
+//!   `deserialize_lenient_sequences`), but creating `seq_main`,
+//!   lifting legacy compound clips into sequences, first-wins id
+//!   dedupe, active/open-id repair, the active-mirror flush
+//!   (`syncActiveSequence`) and the `compoundClips` nest projection
+//!   are NOT ported — app/editor wiring, STOP-report at T2598. The evidenced text
 //!   repairs ARE ported at serde level: a missing `TextClip.style`/
 //!   `transform` and missing `TextStyle` fields (incl. `fontWeight`)
 //!   default to `DEFAULT_TEXT_STYLE`/`DEFAULT_TEXT_TRANSFORM`
@@ -72,6 +83,13 @@ pub const SCHEMA_VERSION: &str = "1.2.0";
 /// trim floor. Defined here rather than imported so the model layer
 /// stays dependency-free.
 pub const MIN_CLIP_DURATION_SEC: f64 = 0.1;
+
+/// `mediaId` prefix of a nest clip: a timeline clip nesting the
+/// sequence `<id>` carries `mediaId == "compound:<id>"` (web
+/// `buildNestClip`, `timeline/sequences.ts:507-512`; design contract
+/// `sequences.ts:14-20`). There is no `Clip.sequenceId` on the wire —
+/// see [`Clip::nested_sequence_id`].
+pub const COMPOUND_MEDIA_ID_PREFIX: &str = "compound:";
 
 fn default_one() -> f64 {
     1.0
@@ -180,6 +198,50 @@ where
             .collect(),
         _ => Vec::new(),
     })
+}
+
+/// Lenient `Project.sequences` deserializer (T2598): absent is
+/// handled by `#[serde(default)]`; `null`/non-array yields `None`,
+/// and malformed entries drop per-entry instead of failing the
+/// whole load. This mirrors the drop half of web `ensureSequences`
+/// (`timeline/sequences.ts:162-172`: keep entries passing
+/// `isSequence`, i.e. string `id`/`name`, a `timeline` with a
+/// `tracks` array, and a present `settings`) and the
+/// bins/smart-bins/multicam posture above. An entry is malformed
+/// here when [`Sequence`] validation fails (non-string `id`/`name`,
+/// missing numeric `settings` fields, a `timeline` whose
+/// tracks/clips fail their own validation, ...); a present-but-empty
+/// array yields `Some(vec![])`, which the field's
+/// `skip_serializing_if` omits on serialize (pre-sequences shape).
+/// Web's first-wins id dedupe (`sequences.ts:171-172`) is NOT
+/// ported: duplicate sequence ids stay verbatim, like duplicate
+/// clip/track ids elsewhere in this model.
+fn deserialize_lenient_sequences<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Sequence>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => Some(
+            entries
+                .into_iter()
+                .filter_map(|entry| serde_json::from_value::<Sequence>(entry).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// `Project.sequences` skip predicate: absent and empty both omit
+/// the `sequences` key (the multicam precedent: empty reads as the
+/// pre-feature shape and is not re-invented on save).
+fn sequences_none_or_empty(sequences: &Option<Vec<Sequence>>) -> bool {
+    match sequences {
+        None => true,
+        Some(entries) => entries.is_empty(),
+    }
 }
 
 /// Lenient `Clip.color_grading` deserializer (T2550): absent/`null`/
@@ -414,7 +476,20 @@ pub struct Project {
     pub svg_clips: Option<Vec<SVGClip>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker_clips: Option<Vec<StickerClip>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// All sequences, in project-panel order (`types/project.ts:152`;
+    /// absent on pre-sequence projects). Each [`Sequence`] embeds its
+    /// own `settings` + `timeline` — the main `timeline`/`settings`
+    /// above are NOT a separate sequence slot: on the web they ARE
+    /// the active sequence, mirrored live (`timeline/sequences.ts:6-13`).
+    /// Lenient deserializer (T2598): `null`/non-array -> `None`,
+    /// malformed entries drop per-entry, and empty is omitted on
+    /// serialize. Switching the active sequence (swapping
+    /// `timeline`/`settings`) is app wiring, not done here.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_sequences",
+        skip_serializing_if = "sequences_none_or_empty"
+    )]
     pub sequences: Option<Vec<Sequence>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_sequence_id: Option<String>,
@@ -433,6 +508,16 @@ pub struct Project {
     pub generated_shaders: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic_instances: Option<Vec<Value>>,
+    // Live linked compositions (`linkedCompositions`,
+    // `types/project.ts:171`, `linked-comps/types.ts:16-25`): master
+    // graphic templates whose edits mirror into `graphic_instances`.
+    // The `GraphicTemplate` payload is not yet ported to a struct, so
+    // kept verbatim like `graphic_instances` (T2598). This is a
+    // graphic-template link, NOT a sequence nest: linked instances
+    // expand to ordinary text/shape/svg clips and carry no
+    // `compound:` media id (see `Clip::nested_sequence_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_compositions: Option<Vec<Value>>,
     #[serde(
         default,
         deserialize_with = "deserialize_lenient_media_bins",
@@ -477,9 +562,78 @@ impl Project {
     pub fn total_media_count(&self) -> usize {
         self.media_library.items.len()
     }
+
+    /// Stored sequence with `sequence_id`, in `sequences` order, or
+    /// `None` when `sequences` is absent/empty or has no such id.
+    ///
+    /// Read-only carrier getter: unlike web `getSequence`
+    /// (`timeline/sequences.ts:102-104`) it does NOT flush the active
+    /// mirror first (`syncActiveSequence`, `sequences.ts:90-100` is
+    /// not ported). For the *active* id the stored entry may
+    /// therefore be stale relative to the live `timeline`/`settings`
+    /// — the live timeline is [`Project::active_timeline`]. Pure.
+    pub fn get_sequence(&self, sequence_id: &str) -> Option<&Sequence> {
+        self.sequences
+            .as_ref()?
+            .iter()
+            .find(|sequence| sequence.id == sequence_id)
+    }
+
+    /// All stored sequences in project-panel order (web
+    /// `listSequences`, `timeline/sequences.ts:106-108`, minus the
+    /// active-mirror flush): an empty slice when `sequences` is
+    /// absent. Pure.
+    pub fn list_sequences(&self) -> &[Sequence] {
+        self.sequences.as_deref().unwrap_or(&[])
+    }
+
+    /// Stored entry named by `active_sequence_id`, or `None` when
+    /// the id is absent or no stored sequence matches. This is the
+    /// *stored* copy only; for the active sequence the live copy is
+    /// `timeline`/`settings` (see [`Project::active_timeline`]).
+    /// Pure.
+    pub fn active_sequence(&self) -> Option<&Sequence> {
+        self.get_sequence(self.active_sequence_id.as_deref()?)
+    }
+
+    /// The timeline to edit/render now: the main `timeline`, always.
+    ///
+    /// Native v1 keeps the main timeline canonical (sequence-tab
+    /// switching is app wiring, STOP-report at T2598), so there is
+    /// deliberately no lookup of the stored active entry's timeline
+    /// here. Two fallbacks coincide in this one return: (a) no
+    /// usable `active_sequence_id` (absent/unknown) falls back to
+    /// the main timeline; (b) when the id names a stored sequence,
+    /// the web invariant says this main `timeline` IS that sequence,
+    /// mirrored live, while its stored copy may be stale until
+    /// flushed (`timeline/sequences.ts:6-13,90-100`) — returning the
+    /// stored timeline would resurrect the stale copy on web files.
+    /// Pure.
+    pub fn active_timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    /// The sequence a nest `clip` points at, when it exists (web
+    /// `sequenceForNestClip`, `timeline/sequences.ts:712-715`):
+    /// resolves `clip`'s [`Clip::nested_sequence_id`] against the
+    /// stored `sequences`. `None` for ordinary clips and for nests
+    /// whose sequence is missing. Pure.
+    pub fn sequence_for_nest_clip(&self, clip: &Clip) -> Option<&Sequence> {
+        self.get_sequence(clip.nested_sequence_id()?)
+    }
 }
 
-/// `Sequence` from `types/project.ts`: a named timeline + its own settings.
+/// `Sequence` from `types/project.ts:98-112`: a named timeline + its
+/// own settings. The sequence owns a full embedded `timeline`
+/// (tracks live inside it, not on the sequence) and full
+/// `ProjectSettings`; the project-level `timeline`/`settings` are
+/// the live mirror of whichever sequence is active on the web
+/// (`timeline/sequences.ts:6-13`), not an extra slot. Unknown keys
+/// round-trip in `extra`. `created_at`/`modified_at` default to `0`
+/// when absent: web's load filter (`isSequence`,
+/// `sequences.ts:162-166`) does not require them, so a minimal
+/// legacy/hand-made entry (`{id, name, settings, timeline}`) keeps
+/// its timeline instead of dropping per-entry at load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sequence {
@@ -497,7 +651,11 @@ pub struct Sequence {
     pub bin_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_track_ids: Option<BTreeMap<String, String>>,
+    /// Epoch milliseconds; `0` when absent (see the struct docs).
+    #[serde(default)]
     pub created_at: i64,
+    /// Epoch milliseconds; `0` when absent (see the struct docs).
+    #[serde(default)]
     pub modified_at: i64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -1073,6 +1231,47 @@ impl Clip {
             }
         }
         self.id.clone()
+    }
+
+    /// Id of the sequence this clip nests, when it is a nest clip,
+    /// else `None`. Mirrors web `getCompoundClipId`
+    /// (`timeline/timeline-items.ts:111-115`) exactly in precedence:
+    ///
+    /// 1. a string `metadata.compoundClipId` wins (web writers stamp
+    ///    it — plus `compoundClipName`/`compoundClipColor` — on every
+    ///    nest clip, `buildNestClip` in `timeline/sequences.ts:507-512`);
+    /// 2. else `media_id` with the [`COMPOUND_MEDIA_ID_PREFIX`]
+    ///    stripped (`mediaId: "compound:<sequenceId>"`,
+    ///    `sequences.ts:14-17`).
+    ///
+    /// Deliberately no `sequence_id` field on `Clip`: the web `Clip`
+    /// (`types/timeline.ts:401-487`) has none — a nest is an ordinary
+    /// clip whose `media_id` names no media-library item (web
+    /// serializers/renders special-case the prefix, they never read a
+    /// sequence field). A non-string or non-object `metadata` falls
+    /// through to the `media_id` rule, as web's `typeof` check does.
+    /// One divergence: an *empty* resolved id (`media_id ==
+    /// "compound:"`, or `compoundClipId: ""`) yields `None` here
+    /// whereas web returns `""` — web callers all treat `""` as
+    /// absent (`if (id)`, `sequences.ts:224-225`). Pure.
+    pub fn nested_sequence_id(&self) -> Option<&str> {
+        if let Some(metadata) = &self.metadata {
+            if let Some(id) = metadata.get("compoundClipId").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+        match self.media_id.strip_prefix(COMPOUND_MEDIA_ID_PREFIX) {
+            Some(id) if !id.is_empty() => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether this clip nests a sequence (web `isNestClip`,
+    /// `timeline/sequences.ts:63-65`). Pure.
+    pub fn is_nested_sequence_clip(&self) -> bool {
+        self.nested_sequence_id().is_some()
     }
 
     // No `is_audio` helper: `Clip` carries no kind/media-type field;
@@ -4043,5 +4242,347 @@ mod tests {
             assert_eq!((curve[0].x, curve[0].y), (0.0, 0.5));
             assert_eq!((curve[1].x, curve[1].y), (1.0, 0.5));
         }
+    }
+
+    // T2598 sequence carrier tests. Web shape: `Sequence`
+    // (`types/project.ts:98-112`) embedded on `Project.sequences`
+    // with `activeSequenceId`/`openSequenceIds` (`project.ts:152-156`);
+    // a nest is an ordinary clip with `mediaId: "compound:<id>"`
+    // (`timeline/sequences.ts:507-512`), never a clip field.
+    fn test_sequence(id: &str, name: &str) -> Sequence {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "settings": {"width": 640, "height": 360, "frameRate": 25,
+                         "sampleRate": 48000, "channels": 2},
+            "timeline": {"tracks": [], "subtitles": [], "duration": 0, "markers": []},
+            "createdAt": 10,
+            "modifiedAt": 20
+        }))
+        .expect("minimal sequence JSON must parse")
+    }
+
+    #[test]
+    fn project_sequences_web_shape_round_trip() {
+        let project: Project = serde_json::from_str(
+            r##"{
+              "id": "p-seqs", "name": "Sequences",
+              "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                           "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": []},
+              "timeline": {},
+              "sequences": [
+                {
+                  "id": "seq_main", "name": "Sequence 1",
+                  "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                               "sampleRate": 48000, "channels": 2},
+                  "timeline": {"tracks": [], "subtitles": [], "duration": 0, "markers": []},
+                  "createdAt": 100, "modifiedAt": 200
+                },
+                {
+                  "id": "seq-2", "name": "Nested Sequence 1",
+                  "settings": {"width": 640, "height": 360, "frameRate": 25,
+                               "sampleRate": 44100, "channels": 2},
+                  "timeline": {
+                    "tracks": [{
+                      "id": "t-inner", "type": "video", "name": "Inner",
+                      "clips": [{
+                        "id": "c-inner", "mediaId": "media-1", "trackId": "t-inner",
+                        "startTime": 0, "duration": 2, "inPoint": 0, "outPoint": 2,
+                        "effects": [], "audioEffects": [],
+                        "transform": {"position": {"x": 0.5, "y": 0.5},
+                                      "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                      "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                        "volume": 1, "keyframes": []
+                      }]
+                    }],
+                    "subtitles": [], "duration": 2, "markers": []
+                  },
+                  "inPoint": 0, "outPoint": 2,
+                  "color": "#8b5cf6", "binId": "bin-1",
+                  "sourceTrackIds": {"t-inner": "t-outer"},
+                  "createdAt": 300, "modifiedAt": 400,
+                  "futureSeqField": true
+                }
+              ],
+              "activeSequenceId": "seq_main",
+              "openSequenceIds": ["seq_main", "seq-2"],
+              "compoundClips": [{"id": "seq-2", "name": "Nested Sequence 1"}],
+              "nestedInstances": [{"id": "nest-1", "compoundClipId": "seq-2"}],
+              "linkedCompositions": [{
+                "id": "link-1", "name": "Lower third",
+                "template": {"id": "tpl-1", "futureTemplateKey": 1},
+                "createdAt": 1, "modifiedAt": 2, "revision": 3
+              }]
+            }"##,
+        )
+        .expect("project with sequences must parse");
+
+        let sequences = project.sequences.as_ref().expect("sequences present");
+        assert_eq!(sequences.len(), 2);
+        assert_eq!(sequences[0].id, "seq_main");
+        assert_eq!(sequences[0].created_at, 100);
+        let nested = &sequences[1];
+        assert_eq!(nested.id, "seq-2");
+        assert_eq!(nested.name, "Nested Sequence 1");
+        assert_eq!(nested.settings.width, 640);
+        assert_eq!(nested.settings.frame_rate, 25.0);
+        assert_eq!(nested.timeline.tracks.len(), 1);
+        assert_eq!(nested.timeline.tracks[0].clips[0].media_id, "media-1");
+        assert_eq!(nested.in_point, Some(0.0));
+        assert_eq!(nested.out_point, Some(2.0));
+        assert_eq!(nested.color.as_deref(), Some("#8b5cf6"));
+        assert_eq!(nested.bin_id.as_deref(), Some("bin-1"));
+        assert_eq!(
+            nested.source_track_ids.as_ref().map(|m| m.get("t-inner").map(String::as_str)),
+            Some(Some("t-outer"))
+        );
+        assert_eq!(nested.extra.get("futureSeqField"), Some(&serde_json::json!(true)));
+
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq_main"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(["seq_main".to_string(), "seq-2".to_string()].as_slice())
+        );
+        // Verbatim carriers: compound projection, nest instances and
+        // the linked-composition master (template payload unported).
+        assert_eq!(project.compound_clips.as_ref().expect("compoundClips").len(), 1);
+        assert_eq!(project.nested_instances.as_ref().expect("nestedInstances").len(), 1);
+        let linked = project.linked_compositions.as_ref().expect("linkedCompositions");
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0]["id"], serde_json::json!("link-1"));
+        assert_eq!(linked[0]["revision"], serde_json::json!(3));
+        assert_eq!(linked[0]["template"]["futureTemplateKey"], serde_json::json!(1));
+
+        // Named fields win over the flattened `extra` (no duplicate
+        // keys on re-serialize), and the whole project round-trips.
+        for key in [
+            "sequences",
+            "activeSequenceId",
+            "openSequenceIds",
+            "compoundClips",
+            "nestedInstances",
+            "linkedCompositions",
+        ] {
+            assert!(!project.extra.contains_key(key), "extra must not carry {key}");
+        }
+        let json = serde_json::to_string(&project).expect("serialize project");
+        for key in ["\"sequences\"", "\"activeSequenceId\"", "\"linkedCompositions\""] {
+            assert_eq!(json.matches(key).count(), 1, "{key} must serialize exactly once: {json}");
+        }
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_sequences_absent_and_lenient_bad_shapes() {
+        // Pre-sequence projects (`test_project` has none of the keys):
+        // fields read absent and re-serialize omits every key.
+        let project = test_project();
+        assert_eq!(project.sequences, None);
+        assert_eq!(project.active_sequence_id, None);
+        assert_eq!(project.open_sequence_ids, None);
+        assert_eq!(project.linked_compositions, None);
+        let value = serde_json::to_value(&project).expect("serialize project");
+        let object = value.as_object().expect("project object");
+        for key in ["sequences", "activeSequenceId", "openSequenceIds", "linkedCompositions"] {
+            assert!(!object.contains_key(key), "absent {key} must be omitted: {value}");
+        }
+
+        // Lenient load (T2598), mirroring the multicam posture: null /
+        // non-array / empty / malformed-only all read as no sequences,
+        // never fail the load, never land in `extra`, never re-invent
+        // the key.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{ "bogus": true }]),
+        ] {
+            let mut document = serde_json::to_value(test_project()).expect("serialize base");
+            document
+                .as_object_mut()
+                .expect("project object")
+                .insert("sequences".to_string(), bad.clone());
+            let parsed: Project =
+                serde_json::from_value(document).expect("lenient sequences must parse");
+            let kept = match &parsed.sequences {
+                None => 0,
+                Some(entries) => entries.len(),
+            };
+            assert_eq!(kept, 0, "bad value {bad} must read empty");
+            assert!(!parsed.extra.contains_key("sequences"), "bad value {bad}");
+            let out = serde_json::to_value(&parsed).expect("serialize parsed");
+            assert!(
+                out.as_object().expect("project object").get("sequences").is_none(),
+                "bad value {bad} must not re-invent the key: {out}"
+            );
+        }
+
+        // Mixed array: entries failing `Sequence` validation drop
+        // per-entry (non-string id, missing settings, bad timeline
+        // tracks); a minimal entry without timestamps keeps its
+        // place with `0` timestamps (web `isSequence` does not
+        // require them, `sequences.ts:162-166`).
+        let good_no_timestamps = serde_json::json!({
+            "id": "seq-2", "name": "Minimal",
+            "settings": {"width": 640, "height": 360, "frameRate": 25,
+                         "sampleRate": 48000, "channels": 2},
+            "timeline": {"tracks": []}
+        });
+        let mut document = serde_json::to_value(test_project()).expect("serialize base");
+        document
+            .as_object_mut()
+            .expect("project object")
+            .insert(
+                "sequences".to_string(),
+                serde_json::json!([
+                    serde_json::json!({
+                        "id": "seq-1", "name": "Keep",
+                        "settings": {"width": 640, "height": 360, "frameRate": 25,
+                                     "sampleRate": 48000, "channels": 2},
+                        "timeline": {"tracks": []},
+                        "createdAt": 10, "modifiedAt": 20
+                    }),
+                    42,
+                    serde_json::json!({"id": 7, "name": "Bad id",
+                                       "settings": {"width": 640, "height": 360, "frameRate": 25,
+                                                    "sampleRate": 48000, "channels": 2},
+                                       "timeline": {"tracks": []}}),
+                    serde_json::json!({"id": "seq-no-settings", "name": "No settings",
+                                       "timeline": {"tracks": []}}),
+                    serde_json::json!({"id": "seq-bad-timeline", "name": "Bad timeline",
+                                       "settings": {"width": 640, "height": 360, "frameRate": 25,
+                                                    "sampleRate": 48000, "channels": 2},
+                                       "timeline": {"tracks": "no"}}),
+                    good_no_timestamps,
+                ]),
+            );
+        let parsed: Project =
+            serde_json::from_value(document).expect("mixed sequences must parse leniently");
+        let sequences = parsed.sequences.as_ref().expect("kept sequences present");
+        assert_eq!(sequences.len(), 2);
+        assert_eq!(sequences[0].id, "seq-1");
+        assert_eq!(sequences[1].id, "seq-2");
+        assert_eq!(sequences[1].created_at, 0);
+        assert_eq!(sequences[1].modified_at, 0);
+
+        // Dropped entries stay dropped on re-serialize/re-parse.
+        let json = serde_json::to_string(&parsed).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn project_sequence_helpers_and_active_fallback() {
+        let mut project = test_project();
+        // Main timeline (the fallback) has one track; the stored
+        // sequences below have empty timelines.
+        assert_eq!(project.timeline.tracks.len(), 1);
+
+        // No sequences at all: every lookup misses, active timeline
+        // is the main timeline (pointer-identical).
+        assert_eq!(project.get_sequence("seq_main"), None);
+        assert_eq!(project.active_sequence(), None);
+        assert!(project.list_sequences().is_empty());
+        assert!(std::ptr::eq(project.active_timeline(), &project.timeline));
+
+        project.sequences = Some(vec![
+            test_sequence("seq_main", "Sequence 1"),
+            test_sequence("seq-2", "Nested"),
+        ]);
+
+        // Absent active id: no active sequence, main timeline wins.
+        assert_eq!(project.active_sequence(), None);
+        assert!(std::ptr::eq(project.active_timeline(), &project.timeline));
+
+        // Unknown active id: same fallback.
+        project.active_sequence_id = Some("missing".to_string());
+        assert_eq!(project.active_sequence(), None);
+        assert_eq!(project.get_sequence("missing"), None);
+        assert!(std::ptr::eq(project.active_timeline(), &project.timeline));
+
+        // Known active id: stored entry resolves, list keeps order,
+        // and a nest clip resolves its sequence.
+        project.active_sequence_id = Some("seq-2".to_string());
+        assert_eq!(project.active_sequence().map(|s| s.id.as_str()), Some("seq-2"));
+        assert_eq!(project.get_sequence("seq-2").map(|s| s.name.as_str()), Some("Nested"));
+        assert_eq!(project.list_sequences().len(), 2);
+        assert_eq!(project.list_sequences()[0].id, "seq_main");
+        let mut nest = test_clip(0.0, 2.0);
+        nest.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
+        assert_eq!(
+            project.sequence_for_nest_clip(&nest).map(|s| s.id.as_str()),
+            Some("seq-2")
+        );
+        assert_eq!(project.sequence_for_nest_clip(&test_clip(0.0, 2.0)), None);
+        nest.media_id = format!("{}missing", COMPOUND_MEDIA_ID_PREFIX);
+        assert_eq!(project.sequence_for_nest_clip(&nest), None);
+
+        // Active id naming a stored sequence whose stored timeline
+        // is stale/empty: `active_sequence` returns the stored
+        // entry, but `active_timeline` still returns the live main
+        // timeline (web mirror invariant, `sequences.ts:6-13`) —
+        // never the stale stored copy.
+        project.active_sequence_id = Some("seq_main".to_string());
+        let active = project.active_sequence().expect("stored active entry");
+        assert_eq!(active.id, "seq_main");
+        assert!(active.timeline.tracks.is_empty());
+        assert!(std::ptr::eq(project.active_timeline(), &project.timeline));
+        assert_eq!(project.active_timeline().tracks.len(), 1);
+    }
+
+    #[test]
+    fn clip_nested_sequence_id_precedence() {
+        // Ordinary clip: not a nest.
+        let mut clip = test_clip(0.0, 2.0);
+        assert_eq!(clip.nested_sequence_id(), None);
+        assert!(!clip.is_nested_sequence_clip());
+
+        // `compound:<id>` media id (web `buildNestClip`).
+        clip.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
+        assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
+        assert!(clip.is_nested_sequence_clip());
+
+        // String `metadata.compoundClipId` wins over the media id
+        // (`timeline-items.ts:111-115`; proxy case in
+        // `timeline-items.test.ts:241-242`).
+        clip.metadata = Some(serde_json::json!({
+            "compoundClipId": "seq-9",
+            "compoundClipName": "Nested",
+            "compoundClipColor": "#8b5cf6"
+        }));
+        assert_eq!(clip.nested_sequence_id(), Some("seq-9"));
+
+        // Metadata alone (plain media id) still counts (web branch 1
+        // does not consult `mediaId`).
+        clip.media_id = "media-test".to_string();
+        assert_eq!(clip.nested_sequence_id(), Some("seq-9"));
+
+        // Non-string `compoundClipId` falls through to the media id,
+        // as web's `typeof` check does.
+        clip.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
+        clip.metadata = Some(serde_json::json!({"compoundClipId": 42}));
+        assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
+
+        // Non-object metadata likewise falls through.
+        clip.metadata = Some(serde_json::json!("plain"));
+        assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
+
+        // Empty resolved ids read as absent (documented divergence
+        // from web's `""`; web callers treat `""` as absent too).
+        clip.media_id = COMPOUND_MEDIA_ID_PREFIX.to_string();
+        clip.metadata = None;
+        assert_eq!(clip.nested_sequence_id(), None);
+        assert!(!clip.is_nested_sequence_clip());
+        clip.metadata = Some(serde_json::json!({"compoundClipId": ""}));
+        assert_eq!(clip.nested_sequence_id(), None);
+        clip.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
+        assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
     }
 }
