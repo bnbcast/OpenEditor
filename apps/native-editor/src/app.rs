@@ -18654,7 +18654,13 @@ impl NativeEditorApp {
                     // No duration rescale here: the model `duration`
                     // is already the timeline occupancy the mirror
                     // duration paints.
-                    .with_speed_rate(speed_state_for_model_clip(clip).rate as f32);
+                    .with_speed_rate(speed_state_for_model_clip(clip).rate as f32)
+                    // T2623: seed mirror fade durations from the
+                    // model clip's typed fade (origin unmirrored).
+                    .with_fades(
+                        clip.fade.as_ref().map_or(0.0, |f| f.fade_in as f32),
+                        clip.fade.as_ref().map_or(0.0, |f| f.fade_out as f32),
+                    );
                     // Cached peaks (3B-1 item 6, T1496 pattern):
                     // cache-only lookup at the pool bucket count, no
                     // decode spawn in rebuild (the waveform worker
@@ -24892,6 +24898,57 @@ impl NativeEditorApp {
         if let Some(trim) = outcome.trimmed_clip {
             self.mark_dirty();
             self.sync_and_apply_text_clip_at(trim.clip_index);
+        }
+        // T2623: a finished fade-handle drag was already applied to
+        // the mirror by `timeline_ui`; persist onto the typed clip
+        // (web executor origin rule: edited side's origin flag
+        // clears, origin drops when both sides diverge).
+        if let Some(changed) = outcome.fade_duration_changed {
+            let model_clip_id = self
+                .clip_media
+                .get(changed.clip_index)
+                .and_then(|m| m.model_clip_id.clone());
+            if let (Some(cid), Some(f)) = (model_clip_id, self.project_file.as_mut()) {
+                if let Some(clip) = f
+                    .project
+                    .timeline
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|t| t.clips.iter_mut())
+                    .find(|c| c.id == cid)
+                {
+                    let new_in = f64::from(changed.new_fade_in_sec);
+                    let new_out = f64::from(changed.new_fade_out_sec);
+                    let old = clip.fade.clone();
+                    let (old_in, old_out) = old
+                        .as_ref()
+                        .map(|fd| (fd.fade_in, fd.fade_out))
+                        .unwrap_or((0.0, 0.0));
+                    if new_in != old_in || new_out != old_out {
+                        let mut origin = old.as_ref().and_then(|fd| fd.origin.clone());
+                        if let Some(o) = origin.as_mut() {
+                            if new_in != old_in {
+                                o.fade_in = Some(false);
+                            }
+                            if new_out != old_out {
+                                o.fade_out = Some(false);
+                            }
+                            if o.fade_in == Some(false) && o.fade_out == Some(false) {
+                                origin = None;
+                            }
+                        }
+                        clip.fade = Some(crate::model::ClipFade {
+                            fade_in: new_in,
+                            fade_out: new_out,
+                            origin,
+                            extra: old
+                                .map(|fd| fd.extra)
+                                .unwrap_or_default(),
+                        });
+                        self.mark_dirty();
+                    }
+                }
+            }
         }
 
         // T642: freeze / properties / track-header / duplicate / split
