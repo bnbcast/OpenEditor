@@ -7794,9 +7794,11 @@ pub struct NativeEditorApp {
     /// T1211 step 3).
     shapes_open: bool,
     /// Whether the toggled Graphics window is showing (View/Window
-    /// menus, T2758 slice (a)): a read-only list of the project's
-    /// placed graphic instances (`crate::graphic_instances`); no
-    /// expansion/editing state lives here.
+    /// menus, T2758 slice (a)): the list of the project's placed
+    /// graphic instances (`crate::graphic_instances`) plus a
+    /// per-row Expand button (T2767); no expansion/undo state
+    /// lives here (Expand records no snapshot — see
+    /// `expand_graphic_instance`).
     graphic_instances_open: bool,
     /// Shapes-panel selection (index into `shape_overlay_clips`),
     /// owned by the caller per `render_shapes_panel_with_zorder`;
@@ -18652,31 +18654,129 @@ impl NativeEditorApp {
         }
     }
 
-    /// Graphics panel (T2758, T2753 slice (a)): toggled
-    /// `egui::Window` (View/Window menus, beside Shapes) hosting the
-    /// read-only instance list from `crate::graphic_instances` over
-    /// the typed project's `graphic_instances`. Unlike
-    /// `shapes_window` there is no before/after clone diff and no
-    /// dirty marking: the panel never mutates anything (no
-    /// expansion/editing in this slice), so the rows are simply
-    /// re-derived from `project_file` each frame it is open, and
-    /// with no typed project the honest empty state renders.
+    /// Graphics panel (T2758, T2753 slice (a); T2767 Expand):
+    /// toggled `egui::Window` (View/Window menus, beside Shapes)
+    /// hosting the instance list from `crate::graphic_instances`
+    /// over the typed project's `graphic_instances`. Rows are
+    /// re-derived from `project_file` each frame it is open; with
+    /// no typed project the honest empty state renders and no
+    /// Expand button is offered (`can_expand` = project present).
+    ///
+    /// Expand (T2767, collect-then-act like `shapes_window`): the
+    /// render closure only reports the clicked instance id; the
+    /// apply runs after the window closes, in
+    /// [`Self::expand_graphic_instance`]. Delete-members/Ungroup
+    /// buttons are deferred to a later slice reusing the same
+    /// collect-then-act path.
     fn graphic_instances_window(&mut self, ctx: &egui::Context) {
         if !self.graphic_instances_open {
             return;
         }
+        let has_project = self.project_file.is_some();
         let rows = match &self.project_file {
             Some(file) => crate::graphic_instances::graphic_instance_rows(&file.project),
             None => Vec::new(),
         };
         let mut open = self.graphic_instances_open;
+        let mut expand_clicked: Option<String> = None;
         egui::Window::new(self.i18n.t("Graphics", &[]))
             .id(egui::Id::new("openeditor.graphics"))
             .open(&mut open)
             .show(ctx, |ui| {
-                crate::graphic_instances::render_graphic_instances(ui, &rows);
+                expand_clicked = crate::graphic_instances::render_graphic_instances(
+                    ui,
+                    &rows,
+                    has_project,
+                );
             });
         self.graphic_instances_open = open;
+        if let Some(instance_id) = expand_clicked {
+            self.expand_graphic_instance(&instance_id);
+        }
+    }
+
+    /// Apply one Graphics-window Expand click (T2767): expand the
+    /// instance into ordinary text/shape member clips in the
+    /// project's side arrays (`project_file.project` is the typed
+    /// `model::Project` — there is no further `.project` nesting).
+    ///
+    /// Flow: the pure
+    /// [`crate::graphic_instances::apply_expand_to_project`]
+    /// (`expand_instance_by_id` first, then
+    /// `replace_instance_members` on `Ok`) runs on the live typed
+    /// project. On `Err` the refusal lands verbatim on
+    /// `status_line` and nothing was mutated — no dirty marking,
+    /// no preview reseed. On `Ok`, `mark_dirty()` runs AFTER the
+    /// side-array write (T1248 order: the autosave snapshot it
+    /// takes must contain the write), then the preview mirrors
+    /// are reseeded from the model exactly as
+    /// `rebuild_from_project` seeds them: native text previews
+    /// via `text_clip::TextClip::from_model` over
+    /// `project.text_clips`, shape overlays via
+    /// `crate::shapes::shapes_snapshot_from_project`. (Timeline
+    /// mirror rows for text members refresh on the next rebuild/
+    /// reload — not reseeded in this slice.)
+    ///
+    /// Undo (parent decision, shapes precedent): NO
+    /// `undo::SnapshotCommand` is recorded. The timeline undo
+    /// mirror (`SharedClips` over the timeline clips) does not
+    /// cover the `Project.text_clips`/`shape_clips` side arrays
+    /// written here, so a snapshot would restore only the mirror
+    /// while the model kept the expanded members — dishonest.
+    /// Like `add_shape`/shape z-order edits this is a
+    /// `mark_dirty`-only write, and the status line says so
+    /// ("no undo") with the honest written/replaced/skipped
+    /// counts. Side-array undo mirrors are deferred.
+    ///
+    /// `sync_active_sequence_to_store` is deliberately NOT called:
+    /// it mirrors only `timeline`/`settings` into the stored
+    /// sequence entry (`sync_active_sequence_in_project`); the
+    /// text/shape side arrays are `Project`-root fields (already
+    /// in `project_file.project`), and expansion touches no
+    /// timeline/settings, so there is nothing for it to flush.
+    fn expand_graphic_instance(&mut self, instance_id: &str) {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                self.status_line =
+                    format!("expand instance {instance_id}: no project loaded");
+                return;
+            };
+            crate::graphic_instances::apply_expand_to_project(&mut f.project, instance_id)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Verbatim refusal; the pure step refused before
+                // any replace, so nothing mutated and no dirty.
+                self.status_line = err;
+                return;
+            }
+        };
+        // T1248 order: the side-array write already landed above;
+        // only now dirty (the autosave snapshot must contain it).
+        self.mark_dirty();
+        if let Some(f) = &self.project_file {
+            self.text_clips = f
+                .project
+                .text_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(text_clip::TextClip::from_model)
+                .collect();
+            self.shape_overlay_clips =
+                crate::shapes::shapes_snapshot_from_project(&f.project);
+        }
+        self.status_line = format!(
+            "Expanded graphic {instance_id}: wrote {} member clip(s) ({} text, {} shape), \
+             replaced {} previous member(s), skipped {} visible layer(s) - no undo \
+             (side-array write; timeline undo does not cover text/shape side arrays)",
+            outcome.written_count(),
+            outcome.written_text_count,
+            outcome.written_shape_count,
+            outcome.removed_member_ids.len(),
+            outcome.skipped_visible_layer_count
+        );
     }
 
     /// Graphics track id for shape writes (T1211 step 4): the first
@@ -29499,7 +29599,7 @@ impl NativeEditorApp {
         self.templates_window(ctx);
         self.history_window(ctx);
         self.shapes_window(ctx);
-        // T2758: read-only Graphics list window (T2753 slice (a)).
+        // T2758/T2767: Graphics window (instance list + Expand).
         self.graphic_instances_window(ctx);
         // T2525: multicam create-source dialog (MIGRATION 3.5.8).
         self.multicam_source_window(ctx);
@@ -39301,6 +39401,141 @@ mod tests {
         assert!(app.shape_overlay_clips.is_empty());
         // T1651: `blank()` spawns no font loader (only `new` does).
         assert!(app.font_rx.is_none());
+    }
+
+    #[test]
+    fn expand_graphic_instance_writes_members_reseeds_previews_and_refuses_cleanly() {
+        // T2767: Expand writes members into the typed project's
+        // side arrays, marks dirty after the write, reseeds the
+        // text/shape preview mirrors, reports honest counts with
+        // a no-undo note, and records NO undo snapshot. A refusal
+        // lands verbatim on status with no mutation and no dirty.
+        let text_shape: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g1", "name": "Lower third", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-1", "name": "Lower third",
+                "category": "lower-third", "description": "", "tags": [],
+                "duration": 4,
+                "layers": [
+                    {"id": "bar", "name": "bar", "kind": "shape", "visible": true,
+                     "x": 960, "y": 540, "width": 162, "height": 162,
+                     "rotation": 0, "opacity": 1,
+                     "shape": {"shapeType": "rectangle", "style": {}}},
+                    {"id": "title", "name": "title", "kind": "text", "visible": true,
+                     "x": 480, "y": 270, "width": 400, "height": 100,
+                     "rotation": 0, "opacity": 1,
+                     "text": {"text": "Hi", "style": {"fontSize": 48}}}
+                ],
+                "parameters": []
+            },
+            "values": {}
+        }))
+        .expect("graphic instance JSON must parse");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        if let Some(f) = &mut app.project_file {
+            f.project.graphic_instances = Some(vec![text_shape]);
+        }
+        app.dirty = false;
+        app.expand_graphic_instance("g1");
+        assert!(app.dirty, "expand must mark dirty after the write");
+        assert!(
+            app.status_line
+                .contains("Expanded graphic g1: wrote 2 member clip(s) (1 text, 1 shape)"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("skipped 0 visible layer(s)"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("no undo"),
+            "status must label no-undo honestly: {}",
+            app.status_line
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "expand records no SnapshotCommand (no-undo slice)"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let text_ids: Vec<&str> = file
+            .project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(text_ids, ["g1__title"]);
+        let shape_ids: Vec<&str> = file
+            .project
+            .shape_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(shape_ids, ["g1__bar"]);
+        // Previews reseeded from the model.
+        let preview_text_ids: Vec<&str> = app
+            .text_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_text_ids, ["g1__title"]);
+        let preview_shape_ids: Vec<&str> = app
+            .shape_overlay_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_shape_ids, ["g1__bar"]);
+
+        // Refusal: a visible svg layer lands verbatim on status —
+        // no dirty, no members written, no undo entry, previews
+        // untouched.
+        let svg: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g2", "name": "End card", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-2", "name": "End card",
+                "category": "end-card", "description": "", "tags": [],
+                "duration": 4,
+                "layers": [
+                    {"id": "logo", "name": "logo", "kind": "svg", "visible": true,
+                     "x": 0, "y": 0, "width": 10, "height": 10,
+                     "rotation": 0, "opacity": 1,
+                     "svg": {"svgContent": "<svg/>", "viewBoxWidth": 10,
+                             "viewBoxHeight": 10}}
+                ],
+                "parameters": []
+            },
+            "values": {}
+        }))
+        .expect("svg graphic instance JSON must parse");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        if let Some(f) = &mut app.project_file {
+            f.project.graphic_instances = Some(vec![svg]);
+        }
+        app.dirty = false;
+        app.expand_graphic_instance("g2");
+        assert!(!app.dirty, "refused expand must not mark dirty");
+        assert!(
+            app.status_line.contains("visible svg layer logo"),
+            "status: {}",
+            app.status_line
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        assert!(file.project.text_clips.as_deref().unwrap_or(&[]).is_empty());
+        assert!(file.project.shape_clips.as_deref().unwrap_or(&[]).is_empty());
+        assert!(!app.undo_stack.can_undo());
+        assert!(app.text_clips.is_empty());
+        assert!(app.shape_overlay_clips.is_empty());
     }
 
     #[test]

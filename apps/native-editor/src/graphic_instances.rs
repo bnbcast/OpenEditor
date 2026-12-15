@@ -1,22 +1,30 @@
-//! Graphics window (T2758, audit T2753 slice (a)): a read-only list
+//! Graphics window (T2758, audit T2753 slice (a)): a list
 //! of the project's placed graphic instances, derived purely from
 //! the typed carriers in `crate::model`; plus (T2761, audit T2753
 //! slice (b), scoped) the pure rest-state lowering of a text/shape
 //! instance into ordinary `model::TextClip`/`model::ShapeClip`
 //! side-array clips.
 //!
-//! Scope honesty: the list/render below stays read-only (no button
-//! yet — app apply is a STOP-report, see [`expand_instance`]), and
+//! Scope honesty: the list/render below is read-only apart from
+//! the per-row Expand button (T2767; [`render_graphic_instances`]
+//! only *reports* the click — the caller applies it via
+//! [`apply_expand_to_project`] and owns dirty/undo/status), and
 //! expansion is deliberately narrower than web's
 //! `expandGraphicInstance` (`graphic-templates/expand.ts:558-698`):
 //! baked, svg/image, motion-, keyframe-, text-animation- and
 //! runs-bearing instances are refused whole by name instead of
 //! being approximated. `expand_instance` itself mutates nothing;
-//! the only mutators here are the explicit member-removal helpers
-//! ([`remove_member_clips`], [`replace_instance_members`],
+//! the direct mutators here are the explicit member-removal
+//! helpers ([`remove_member_clips`], [`replace_instance_members`],
 //! [`ungroup_member_clips`]) acting on a caller-supplied
-//! `&mut Project` (a clone at the app layer, with dirty/undo
-//! handling owned by the caller). Parameter editing is slice (c)
+//! `&mut Project`, plus [`apply_expand_to_project`] composing
+//! expand+replace on one — the app layer passes the live typed
+//! project after the pure expansion succeeds. Dirty/undo/preview
+//! handling is owned by the caller; by parent decision the app
+//! Expand path
+//! records NO undo snapshot (the timeline undo mirror does not
+//! cover these side arrays — see [`apply_expand_to_project`] and
+//! the app handler). Parameter editing is slice (c)
 //! and is not here (instance `values` are only *read*, as web
 //! expansion reads them).
 //!
@@ -245,11 +253,12 @@ pub fn graphic_instance_rows(project: &Project) -> Vec<GraphicInstanceRow> {
 
 /// Guidance for the empty Graphics list (mirroring
 /// `shapes::empty_shape_list_guidance` placement): honest about
-/// what this read-only window can show — instances arrive from a
-/// saved (web-authored) project; inserting/editing graphics is not
-/// offered here, so no insert affordance is promised. Pure.
+/// what this window can show — instances arrive from a saved
+/// (web-authored) project and existing rows carry an Expand
+/// button (T2767); inserting/editing graphics is not offered
+/// here, so no insert affordance is promised. Pure.
 pub fn empty_graphic_instances_guidance() -> &'static str {
-    "No graphic instances in this project. Graphic instances saved in the project file will appear here (read-only list)."
+    "No graphic instances in this project. Graphic instances saved in the project file will appear here (with an Expand button per instance)."
 }
 
 /// Metadata key naming the owning instance on an expanded member
@@ -1229,6 +1238,86 @@ pub fn replace_instance_members(
     removed
 }
 
+/// Counts/outcome of one applied expansion (T2767), for the caller
+/// to report honestly in status: members written per side array,
+/// previous members replaced, and visible layers skipped (visible
+/// after parameters — `apply_parameters` — that produced no clip
+/// because their payload is absent or their kind is unknown;
+/// invisible layers are not counted as skipped). Visible
+/// svg/image layers never reach this outcome: the whole expansion
+/// refuses instead (see [`expand_instance`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpandApplyOutcome {
+    /// The instance that was expanded (`instance_id`).
+    pub instance_id: String,
+    /// Owned member ids removed by the replace step (scan order).
+    pub removed_member_ids: Vec<String>,
+    /// Text member clips appended to `project.text_clips`.
+    pub written_text_count: usize,
+    /// Shape member clips appended to `project.shape_clips`.
+    pub written_shape_count: usize,
+    /// Visible (after parameters) layers that produced no clip.
+    pub skipped_visible_layer_count: usize,
+    /// Visible (after parameters) layers in total.
+    pub visible_layer_count: usize,
+}
+
+impl ExpandApplyOutcome {
+    /// Total member clips written (`written_text_count +
+    /// written_shape_count`). Pure.
+    pub fn written_count(&self) -> usize {
+        self.written_text_count + self.written_shape_count
+    }
+}
+
+/// Expand `instance_id` in `project` and replace its members in
+/// one step (T2767, the pure core behind the Graphics window's
+/// Expand button): [`expand_instance_by_id`] runs first, purely;
+/// on `Err` (a named refusal from [`expand_instance`], or no such
+/// instance) the error is returned verbatim and `project` is
+/// untouched — the replace step below has not run. On `Ok`,
+/// [`replace_instance_members`] removes the instance's previous
+/// owned members and appends the new clips to the text/shape
+/// side arrays, and the outcome counts are returned.
+///
+/// This helper owns no dirty/undo/preview/status handling: the
+/// app caller marks dirty *after* this write lands (T1248 order),
+/// reseeds previews, and reports status. By parent decision the
+/// app Expand path records NO `SnapshotCommand`: the timeline
+/// undo mirror covers mirror clips only, not the
+/// `Project.text_clips`/`shape_clips` side arrays written here,
+/// so an undo entry would restore the mirror while the model kept
+/// the expanded members — the shapes precedent (side-array writes
+/// via `mark_dirty` only, labelled "no undo" in status). Building
+/// side-array undo mirrors is deferred.
+pub fn apply_expand_to_project(
+    project: &mut Project,
+    instance_id: &str,
+) -> Result<ExpandApplyOutcome, String> {
+    let expansion = expand_instance_by_id(project, instance_id)?;
+    let written_text_count = expansion.text_clips.len();
+    let written_shape_count = expansion.shape_clips.len();
+    let written = written_text_count + written_shape_count;
+    let visible_layer_count = project
+        .get_graphic_instance(instance_id)
+        .map(|instance| {
+            apply_parameters(instance)
+                .iter()
+                .filter(|layer| layer.visible)
+                .count()
+        })
+        .unwrap_or(written);
+    let removed_member_ids = replace_instance_members(project, instance_id, expansion);
+    Ok(ExpandApplyOutcome {
+        instance_id: instance_id.to_string(),
+        removed_member_ids,
+        written_text_count,
+        written_shape_count,
+        skipped_visible_layer_count: visible_layer_count.saturating_sub(written),
+        visible_layer_count,
+    })
+}
+
 fn release_member_metadata(metadata: &mut Option<Value>) {
     let emptied = if let Some(Value::Object(map)) = metadata {
         map.remove(GRAPHIC_LAYER_MEMBER_KEY);
@@ -1281,19 +1370,41 @@ pub fn ungroup_member_clips(project: &mut Project, instance_id: &str) -> Vec<Str
     released
 }
 
-/// Render the read-only Graphics list (T2758 slice (a)): one block
-/// per instance — name, template (with category and parameter
-/// count), track, start/duration, member presence
-/// (`n/N layers`), and linked state — or
-/// [`empty_graphic_instances_guidance`] when there are none. No
-/// buttons, no editing: clicking nothing here mutates anything.
-pub fn render_graphic_instances(ui: &mut egui::Ui, rows: &[GraphicInstanceRow]) {
+/// Render the Graphics list (T2758 slice (a), T2767 Expand): one
+/// block per instance — name, template (with category and
+/// parameter count), track, start/duration, member presence
+/// (`n/N layers`), linked state, and — only when `can_expand` —
+/// an `Expand` button — or [`empty_graphic_instances_guidance`]
+/// when there are none.
+///
+/// Returns `Some(instance_id)` when an Expand button was clicked
+/// this frame (the first click, if several rows were somehow
+/// clicked in one frame), else `None`. Rendering itself mutates
+/// nothing: the caller applies the click (see
+/// [`apply_expand_to_project`]; refusals surface verbatim in the
+/// caller's status). The caller passes `can_expand` as "a typed
+/// project is present" (rows are derived from the project, so
+/// with no project there are no rows and no buttons); with
+/// `can_expand == false` the list renders read-only and no button
+/// is drawn.
+pub fn render_graphic_instances(
+    ui: &mut egui::Ui,
+    rows: &[GraphicInstanceRow],
+    can_expand: bool,
+) -> Option<String> {
     if rows.is_empty() {
         ui.add(egui::Label::new(empty_graphic_instances_guidance()).wrap());
-        return;
+        return None;
     }
-    ui.label("Read-only list of placed graphic instances.");
+    if can_expand {
+        ui.label(
+            "Placed graphic instances. Expand writes ordinary member clips to the project (no undo).",
+        );
+    } else {
+        ui.label("Read-only list of placed graphic instances.");
+    }
     ui.add_space(4.0);
+    let mut clicked: Option<String> = None;
     for row in rows {
         ui.label(egui::RichText::new(row.name.as_str()).strong());
         if row.template_category.trim().is_empty() {
@@ -1318,8 +1429,12 @@ pub fn render_graphic_instances(ui: &mut egui::Ui, rows: &[GraphicInstanceRow]) 
         ));
         ui.label(format!("Members: {}", row.members_label()));
         ui.label(row.linked_label());
+        if can_expand && ui.button("Expand").clicked() && clicked.is_none() {
+            clicked = Some(row.id.clone());
+        }
         ui.separator();
     }
+    clicked
 }
 
 #[cfg(test)]
@@ -1565,7 +1680,7 @@ mod tests {
         assert!(graphic_instance_rows(&fixture_project("[]")).is_empty());
         let guidance = empty_graphic_instances_guidance();
         assert!(guidance.contains("No graphic instances"), "{guidance}");
-        assert!(guidance.contains("read-only"), "{guidance}");
+        assert!(guidance.contains("Expand button"), "{guidance}");
     }
 
     /// Text+shape instance on a 1920x1080 project (identity design
@@ -1888,18 +2003,107 @@ mod tests {
     }
 
     #[test]
+    fn apply_expand_writes_members_and_refusal_mutates_nothing() {
+        // Happy path (T2767): expand -> replace lands the members
+        // in the text/shape side arrays (stale fixture members
+        // with the same ids removed first), and the outcome
+        // counts written/replaced/skipped-visible honestly.
+        let mut project = fixture_project("[]");
+        project.graphic_instances = Some(vec![expansion_instance()]);
+        let outcome = apply_expand_to_project(&mut project, "g1").expect("text/shape expands");
+        assert_eq!(outcome.instance_id, "g1");
+        assert_eq!(outcome.written_count(), 2);
+        assert_eq!(outcome.written_text_count, 1);
+        assert_eq!(outcome.written_shape_count, 1);
+        assert_eq!(outcome.removed_member_ids, ["g1__title", "g1__bar"]);
+        // bar + title visible; the hidden shape layer is neither
+        // written nor counted as skipped.
+        assert_eq!(outcome.visible_layer_count, 2);
+        assert_eq!(outcome.skipped_visible_layer_count, 0);
+        assert_eq!(member_clip_ids(&project, "g1"), ["g1__title", "g1__bar"]);
+        let text_ids: Vec<&str> = project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(text_ids, ["plain-text", "g1__title"]);
+        let title = &project.text_clips.as_deref().unwrap_or(&[])[1];
+        assert_eq!(title.text, "Hello");
+        let shape_ids: Vec<&str> = project
+            .shape_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(shape_ids, ["g1__bar"]);
+
+        // A visible layer without a payload is skipped (counted),
+        // not refused: making the hidden shape visible with no
+        // shape payload writes the same two members, skipped = 1.
+        let mut skipped_project = fixture_project("[]");
+        let mut skipped_instance = expansion_instance();
+        skipped_instance.template.layers[2].visible = true;
+        skipped_instance.template.layers[2].shape = None;
+        skipped_project.graphic_instances = Some(vec![skipped_instance]);
+        let skipped = apply_expand_to_project(&mut skipped_project, "g1")
+            .expect("payload-less visible layer is skipped, not refused");
+        assert_eq!(skipped.visible_layer_count, 3);
+        assert_eq!(skipped.written_count(), 2);
+        assert_eq!(skipped.skipped_visible_layer_count, 1);
+
+        // Refusal: a visible svg layer refuses whole, verbatim,
+        // and the project is byte-for-byte unmutated (the pure
+        // expand runs before any replace step).
+        let mut refused_project = fixture_project("[]");
+        let mut svg = expansion_instance();
+        svg.template.layers[0].kind = "svg".to_string();
+        svg.template.layers[0].shape = None;
+        svg.template.layers[0].svg = Some(json!({
+            "svgContent": "<svg/>", "viewBoxWidth": 10, "viewBoxHeight": 10
+        }));
+        refused_project.graphic_instances = Some(vec![svg]);
+        let before = refused_project.clone();
+        let err = apply_expand_to_project(&mut refused_project, "g1")
+            .expect_err("visible svg layer must refuse");
+        assert!(err.contains("visible svg layer bar"), "{err}");
+        assert_eq!(refused_project, before, "refusal must not mutate");
+
+        // Unknown id likewise refuses before any mutation.
+        let err = apply_expand_to_project(&mut refused_project, "no-such-instance")
+            .expect_err("unknown id must refuse");
+        assert!(err.contains("no such graphic instance"), "{err}");
+        assert_eq!(refused_project, before, "refusal must not mutate");
+    }
+
+    #[test]
     fn render_graphic_instances_smoke() {
         // No menu/UI harness exists for windows (app.rs T2289 note);
         // this is the headless smoke pattern: run the panel body in
         // a bare egui context for the empty state and for real rows.
+        // T2767: the Expand button is drawn per row when
+        // `can_expand` (project present) and returns the clicked
+        // id; with no synthetic pointer input nothing is clicked,
+        // so every call returns `None` — the button's presence is
+        // exercised by drawing it, the click itself is covered by
+        // `apply_expand_to_project`'s tests.
         let project = two_instances();
         let rows = graphic_instance_rows(&project);
         let ctx = egui::Context::default();
+        let mut returns: Vec<Option<String>> = Vec::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_graphic_instances(ui, &rows);
-                render_graphic_instances(ui, &[]);
+                returns.push(render_graphic_instances(ui, &rows, true));
+                returns.push(render_graphic_instances(ui, &rows, false));
+                returns.push(render_graphic_instances(ui, &[], true));
             });
         });
+        assert_eq!(returns.len(), 3);
+        assert!(
+            returns.iter().all(|ret| ret.is_none()),
+            "no click input must report no expansion: {returns:?}"
+        );
     }
 }
