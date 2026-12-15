@@ -70,6 +70,15 @@
 //!   web v4 `warpAnalysis` value via the T2762 tracking core; the
 //!   poll merges it into the clip's `stabilization` value, preserving
 //!   the stored warp settings and legacy keys.
+//! - Duck under dialogue (T2836): the inspector hosting shows an
+//!   app-side "Duck under dialogue" button row for audio-carrying,
+//!   non-dialogue-tagged selections (latched in a local bool,
+//!   consumed post-render like "Analyse warp"). Its handler bakes
+//!   the T2830 `crate::ducking` extent envelope into the selected
+//!   clip's volume lane at default `DuckingSettings` (UI sliders
+//!   are a later slice), recording the replaced/applied lanes
+//!   under `metadata.essentialSound.ducking`; the bake goes stale
+//!   when dialogue moves and re-applying regenerates it.
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -4623,6 +4632,137 @@ pub(crate) fn plan_normalize_gain(
     requested.min(tp_headroom)
 }
 
+/// Outcome of one baked ducking write (T2836): how many
+/// volume-lane points were written. The lane itself is on the clip
+/// (see [`apply_ducking_to_clip`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DuckingClipApplied {
+    pub point_count: usize,
+}
+
+/// Bake ducking under dialogue into one typed clip (T2836, pure
+/// core over the T2830 `crate::ducking` module): compute merged
+/// extents from `trigger_spans` (timeline-domain dialogue spans,
+/// typically `crate::ducking::dialogue_spans_from_tracks`),
+/// multiply the envelope into the clip's existing volume lane /
+/// scalar volume via `crate::ducking::apply_ducking_to_lane`, and
+/// write the result to `clip.automation.volume` (pan lane and
+/// automation `extra` preserved). The pre-duck lane (when the
+/// clip had one) and the applied lane are recorded under
+/// `clip.metadata.essentialSound.ducking` as
+/// `{previousVolumeLane?, appliedVolumeLane}` (web
+/// `EssentialSoundState.ducking`, `timeline.ts:312-317`: the
+/// previous lane is absent when the clip had no volume lane, and
+/// `live` is absent for a baked duck), preserving every other
+/// metadata / `essentialSound` key verbatim.
+///
+/// Refusals (returned as the status string, clip untouched — all
+/// checks run before any write): a locked owning track (web
+/// loudness guard shape, `loudness.ts:47`, adapted to ducking), a
+/// dialogue-tagged target (`AudioTypeKind::Dialogue` — web
+/// `duckingPlan`: "Dialogue is never ducked.",
+/// `essential-sound.ts:222-224`), and no dialogue under the clip
+/// (empty extents, or no merged extent plateau overlapping the
+/// clip span — web `resolveEssentialDucking`: "Ducking is off: no
+/// dialogue plays under this clip.", `essential-sound.ts:369-371`).
+/// Gating on [`crate::ducking::compute_ducking_extents`] being
+/// non-empty first is the T2830 `apply_ducking_to_lane` caller
+/// rule; this fn refuses before materializing a flat lane.
+///
+/// Settings are passed in; the app handler passes
+/// `DuckingSettings::default()` this slice (UI sliders are a
+/// later slice). The baked lane is a snapshot: it goes stale
+/// when dialogue clips move, and re-applying regenerates it.
+pub(crate) fn apply_ducking_to_clip(
+    clip: &mut model::Clip,
+    track_locked: bool,
+    track_name: &str,
+    trigger_spans: &[(f64, f64)],
+    settings: &crate::ducking::DuckingSettings,
+) -> Result<DuckingClipApplied, String> {
+    if track_locked {
+        return Err(format!(
+            "The track \"{track_name}\" is locked. Unlock it to duck under dialogue."
+        ));
+    }
+    if inspector::audio_type_kind_from_model_clip(clip) == inspector::AudioTypeKind::Dialogue {
+        return Err("Dialogue is never ducked.".to_string());
+    }
+    let extents = crate::ducking::compute_ducking_extents(trigger_spans, settings);
+    let overlapping_extents = extents
+        .iter()
+        .filter(|(start, end, _)| {
+            clip.start_time.is_finite()
+                && clip.duration.is_finite()
+                && clip.duration > 0.0
+                && *end > clip.start_time
+                && *start < clip.start_time + clip.duration
+        })
+        .count();
+    if extents.is_empty() || overlapping_extents == 0 {
+        return Err("Ducking is off: no dialogue plays under this clip.".to_string());
+    }
+    let previous_lane: Vec<model::AutomationPoint> = clip
+        .automation
+        .as_ref()
+        .and_then(|automation| automation.volume.clone())
+        .unwrap_or_default();
+    let previous_value = if previous_lane.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_value(&previous_lane).unwrap_or(Value::Null))
+    };
+    let base_lane: Vec<(f64, f64)> = previous_lane
+        .iter()
+        .map(|point| (point.time, point.value))
+        .collect();
+    let lane = crate::ducking::apply_ducking_to_lane(
+        &base_lane,
+        clip.volume,
+        &extents,
+        clip.start_time,
+        clip.duration,
+        settings,
+    );
+    let applied_lane: Vec<model::AutomationPoint> = lane
+        .iter()
+        .map(|(time, value)| model::AutomationPoint {
+            time: *time,
+            value: *value,
+            extra: Default::default(),
+        })
+        .collect();
+    let point_count = applied_lane.len();
+    let applied_value = serde_json::to_value(&applied_lane).unwrap_or(Value::Null);
+    // Record what was replaced (web `EssentialSoundState.ducking`):
+    // a fresh `ducking` object (baked, so no `live` key) inside the
+    // preserved `essentialSound` object inside preserved metadata.
+    let mut metadata_obj = match clip.metadata.as_ref().and_then(Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    let mut essential_obj = match metadata_obj.get("essentialSound").and_then(Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    let mut ducking_obj = serde_json::Map::new();
+    if let Some(previous) = previous_value {
+        ducking_obj.insert("previousVolumeLane".to_string(), previous);
+    }
+    ducking_obj.insert("appliedVolumeLane".to_string(), applied_value);
+    essential_obj.insert("ducking".to_string(), Value::Object(ducking_obj));
+    metadata_obj.insert("essentialSound".to_string(), Value::Object(essential_obj));
+    clip.metadata = Some(Value::Object(metadata_obj));
+    let mut automation = clip.automation.take().unwrap_or_else(|| model::ClipAutomation {
+        volume: None,
+        pan: None,
+        extra: Default::default(),
+    });
+    automation.volume = Some(applied_lane);
+    clip.automation = Some(automation);
+    Ok(DuckingClipApplied { point_count })
+}
+
 /// One loudness-measure job snapshot (T2586), cloned by value into
 /// the worker thread (the `TranscribeSource` precedent, T1293): the
 /// selected clip's source span `[start_sec, start_sec + span_sec]`
@@ -6829,6 +6969,20 @@ pub(crate) fn warp_analyse_button_visible(
             .as_ref()
             .map(|analysis| analysis.valid)
             .unwrap_or(false)
+}
+
+/// Whether the app-side "Duck under dialogue" button row shows
+/// for a seeded inspector view (T2836): only for audio-carrying
+/// kinds ([`inspector::ClipKind::has_audio`]) whose Essential
+/// Sound tag is not Dialogue (dialogue clips are never ducked,
+/// `essential-sound.ts:222-224`). Unseeded views never show it.
+/// Pure.
+pub(crate) fn duck_under_dialogue_button_visible(
+    props: Option<&inspector::ClipProps>,
+) -> bool {
+    props.is_some_and(|props| {
+        props.kind.has_audio() && props.audio_type != inspector::AudioTypeKind::Dialogue
+    })
 }
 
 /// Merge a freshly assembled warp analysis into a clip's stored
@@ -29189,6 +29343,147 @@ impl NativeEditorApp {
         true
     }
 
+    /// Duck the selected clip under dialogue (T2836): bake the
+    /// T2830 extent ducking into the selected typed clip's volume
+    /// lane as ONE undo step. Dialogue trigger spans come from
+    /// `crate::ducking::dialogue_spans_from_tracks` over the typed
+    /// tracks (excluding the selected clip itself); the pure core
+    /// [`apply_ducking_to_clip`] computes merged extents via
+    /// `compute_ducking_extents` (empty extents, or no plateau
+    /// overlapping the clip, refuse with web's "Ducking is off: no
+    /// dialogue plays under this clip." — no write, no undo),
+    /// multiplies the envelope into the existing lane / scalar
+    /// volume via `apply_ducking_to_lane`, writes
+    /// `clip.automation.volume` (pan lane + automation `extra`
+    /// preserved), and records the replaced/applied lanes under
+    /// `metadata.essentialSound.ducking`.
+    ///
+    /// Refusals with honest status (no write, no undo entry): no
+    /// selection, an active multi-selection (the
+    /// `normalize_selected_clip_loudness` guard shape), no typed
+    /// model clip behind the selection, a locked owning track
+    /// (model `Track.locked` or the timeline widget lock mirror;
+    /// web loudness guard wording adapted), a dialogue-tagged
+    /// target, and no dialogue under the clip.
+    ///
+    /// Settings are the default `DuckingSettings` this slice (UI
+    /// sliders are a later slice; the status line says so). The
+    /// bake is a snapshot — it goes stale when dialogue clips
+    /// move and re-applying regenerates it.
+    ///
+    /// Undo: one [`undo::SnapshotCommand`] over the timeline
+    /// mirror is executed (label "Duck under dialogue", the
+    /// loudness-normalize precedent), then
+    /// `sync_undo_clips_from_timeline` ->
+    /// `sync_active_sequence_to_store` -> `mark_dirty`. Honest
+    /// limitation, same as loudness normalize (T2586):
+    /// `timeline::TimelineClip` carries no volume-lane field, so
+    /// that mirror snapshot records one history step but
+    /// undo/redo of it restores the mirror list only — it does
+    /// not itself revert the model volume lane (or the metadata
+    /// record). The status line carries this caveat verbatim in
+    /// short form.
+    pub(crate) fn duck_selected_clip_under_dialogue(&mut self) -> bool {
+        let Some(idx) = self.selected_clip else {
+            self.status_line = "Duck under dialogue: no clip selected".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line = "Duck under dialogue: no clip selected".to_string();
+            return false;
+        }
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            self.status_line =
+                "Duck under dialogue applies to one clip at a time — select a single clip"
+                    .to_string();
+            return false;
+        }
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            self.status_line =
+                "Duck under dialogue: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Owning typed track by the clip it contains (name + lock,
+        // the timeline widget lock mirror included — the warp-poll
+        // / loudness-normalize shape).
+        let owning_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == clip_id))
+                .map(|(track_idx, track)| {
+                    (
+                        track.name.clone(),
+                        track.locked || self.timeline.track_locked(track_idx),
+                    )
+                })
+        });
+        let Some((track_name, track_locked)) = owning_track else {
+            self.status_line =
+                "Duck under dialogue: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Dialogue neighbours only: the duck target never triggers
+        // itself (`dialogue_spans_from_tracks` exclude argument).
+        let triggers = self
+            .project_file
+            .as_ref()
+            .map(|file| {
+                crate::ducking::dialogue_spans_from_tracks(
+                    &file.project.timeline.tracks,
+                    Some(clip_id.as_str()),
+                )
+            })
+            .unwrap_or_default();
+        // Default settings this slice (UI sliders later; see docs).
+        let settings = crate::ducking::DuckingSettings::default();
+        let before_timeline = self.timeline_clips.clone();
+        let applied = {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Duck under dialogue: selected clip has no typed model clip".to_string();
+                return false;
+            };
+            let Some(clip) = file
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|track| track.clips.iter_mut())
+                .find(|clip| clip.id == clip_id)
+            else {
+                self.status_line =
+                    "Duck under dialogue: selected clip has no typed model clip".to_string();
+                return false;
+            };
+            apply_ducking_to_clip(clip, track_locked, &track_name, &triggers, &settings)
+        };
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Duck under dialogue",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        let magnitude = -settings.sanitize().amount_db;
+        self.status_line = format!(
+            "Ducked under dialogue (default settings, −{magnitude:.1} dB): wrote {} volume points — baked — regenerate if dialogue moves. Undo restores the timeline mirror only; it does not revert the model volume lane/gain.",
+            applied.point_count
+        );
+        true
+    }
+
     /// Drain the async font loader (T1651, MIGRATION 3.17.5),
     /// following the `poll_waveform` pattern: take the receiver out
     /// of `font_rx`, `try_recv` once, and restore it only while the
@@ -32611,18 +32906,25 @@ impl NativeEditorApp {
             // because `inspector.rs` is out of this slice's
             // confinement and carries no warp-request flag. The
             // click latches the local `warp_analyse_requested` bool
-            // consumed post-render below. `render_inspector`'s
-            // scroll column claims the full remaining height
-            // (`auto_shrink` off), so when the row shows, the render
-            // gets a height reserved minus the row and the row
-            // stays pinned at the panel bottom instead of clipping
-            // outside it.
+            // consumed post-render below. T2836: the same panel
+            // hosts the app-side "Duck under dialogue" row beside
+            // the Essential Sound section (visible per
+            // `duck_under_dialogue_button_visible`), latched in
+            // `duck_requested` and consumed post-render below.
+            // `render_inspector`'s scroll column claims the full
+            // remaining height (`auto_shrink` off), so when a row
+            // shows, the render gets a height reserved minus the
+            // rows (36px each) and the rows stay pinned at the
+            // panel bottom instead of clipping outside it.
             let multi_title =
                 Self::inspector_multi_title(self.inspector_selection_indices().len());
             let show_warp_analyse =
                 warp_analyse_button_visible(self.inspector_props.as_ref());
             let warp_in_flight = self.warp_analysis_rx.is_some();
+            let show_duck_under_dialogue =
+                duck_under_dialogue_button_visible(self.inspector_props.as_ref());
             let mut warp_analyse_requested = false;
+            let mut duck_requested = false;
             egui::SidePanel::right("inspector_panel")
                 .resizable(true)
                 .default_width(280.0)
@@ -32630,31 +32932,49 @@ impl NativeEditorApp {
                     if let Some(title) = multi_title {
                         ui.heading(title);
                     }
-                    if show_warp_analyse {
-                        let reserved_height = (ui.available_height() - 36.0).max(0.0);
+                    if show_warp_analyse || show_duck_under_dialogue {
+                        let row_count =
+                            usize::from(show_warp_analyse) + usize::from(show_duck_under_dialogue);
+                        let reserved_height =
+                            (ui.available_height() - (row_count as f32) * 36.0).max(0.0);
                         let _ = ui.allocate_ui(
                             egui::vec2(ui.available_width(), reserved_height),
                             |ui| {
                                 inspector::render_inspector(ui, &mut self.inspector_props);
                             },
                         );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !warp_in_flight,
-                                    egui::Button::new("Analyse warp"),
-                                )
-                                .on_hover_text(
-                                    "Analyse this clip's warp motion into a stored warpAnalysis (stabilization settings are preserved)",
-                                )
-                                .clicked()
-                            {
-                                warp_analyse_requested = true;
-                            }
-                            if warp_in_flight {
-                                ui.label("Analysing warp…");
-                            }
-                        });
+                        if show_warp_analyse {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !warp_in_flight,
+                                        egui::Button::new("Analyse warp"),
+                                    )
+                                    .on_hover_text(
+                                        "Analyse this clip's warp motion into a stored warpAnalysis (stabilization settings are preserved)",
+                                    )
+                                    .clicked()
+                                {
+                                    warp_analyse_requested = true;
+                                }
+                                if warp_in_flight {
+                                    ui.label("Analysing warp…");
+                                }
+                            });
+                        }
+                        if show_duck_under_dialogue {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Duck under dialogue")
+                                    .on_hover_text(
+                                        "Bake a duck under dialogue into this clip's volume lane (default settings: −12 dB, 300 ms attack/release — sliders come in a later slice; regenerate if dialogue moves)",
+                                    )
+                                    .clicked()
+                                {
+                                    duck_requested = true;
+                                }
+                            });
+                        }
                     } else {
                         inspector::render_inspector(ui, &mut self.inspector_props);
                     }
@@ -32758,6 +33078,14 @@ impl NativeEditorApp {
             // are owned by `start_warp_analysis_for_selected_clip`.
             if warp_analyse_requested {
                 self.start_warp_analysis_for_selected_clip();
+            }
+            // T2836: app-side "Duck under dialogue" button request,
+            // consumed post-render beside the warp consume above
+            // (the local latch set inside the panel closure; no
+            // inspector flag exists for it). Refusals/status are
+            // owned by `duck_selected_clip_under_dialogue`.
+            if duck_requested {
+                self.duck_selected_clip_under_dialogue();
             }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
@@ -40601,6 +40929,427 @@ mod tests {
             "view scalar untouched with lane"
         );
         assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
+    }
+
+    /// Typed music clip for the ducking fixtures (T2836): 0–20s,
+    /// scalar volume 0.5, caller picks the Essential Sound tag.
+    fn duck_test_clip(audio_type: Option<&str>) -> model::Clip {
+        let mut clip = model_clip_for_pool(
+            "clip-music".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "Music".to_string(),
+            0.0,
+            20.0,
+        );
+        clip.volume = 0.5;
+        clip.audio_type = audio_type.map(str::to_string);
+        clip
+    }
+
+    /// Piecewise-linear lane sampling for the ducking fixtures
+    /// (the `ducking.rs` test `lane_value_at` shape).
+    fn duck_lane_value_at(lane: &[model::AutomationPoint], t: f64) -> f64 {
+        for pair in lane.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if t <= b.time {
+                if b.time == a.time {
+                    return b.value;
+                }
+                return a.value + (b.value - a.value) * (t - a.time) / (b.time - a.time);
+            }
+        }
+        lane.last().map(|point| point.value).unwrap_or(1.0)
+    }
+
+    fn assert_duck_close(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{what}: actual {actual}, expected {expected}"
+        );
+    }
+
+    /// Blank app rebuilt from a typed project with a music clip
+    /// (`clip-music`, 0–20s, volume 0.5, tagged music) on track 0
+    /// and, when `with_dialogue`, a dialogue clip (5–9s, tagged
+    /// dialogue) on track 1 — the T2836 handler fixture. Mirror
+    /// index 0 is the music clip.
+    fn app_with_ducking_fixture(with_dialogue: bool) -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let music_track_id = file.project.timeline.tracks[0].id.clone();
+        let dialogue_track_id = file.project.timeline.tracks[1].id.clone();
+        file.project.timeline.tracks[0].track_type = model::TrackType::Audio;
+        file.project.timeline.tracks[0].name = "Music".to_string();
+        file.project.timeline.tracks[1].track_type = model::TrackType::Audio;
+        file.project.timeline.tracks[1].name = "Dialogue".to_string();
+        let mut music = model_clip_for_pool(
+            "clip-music".to_string(),
+            "media-1".to_string(),
+            music_track_id,
+            "Music".to_string(),
+            0.0,
+            20.0,
+        );
+        music.volume = 0.5;
+        music.audio_type = Some("music".to_string());
+        file.project.timeline.tracks[0].clips.push(music);
+        if with_dialogue {
+            let mut dialogue = model_clip_for_pool(
+                "clip-dialogue".to_string(),
+                "media-1".to_string(),
+                dialogue_track_id,
+                "Dialogue".to_string(),
+                5.0,
+                4.0,
+            );
+            dialogue.audio_type = Some("dialogue".to_string());
+            file.project.timeline.tracks[1].clips.push(dialogue);
+        }
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn duck_under_dialogue_button_visibility_table() {
+        // T2836: the app-side row shows only for audio-carrying
+        // kinds whose Essential Sound tag is not Dialogue.
+        assert!(!duck_under_dialogue_button_visible(None), "unseeded view");
+        let mut props = inspector::ClipProps::new(inspector::ClipKind::Audio, "x".to_string());
+        assert!(
+            duck_under_dialogue_button_visible(Some(&props)),
+            "untagged audio shows the row"
+        );
+        props.audio_type = inspector::AudioTypeKind::Music;
+        assert!(
+            duck_under_dialogue_button_visible(Some(&props)),
+            "music-tagged audio shows the row"
+        );
+        props.audio_type = inspector::AudioTypeKind::Sfx;
+        assert!(
+            duck_under_dialogue_button_visible(Some(&props)),
+            "sfx-tagged audio shows the row"
+        );
+        props.audio_type = inspector::AudioTypeKind::Dialogue;
+        assert!(
+            !duck_under_dialogue_button_visible(Some(&props)),
+            "dialogue-tagged clips are never ducked"
+        );
+        props.audio_type = inspector::AudioTypeKind::Music;
+        props.kind = inspector::ClipKind::Video;
+        assert!(
+            duck_under_dialogue_button_visible(Some(&props)),
+            "video clips carry audio"
+        );
+        props.kind = inspector::ClipKind::Image;
+        assert!(
+            !duck_under_dialogue_button_visible(Some(&props)),
+            "image clips carry no audio"
+        );
+        props.kind = inspector::ClipKind::Text;
+        assert!(
+            !duck_under_dialogue_button_visible(Some(&props)),
+            "text clips carry no audio"
+        );
+    }
+
+    #[test]
+    fn apply_ducking_bakes_plateau_and_records_metadata() {
+        // T2836 pure core: a dialogue neighbour (trigger 5–9s)
+        // ducks the music clip's plateau at the default −12 dB;
+        // the applied lane is recorded under
+        // `metadata.essentialSound.ducking` (no previous lane to
+        // record), sibling metadata survives verbatim, and the
+        // scalar volume is untouched (the lane replaces it).
+        let mut clip = duck_test_clip(Some("music"));
+        clip.metadata = Some(serde_json::json!({
+            "custom": 7,
+            "essentialSound": {
+                "options": {"ducking": true},
+                "loudness": {"targetLufs": -14.0},
+            },
+        }));
+        let settings = crate::ducking::DuckingSettings::default();
+        let applied = apply_ducking_to_clip(&mut clip, false, "Music", &[(5.0, 9.0)], &settings)
+            .expect("duck applies");
+        assert_eq!(applied.point_count, 6, "anchors + attack/plateau/release points");
+        let lane = clip
+            .automation
+            .as_ref()
+            .and_then(|automation| automation.volume.as_ref())
+            .expect("baked lane written");
+        let g = 10f64.powf(-12.0 / 20.0);
+        assert_duck_close(duck_lane_value_at(lane, 0.0), 0.5, "rest anchor");
+        assert_duck_close(duck_lane_value_at(lane, 4.7), 0.5, "attack start");
+        assert_duck_close(duck_lane_value_at(lane, 7.0), 0.5 * g, "ducked plateau");
+        assert_duck_close(duck_lane_value_at(lane, 9.3), 0.5, "release end");
+        assert_duck_close(duck_lane_value_at(lane, 20.0), 0.5, "end anchor");
+        assert_eq!(clip.volume, 0.5, "scalar volume untouched");
+        let metadata = clip.metadata.as_ref().expect("metadata recorded");
+        assert_eq!(metadata["custom"], serde_json::json!(7), "sibling key preserved");
+        assert_eq!(
+            metadata["essentialSound"]["options"]["ducking"],
+            serde_json::json!(true),
+            "sibling essentialSound key preserved"
+        );
+        assert_eq!(
+            metadata["essentialSound"]["loudness"]["targetLufs"],
+            serde_json::json!(-14.0),
+            "sibling essentialSound block preserved"
+        );
+        let ducking = &metadata["essentialSound"]["ducking"];
+        assert!(
+            ducking.get("previousVolumeLane").is_none(),
+            "no previous lane existed to record: {ducking}"
+        );
+        assert!(ducking.get("live").is_none(), "baked duck is not live: {ducking}");
+        let recorded = ducking["appliedVolumeLane"].as_array().expect("applied lane recorded");
+        assert_eq!(recorded.len(), 6, "recorded applied lane: {recorded:?}");
+        assert_duck_close(recorded[2]["time"].as_f64().expect("time"), 5.0, "plateau start time");
+        assert_duck_close(
+            recorded[2]["value"].as_f64().expect("value"),
+            0.5 * g,
+            "recorded plateau value",
+        );
+    }
+
+    #[test]
+    fn apply_ducking_multiplies_existing_lane_and_preserves_pan_extra() {
+        // T2836 pure core: the envelope multiplies into the
+        // existing lane (base 1→2 over 0–20s, dialogue 10–12s);
+        // the replaced lane is recorded as `previousVolumeLane`,
+        // and the pan lane + automation `extra` survive.
+        let mut clip = duck_test_clip(Some("music"));
+        clip.volume = 1.0;
+        clip.automation = Some(model::ClipAutomation {
+            volume: Some(vec![
+                model::AutomationPoint {
+                    time: 0.0,
+                    value: 1.0,
+                    extra: Default::default(),
+                },
+                model::AutomationPoint {
+                    time: 20.0,
+                    value: 2.0,
+                    extra: Default::default(),
+                },
+            ]),
+            pan: Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            extra: BTreeMap::from([("custom".to_string(), serde_json::json!(1))]),
+        });
+        let settings = crate::ducking::DuckingSettings {
+            amount_db: -12.0,
+            attack_sec: 0.1,
+            release_sec: 0.2,
+            hold_sec: 0.1,
+        };
+        let applied =
+            apply_ducking_to_clip(&mut clip, false, "Music", &[(10.0, 12.0)], &settings)
+                .expect("duck applies");
+        assert_eq!(applied.point_count, 6, "anchors + attack/plateau/release points");
+        let g = 10f64.powf(-12.0 / 20.0);
+        let automation = clip.automation.as_ref().expect("automation");
+        let lane = automation.volume.as_ref().expect("baked lane");
+        assert_duck_close(duck_lane_value_at(lane, 10.0), 1.5 * g, "plateau start multiplies base");
+        assert_duck_close(duck_lane_value_at(lane, 11.0), 1.55 * g, "plateau mid multiplies base");
+        assert_duck_close(duck_lane_value_at(lane, 20.0), 2.0, "lane end untouched by envelope");
+        assert_eq!(
+            automation.pan,
+            Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            "pan lane preserved"
+        );
+        assert_eq!(automation.extra["custom"], serde_json::json!(1), "automation extra preserved");
+        let metadata = clip.metadata.as_ref().expect("metadata recorded");
+        let ducking = &metadata["essentialSound"]["ducking"];
+        assert_eq!(
+            ducking["previousVolumeLane"],
+            serde_json::json!([{"time": 0.0, "value": 1.0}, {"time": 20.0, "value": 2.0}]),
+            "replaced lane recorded verbatim"
+        );
+        assert_eq!(
+            ducking["appliedVolumeLane"].as_array().map(Vec::len),
+            Some(6),
+            "applied lane recorded"
+        );
+    }
+
+    #[test]
+    fn apply_ducking_refusals_leave_clip_untouched() {
+        // T2836 pure core refusals: dialogue target, locked track,
+        // and no dialogue under the clip (no triggers, or triggers
+        // whose plateau never overlaps) all refuse before any
+        // write — the clip compares equal to its pre-call clone.
+        let settings = crate::ducking::DuckingSettings::default();
+
+        let mut clip = duck_test_clip(Some("dialogue"));
+        let before = clip.clone();
+        assert_eq!(
+            apply_ducking_to_clip(&mut clip, false, "Dialogue", &[(5.0, 9.0)], &settings),
+            Err("Dialogue is never ducked.".to_string())
+        );
+        assert_eq!(clip, before, "dialogue refusal wrote nothing");
+
+        let mut clip = duck_test_clip(Some("music"));
+        let before = clip.clone();
+        assert_eq!(
+            apply_ducking_to_clip(&mut clip, true, "Music", &[(5.0, 9.0)], &settings),
+            Err("The track \"Music\" is locked. Unlock it to duck under dialogue.".to_string())
+        );
+        assert_eq!(clip, before, "locked refusal wrote nothing");
+
+        let no_trigger_cases: &[&[(f64, f64)]] = &[&[], &[(100.0, 110.0)]];
+        for triggers in no_trigger_cases.iter().copied() {
+            let mut clip = duck_test_clip(Some("music"));
+            let before = clip.clone();
+            assert_eq!(
+                apply_ducking_to_clip(&mut clip, false, "Music", triggers, &settings),
+                Err("Ducking is off: no dialogue plays under this clip.".to_string())
+            );
+            assert_eq!(clip, before, "no-trigger refusal wrote nothing for {triggers:?}");
+        }
+    }
+
+    #[test]
+    fn duck_under_dialogue_applies_as_one_undo_step_with_mirror_only_caveat() {
+        // T2836 handler: the music clip (mirror 0) ducks under its
+        // dialogue neighbour in one undo step; undo restores the
+        // timeline mirror only — the model lane is NOT reverted
+        // (the normalize-loudness caveat, asserted honestly).
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        let mirror_before = app.timeline_clips.clone();
+        let model_lane = |app: &NativeEditorApp| {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0]
+                .automation
+                .as_ref()
+                .and_then(|automation| automation.volume.clone())
+                .expect("ducked lane")
+        };
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(app.duck_selected_clip_under_dialogue());
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
+        assert!(app.dirty, "duck dirties");
+        assert!(
+            app.status_line.contains("baked — regenerate if dialogue moves"),
+            "stale-bake status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("it does not revert the model volume lane/gain"),
+            "undo-caveat status: {}",
+            app.status_line
+        );
+        let g = 10f64.powf(-12.0 / 20.0);
+        assert_duck_close(
+            duck_lane_value_at(&model_lane(&app), 7.0),
+            0.5 * g,
+            "model plateau after duck",
+        );
+        app.do_undo();
+        assert_eq!(app.undo_stack.undo_len(), 0, "undo consumed the step");
+        assert_eq!(app.timeline_clips, mirror_before, "undo restores the mirror");
+        assert_duck_close(
+            duck_lane_value_at(&model_lane(&app), 7.0),
+            0.5 * g,
+            "model lane NOT reverted by mirror undo (caveat)",
+        );
+    }
+
+    #[test]
+    fn duck_under_dialogue_handler_refusals() {
+        // T2836 handler refusals: no selection, dialogue target,
+        // locked track, no dialogue neighbour, and an active
+        // multi-selection all refuse without a write or undo step.
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = None;
+        assert!(!app.duck_selected_clip_under_dialogue());
+        assert!(
+            app.status_line.contains("no clip selected"),
+            "no-selection status: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        {
+            let track =
+                &mut app.project_file.as_mut().expect("typed project").project.timeline.tracks[0];
+            track.clips[0].audio_type = Some("dialogue".to_string());
+        }
+        assert!(!app.duck_selected_clip_under_dialogue());
+        assert_eq!(app.status_line, "Dialogue is never ducked.");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0]
+                .automation
+                .is_none(),
+            "dialogue refusal wrote no lane"
+        );
+
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        app.project_file.as_mut().expect("typed project").project.timeline.tracks[0].locked = true;
+        assert!(!app.duck_selected_clip_under_dialogue());
+        assert_eq!(
+            app.status_line,
+            "The track \"Music\" is locked. Unlock it to duck under dialogue."
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0]
+                .automation
+                .is_none(),
+            "locked refusal wrote no lane"
+        );
+
+        let mut app = app_with_ducking_fixture(false);
+        app.selected_clip = Some(0);
+        assert!(!app.duck_selected_clip_under_dialogue());
+        assert_eq!(
+            app.status_line,
+            "Ducking is off: no dialogue plays under this clip."
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0]
+                .automation
+                .is_none(),
+            "no-dialogue refusal wrote no lane"
+        );
+
+        let mut app = app_with_inspector_multi_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        assert!(!app.duck_selected_clip_under_dialogue());
+        assert!(
+            app.status_line.contains("one clip at a time"),
+            "multi status: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        let project = app.project_file.as_ref().expect("typed project");
+        for clip in &project.project.timeline.tracks[0].clips {
+            assert!(clip.automation.is_none(), "multi refusal wrote nothing");
+        }
     }
 
     /// Blank app rebuilt from a typed project with two clips on
