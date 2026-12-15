@@ -332,6 +332,70 @@
 //! matte files already written by the caller via
 //! [`write_clip_mask_raw_files`].
 //!
+//! Keyframed clip transforms (T2677): clips whose stored
+//! `model::Clip::keyframes` carry only the web transform channels
+//! rendered by `VideoEngine.getAnimatedTransform`
+//! (`packages/core/src/video/video-engine.ts:4140-4241`) --
+//! `"position.x"`, `"position.y"`, `"scale.x"`, `"scale.y"`,
+//! `"rotation"` (degrees) and `"opacity"` -- are no longer blanket
+//! rejected. Every other keyframe property (the panel's `"volume"`
+//! / `"pan"`, `"blur"`, `effect.*` / pro-effect / plugin channels,
+//! animated colour-grading channels, and anything else) rejects by
+//! name at extract (see `clip_keyframe_unsupported_reason`): the
+//! extractor is the only spearhead, so an unsupported lane must
+//! never be silently dropped. Keyframe `time` here is
+//! **clip-local** seconds -- the web engine evaluates at
+//! `time - clip.startTime` (`createClipRenderInfo`, and
+//! `crate::keyframes` module docs) -- NOT the absolute-timeline
+//! domain of mask keyframes above: a spec's absolute timeline span
+//! maps back to clip-local time through the clip start carried on
+//! [`KeyframedTransform::clip_start_sec`], so the interior
+//! boundary at clip-local `t` splits the source window at
+//! `in_sec + (t - span_local_start) * speed`. The extractor core's
+//! post-pass ([`segment_keyframed_transform_specs`], after the
+//! range trim, xfade extensions and keyframed-mask segmentation)
+//! splits every spec still carrying transform lanes at its
+//! interior keyframe times and bakes each piece a static snapshot
+//! ([`KeyframedTransform`]) evaluated at the piece midpoint by
+//! plain linear interpolation between numeric keys (v1 documented
+//! approximation: easing strings, bezier handles and spatial
+//! position paths are ignored, exactly like the stepped mask
+//! snapshots freeze motion inside a piece -- motion *between*
+//! keyframes is sampled once per piece, not per frame). Channels
+//! with no usable lane fall back to the clip's base
+//! `transform` fields, mirroring `getAnimatedTransform`; a
+//! non-empty lane set also relaxes the static identity-transform
+//! reject for the six animated channels only (anchor / 3D /
+//! perspective / border-radius still reject by name, and a
+//! keyframe-free clip keeps the verbatim identity reject). The
+//! builders splice the baked snapshot after `scale=` (and after
+//! grading, before any matte) as scale/flip + `rotate` +
+//! pad/crop back to the canvas target + opacity
+//! (`colorchannelmixer=aa=`, premultiplied over black on the
+//! single-stream paths, alpha preserved on overlay specs) -- see
+//! `keyframed_transform_filter_segment`; an identity snapshot
+//! emits no segment, so static argv stays byte-identical.
+//! Resulting specs per clip are capped at
+//! `MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP` (64, the mask
+//! segmentation precedent), beyond which extraction rejects by
+//! name. Segmentation covers nested inner clips inside the
+//! recursive core call (in nested-timeline clip-local seconds,
+//! snapshots riding the nest window trim), while transform
+//! keyframes on a nest clip itself reject by name (the expansion
+//! carries each inner clip's own transform). Hand-built specs
+//! still carrying unsegmented lanes reject in
+//! `validate_concat_export_clips` (a clip-local midpoint cannot
+//! be derived from a spec alone); hand-built specs set the
+//! snapshot fields directly. STOP (tracking materialization,
+//! app-side follow-up): `crate::tracking` ships only the
+//! analysis/application metadata builders (T2661); turning a
+//! stored analysis into `clip.keyframes` needs the web
+//! `projectTrackedPoint` source->canvas mapping
+//! (`motion-tracking-edit.ts:113-124`, needs the whole project)
+//! in `app.rs` or a `tracking.rs` follow-up -- this slice makes
+//! the resulting keyframed clips exportable, it does not write
+//! them.
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2617,6 +2681,76 @@ pub enum ClipRole {
     Overlay,
 }
 
+/// Static snapshot of a keyframed clip transform (T2677), carried
+/// on [`ExportClipSpec::transform`] while a clip's transform
+/// keyframes ride the extractor pipeline unsegmented and baked
+/// onto each piece afterwards.
+///
+/// Value semantics are the web video-clip ones
+/// (`VideoEngine.getAnimatedTransform` feeding `drawFrameToContext`
+/// in `packages/core/src/video/video-engine.ts`, and the web
+/// tracking apply in `motion-tracking-edit.ts:182-186`):
+/// `position_x`/`position_y` are pixel offsets from the canvas
+/// centre (`0` = centred; the normalised `0..=1` centre spelling
+/// exists only for text/shape overlay clips, which this extractor
+/// rejects earlier), `scale_x`/`scale_y` are multipliers (`1` =
+/// neutral; negative flips), `rotation_degrees` is clockwise
+/// degrees, and `opacity` is the transform opacity channel
+/// (`1` = opaque). Before segmentation the six fields hold the
+/// clip's base `transform` values (the per-channel fallback);
+/// after [`segment_keyframed_transform_specs`] they hold the
+/// piece-midpoint snapshot and `keyframes` is cleared.
+///
+/// `clip_start_sec` is the owning clip's absolute `start_time` in
+/// the timeline that owns it (the nested timeline inside a nest
+/// recursion), recorded at spec creation because keyframe `time`
+/// is clip-local: the segmentation post-pass maps a spec's
+/// (possibly range-rebased) absolute timeline span back to
+/// clip-local time through it. It carries no render meaning once
+/// `keyframes` is empty, but stays recorded so a segmented spec
+/// remains auditable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframedTransform {
+    /// Horizontal pixel offset from the canvas centre.
+    pub position_x: f64,
+    /// Vertical pixel offset from the canvas centre.
+    pub position_y: f64,
+    /// Horizontal scale multiplier; negative flips horizontally.
+    pub scale_x: f64,
+    /// Vertical scale multiplier; negative flips vertically.
+    pub scale_y: f64,
+    /// Rotation in degrees (clockwise, the web convention).
+    pub rotation_degrees: f64,
+    /// Transform opacity channel, `0..=1` when well-formed.
+    pub opacity: f64,
+    /// Owning clip's absolute start time (clip-local keyframe
+    /// domain anchor; see the struct docs).
+    pub clip_start_sec: f64,
+    /// The clip's stored transform keyframes while unsegmented
+    /// (extractor specs only); cleared by segmentation, and
+    /// empty on hand-built snapshot specs.
+    pub keyframes: Vec<model::Keyframe>,
+}
+
+impl KeyframedTransform {
+    /// Whether the snapshot is the identity transform (centred,
+    /// unscaled, unrotated, opaque) within `1e-6` per channel --
+    /// the tolerance [`extractor_transform_is_identity`] uses --
+    /// so an identity bake emits no filter segment and argv
+    /// stays byte-identical. Pure.
+    fn is_identity(&self) -> bool {
+        fn approx(value: f64, expected: f64) -> bool {
+            (value - expected).abs() <= 1e-6
+        }
+        approx(self.position_x, 0.0)
+            && approx(self.position_y, 0.0)
+            && approx(self.scale_x, 1.0)
+            && approx(self.scale_y, 1.0)
+            && approx(self.rotation_degrees, 0.0)
+            && (self.opacity.clamp(0.0, 1.0) - 1.0).abs() <= 1e-6
+    }
+}
+
 /// One source clip for a cuts-only concat export (P0 pure-builder input).
 ///
 /// Field mapping to `COMPOSITING-DESIGN.md` §7.1 `CompositeClipSpec`:
@@ -2728,6 +2862,23 @@ pub struct ExportClipSpec {
     /// (see `chroma_key_malformed_reason`); black gap segments
     /// always carry `None`.
     pub chroma_key: Option<model::ChromaKeySettings>,
+    /// Keyframed-transform carrier (T2677): `Some` only on specs
+    /// of a clip whose stored `keyframes` carry the supported
+    /// transform channels (see the module docs for the property
+    /// inventory); `None` is the static majority and the legacy
+    /// shape. Extractor specs carry the clip's base transform
+    /// values plus the original lanes until the segmentation
+    /// post-pass bakes each piece's midpoint snapshot and clears
+    /// the lanes; hand-built specs set the snapshot fields with
+    /// `keyframes` empty. The concat/xfade and overlay builders
+    /// render it per input after `scale=` and grading (see
+    /// `keyframed_transform_filter_segment`); an identity /
+    /// absent snapshot emits no segment (byte-identical argv).
+    /// Malformed snapshots (non-finite channels, zero scale,
+    /// an unsegmented lane set) reject by name in
+    /// `validate_concat_export_clips`; black gap segments always
+    /// carry `None`.
+    pub transform: Option<KeyframedTransform>,
     /// Persisted per-clip visibility masks (T2641), cloned verbatim
     /// from `Project.masks` for this clip by the project extractor
     /// (`model::masks_for_clip`, stored order -- combine modes are
@@ -2813,6 +2964,7 @@ pub fn black_gap_export_spec(
         color_grading: None,
         crop: None,
         chroma_key: None,
+        transform: None,
         masks: Vec::new(),
         role: ClipRole::Base,
     }
@@ -3780,6 +3932,545 @@ fn segment_keyframed_mask_specs(
     Ok((new_specs, new_ids, new_joins))
 }
 
+/// The transform keyframe properties this exporter renders
+/// (T2677): the six channels `VideoEngine.getAnimatedTransform`
+/// reads for a video clip (`packages/core/src/video/video-engine.ts:4155-4228`).
+/// `"opacity"` is a transform channel there (it seeds the animated
+/// transform's opacity), so it is supported here; the panel's
+/// audio `"volume"`/`"pan"` lanes, effect channels (`"blur"`,
+/// `effect.*`, pro-effect and plugin properties), animated
+/// colour-grading channels, and every other spelling are not.
+const KEYFRAMED_TRANSFORM_PROPERTIES: [&str; 6] = [
+    "position.x",
+    "position.y",
+    "scale.x",
+    "scale.y",
+    "rotation",
+    "opacity",
+];
+
+/// The first unsupported keyframe property on a clip (T2677), as a
+/// named reason phrase, or `None` when every lane is one of
+/// [`KEYFRAMED_TRANSFORM_PROPERTIES`] (compared trimmed, the
+/// `crate::keyframes::model_lane_value_at` rule; case-sensitive).
+/// This replaces the former blanket `keyframes are not supported
+/// yet` reject for transform lanes only: an unsupported lane
+/// anywhere on the clip rejects at extract by property name --
+/// never a silent drop of authored animation. Pure.
+fn clip_keyframe_unsupported_reason(keyframes: &[model::Keyframe]) -> Option<String> {
+    keyframes
+        .iter()
+        .find(|keyframe| {
+            !KEYFRAMED_TRANSFORM_PROPERTIES.contains(&keyframe.property.trim())
+        })
+        .map(|keyframe| {
+            format!(
+                "keyframe property \"{}\" is not supported yet (the export filter \
+                 chain renders only the transform channels position.x, position.y, \
+                 scale.x, scale.y, rotation and opacity)",
+                keyframe.property
+            )
+        })
+}
+
+/// The first malformed field of a baked [`KeyframedTransform`]
+/// snapshot (T2677), as a short reason phrase, or `None` when the
+/// snapshot renders. Rejecting here (extractor specs have already
+/// passed the per-property gate; hand-built specs reach only this
+/// check) mirrors `chroma_key_malformed_reason`: a well-formed
+/// snapshot has every channel finite, both scales non-zero
+/// (negative is the web flip spelling and renders via
+/// `hflip`/`vflip`), and a finite non-negative clip-start anchor.
+/// Opacity is only required finite here -- the segment builder
+/// clamps it into `0..=1` like the chroma unit fields. The
+/// unsegmented-lanes state is rejected separately by
+/// `validate_concat_export_clips`, which can name the spec index.
+/// Pure.
+fn keyframed_transform_malformed_reason(
+    transform: &KeyframedTransform,
+) -> Option<&'static str> {
+    if !transform.position_x.is_finite() {
+        return Some("position_x must be finite");
+    }
+    if !transform.position_y.is_finite() {
+        return Some("position_y must be finite");
+    }
+    if !transform.scale_x.is_finite() || transform.scale_x == 0.0 {
+        return Some("scale_x must be finite and non-zero");
+    }
+    if !transform.scale_y.is_finite() || transform.scale_y == 0.0 {
+        return Some("scale_y must be finite and non-zero");
+    }
+    if !transform.rotation_degrees.is_finite() {
+        return Some("rotation_degrees must be finite");
+    }
+    if !transform.opacity.is_finite() {
+        return Some("opacity must be finite");
+    }
+    if !transform.clip_start_sec.is_finite() || transform.clip_start_sec < 0.0 {
+        return Some("clip_start_sec must be finite and non-negative");
+    }
+    None
+}
+
+/// Sanitised clip-local keyframe time (T2677): finite and
+/// `>= 0` kept (`-0.0` reads as `0.0`), anything else skipped --
+/// the `crate::keyframes::valid_keyframe_sec` rule the model-lane
+/// evaluator uses, so an invalid stored time never anchors a
+/// segment or a boundary. Pure.
+fn valid_transform_keyframe_time(time: f64) -> Option<f64> {
+    if time.is_finite() && time >= 0.0 {
+        Some(if time == 0.0 { 0.0 } else { time })
+    } else {
+        None
+    }
+}
+
+/// Linear value of one transform lane at clip-local `local_sec`
+/// (T2677 v1): numeric keys only (a non-number or non-finite
+/// stored value skips the key entirely, bridging its neighbours,
+/// as `model_lane_value_at` does), stable-sorted by sanitised
+/// time; before/at the first key the first value answers,
+/// at/after the last the last value answers, between keys the
+/// value blends linearly. Easing strings, bezier handles and
+/// spatial position paths are deliberately ignored in this slice
+/// (module docs) -- `hold` therefore blends instead of holding.
+/// `fallback` (the clip's base transform field) answers when no
+/// usable key carries the property. Pure.
+fn keyframed_transform_lane_value_at(
+    keyframes: &[model::Keyframe],
+    property: &str,
+    local_sec: f64,
+    fallback: f64,
+) -> f64 {
+    let wanted = property.trim();
+    let mut entries: Vec<(f64, f64)> = keyframes
+        .iter()
+        .filter_map(|keyframe| {
+            if keyframe.property.trim() != wanted {
+                return None;
+            }
+            let time = valid_transform_keyframe_time(keyframe.time)?;
+            let value = keyframe.value.as_f64()?;
+            if !value.is_finite() {
+                return None;
+            }
+            Some((time, value))
+        })
+        .collect();
+    if entries.is_empty() {
+        return fallback;
+    }
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let query = if local_sec.is_finite() {
+        local_sec
+    } else {
+        0.0
+    };
+    if query <= entries[0].0 {
+        return entries[0].1;
+    }
+    let last = entries[entries.len() - 1];
+    if query >= last.0 {
+        return last.1;
+    }
+    for segment in entries.windows(2) {
+        let (prev, next) = (segment[0], segment[1]);
+        if query >= prev.0 && query < next.0 {
+            let span = next.0 - prev.0;
+            if span.is_finite() && span > 0.0 {
+                return prev.1 + (next.1 - prev.1) * ((query - prev.0) / span);
+            }
+        }
+    }
+    last.1
+}
+
+/// Static snapshot of `transform` at clip-local `local_sec`
+/// (T2677): each of the six channels re-evaluated through
+/// [`keyframed_transform_lane_value_at`] with the carrier's
+/// current field values as fallbacks (the clip's base transform
+/// before segmentation), lanes cleared. Pure.
+fn keyframed_transform_snapshot_at(
+    transform: &KeyframedTransform,
+    local_sec: f64,
+) -> KeyframedTransform {
+    let mut snapshot = transform.clone();
+    snapshot.position_x = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "position.x",
+        local_sec,
+        transform.position_x,
+    );
+    snapshot.position_y = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "position.y",
+        local_sec,
+        transform.position_y,
+    );
+    snapshot.scale_x = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "scale.x",
+        local_sec,
+        transform.scale_x,
+    );
+    snapshot.scale_y = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "scale.y",
+        local_sec,
+        transform.scale_y,
+    );
+    snapshot.rotation_degrees = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "rotation",
+        local_sec,
+        transform.rotation_degrees,
+    );
+    snapshot.opacity = keyframed_transform_lane_value_at(
+        &transform.keyframes,
+        "opacity",
+        local_sec,
+        transform.opacity,
+    );
+    snapshot.keyframes = Vec::new();
+    snapshot
+}
+
+/// The per-spec transform carrier for one clip at extract
+/// (T2677): `None` for a keyframe-free clip (its static identity
+/// gate already ran -- see the extractor), else the clip's base
+/// transform values as fallbacks, its clip start as the
+/// clip-local anchor, and the stored lanes verbatim for the
+/// segmentation post-pass. The caller has already rejected any
+/// unsupported property by name. Pure.
+fn extractor_keyframed_transform(clip: &model::Clip) -> Option<KeyframedTransform> {
+    if clip.keyframes.is_empty() {
+        return None;
+    }
+    Some(KeyframedTransform {
+        position_x: clip.transform.position.x,
+        position_y: clip.transform.position.y,
+        scale_x: clip.transform.scale.x,
+        scale_y: clip.transform.scale.y,
+        rotation_degrees: clip.transform.rotation,
+        opacity: clip.transform.opacity,
+        // Spec timeline starts clamp at 0 (the speed-segment
+        // cursor), so the anchor clamps identically -- a
+        // within-tolerance negative start shifts the clip-local
+        // mapping by less than the contiguity tolerance.
+        clip_start_sec: clip.start_time.max(0.0),
+        keyframes: clip.keyframes.clone(),
+    })
+}
+
+/// Format a signed pixel offset for an ffmpeg expression: the
+/// magnitude via [`format_chroma_param`], with an explicit `+`
+/// for non-negative values so it splices after a `/2` term
+/// (`(iw-W)/2+12.5` / `(iw-W)/2-12.5`). Pure.
+fn format_transform_offset(value: f64) -> String {
+    let text = format_chroma_param(value);
+    if text.starts_with('-') {
+        text
+    } else {
+        format!("+{text}")
+    }
+}
+
+/// The per-input filter segment for one baked transform snapshot
+/// (T2677), spliced by the chain builders AFTER `scale=` and the
+/// colour grade, BEFORE any matte splice:
+///
+/// - scale (either axis non-neutral): `scale=iw*<|sx|>:ih*<|sy|>:flags=lanczos`,
+///   then `hflip`/`vflip` for a negative axis (the web flip
+///   spelling -- ffmpeg `scale` cannot take a negative size);
+/// - rotation: `rotate=<radians>:ow=iw:oh=ih:c=black` (dimensions
+///   kept, corners black, as the canvas-space draw clips);
+/// - geometry restore (scale non-neutral or a position offset):
+///   `pad=w='max(in_w,<W>)+<2|dx|>':h='max(in_h,<H>)+<2|dy|>':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black,crop=<W>:<H>:x='(in_w-<W>)/2<dx>':y='(in_h-<H>)/2<dy>'`
+///   -- pad first enlarges the smaller dimension(s) to the
+///   canvas (or keeps a larger scaled frame) and adds `2|offset|`
+///   of slack so the centred crop can shift by the full pixel
+///   offset, revealing black where the web canvas background
+///   shows through (documented v1: pad bars are opaque black,
+///   so on overlay specs a shrunk frame's margins occlude the
+///   base instead of showing it through);
+/// - opacity (clamped to `0..=1`, non-opaque only):
+///   `format=yuva420p,colorchannelmixer=aa=<o>` plus, on the
+///   single-stream paths (`premultiply_alpha`), `premultiply=inplace=1,format=yuv420p`
+///   compositing over black exactly like the matte splice --
+///   bare alpha would be discarded by the `yuv420p` encode
+///   (see `concat_export_clip_chain`); overlay specs keep the
+///   alpha into their trailing `format=yuva420p`.
+///
+/// `None` for an identity snapshot (or, defensively, a malformed
+/// one -- validated builder/extractor paths reject those by name
+/// first, see `keyframed_transform_malformed_reason` and
+/// `validate_concat_export_clips`), so static argv stays
+/// byte-identical. Numbers use the module's compact formatter
+/// ([`format_chroma_param`]). Pure.
+fn keyframed_transform_filter_segment(
+    transform: &KeyframedTransform,
+    target_width: u32,
+    target_height: u32,
+    premultiply_alpha: bool,
+) -> Option<String> {
+    if keyframed_transform_malformed_reason(transform).is_some() || transform.is_identity() {
+        return None;
+    }
+    fn approx(value: f64, expected: f64) -> bool {
+        (value - expected).abs() <= 1e-6
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let scaled = !approx(transform.scale_x, 1.0) || !approx(transform.scale_y, 1.0);
+    if scaled {
+        parts.push(format!(
+            "scale=iw:{}:ih:{}:flags=lanczos",
+            format_chroma_param(transform.scale_x.abs()),
+            format_chroma_param(transform.scale_y.abs())
+        ));
+        if transform.scale_x < 0.0 {
+            parts.push("hflip".to_string());
+        }
+        if transform.scale_y < 0.0 {
+            parts.push("vflip".to_string());
+        }
+    }
+    if !approx(transform.rotation_degrees, 0.0) {
+        let radians = transform.rotation_degrees * std::f64::consts::PI / 180.0;
+        parts.push(format!(
+            "rotate={}:ow=iw:oh=ih:c=black",
+            format_chroma_param(radians)
+        ));
+    }
+    let positioned = !approx(transform.position_x, 0.0) || !approx(transform.position_y, 0.0);
+    if scaled || positioned {
+        parts.push(format!(
+            "pad=w='max(in_w,{target_width})+{}':h='max(in_h,{target_height})+{}':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black",
+            format_chroma_param(2.0 * transform.position_x.abs()),
+            format_chroma_param(2.0 * transform.position_y.abs())
+        ));
+        parts.push(format!(
+            "crop={target_width}:{target_height}:x='(in_w-{target_width})/2{}':y='(in_h-{target_height})/2{}'",
+            format_transform_offset(transform.position_x),
+            format_transform_offset(transform.position_y)
+        ));
+    }
+    let opacity = transform.opacity.clamp(0.0, 1.0);
+    if (opacity - 1.0).abs() > 1e-6 {
+        if premultiply_alpha {
+            parts.push(format!(
+                "format=yuva420p,colorchannelmixer=aa={},premultiply=inplace=1,format=yuv420p",
+                format_chroma_param(opacity)
+            ));
+        } else {
+            parts.push(format!(
+                "format=yuva420p,colorchannelmixer=aa={}",
+                format_chroma_param(opacity)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Maximum resulting specs per clip from keyframed-transform
+/// segmentation (T2677): the `MAX_KEYFRAMED_MASK_SEGMENTS_PER_CLIP`
+/// precedent -- a densely keyframed (e.g. per-frame tracked) clip
+/// segments at every interior keyframe time, and beyond this
+/// count extraction rejects by name rather than exploding the
+/// concat graph.
+const MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP: usize = 64;
+
+/// Result of [`segment_keyframed_transform_specs`]: the segmented
+/// specs, the clip id parallel to each spec, and the xfade join
+/// parallel to each spec.
+type KeyframedTransformSegmentation = (
+    Vec<ExportClipSpec>,
+    Vec<String>,
+    Vec<Option<XfadeJoin>>,
+);
+
+/// Segment the extractor's final specs at transform-keyframe
+/// times and bake each piece's static snapshot (T2677): every
+/// spec whose carrier still holds lanes is split at the union of
+/// its usable lanes' interior keyframe times and each piece's
+/// snapshot is evaluated at the piece midpoint
+/// ([`keyframed_transform_snapshot_at`], linear v1); specs
+/// without lanes (including black gap segments and already-baked
+/// snapshots from a nested recursion) pass through verbatim, so
+/// static/keyframe-free output is byte-identical.
+///
+/// Domain (see the module docs): keyframe `time` is clip-local
+/// seconds, anchored at the carrier's `clip_start_sec` in the
+/// owning timeline. A spec's absolute timeline span is
+/// `[range_offset_sec + timeline_start + (out_sec - in_sec) /
+/// speed]`; a boundary at clip-local `t` sits at absolute
+/// `clip_start_sec + t`, splits the source window at
+/// `in_sec + (abs - span_start) * speed`, and the piece midpoint
+/// snapshots at `(piece_abs_midpoint - clip_start_sec)`. Only
+/// usable keys bound (supported property trimmed, sanitised
+/// finite `>= 0` time, finite numeric value -- the evaluator's
+/// rule); times at or outside the span do not split, and
+/// duplicate absolute times collapse. The joints/cap rules mirror
+/// [`segment_keyframed_mask_specs`]: pieces summed per clip id
+/// must not exceed [`MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP`]
+/// (named stage `'extract'` `Err`), interior piece joins are
+/// `None`, and an active join bounding a split spec moves to the
+/// boundary between its last piece and the next spec's first
+/// piece with its `cut_sec` unchanged.
+///
+/// Placement: the extractor core calls this AFTER the contiguity,
+/// range-trim, xfade-extension and keyframed-mask passes, so
+/// ranged pieces snapshot at their retained midpoints (the range
+/// offset is handed back because the trim rebased
+/// `timeline_start`). Combined mask+transform clips are stepped
+/// twice (mask snapshots freeze at mask-piece midpoints, then
+/// transform pieces snapshot at their own midpoints) -- the
+/// documented stepped approximation of each pass. Nested inner
+/// clips segment inside the recursive core call; their baked
+/// snapshots then ride `transform_nested_video_specs`. A nest
+/// clip's own lanes never reach here (they reject at extract).
+/// Pure.
+fn segment_keyframed_transform_specs(
+    specs: Vec<ExportClipSpec>,
+    spec_clip_ids: &[String],
+    joins: Vec<Option<XfadeJoin>>,
+    range_offset_sec: f64,
+) -> Result<KeyframedTransformSegmentation, String> {
+    let range_offset = if range_offset_sec.is_finite() && range_offset_sec > 0.0 {
+        range_offset_sec
+    } else {
+        0.0
+    };
+    let mut new_specs: Vec<ExportClipSpec> = Vec::with_capacity(specs.len());
+    let mut new_ids: Vec<String> = Vec::with_capacity(specs.len());
+    let mut new_joins: Vec<Option<XfadeJoin>> = Vec::new();
+    let mut segments_per_clip: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, spec) in specs.into_iter().enumerate() {
+        let clip_id = spec_clip_ids.get(index).cloned().unwrap_or_default();
+        let carrier = spec.transform.clone();
+        let has_lanes = carrier
+            .as_ref()
+            .is_some_and(|transform| !transform.keyframes.is_empty());
+        let pieces: Vec<ExportClipSpec> = if !has_lanes {
+            vec![spec]
+        } else {
+            let carrier = carrier.expect("has_lanes checked");
+            let duration = if spec.speed.is_finite() && spec.speed > 0.0 {
+                (spec.out_sec - spec.in_sec) / spec.speed
+            } else {
+                f64::NAN
+            };
+            if !duration.is_finite() || duration <= 0.0 {
+                // Defensive: extractor-produced specs always carry a
+                // finite positive span (the core validated them), so
+                // this only guards a hand-built spec routed through
+                // here -- snapshot once at the span start.
+                let local = (range_offset + spec.timeline_start - carrier.clip_start_sec)
+                    .max(0.0);
+                let mut piece = spec.clone();
+                piece.transform =
+                    Some(keyframed_transform_snapshot_at(&carrier, local));
+                let count = segments_per_clip.entry(clip_id.clone()).or_insert(0);
+                *count += 1;
+                if *count > MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP {
+                    return Err(format!(
+                        "stage 'extract': clip {clip_id}: keyframed transforms segment \
+                         into more than {MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP} specs \
+                         per clip (the maximum supported segmentation); reduce the \
+                         transform keyframes on this clip, then export again"
+                    ));
+                }
+                vec![piece]
+            } else {
+                let span_start = range_offset + spec.timeline_start;
+                let span_end = span_start + duration;
+                let mut boundaries: Vec<f64> = Vec::new();
+                for keyframe in &carrier.keyframes {
+                    if !KEYFRAMED_TRANSFORM_PROPERTIES
+                        .contains(&keyframe.property.trim())
+                    {
+                        continue;
+                    }
+                    let Some(local) = valid_transform_keyframe_time(keyframe.time) else {
+                        continue;
+                    };
+                    let numeric = keyframe
+                        .value
+                        .as_f64()
+                        .is_some_and(|value| value.is_finite());
+                    if !numeric {
+                        continue;
+                    }
+                    let absolute = carrier.clip_start_sec + local;
+                    if absolute > span_start && absolute < span_end {
+                        boundaries.push(absolute);
+                    }
+                }
+                boundaries.sort_by(|a, b| a.total_cmp(b));
+                boundaries.dedup();
+                let count = segments_per_clip.entry(clip_id.clone()).or_insert(0);
+                *count += boundaries.len() + 1;
+                let segment_count = *count;
+                if segment_count > MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP {
+                    return Err(format!(
+                        "stage 'extract': clip {clip_id}: keyframed transforms segment \
+                         into {segment_count} specs, exceeding the maximum of \
+                         {MAX_KEYFRAMED_TRANSFORM_SEGMENTS_PER_CLIP} segments per clip; \
+                         reduce the transform keyframes on this clip, then export again"
+                    ));
+                }
+                let mut bounds: Vec<f64> = Vec::with_capacity(boundaries.len() + 2);
+                bounds.push(span_start);
+                bounds.extend(boundaries);
+                bounds.push(span_end);
+                bounds
+                    .windows(2)
+                    .map(|pair| {
+                        let (piece_start, piece_end) = (pair[0], pair[1]);
+                        let midpoint_local =
+                            (piece_start + piece_end) / 2.0 - carrier.clip_start_sec;
+                        let mut piece = spec.clone();
+                        piece.in_sec = if piece_start == span_start {
+                            spec.in_sec
+                        } else {
+                            spec.in_sec + (piece_start - span_start) * spec.speed
+                        };
+                        piece.out_sec = if piece_end == span_end {
+                            spec.out_sec
+                        } else {
+                            spec.in_sec + (piece_end - span_start) * spec.speed
+                        };
+                        piece.timeline_start =
+                            spec.timeline_start + (piece_start - span_start);
+                        piece.transform = Some(keyframed_transform_snapshot_at(
+                            &carrier,
+                            midpoint_local,
+                        ));
+                        piece
+                    })
+                    .collect()
+            }
+        };
+        for (piece_index, piece) in pieces.into_iter().enumerate() {
+            if !new_specs.is_empty() {
+                let join = if piece_index == 0 && index > 0 {
+                    joins.get(index - 1).cloned().unwrap_or(None)
+                } else {
+                    None
+                };
+                new_joins.push(join);
+            }
+            new_ids.push(clip_id.clone());
+            new_specs.push(piece);
+        }
+    }
+    Ok((new_specs, new_ids, new_joins))
+}
+
 /// The first colour-grading sub-shape the export filter chain cannot
 /// express, by short field name (T2565), or `None` when the whole
 /// grading renders through white balance + the grade chain.
@@ -3922,6 +4613,13 @@ fn validate_concat_export_clips(
                      chroma_key is requested: there is no source to key"
                 ));
             }
+            if clip.transform.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     a keyframed transform is requested: there is no source to \
+                     transform"
+                ));
+            }
             if !clip.masks.is_empty() {
                 return Err(format!(
                     "clips[{index}] is a black gap segment (empty source) but \
@@ -4061,6 +4759,36 @@ fn validate_concat_export_clips(
                 clip.fps
             ));
         }
+        // Keyframed transform snapshot (T2677): rendered per input
+        // after `scale=` and grading; only a malformed snapshot
+        // (or lanes that never segmented -- a clip-local midpoint
+        // cannot be derived from a hand-built spec alone, so the
+        // extractor's post-pass must bake it) rejects here. An
+        // identity snapshot emits no segment.
+        if let Some(transform) = &clip.transform {
+            if !transform.keyframes.is_empty() {
+                return Err(format!(
+                    "clips[{index}].transform still carries {} unsegmented \
+                     keyframe(s): keyframed transforms must be baked by the \
+                     extractor segmentation (segment_keyframed_transform_specs) \
+                     or supplied as a static snapshot",
+                    transform.keyframes.len()
+                ));
+            }
+            if let Some(reason) = keyframed_transform_malformed_reason(transform) {
+                return Err(format!(
+                    "clips[{index}].transform: {reason} \
+                     (got position=({}, {}), scale=({}, {}), rotation={}, \
+                     opacity={})",
+                    transform.position_x,
+                    transform.position_y,
+                    transform.scale_x,
+                    transform.scale_y,
+                    transform.rotation_degrees,
+                    transform.opacity
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -4169,6 +4897,22 @@ fn concat_export_clip_chain(
         },
         None => String::new(),
     };
+    // Keyframed transform snapshot (T2677): after `scale=` and
+    // grading, before the label / matte splice, so the geometry
+    // lands in canvas space and the matte (frame-relative) still
+    // applies last. Single-stream path premultiplies opacity
+    // over black. Absent/identity snapshots splice nothing,
+    // keeping legacy argv byte-identical.
+    let transform_chain = match &clip.transform {
+        Some(transform) => {
+            match keyframed_transform_filter_segment(transform, target_width, target_height, true)
+            {
+                Some(segment) => format!(",{segment}"),
+                None => String::new(),
+            }
+        }
+        None => String::new(),
+    };
     match mask_input_index {
         Some(mask_index) => {
             // Static mask (T2641): the clip chain ends at the
@@ -4190,14 +4934,14 @@ fn concat_export_clip_chain(
             // trim window is what bounds it; every output frame
             // sees the same static plane.
             format!(
-                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
+                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
                 format_concat_sec(clip.in_sec),
                 format_concat_sec(clip.out_sec),
                 format_concat_sec(clip.out_sec - clip.in_sec),
             )
         }
         None => format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec)
         ),
@@ -4301,9 +5045,27 @@ fn overlay_export_clip_chain(
         },
         None => String::new(),
     };
+    // Keyframed transform snapshot (T2677): same splice point as
+    // the base chain (after scale/grading, before the matte and
+    // the trailing `format=yuva420p`), but opacity keeps its
+    // alpha for the `overlay` composite instead of premultiplying.
+    let transform_chain = match &clip.transform {
+        Some(transform) => {
+            match keyframed_transform_filter_segment(
+                transform,
+                target_width,
+                target_height,
+                false,
+            ) {
+                Some(segment) => format!(",{segment}"),
+                None => String::new(),
+            }
+        }
+        None => String::new(),
+    };
     match mask_input_index {
         Some(mask_index) => format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
             format_concat_sec(clip.fps),
@@ -4312,7 +5074,7 @@ fn overlay_export_clip_chain(
             format_concat_sec(clip.timeline_start),
         ),
         None => format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
             format_concat_sec(clip.fps),
@@ -9204,6 +9966,37 @@ fn extractor_transform_is_identity(transform: &model::Transform) -> bool {
         && transform.border_radius.is_none_or(|radius| approx(radius, 0.0))
 }
 
+/// Whether a [`model::Transform`] is identity in every field the
+/// baked keyframed-transform snapshot cannot carry (T2677):
+/// anchor at a centre spelling, no 3D rotation, no perspective,
+/// flat transform style, no border radius -- the non-animated
+/// conjuncts of [`extractor_transform_is_identity`], factored out
+/// so a clip with supported transform keyframes (whose
+/// position/scale/rotation/opacity channels the snapshot renders,
+/// base values included) is not rejected for those channels
+/// while the unrenderable static fields still reject by name.
+/// Pure.
+fn extractor_transform_is_identity_except_animated(transform: &model::Transform) -> bool {
+    fn approx(value: f64, expected: f64) -> bool {
+        (value - expected).abs() <= 1e-6
+    }
+    fn centre(value: f64) -> bool {
+        approx(value, 0.0) || approx(value, 0.5)
+    }
+    centre(transform.anchor.x)
+        && centre(transform.anchor.y)
+        && transform
+            .rotate_3d
+            .as_ref()
+            .is_none_or(|r| approx(r.x, 0.0) && approx(r.y, 0.0) && approx(r.z, 0.0))
+        && transform.perspective.is_none_or(|p| approx(p, 0.0))
+        && transform
+            .transform_style
+            .as_ref()
+            .is_none_or(|style| style.as_str() == "flat")
+        && transform.border_radius.is_none_or(|radius| approx(radius, 0.0))
+}
+
 /// Whether one clip may contribute audio to the P0 mixdown (spec
 /// §4.3 capability rule, adapted to the resolver-authoritative
 /// signature): a media-library item typing the media decides --
@@ -10751,6 +11544,7 @@ fn transform_nested_video_specs(
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role,
             });
@@ -10770,6 +11564,7 @@ fn transform_nested_video_specs(
                 color_grading: spec.color_grading,
                 crop: spec.crop,
                 chroma_key: spec.chroma_key,
+                transform: spec.transform,
                 masks: spec.masks,
                 role,
             });
@@ -11305,7 +12100,9 @@ pub fn export_specs_from_project_gapfilled(
 /// §14.1). P0 rejects, naming the clip and feature: a non-finite/
 /// non-positive base or ramp-key `speed`, a ramped clip without a
 /// usable `out_point`, `|clip.duration - ∫ds/rate(s)| > 1e-3`,
-/// `reversed`, keyframes / freeze frames, enabled effects
+/// `reversed`, freeze frames, unsupported keyframe properties
+/// (transform channels pass and segment, T2677 -- see below),
+/// enabled effects
 /// whose kind the export filter chain cannot render (supported
 /// enabled effects pass -- the runner threads them globally, see
 /// [`extractor_effect_is_supported`]), enabled stabilization
@@ -11346,7 +12143,16 @@ pub fn export_specs_from_project_gapfilled(
 /// crop, before `scale=`; only a malformed enabled key
 /// (non-finite or out-of-`0..=1` fields -- see
 /// `chroma_key_malformed_reason`) rejects by name, and a disabled
-/// or absent key resolves to `None` and never rejects.
+/// or absent key resolves to `None` and never rejects. Supported
+/// transform keyframes (T2677) ride every spec of the clip as an
+/// unsegmented [`KeyframedTransform`] carrier (base transform
+/// values as fallbacks) and bake into per-piece static snapshots
+/// at the core's segmentation post-pass (see the module docs);
+/// any other keyframe property rejects by name naming the
+/// property, and a keyframed clip's animated channels no longer
+/// trip the identity-transform reject (the residual
+/// anchor/3D/perspective/style/border fields still must be
+/// identity).
 /// Audio clips are deliberately not past-end-guarded here (§8's
 /// sketch covers the video [`ExportClipSpec`]s only; the delegated
 /// mixdown extractor handles audio spans separately).
@@ -11729,10 +12535,17 @@ fn export_specs_from_project_core(
                  yet (cuts-only P0)"
             ));
         }
-        if !clip.keyframes.is_empty() {
+        // Keyframed transforms (T2677): the blanket keyframes
+        // reject is lifted for the six web transform channels
+        // only (see `clip_keyframe_unsupported_reason` for the
+        // inventory); every other property rejects by name.
+        // Supported lanes ride each spec's transform carrier and
+        // bake at the segmentation post-pass below.
+        if let Some(reason) = clip_keyframe_unsupported_reason(&clip.keyframes) {
             return Err(format!(
-                "stage 'extract': clip {clip_id}: keyframes are not supported yet \
-                 (cuts-only P0)"
+                "stage 'extract': clip {clip_id}: {reason}; remove the \
+                 keyframe or convert it to a supported transform channel, \
+                 then export again"
             ));
         }
         if clip
@@ -11821,6 +12634,11 @@ fn export_specs_from_project_core(
         // here and are segmented into per-piece static snapshots
         // by the core post-pass after the range/xfade passes.
         let masks = extractor_clip_masks(project, &clip.id)?;
+        // Keyframed transform (T2677): the unsegmented carrier
+        // (base values + lanes) clones onto every speed segment
+        // below like the masks; the core post-pass bakes each
+        // final piece's snapshot after the range/xfade passes.
+        let keyframed_transform = extractor_keyframed_transform(clip);
         // Stabilization: accepted when ENABLED (the inspector
         // bridge's legacy `{enabled, strength}` subset is the one
         // source of truth -- disabled effects precedent: a
@@ -11867,10 +12685,27 @@ fn export_specs_from_project_core(
                 ));
             }
         }
-        if !extractor_transform_is_identity(&clip.transform) {
+        // Static identity gate (T2677 relaxation): a keyframe-free
+        // clip keeps the verbatim identity reject; a clip with
+        // supported transform lanes may carry non-identity
+        // position/scale/rotation/opacity because the baked
+        // snapshots render the animated values with the base
+        // fields as fallbacks -- but the fields no snapshot can
+        // carry (anchor/3D/perspective/style/border radius) must
+        // still be identity.
+        if clip.keyframes.is_empty() {
+            if !extractor_transform_is_identity(&clip.transform) {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: transform is not supported yet \
+                     (cuts-only P0 requires the identity transform)"
+                ));
+            }
+        } else if !extractor_transform_is_identity_except_animated(&clip.transform) {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: transform is not supported yet \
-                 (cuts-only P0 requires the identity transform)"
+                 (cuts-only P0 keyframed-transform export requires an identity \
+                 anchor/3D/perspective/style/border-radius; only position, \
+                 scale, rotation and opacity animate)"
             ));
         }
         // Nested sequences (T2610): a nest clip's `compound:` media
@@ -11878,9 +12713,11 @@ fn export_specs_from_project_core(
         // the media lookup below would reject it as unresolvable.
         // Expand it instead (see `expand_nested_sequence_clip`):
         // the ordinary validations above (finite times, constant
-        // speed, no reversed/keyframes/freeze, supported effects,
-        // normal blend, identity transform) already ran verbatim.
-        // The nest clip's own ramp/grading/crop/chroma/stabilization have
+        // speed, no reversed/freeze, supported effects, normal
+        // blend, identity-or-animated transform, supported
+        // keyframe properties) already ran verbatim.
+        // The nest clip's own ramp/grading/crop/chroma/transform
+        // keyframes/stabilization have
         // no per-spec carrier across an expansion (the inner specs
         // carry their own clips' values), so they reject by name
         // here rather than dropping silently.
@@ -11935,6 +12772,15 @@ fn export_specs_from_project_core(
                      (cuts-only P0 nested expansion stabilizes inner clips \
                      individually); disable it or un-nest the sequence, then export \
                      again"
+                ));
+            }
+            if !clip.keyframes.is_empty() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     keyframed transforms on a nest clip are not supported yet \
+                     (cuts-only P0 nested expansion carries each inner clip's own \
+                     animated transform); remove the keyframes or un-nest the \
+                     sequence, then export again"
                 ));
             }
             let (expanded_specs, expanded_audio) = expand_nested_sequence_clip(
@@ -12081,6 +12927,7 @@ fn export_specs_from_project_core(
                         color_grading: clip.color_grading.clone(),
                         crop: clip.transform.crop.clone(),
                         chroma_key: chroma_key.clone(),
+                        transform: keyframed_transform.clone(),
                         masks: masks.clone(),
                         role: selected_role,
                     },
@@ -12251,6 +13098,7 @@ fn export_specs_from_project_core(
                     color_grading: spec.color_grading.clone(),
                     crop: spec.crop.clone(),
                     chroma_key: spec.chroma_key.clone(),
+                    transform: spec.transform.clone(),
                     masks: spec.masks.clone(),
                     role: spec.role,
                 },
@@ -12717,12 +13565,29 @@ fn export_specs_from_project_core(
     // Nested inner specs already segmented inside the recursive
     // core call (nested-timeline domain) and pass through here
     // verbatim. Static/unmasked specs are untouched.
-    let (video_clips, _segmented_clip_ids, xfade_joins) = segment_keyframed_mask_specs(
+    let (video_clips, segmented_clip_ids, xfade_joins) = segment_keyframed_mask_specs(
         video_clips,
         &spec_clip_ids,
         xfade_joins,
         effective_range.map(|(start, _)| start).unwrap_or(0.0),
     )?;
+
+    // Keyframed-transform segmentation (T2677): same placement --
+    // after contiguity, the range trim, the xfade extensions and
+    // mask segmentation above -- splitting every spec still
+    // carrying transform lanes at its interior clip-local
+    // keyframe times and baking each piece's midpoint snapshot,
+    // with the range offset handed back and active joins moved
+    // to the piece boundaries. Nested inner specs already
+    // segmented inside the recursive core call and pass through
+    // verbatim; static/keyframe-free specs are untouched.
+    let (video_clips, _transform_segmented_clip_ids, xfade_joins) =
+        segment_keyframed_transform_specs(
+            video_clips,
+            &segmented_clip_ids,
+            xfade_joins,
+            effective_range.map(|(start, _)| start).unwrap_or(0.0),
+        )?;
 
     // The one project-level §4.3 reject applied here: the mixdown
     // builder pins 48 kHz, so a project at any other rate would be
@@ -17098,6 +17963,7 @@ mod tests {
             color_grading: None,
             crop: None,
             chroma_key: None,
+            transform: None,
             masks: Vec::new(),
             role: ClipRole::Base,
         }
@@ -20103,6 +20969,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -20119,6 +20986,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -21162,6 +22030,403 @@ mod tests {
             );
         }
         assert!(video[0].masks.is_empty() && video[3].masks.is_empty());
+    }
+
+    // --- keyframed transforms (T2677) ------------------------------
+
+    /// One stored transform keyframe (linear easing).
+    fn export_test_transform_keyframe(
+        index: usize,
+        time: f64,
+        property: &str,
+        value: f64,
+    ) -> model::Keyframe {
+        model::Keyframe {
+            id: format!("kf-{index}"),
+            time,
+            property: property.to_string(),
+            value: serde_json::json!(value),
+            easing: "linear".to_string(),
+            bezier_handles: None,
+            roving: None,
+            interpolation_in: None,
+            interpolation_out: None,
+            spatial_mode: None,
+            spatial_in: None,
+            spatial_out: None,
+            extra: Default::default(),
+        }
+    }
+
+    /// Lanes over clip-a's [0, 2.5) span: position.x 0->100->200,
+    /// scale.x 1->2, rotation 0->90, opacity 1->0.5 (clip-local).
+    fn export_test_transform_lanes() -> Vec<model::Keyframe> {
+        vec![
+            export_test_transform_keyframe(0, 0.0, "position.x", 0.0),
+            export_test_transform_keyframe(1, 1.0, "position.x", 100.0),
+            export_test_transform_keyframe(2, 2.0, "position.x", 200.0),
+            export_test_transform_keyframe(3, 0.0, "scale.x", 1.0),
+            export_test_transform_keyframe(4, 2.0, "scale.x", 2.0),
+            export_test_transform_keyframe(5, 0.0, "rotation", 0.0),
+            export_test_transform_keyframe(6, 2.0, "rotation", 90.0),
+            export_test_transform_keyframe(7, 0.0, "opacity", 1.0),
+            export_test_transform_keyframe(8, 2.0, "opacity", 0.5),
+        ]
+    }
+
+    /// The mutable clip-a of the base fixture (track clips are
+    /// stored in reverse timeline order, so find by id).
+    fn export_test_clip_by_id<'a>(
+        project: &'a mut model::Project,
+        id: &str,
+    ) -> &'a mut model::Clip {
+        project
+            .timeline
+            .tracks
+            .iter_mut()
+            .flat_map(|track| track.clips.iter_mut())
+            .find(|clip| clip.id == id)
+            .expect("fixture clip present")
+    }
+
+    /// Hand-built static snapshot for builder tests.
+    fn export_test_transform_snapshot(
+        position_x: f64,
+        scale_x: f64,
+        rotation_degrees: f64,
+        opacity: f64,
+    ) -> KeyframedTransform {
+        KeyframedTransform {
+            position_x,
+            position_y: 0.0,
+            scale_x,
+            scale_y: 1.0,
+            rotation_degrees,
+            opacity,
+            clip_start_sec: 0.0,
+            keyframes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn export_specs_keyframed_transform_splits_at_keyframes_and_snapshots_midpoints() {
+        // Clip-a spans timeline [0, 2.5) at speed 1 from source
+        // in_point 0.5. The position.x lane's interior keys at
+        // clip-local 1/2 split it into [0,1), [1,2), [2,2.5);
+        // each piece snapshots every lane linearly at its
+        // midpoint (0.5 / 1.5 / 2.25).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").keyframes =
+            export_test_transform_lanes();
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("keyframed transform extracts segmented (T2677)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        // (in_sec, out_sec, timeline_start, pos_x, scale_x, rotation, opacity)
+        let expected: [(f64, f64, f64, f64, f64, f64, f64); 3] = [
+            (0.5, 1.5, 0.0, 50.0, 1.25, 45.0, 0.875),
+            (1.5, 2.5, 1.0, 150.0, 1.75, 67.5, 0.625),
+            (2.5, 3.0, 2.0, 200.0, 2.0, 90.0, 0.5),
+        ];
+        for (piece, &(in_sec, out_sec, timeline_start, px, sx, rot, op)) in
+            video[..3].iter().zip(expected.iter())
+        {
+            assert_eq!(piece.in_sec, in_sec, "{piece:?}");
+            assert_eq!(piece.out_sec, out_sec, "{piece:?}");
+            assert_eq!(piece.timeline_start, timeline_start, "{piece:?}");
+            let transform = piece
+                .transform
+                .as_ref()
+                .expect("piece carries a baked snapshot");
+            assert!(transform.keyframes.is_empty(), "{piece:?}");
+            assert_eq!(transform.clip_start_sec, 0.0, "{piece:?}");
+            for (got, want, name) in [
+                (transform.position_x, px, "position_x"),
+                (transform.scale_x, sx, "scale_x"),
+                (transform.rotation_degrees, rot, "rotation"),
+                (transform.opacity, op, "opacity"),
+            ] {
+                assert!((got - want).abs() < 1e-9, "{name} {got} != {want}: {piece:?}");
+            }
+            // Lanes without keys fall back to the base transform
+            // (fixture clip-a: position.y 0.5, scale.y 1).
+            assert_eq!(transform.position_y, 0.5, "{piece:?}");
+            assert_eq!(transform.scale_y, 1.0, "{piece:?}");
+        }
+        // The keyframe-free clip carries no carrier.
+        assert_eq!(video[3].transform, None, "{:?}", video[3]);
+        // The baked first piece renders its transform segment
+        // (scale + rotate + pad/crop + premultiplied opacity).
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("segmented transform specs build");
+        let graph = str_args(&args).join(" ");
+        for needle in [
+            "scale=iw*1.25:ih*1:flags=lanczos",
+            "rotate=0.785398:ow=iw:oh=ih:c=black",
+            "pad=w='max(in_w,1280)+100':h='max(in_h,720)+1'",
+            "crop=1280:720:x='(in_w-1280)/2+50':y='(in_h-720)/2+0.5'",
+            "colorchannelmixer=aa=0.875,premultiply=inplace=1,format=yuv420p",
+        ] {
+            assert!(graph.contains(needle), "{needle} in {graph}");
+        }
+    }
+
+    #[test]
+    fn export_specs_keyframe_free_transform_none_and_identity_snapshot_byte_identical() {
+        // No keyframes anywhere: no carrier on any spec (the
+        // exact-mapping goldens elsewhere pin the same specs).
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("static project extracts");
+        assert!(video.iter().all(|spec| spec.transform.is_none()), "{video:?}");
+        // A hand-built identity snapshot builds byte-identically
+        // to the same specs with no transform at all.
+        let mut keyframed = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        let plain = [
+            keyframed.clone(),
+            concat_clip("b.mp4", 0.0, 2.0, 2.0, 1280, 720),
+        ];
+        keyframed.transform = Some(export_test_transform_snapshot(0.0, 1.0, 0.0, 1.0));
+        let with_identity = [keyframed, plain[1].clone()];
+        assert_eq!(
+            build_concat_export_args(&with_identity, Path::new("joined.mp4"))
+                .expect("identity snapshot builds"),
+            build_concat_export_args(&plain, Path::new("joined.mp4"))
+                .expect("plain builds"),
+            "identity snapshot argv is byte-identical to no transform"
+        );
+    }
+
+    #[test]
+    fn export_specs_unsupported_keyframe_property_rejects_named() {
+        // Volume (audio) and effect lanes are not transform
+        // channels: each rejects naming its property, never the
+        // old blanket keyframes reject.
+        for property in ["volume", "effect.blur"] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            export_test_clip_by_id(&mut project, "clip-a").keyframes = vec![
+                export_test_transform_keyframe(0, 0.0, property, 0.5),
+            ];
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("unsupported property must reject");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a:")
+                    && err.contains(&format!("keyframe property \"{property}\""))
+                    && err.contains("not supported yet"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_specs_ranged_keyframed_transform_segments_retained_span() {
+        // Range [1.5, 4.0) retains clip-a's tail [1.5, 2.5): the
+        // clip-local key at 2.0 (absolute 2.0, clip starts at 0)
+        // is its only interior boundary; pieces snapshot at the
+        // retained clip-local midpoints 1.75 / 2.25, rebased to
+        // timeline starts 0 / 0.5.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").keyframes =
+            export_test_transform_lanes();
+        let (video, _, duration, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.5, 4.0)),
+        )
+        .expect("ranged keyframed transform extracts (T2677)");
+        assert_eq!(duration, 2.5);
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!((video[0].in_sec, video[0].out_sec), (2.0, 2.5));
+        assert_eq!((video[1].in_sec, video[1].out_sec), (2.5, 3.0));
+        assert_eq!(video[0].timeline_start, 0.0);
+        assert_eq!(video[1].timeline_start, 0.5);
+        assert_eq!(video[2].timeline_start, 1.0);
+        for (piece, (px, sx)) in video[..2].iter().zip([(175.0, 1.875), (200.0, 2.0)]) {
+            let transform = piece.transform.as_ref().expect("retained piece snapshot");
+            assert!(transform.keyframes.is_empty(), "{piece:?}");
+            assert!(
+                (transform.position_x - px).abs() < 1e-9
+                    && (transform.scale_x - sx).abs() < 1e-9,
+                "retained-midpoint snapshot ({px}, {sx}): {piece:?}"
+            );
+        }
+        assert_eq!(video[2].transform, None, "clip-b stays static");
+    }
+
+    #[test]
+    fn segment_keyframed_transform_specs_speed_mapping_and_join_preservation() {
+        // Direct post-pass under speed 2, clip starting at
+        // timeline 4: the spec spans absolute [4, 6) over source
+        // [10, 14), and the CLIP-LOCAL key at 1.0 (absolute 5.0)
+        // splits the source window at 12 -- the clip-local domain
+        // counterpart of the T2650 mask test. The active join
+        // after the split spec moves to the second piece boundary.
+        let mut first = concat_clip("a.mp4", 10.0, 14.0, 4.0, 1280, 720);
+        first.speed = 2.0;
+        first.transform = Some(KeyframedTransform {
+            position_x: 0.0,
+            position_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_degrees: 0.0,
+            opacity: 1.0,
+            clip_start_sec: 4.0,
+            keyframes: vec![
+                export_test_transform_keyframe(0, 0.0, "position.x", 0.0),
+                export_test_transform_keyframe(1, 1.0, "position.x", 100.0),
+                export_test_transform_keyframe(2, 2.0, "position.x", 200.0),
+            ],
+        });
+        let second = concat_clip("b.mp4", 0.0, 2.0, 6.0, 1280, 720);
+        let join = XfadeJoin::at_cut(
+            6.0,
+            1.0,
+            crate::transitions::TransitionAlignment::Center,
+            "fade",
+        );
+        let (specs, ids, joins) = segment_keyframed_transform_specs(
+            vec![first, second],
+            &["clip-a".to_string(), "clip-b".to_string()],
+            vec![Some(join.clone())],
+            0.0,
+        )
+        .expect("speed-mapped segmentation applies");
+        assert_eq!(ids, vec!["clip-a", "clip-a", "clip-b"]);
+        assert_eq!(joins.len(), 2);
+        assert_eq!(joins[0], None, "interior piece boundary is a plain cut");
+        assert_eq!(joins[1], Some(join), "active join moves to the piece boundary");
+        assert_eq!((specs[0].in_sec, specs[0].out_sec), (10.0, 12.0));
+        assert_eq!((specs[1].in_sec, specs[1].out_sec), (12.0, 14.0));
+        assert_eq!(specs[0].timeline_start, 4.0);
+        assert_eq!(specs[1].timeline_start, 5.0);
+        assert_eq!(specs[1].speed, 2.0);
+        // Piece midpoints in clip-local time: 0.5 (pos_x 50) and
+        // 1.5 (pos_x 150) -- NOT absolute timeline 4.5/5.5.
+        for (piece, want) in specs[..2].iter().zip([50.0, 150.0]) {
+            let transform = piece.transform.as_ref().expect("baked piece");
+            assert!(transform.keyframes.is_empty(), "{piece:?}");
+            assert!(
+                (transform.position_x - want).abs() < 1e-9,
+                "clip-local midpoint snapshot {want}: {piece:?}"
+            );
+        }
+        assert_eq!(specs[2].transform, None);
+    }
+
+    #[test]
+    fn export_specs_keyframed_transform_segment_cap_rejects_named() {
+        // Keys every 0.025s over clip-a's [0, 2.5) span mint ~99
+        // interior boundaries -- past the 64-segment cap.
+        let dense: Vec<model::Keyframe> = (0..=100)
+            .map(|index| {
+                export_test_transform_keyframe(
+                    index,
+                    f64::from(index) * 0.025,
+                    "position.x",
+                    f64::from(index),
+                )
+            })
+            .collect();
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").keyframes = dense;
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("over-cap segmentation must reject");
+        assert!(
+            err.starts_with("stage 'extract': clip clip-a:")
+                && err.contains("keyframed transforms segment")
+                && err.contains("maximum of 64"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_keyframed_transform_segments_inside_nest() {
+        // Inner clip in-a spans nested timeline [0, 2); its
+        // clip-local keys at 0/1/2 segment it inside the nest
+        // recursion, and the snapshots ride the nest placement
+        // (nest starts at outer 2.0, speed 1).
+        let mut project = export_spec_fx_simple_nested_project();
+        {
+            let sequence = project
+                .sequences
+                .as_mut()
+                .expect("inner sequence stored")
+                .first_mut()
+                .expect("one inner sequence");
+            let inner = sequence
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|track| track.clips.iter_mut())
+                .find(|clip| clip.id == "in-a")
+                .expect("inner clip present");
+            inner.keyframes = vec![
+                export_test_transform_keyframe(0, 0.0, "position.x", 0.0),
+                export_test_transform_keyframe(1, 1.0, "position.x", 100.0),
+                export_test_transform_keyframe(2, 2.0, "position.x", 200.0),
+            ];
+        }
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("nested keyframed transform extracts (T2677)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        assert_eq!(video[1].timeline_start, 2.0);
+        assert_eq!(video[2].timeline_start, 3.0);
+        assert_eq!((video[1].in_sec, video[1].out_sec), (0.0, 1.0));
+        assert_eq!((video[2].in_sec, video[2].out_sec), (1.0, 2.0));
+        assert_eq!(video[3].timeline_start, 4.0);
+        for (piece, want) in video[1..3].iter().zip([50.0, 150.0]) {
+            let transform = piece.transform.as_ref().expect("nested snapshot");
+            assert!(transform.keyframes.is_empty(), "{piece:?}");
+            assert!(
+                (transform.position_x - want).abs() < 1e-9,
+                "nested clip-local midpoint snapshot {want}: {piece:?}"
+            );
+        }
+        assert!(video[0].transform.is_none() && video[3].transform.is_none());
+
+        // Transform keyframes on the nest clip itself reject by
+        // name (the expansion carries inner clips' own lanes).
+        let mut project = export_spec_fx_simple_nested_project();
+        export_test_clip_by_id(&mut project, "nest").keyframes = vec![
+            export_test_transform_keyframe(0, 0.0, "position.x", 0.0),
+        ];
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("nest-clip keyframes must reject");
+        assert!(
+            err.contains("keyframed transforms on a nest clip")
+                && err.contains("nested sequence seq-inner"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_concat_rejects_unsegmented_or_malformed_transform_snapshot() {
+        // A hand-built spec still carrying lanes cannot be baked
+        // from the spec alone: the builder rejects it by name.
+        let mut unsegmented = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        let mut snapshot = export_test_transform_snapshot(10.0, 1.0, 0.0, 1.0);
+        snapshot.keyframes = vec![export_test_transform_keyframe(0, 0.0, "position.x", 10.0)];
+        unsegmented.transform = Some(snapshot);
+        let err = build_concat_export_args(&[unsegmented], Path::new("joined.mp4"))
+            .expect_err("unsegmented lanes must reject in the builder");
+        assert!(
+            err.contains("clips[0].transform") && err.contains("unsegmented"),
+            "{err}"
+        );
+        // A zero scale is malformed (negative flips render).
+        let mut zero_scale = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        zero_scale.transform = Some(export_test_transform_snapshot(0.0, 0.0, 0.0, 1.0));
+        let err = build_concat_export_args(&[zero_scale], Path::new("joined.mp4"))
+            .expect_err("zero scale must reject in the builder");
+        assert!(
+            err.contains("clips[0].transform")
+                && err.contains("scale_x must be finite and non-zero"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -23952,6 +25217,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -23968,6 +25234,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -24016,6 +25283,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -24051,6 +25319,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -24087,6 +25356,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -24354,6 +25624,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -24370,6 +25641,7 @@ mod tests {
                     color_grading: None,
                     crop: None,
                     chroma_key: None,
+                    transform: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -24516,6 +25788,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -24573,6 +25846,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -25551,6 +26825,7 @@ mod tests {
                 color_grading: None,
                 crop: None,
                 chroma_key: None,
+                transform: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }

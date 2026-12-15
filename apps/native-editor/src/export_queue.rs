@@ -7851,6 +7851,7 @@ mod tests {
             crop: None,
             chroma_key: None,
             masks: Vec::new(),
+            transform: None,
         }
     }
 

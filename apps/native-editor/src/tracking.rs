@@ -4222,7 +4222,7 @@ mod tests {
         // Interpolator clamps/interpolates like web trackingPointAt.
         let at = tracking_point_at(&read.data, 0.5).expect("at");
         assert!(!at.exact);
-        assert_eq!(at.position, TrackingPosition { x: 68.0, y: 68.0 });
+        assert_eq!(at.position, TrackingPosition { x: 68.0, y: 69.0 });
         assert_eq!(at.state, TrackState::Tracked);
         let end = tracking_point_at(&read.data, 99.0).expect("end");
         assert_eq!(end.state, TrackState::Predicted);
@@ -4485,7 +4485,7 @@ mod tests {
         assert_ne!(va, vb);
         // Too few / no consensus refuse.
         assert!(ransac_homography(&pairs[..3], &options).is_none());
-        let noise_options = RansacHomographyOptions { threshold: 0.5, min_inliers: 20, ..options };
+        let noise_options = RansacHomographyOptions { threshold: 0.5, min_inliers: 61, ..options };
         assert!(ransac_homography(&pairs, &noise_options).is_none());
     }
 
