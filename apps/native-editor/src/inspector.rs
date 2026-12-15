@@ -102,7 +102,10 @@
 //! carries a [`ClipPropsView::multicam`] snapshot (a clip tagged
 //! `metadata.multicam = {sourceId, angleId}`), listing the source's
 //! angles (name, media, sync offset) and its audio mode, with editable
-//! offsets / audio-mode controls that mutate only the view snapshot.
+//! name / offsets / audio-mode controls that mutate only the view
+//! snapshot (angle rename, T2537: a `TextEdit` per row, trimmed on
+//! commit, blank edits reverting to the previous name — see
+//! [`sanitize_multicam_angle_name`]).
 //! Seam verdict (read-first, T2505): angles, offsets, and audio mode
 //! live on the project-level `model::Project::multicam_sources`
 //! (`crate::multicam::MulticamSource`), while `from_model_clip*` reads
@@ -115,9 +118,13 @@
 //! [`multicam_props_from_clip_and_sources`] in `reconcile_inspector`
 //! and applies edits after `apply_inspector_to_model_clip` — audio via
 //! the app's `set_multicam_audio_mode_for_source` (T2499, which rebuilds
-//! the derived audio) and offsets via
+//! the derived audio), offsets via
 //! `crate::multicam::set_multicam_angle_offsets` (which, like web
-//! `source.ts:276`, refuses while clips still use the source). Until
+//! `source.ts:276`, refuses while clips still use the source), and
+//! angle names by mutating the stored source angle for changed ids
+//! over [`multicam_angle_names`] (trimmed, non-blank only; T2537 —
+//! the app-side rename block is STOP-reported pending the
+//! integrator, so renames are view-only until it lands). Until
 //! that host wiring lands, the section honestly shows the tag (and any
 //! caller-seeded angles) and edits stay view-only; see
 //! [`ClipPropsView::multicam`] and [`MULTICAM_APPLY_NOTE`]. Angle
@@ -366,15 +373,17 @@ pub const SPEED_RAMP_SUMMARY_NOTE: &str =
 /// are made in the Transitions window.
 pub const TRANSITION_VIEW_ONLY_NOTE: &str =
     "Transitions live on the track — duration edits save to the cut after this clip";
-/// Honest scope note shown in the Multicam section (T2505): angles,
-/// offsets, and audio mode are stored on the project-level multicam
-/// source (`model::Project::multicam_sources`), not on this clip, so
-/// the section's edits are view state until the app host applies them
-/// at its boundary (see [`ClipPropsView::multicam`]) — audio mode via
-/// the app's multicam audio setter (which rebuilds the derived
-/// audio), offsets via `crate::multicam::set_multicam_angle_offsets`,
-/// which refuses while clips still use the source (web parity,
-/// `source.ts:276`).
+/// Honest scope note shown in the Multicam section (T2505): angle
+/// names (T2537), offsets, and audio mode are stored on the
+/// project-level multicam source (`model::Project::multicam_sources`),
+/// not on this clip, so the section's edits are view state until the
+/// app host applies them at its boundary (see
+/// [`ClipPropsView::multicam`]) — audio mode via the app's multicam
+/// audio setter (which rebuilds the derived audio), offsets via
+/// `crate::multicam::set_multicam_angle_offsets`, which refuses while
+/// clips still use the source (web parity, `source.ts:276`), and
+/// names by mutating the stored source angle (app-side block pending,
+/// T2537).
 pub const MULTICAM_APPLY_NOTE: &str =
     "Angles + audio mode live on the project multicam source, not this clip — edits save via the app's multicam apply (audio rebuilds the Multicam Audio track; offset changes refuse while clips use the source)";
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
@@ -1629,18 +1638,22 @@ pub struct ClipPropsView {
     ///
     /// App-boundary seam (like [`transition`](Self::transition), unlike
     /// clip-level fields such as `speed_rate`): the Multicam section
-    /// edits this snapshot's offsets + audio mode in place, and
+    /// edits this snapshot's angle names (T2537) + offsets + audio
+    /// mode in place, and
     /// [`apply_to_model_clip`](Self::apply_to_model_clip) deliberately
     /// does not write it back — it takes a `&mut model::Clip`, which has
     /// no angle/offset/audio-mode storage and cannot reach
     /// `project.multicam_sources`. Persistence is the app host's job at
     /// apply time: diff with [`multicam_props_differ_from_source`], then
     /// audio via its `set_multicam_audio_mode_for_source` (T2499;
-    /// rebuilds derived audio) and offsets via
+    /// rebuilds derived audio), offsets via
     /// `crate::multicam::set_multicam_angle_offsets` over
     /// [`multicam_offsets`] — which refuses while clips still use the
     /// source (web `source.ts:276`), so an offset edit on an in-use
-    /// clip's source surfaces that refusal rather than landing.
+    /// clip's source surfaces that refusal rather than landing — and
+    /// angle names by mutating the stored source angle for changed
+    /// ids over [`multicam_angle_names`] (trimmed, non-blank only;
+    /// T2537 app-side block STOP-reported, pending the integrator).
     /// Sanitized by [`sanitize`](Self::sanitize) via
     /// [`sanitize_multicam_props`] (ids/names trimmed, blank-id angles
     /// dropped, offsets finite-or-`0.0`, blank source id drops the
@@ -3222,12 +3235,18 @@ pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipProp
 /// `crate::multicam::MulticamSource` by [`multicam_angle_rows`];
 /// sanitized by [`sanitize_multicam_props`] (offset via
 /// [`sanitize_multicam_offset`], `is_active` re-derived from the
-/// snapshot's active angle id).
+/// snapshot's active angle id). The name is edited by a `TextEdit`
+/// in the section (T2537) with the keep-previous blank rule of
+/// [`sanitize_multicam_angle_name`] applied on commit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MulticamAngleRow {
     /// Angle id (`MulticamAngle::id`, the `multicam::AngleOffset` key).
     pub angle_id: String,
-    /// Angle display name (`MulticamAngle::name`).
+    /// Angle display name (`MulticamAngle::name`); edited via
+    /// `TextEdit::singleline` in the Multicam section (T2537) —
+    /// trimmed, with a blank edit reverting to the previous name on
+    /// commit (see [`sanitize_multicam_angle_name`]). A blank name
+    /// seeded from a source displays as the angle id.
     pub name: String,
     /// Angle media id (`MulticamAngle::media_id`).
     pub media_id: String,
@@ -3296,9 +3315,50 @@ pub fn sanitize_multicam_offset(value: f64) -> f64 {
     }
 }
 
+/// Sanitize an edited multicam angle name (T2537): the trimmed edit
+/// wins when non-blank; a blank (empty or whitespace-only) edit
+/// keeps `previous` (itself trimmed) — a blank rename never lands.
+///
+/// Web rename semantics (read-first): the web angle card commits on
+/// blur/Enter with `const name = editName.trim(); if (name && name
+/// !== angle.name) onRename(name)` — blank and same-name edits are
+/// no-ops, Escape cancels back to the angle's name
+/// (`MultiCameraPanel.tsx:184-222`); the handler double-guards
+/// (`!name.trim()` / same-name return, `:887-897`) before
+/// `renameAngle` sets the name verbatim (`multicam-engine.ts:473`,
+/// the UI having already trimmed). Create-time defaulting is a
+/// different rule — `entry.name?.trim() || media.name` sans
+/// extension (`source.ts:242`; native twin
+/// `crate::multicam::create_multicam_source`, `multicam.rs:1441-1447`)
+/// — and is unavailable here: a [`MulticamAngleRow`] carries the
+/// media *id*, not the media name, and `name: None` at creation
+/// never reaches an existing angle's rename. Hence keep-previous,
+/// not media-derived, for blank edits.
+///
+/// Callers supply `previous`: the Multicam section captures the
+/// row's name before its `TextEdit` each frame and applies this on
+/// lost focus; [`multicam_props_differ_from_source`] passes the
+/// source angle's name, so a blank edit never counts as a rename
+/// there either (and the app apply skips blank names outright).
+/// When both are blank the result is blank (the section then
+/// displays the angle id, its pre-T2537 fallback). Pure.
+pub fn sanitize_multicam_angle_name(previous: &str, edited: &str) -> String {
+    let edited = edited.trim();
+    if edited.is_empty() {
+        previous.trim().to_string()
+    } else {
+        edited.to_string()
+    }
+}
+
 /// Sanitize a [`MulticamProps`] snapshot in place (T2505):
 /// `source_id` / `source_name` / `active_angle_id` and every angle's
-/// id/name/media id are trimmed; angles with a blank id are dropped;
+/// id/name/media id are trimmed (names trim-only here — a blank name
+/// stays blank in the snapshot, since this fn knows no previous
+/// name; the keep-previous revert is
+/// [`sanitize_multicam_angle_name`], applied by the section on
+/// lost focus and by [`multicam_props_differ_from_source`]); angles
+/// with a blank id are dropped;
 /// offsets go through [`sanitize_multicam_offset`]; each row's
 /// `is_active` is re-derived from `active_angle_id` (the single
 /// source of truth — the section never edits the active angle, angle
@@ -3491,13 +3551,40 @@ pub fn multicam_offsets(
         .collect()
 }
 
-/// Whether a multicam snapshot's editable data (angle offsets +
-/// audio mode) differs from the stored source (T2505) — the app
-/// host's apply-time diff (the Transition snapshot's app-boundary
-/// diff, T2465, is the precedent): `true` when the sanitized audio
-/// modes differ (a `Fixed` angle id compares trimmed) or any source
-/// angle's sanitized offset differs from its snapshot row's (rows
-/// naming no source angle are ignored, matching
+/// Name map for the snapshot's angles (T2537), mirroring
+/// [`multicam_offsets`]: `angle_id -> trimmed name` for every row,
+/// in `BTreeMap` (angle-id) order — the rename input the app apply
+/// diffs/mutates against the stored source (changed ids only,
+/// trimmed, non-blank; see the T2537 app hunk in the task report).
+/// A blank row name stays blank in the map (no previous name is
+/// known here): the differ maps it back to the source name via
+/// [`sanitize_multicam_angle_name`] and the apply skips it, so a
+/// blank edit never renames. Pure: reads `props` only; unresolved
+/// snapshots (no rows) yield an empty map.
+pub fn multicam_angle_names(
+    props: &MulticamProps,
+) -> std::collections::BTreeMap<String, String> {
+    props
+        .angles
+        .iter()
+        .map(|angle| (angle.angle_id.clone(), angle.name.trim().to_string()))
+        .collect()
+}
+
+/// Whether a multicam snapshot's editable data (angle names,
+/// offsets + audio mode) differs from the stored source (T2505;
+/// names added T2537) — the app host's apply-time diff (the
+/// Transition snapshot's app-boundary diff, T2465, is the
+/// precedent): `true` when the sanitized audio modes differ (a
+/// `Fixed` angle id compares trimmed), or any source angle's
+/// trimmed name differs from its snapshot row's name sanitized
+/// against the source name (a blank row name keeps the source
+/// name, so a blank edit never differs; rows naming no source
+/// angle are ignored, and a source angle without a row cannot
+/// have been renamed, so it never differs on name — unlike
+/// offsets, where a missing row compares against `0.0`), or any
+/// source angle's sanitized offset differs from its snapshot
+/// row's (rows naming no source angle are ignored, matching
 /// `set_multicam_angle_offsets`' unknown-key rule; source angles
 /// without a row compare against [`sanitize_multicam_offset`] of
 /// `0.0`, i.e. they differ unless already at `0.0`).
@@ -3527,6 +3614,15 @@ pub fn multicam_props_differ_from_source(
     if audio_differs {
         return true;
     }
+    let view_names = multicam_angle_names(props);
+    let names_differ = source.angles.iter().any(|angle| {
+        let previous = angle.name.trim();
+        let edited = view_names.get(&angle.id).map(String::as_str).unwrap_or("");
+        sanitize_multicam_angle_name(previous, edited) != previous
+    });
+    if names_differ {
+        return true;
+    }
     let view_offsets = multicam_offsets(props);
     source.angles.iter().any(|angle| {
         let view_offset = view_offsets
@@ -3539,10 +3635,13 @@ pub fn multicam_props_differ_from_source(
 
 /// Render the Multicam section (T2505, migration 3.5.8): a
 /// "Multicam" collapsing section over a [`MulticamProps`] snapshot,
-/// sanitized first. Shows the source name, one row per angle (name,
-/// `• active` marker for the clip's angle, media id, and an editable
-/// sync-offset `DragValue`), an audio-mode selector (`Follow active
-/// angle` / `Fixed: {angle}` per angle), and [`MULTICAM_APPLY_NOTE`].
+/// sanitized first. Shows the source name, one row per angle
+/// (editable name `TextEdit` bound to the row's name — trimmed on
+/// commit, blank edits reverting to the previous name, T2537 —
+/// `• active` marker for the clip's angle, media id, and an
+/// editable sync-offset `DragValue`), an audio-mode selector
+/// (`Follow active angle` / `Fixed: {angle}` per angle), and
+/// [`MULTICAM_APPLY_NOTE`].
 ///
 /// Honest scope: this fn only edits view state — angles/offsets/audio
 /// mode live on `model::Project::multicam_sources`, so persistence is
@@ -3564,8 +3663,10 @@ pub fn render_multicam_section(ui: &mut egui::Ui, multicam: &mut MulticamProps) 
 /// Multicam controls without the section heading (factored out of
 /// [`render_multicam_section`] like the stabilization controls, so a
 /// future isolated wiring can head it without duplicating the body):
-/// source/angle display rows, per-angle offset `DragValue`s, and the
-/// audio-mode selector. Sanitizes first (idempotent).
+/// source/angle display rows (per-angle name `TextEdit` — T2537,
+/// sanitized via [`sanitize_multicam_angle_name`] on lost focus,
+/// the web card's blur/Enter commit — and offset `DragValue`s),
+/// and the audio-mode selector. Sanitizes first (idempotent).
 fn show_multicam_controls(ui: &mut egui::Ui, multicam: &mut MulticamProps) {
     sanitize_multicam_props(multicam);
     if multicam.source_name.is_empty() {
@@ -3585,16 +3686,30 @@ fn show_multicam_controls(ui: &mut egui::Ui, multicam: &mut MulticamProps) {
     }
     for row in &mut multicam.angles {
         ui.horizontal(|ui| {
-            let label = if row.name.is_empty() {
-                row.angle_id.clone()
-            } else {
-                row.name.clone()
-            };
-            ui.label(if row.is_active {
-                format!("{label} • active")
-            } else {
-                label
-            });
+            // Angle rename (T2537): the name is a single-line edit
+            // bound straight to the row; on lost focus (the web
+            // card's blur/Enter commit) it sanitizes via
+            // `sanitize_multicam_angle_name` against the name
+            // captured before this frame's edit — trimmed, with a
+            // blank edit reverting to that previous name. No click /
+            // no focus leaves the row untouched. A still-blank name
+            // (previous also blank) hints the angle id, matching
+            // the pre-T2537 label fallback.
+            let previous_name = row.name.clone();
+            let angle_id_hint = row.angle_id.clone();
+            let response = ui.add(
+                TextEdit::singleline(&mut row.name)
+                    .hint_text(angle_id_hint)
+                    .desired_width(120.0),
+            );
+            if response.lost_focus() {
+                row.name = sanitize_multicam_angle_name(&previous_name, &row.name);
+            }
+            response
+                .on_hover_text("Angle name — blank reverts to the previous name");
+            if row.is_active {
+                ui.label("• active");
+            }
             ui.label(egui::RichText::new(row.media_id.clone()).small().weak());
             let response = ui.add(
                 DragValue::new(&mut row.offset_sec)
@@ -9849,6 +9964,18 @@ mod tests {
         assert_eq!(offsets["angle_a"], 0.0);
         assert_eq!(offsets["angle_b"], 2.5);
 
+        // Name map (T2537): every row, keyed by angle id, trimmed.
+        let names = multicam_angle_names(&props);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names["angle_a"], "Cam A");
+        assert_eq!(names["angle_b"], "Cam B");
+        let mut untrimmed = props.clone();
+        untrimmed.angles[0].name = "  Cam A  ".to_string();
+        untrimmed.angles[1].name = "   ".to_string();
+        let names = multicam_angle_names(&untrimmed);
+        assert_eq!(names["angle_a"], "Cam A");
+        assert_eq!(names["angle_b"], "");
+
         // Freshly resolved snapshot does not differ from its source.
         assert!(!multicam_props_differ_from_source(&props, &source));
 
@@ -9863,6 +9990,27 @@ mod tests {
             crate::multicam::MulticamAudioMode::Fixed { angle_id: "angle_a".to_string() };
         assert!(multicam_props_differ_from_source(&edited, &source));
 
+        // Rename-only edit differs (T2537) — offsets/audio untouched.
+        let mut edited = props.clone();
+        edited.angles[0].name = "Wide".to_string();
+        assert!(multicam_props_differ_from_source(&edited, &source));
+
+        // A rename that only adds surrounding whitespace does not
+        // differ (both sides compare trimmed).
+        let mut edited = props.clone();
+        edited.angles[0].name = "  Cam A  ".to_string();
+        assert!(!multicam_props_differ_from_source(&edited, &source));
+
+        // A blank rename edit does not differ: it keeps the source
+        // (previous) name per `sanitize_multicam_angle_name`, exactly
+        // the web card's blank-commit no-op.
+        let mut edited = props.clone();
+        edited.angles[0].name = String::new();
+        assert!(!multicam_props_differ_from_source(&edited, &source));
+        let mut edited = props.clone();
+        edited.angles[0].name = "   ".to_string();
+        assert!(!multicam_props_differ_from_source(&edited, &source));
+
         // Unresolved snapshot never differs (nothing seeded to
         // persist), and neither does a snapshot for another source.
         let unresolved = multicam_props_from_model_clip(&multicam_tagged_model_clip())
@@ -9873,7 +10021,8 @@ mod tests {
         assert!(!multicam_props_differ_from_source(&props, &other));
 
         // Unknown-angle rows are ignored (the pure op's knock-out
-        // rule); a source angle with no row differs unless at 0.0.
+        // rule) — for offsets and names alike (T2537); a source
+        // angle with no row differs unless at 0.0 (offset rule).
         let mut edited = props.clone();
         edited.angles.push(MulticamAngleRow {
             angle_id: "ghost".to_string(),
@@ -9883,9 +10032,34 @@ mod tests {
             is_active: false,
         });
         assert!(!multicam_props_differ_from_source(&edited, &source));
+        edited.angles.last_mut().expect("ghost row").name = "Renamed ghost".to_string();
+        assert!(!multicam_props_differ_from_source(&edited, &source));
         let mut edited = props.clone();
         edited.angles.retain(|row| row.angle_id != "angle_b");
         assert!(multicam_props_differ_from_source(&edited, &source));
+    }
+
+    #[test]
+    fn multicam_angle_name_sanitize_blank_keeps_previous() {
+        // Non-blank edit wins, trimmed (the web card's commit trim).
+        assert_eq!(sanitize_multicam_angle_name("Cam A", "Cam B"), "Cam B");
+        assert_eq!(sanitize_multicam_angle_name("Cam A", "  Cam B  "), "Cam B");
+        // Blank edits (empty or whitespace-only) keep the previous
+        // name (trimmed) — the web blank-commit no-op.
+        assert_eq!(sanitize_multicam_angle_name("Cam A", ""), "Cam A");
+        assert_eq!(sanitize_multicam_angle_name("Cam A", "   "), "Cam A");
+        assert_eq!(sanitize_multicam_angle_name("  Cam A  ", ""), "Cam A");
+        // Both blank stays blank (creation-time media-derived
+        // defaulting is unreachable from an existing row — see the
+        // helper docs); the section displays the angle id instead.
+        assert_eq!(sanitize_multicam_angle_name("", ""), "");
+        assert_eq!(sanitize_multicam_angle_name("", "  "), "");
+        assert_eq!(sanitize_multicam_angle_name("", "Cam X"), "Cam X");
+        // Interior whitespace is preserved verbatim.
+        assert_eq!(
+            sanitize_multicam_angle_name("Cam A", "Wide  Shot"),
+            "Wide  Shot"
+        );
     }
 
     #[test]
@@ -9936,6 +10110,10 @@ mod tests {
         assert_eq!(props.angles[1].offset_sec, 0.0); // -0.0 -> 0.0
         assert!(props.angles[1].offset_sec.is_sign_positive());
         assert!(props.angles[1].is_active);
+        // Names trim-only in `sanitize_multicam_props`: a blank name
+        // stays blank here (no previous known); the keep-previous
+        // revert is `sanitize_multicam_angle_name`'s (tested above).
+        assert_eq!(props.angles[1].name, "");
         assert_eq!(
             props.audio_mode,
             crate::multicam::MulticamAudioMode::Fixed {
@@ -9987,7 +10165,9 @@ mod tests {
     #[test]
     fn multicam_section_and_inspector_wiring_render_headless() {
         // Standalone section over a resolved snapshot: rendering
-        // alone (default-open after a warm-up frame) mutates nothing.
+        // alone (default-open after a warm-up frame) mutates nothing
+        // — including the per-angle name `TextEdit` (T2537), which
+        // only mutates its row on interaction/lost focus.
         let source = sample_multicam_source();
         let expected = multicam_props_from_source(&source, "angle_b");
         let mut props = expected.clone();

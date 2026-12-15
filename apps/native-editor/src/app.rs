@@ -154,6 +154,51 @@ struct ClipMediaRef {
     text_id: Option<String>,
 }
 
+/// Per-clip source template captured with a [`timeline::ClipClipboard`]
+/// snapshot (T2535): everything a paste needs to mint a faithful new
+/// model clip that the bare mirror [`timeline::TimelineClip`] cannot
+/// carry (it has no id/media link/in-point/volume). `None` fields mean
+/// the source mirror clip had no such backing (mirror-only rows), in
+/// which case paste falls back to [`model_clip_for_pool`] over the
+/// captured [`ClipMediaRef`] (the pool-add pattern).
+#[derive(Debug, Clone, PartialEq)]
+struct ClipClipboardSource {
+    /// Index-aligned glue of the copied mirror clip, cloned verbatim.
+    media: Option<ClipMediaRef>,
+    /// Full typed source clip (media clips only), cloned so paste
+    /// copies in/out points, volume, metadata, effects etc. verbatim
+    /// under a fresh id.
+    model_clip: Option<model::Clip>,
+    /// Typed source text clip (`project.text_clips`), when the copied
+    /// clip was a text clip with a model entry.
+    model_text_clip: Option<model::TextClip>,
+    /// Native source text clip (the app text view), when copied.
+    text_clip: Option<text_clip::TextClip>,
+}
+
+/// App-side clip clipboard (T2535, MIGRATION 3.4.14): the detached
+/// `timeline` snapshot produced by
+/// [`timeline::copy_clips_to_clipboard`] (ascending-index, verbatim
+/// clones) plus one [`ClipClipboardSource`] per stored clip, in the
+/// same order. The lib clipboard is `Clone` data, not `Copy`, and it
+/// carries no model identity, hence this wrapper stored as
+/// `Option<AppClipClipboard>` on the app (`None` in `blank`, and
+/// after an empty copy the paste side treats it as empty).
+#[derive(Debug, Clone, PartialEq)]
+struct AppClipClipboard {
+    /// Lib detached snapshot consumed by
+    /// [`timeline::paste_clips_from_clipboard`] at paste time.
+    clips: timeline::ClipClipboard,
+    /// Model/media templates aligned 1:1 with `clips.clips`.
+    sources: Vec<ClipClipboardSource>,
+}
+
+impl AppClipClipboard {
+    fn is_empty(&self) -> bool {
+        self.clips.clips.is_empty()
+    }
+}
+
 /// Source of the frames an export renders (T709): one visual clip's
 /// media file plus the timeline/source offset mapping for it. Captured
 /// by value into the export frame provider, so a later selection change
@@ -1285,12 +1330,19 @@ enum AppShortcut {
     Undo,
     Redo,
     // T2190 (AUDIT-SHELL-1x 1.5): only chords whose backing action
-    // already exists are classified. Cut/Copy/Paste have no clip
-    // clipboard in `timeline`/`app` yet, so Ctrl+X/C/V stay
-    // unclassified (their Edit items are disabled, see `menu_bar`).
+    // already exists are classified.
     New,
     SelectAll,
     ToggleCollab,
+    // T2535 (MIGRATION 3.4.14): the detached `timeline` clip
+    // clipboard landed (T2195), so Ctrl+X/C/V classify to the same
+    // fns the Edit menu calls. No Shift forms: the web Edit menu
+    // has no paste-overwrite item (its Clip-menu "Paste insert"
+    // ⇧⌘V is a ripple insert, not wired here), so plain Paste is
+    // the non-ripple insert.
+    Cut,
+    Copy,
+    Paste,
 }
 
 /// Classify a key press as an app-level chord, or `None`.
@@ -1301,7 +1353,8 @@ enum AppShortcut {
 /// count — and Alt never matches. Shift is required for Save-As and
 /// for the Shift+Z redo form, and is rejected for the plain
 /// Open/Export/Y-redo chords (and the T2190 plain New/SelectAll/
-/// ToggleCollab chords), so e.g. bare `S` (split-adjacent/wash)
+/// ToggleCollab chords plus the T2535 plain Cut/Copy/Paste
+/// chords), so e.g. bare `S` (split-adjacent/wash)
 /// and `Ctrl+Alt+S` do nothing here.
 fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppShortcut> {
     let command = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
@@ -1319,6 +1372,9 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
         egui::Key::N if !modifiers.shift => Some(AppShortcut::New),
         egui::Key::A if !modifiers.shift => Some(AppShortcut::SelectAll),
         egui::Key::J if !modifiers.shift => Some(AppShortcut::ToggleCollab),
+        egui::Key::X if !modifiers.shift => Some(AppShortcut::Cut),
+        egui::Key::C if !modifiers.shift => Some(AppShortcut::Copy),
+        egui::Key::V if !modifiers.shift => Some(AppShortcut::Paste),
         _ => None,
     }
 }
@@ -2946,17 +3002,39 @@ pub(crate) fn multicam_create_dialog_validation(
 /// [`decode_mono_f32`]), correlate against the first path with
 /// web's defaults, and accept only when every confidence clears
 /// [`audio_sync_offsets_or_fallback`]'s gate. Returns
-/// `(offsets, confidences)` per angle in path order (reference
-/// first), or `None` when any path is missing/undecodable
-/// (ffmpeg absent included) or the gate refuses — callers then
-/// fall back to their manual inputs and say so. Accepted offsets
-/// are a-b (`audio-sync.ts:11-14`), exactly the
-/// `MulticamAngle::offset` convention, fed verbatim with no
-/// negation. Runs synchronously on the caller's thread, like
-/// the T2521 block it factors out of create-from-selection.
+/// `(offsets, confidences, drift_models)` per angle in path
+/// order (reference first), or `None` when any path is
+/// missing/undecodable (ffmpeg absent included) or the gate
+/// refuses — callers then fall back to their manual inputs and
+/// say so. Accepted offsets are a-b (`audio-sync.ts:11-14`),
+/// exactly the `MulticamAngle::offset` convention, fed verbatim
+/// with no negation. Runs synchronously on the caller's thread,
+/// like the T2521 block it factors out of create-from-selection.
+///
+/// Drift (T2536, closing the T2515/T2524 app-caller gap): in the
+/// same per-angle loop that measures each constant offset, also
+/// run `analyze_multicam_drift` over the same decoded samples —
+/// already at one common rate for every angle (8 kHz from
+/// [`decode_mono_f32`]; web likewise prepares every angle to a
+/// single common rate in `prepareMulticamAnalysisAudio`,
+/// `multicam-workflow.ts:50-68,170-176`) — with web's default
+/// options (all-`None` `MulticamDriftAnalysisOptions`: 5 s blocks
+/// every 300 s, 2 s search, 400 Hz analysis rate). A model is
+/// surfaced only when its confidence is `> 0` — web's method
+/// selection at `multicam-workflow.ts:214`
+/// (`model.confidence > 0 ? "audio" : "manual"`); the reference
+/// entry is always `None`, and every entry is discarded when the
+/// constant-offset gate refuses (gate semantics unchanged).
+/// Callers apply the models to the created source via
+/// [`apply_drift_models`] before storing it; drift is an
+/// invisible enhancement — no status string changes either way.
 pub(crate) fn multicam_audio_sync_attempt(
     paths: &[Option<PathBuf>],
-) -> Option<(Vec<f64>, Vec<f64>)> {
+) -> Option<(
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Option<crate::multicam::MulticamDriftModel>>,
+)> {
     let reference_path = paths.first().and_then(|path| path.as_ref())?;
     let reference_samples = decode_mono_f32(
         reference_path,
@@ -2964,6 +3042,7 @@ pub(crate) fn multicam_audio_sync_attempt(
         MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
     )?;
     let mut results: Vec<(f64, f64)> = vec![(0.0, 1.0)];
+    let mut drift_models: Vec<Option<crate::multicam::MulticamDriftModel>> = vec![None];
     for path in paths.iter().skip(1) {
         let path = path.as_ref()?;
         let samples = decode_mono_f32(
@@ -2979,10 +3058,49 @@ pub(crate) fn multicam_audio_sync_attempt(
             &crate::multicam::AudioOffsetOptions::default(),
         );
         results.push((result.offset_seconds, result.confidence));
+        let model = crate::multicam::analyze_multicam_drift(
+            &reference_samples,
+            &samples,
+            f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
+            &crate::multicam::MulticamDriftAnalysisOptions::default(),
+        );
+        drift_models.push((model.confidence > 0.0).then_some(model));
     }
     let offsets = audio_sync_offsets_or_fallback(&results)?;
     let confidences = results.iter().map(|(_, confidence)| *confidence).collect();
-    Some((offsets, confidences))
+    Some((offsets, confidences, drift_models))
+}
+
+/// Apply per-angle drift models to a freshly created source
+/// (T2536; the store half of T2524): each `Some` model is handed
+/// to `crate::multicam::apply_drift_analysis`, which negates the
+/// intercept/slope into the angle's drift fields — do not negate
+/// again here — and leaves `angle.offset` untouched, so the drift
+/// layers on top of the constant offset from
+/// `find_audio_offset_with_options` (the caller must not also
+/// fold the model intercept into `offset`; web's legacy workflow
+/// does fold it at `multicam-workflow.ts:255`, which T2524's
+/// contract forbids for this source shape). `None` entries,
+/// unknown angle ids, and models `apply_drift_analysis` refuses
+/// (zero/non-finite confidence or non-finite intercept/slope)
+/// are skipped silently; the constant offsets already created
+/// stand. Returns how many models were applied. Pure: callers
+/// apply the models on the created `MulticamSource` value before
+/// storing it in the project.
+pub(crate) fn apply_drift_models(
+    source: &mut crate::multicam::MulticamSource,
+    models: &[(String, Option<crate::multicam::MulticamDriftModel>)],
+) -> usize {
+    let mut applied = 0;
+    for (angle_id, model) in models {
+        let Some(model) = model else {
+            continue;
+        };
+        if crate::multicam::apply_drift_analysis(source, angle_id, model).is_ok() {
+            applied += 1;
+        }
+    }
+    applied
 }
 
 /// Shared create-tail mapping for both create flows (T2525):
@@ -3347,6 +3465,13 @@ pub struct NativeEditorApp {
     /// Mirror clips painted by `timeline::timeline_ui`.
     pub timeline_clips: Vec<timeline::TimelineClip>,
     clip_media: Vec<ClipMediaRef>,
+    /// Detached clip clipboard for Edit Cut/Copy/Paste (T2535,
+    /// MIGRATION 3.4.14): the `timeline::ClipClipboard` snapshot
+    /// plus per-clip model/media templates (see
+    /// [`AppClipClipboard`]). `None` in `blank` until the first
+    /// copy/cut; cleared on `rebuild_from_project` (the templates
+    /// belong to the replaced project). Not persisted.
+    clip_clipboard: Option<AppClipClipboard>,
     /// Canonical transport (see module docs for the preview bridge).
     pub transport: transport::TransportState,
     /// Zoom state for `transport::handle_shortcuts`; synced with
@@ -4021,6 +4146,8 @@ impl NativeEditorApp {
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
             clip_media: Vec::new(),
+            // T2535: no copied clips at construction.
+            clip_clipboard: None,
             transport: transport::TransportState::default(),
             timeline_view: transport::TimelineViewState::default(),
             media_pool: media_pool::MediaPool::new(),
@@ -5220,37 +5347,50 @@ impl NativeEditorApp {
                         self.do_redo();
                     }
                     ui.separator();
-                    // T2190 (AUDIT-SHELL-1x 1.4): Cut/Copy/Paste are
-                    // shown but DISABLED — honest follow-up, not fake
-                    // actions. Evidence: no clip clipboard exists in
-                    // `timeline.rs` or here (grep for
-                    // `clipboard`/`fn cut|copy|paste` found none; the
-                    // timeline docs note multi-clip edits over
-                    // `selection_set` remain a follow-up). Wire these
-                    // (plus Ctrl+X/C/V in `app_shortcut_for`) only
-                    // once a real clip clipboard lands. No chord hint
-                    // is shown, so the labels do not imply they work.
-                    ui.add_enabled(
-                        false,
-                        egui::Button::new(format!(
-                            "{} (unavailable)",
-                            self.i18n.t("Cut", &[])
-                        )),
-                    );
-                    ui.add_enabled(
-                        false,
-                        egui::Button::new(format!(
-                            "{} (unavailable)",
-                            self.i18n.t("Copy", &[])
-                        )),
-                    );
-                    ui.add_enabled(
-                        false,
-                        egui::Button::new(format!(
-                            "{} (unavailable)",
-                            self.i18n.t("Paste", &[])
-                        )),
-                    );
+                    // T2535 (MIGRATION 3.4.14; replaces the T2190
+                    // disabled stubs): Cut/Copy/Paste are backed by
+                    // the detached `timeline` clip clipboard plus
+                    // per-clip model templates (`paste_clips` /
+                    // `copy_selected_clips` / `cut_selected_clips`,
+                    // shared with Ctrl+X/C/V in `app_shortcut_for`).
+                    // Cut/Copy enable only with a selection, Paste
+                    // only with a non-empty clipboard.
+                    if ui
+                        .add_enabled(
+                            self.clipboard_can_copy(),
+                            egui::Button::new(format!(
+                                "{}  Ctrl+X",
+                                self.i18n.t("Cut", &[])
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.cut_selected_clips();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.clipboard_can_copy(),
+                            egui::Button::new(format!(
+                                "{}  Ctrl+C",
+                                self.i18n.t("Copy", &[])
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.copy_selected_clips();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.clipboard_can_paste(),
+                            egui::Button::new(format!(
+                                "{}  Ctrl+V",
+                                self.i18n.t("Paste", &[])
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.paste_clips();
+                    }
                     // Select All (T2190): no dedicated `select_all`
                     // helper exists in `timeline.rs`, but its
                     // `SelectionSet` primitives do (`clear` +
@@ -10591,10 +10731,12 @@ impl NativeEditorApp {
         // (shared with the T2525 dialog; its doc carries the a-b
         // sign convention). Any refusal leaves the manual inputs
         // untouched.
-        let (accepted_audio_offsets, audio_confidences) =
+        let (accepted_audio_offsets, audio_confidences, drift_models) =
             match multicam_audio_sync_attempt(&pick_paths) {
-                Some((offsets, confidences)) => (Some(offsets), Some(confidences)),
-                None => (None, None),
+                Some((offsets, confidences, models)) => {
+                    (Some(offsets), Some(confidences), models)
+                }
+                None => (None, None, Vec::new()),
             };
         let use_audio_sync = accepted_audio_offsets.is_some();
         if let Some(audio_offsets) = &accepted_audio_offsets {
@@ -10646,7 +10788,7 @@ impl NativeEditorApp {
             },
             None,
         );
-        let source = match crate::multicam::create_multicam_source(
+        let mut source = match crate::multicam::create_multicam_source(
             &media,
             &existing_sources,
             &options,
@@ -10659,6 +10801,18 @@ impl NativeEditorApp {
                 return false;
             }
         };
+        // T2536 drift (T2524 contract): layer each accepted
+        // angle's drift model onto the created source before it
+        // is stored below. Negation lives in
+        // `apply_drift_analysis`; the constant offsets above stay
+        // as `angle.offset`. Skips are silent and the status
+        // strings further down are unchanged either way — drift
+        // is an invisible enhancement over the accepted sync.
+        if use_audio_sync {
+            let models: Vec<(String, Option<crate::multicam::MulticamDriftModel>)> =
+                angle_ids.iter().cloned().zip(drift_models).collect();
+            apply_drift_models(&mut source, &models);
+        }
         let source_name = source.name.clone();
         let source_id = source.id.clone();
         let created_audio = source.audio.clone();
@@ -10927,14 +11081,16 @@ impl NativeEditorApp {
         let requested_audio = self.multicam_create_dialog.sync == MulticamCreateSync::Audio;
         let mut use_audio_sync = false;
         let mut audio_confidences: Option<Vec<f64>> = None;
+        let mut drift_models: Vec<Option<crate::multicam::MulticamDriftModel>> = Vec::new();
         if requested_audio {
-            if let Some((audio_offsets, confidences)) =
+            if let Some((audio_offsets, confidences, models)) =
                 multicam_audio_sync_attempt(&media_paths)
             {
                 for (input, offset) in inputs.iter_mut().zip(audio_offsets.iter()) {
                     input.audio_offset = Some(*offset);
                 }
                 audio_confidences = Some(confidences);
+                drift_models = models;
                 use_audio_sync = true;
             }
         }
@@ -10975,7 +11131,7 @@ impl NativeEditorApp {
             },
             self.multicam_create_dialog.audio_angle.as_deref(),
         );
-        let source = match crate::multicam::create_multicam_source(
+        let mut source = match crate::multicam::create_multicam_source(
             &media,
             &existing_sources,
             &options,
@@ -10988,6 +11144,18 @@ impl NativeEditorApp {
                 return false;
             }
         };
+        // T2536 drift (T2524 contract): layer each accepted
+        // angle's drift model onto the created source before it
+        // is stored below. Negation lives in
+        // `apply_drift_analysis`; the constant offsets above stay
+        // as `angle.offset`. Skips are silent and the status
+        // strings below are unchanged either way — drift is an
+        // invisible enhancement over the accepted sync.
+        if use_audio_sync {
+            let models: Vec<(String, Option<crate::multicam::MulticamDriftModel>)> =
+                angle_ids.iter().cloned().zip(drift_models).collect();
+            apply_drift_models(&mut source, &models);
+        }
         let source_name = source.name.clone();
         let source_id = source.id.clone();
         let Some(file) = self.project_file.as_mut() else {
@@ -12801,7 +12969,9 @@ impl NativeEditorApp {
         // (multi-track, gaps/overlaps, unsupported features…) is a
         // named `stage 'extract'` failure with NO spawn and NO
         // silent fallback to single-clip. Caption burn-in on this
-        // path stays the spec §10.5 binding reject (Phase 3). An
+        // path is threaded via the plan carrier in
+        // `start_native_export` (T2534), probe-gated in the queue
+        // runner. An
         // *eligible* extraction goes to `start_native_export`
         // (T1561): the T1535 queue runner
         // (`run_next_in_background_native`, spec §6 progress weights
@@ -12811,14 +12981,6 @@ impl NativeEditorApp {
         // legacy one below. No typed project → the legacy provider
         // path, unchanged.
         if self.project_file.is_some() {
-            if self.export_dialog.burn_in_captions {
-                let message = "stage 'extract': caption burn-in is not \
-                               supported on the native export path yet"
-                    .to_string();
-                self.export_dialog.result = Some(Err(message.clone()));
-                self.status_line = format!("Export failed: {message}");
-                return;
-            }
             // Flush mirror edits so extraction sees the timeline as
             // shown (mirrors the templates/autosave flush precedent).
             self.sync_typed_from_mirror();
@@ -12841,8 +13003,8 @@ impl NativeEditorApp {
             // app timeline duration (`export_duration_sec`, the same
             // helper the legacy branch below uses) and extract
             // ranged; with no bound set the plain extractor call is
-            // kept byte-identical. The caption burn-in reject above
-            // stays first, before any extraction either way.
+            // kept byte-identical. Caption burn-in attaches later in
+            // `start_native_export` (T2534) either way.
             let export_range = if self.export_dialog.range_in_sec.is_some()
                 || self.export_dialog.range_out_sec.is_some()
             {
@@ -13240,10 +13402,44 @@ impl NativeEditorApp {
             };
             plan = plan.with_sei_schedule(Some(schedule));
         }
+        // Caption burn-in carrier (T2534): when the dialog toggle is
+        // on, attach the typed project's cues + panel ASS style to
+        // the plan (probe-gated in the queue runner). Empty cue list
+        // fails like the SEI gate above: nothing enqueued. The
+        // queued re-export path (`NativeExportPlan::from(tuple)`)
+        // stays dormant: the toggle is dialog-state-only and not
+        // persisted in job settings, so it cannot be recovered
+        // there.
+        if self.export_dialog.burn_in_captions {
+            let cues: Vec<crate::captions::CaptionCueView> = self
+                .project_file
+                .as_ref()
+                .map(|f| {
+                    f.project
+                        .timeline
+                        .subtitles
+                        .iter()
+                        .map(crate::captions::CaptionCueView::from_model)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cues.is_empty() {
+                let error =
+                    "The caption track has no captions to burn in.".to_string();
+                self.export_dialog.result = Some(Err(error.clone()));
+                self.status_line = format!("Export failed: {error}");
+                return;
+            }
+            plan = plan.with_burn_in(crate::export_queue::BurnInPlan::from_enabled(
+                true,
+                cues,
+                self.captions_panel.ass_style.clone(),
+            ));
+        }
+        let burn_in_on = plan.burn_in.is_some();
         // §9 start-status counts, computed before `plan` moves into
-        // the worker call: "{n} clips{, with audio} — native
-        // timeline export". The ", captions burned in" clause never
-        // applies here: burn-in was rejected above (§10.5, Phase 3).
+        // the worker call: "{n} clips{, with audio}{, captions
+        // burned in} — native timeline export".
         let clip_scope = if plan.audio_clips.is_empty() {
             format!("{} clips", plan.video_clips.len())
         } else {
@@ -13299,8 +13495,10 @@ impl NativeEditorApp {
                 self.export_runner = Some(runner);
                 self.export_handle = Some(handle);
                 self.export_job_id = Some(job_id);
-                self.status_line =
-                    format!("Exporting {output} ({clip_scope} — native timeline export)");
+                self.status_line = format!(
+                    "Exporting {output} ({clip_scope}{} — native timeline export)",
+                    if burn_in_on { ", captions burned in" } else { "" }
+                );
                 // §S3.2 write-back, as on the legacy start above:
                 // remember this export's directory for the next
                 // dialog open; a bare file name leaves it alone.
@@ -14626,6 +14824,10 @@ impl NativeEditorApp {
         self.timeline_clips.clear();
         self.clip_media.clear();
         self.text_clips.clear();
+        // T2535: the clipboard's model/media templates belong to the
+        // replaced project — drop it so a paste cannot transplant
+        // clips (or dangling media ids) into the new one.
+        self.clip_clipboard = None;
         self.selected_clip = None;
         self.inspector_props = None;
         self.inspector_synced_to = None;
@@ -17610,6 +17812,43 @@ impl NativeEditorApp {
                         }
                     }
                 }
+                // T2537: angle renames — mutate the stored source's
+                // angle names for changed ids (trimmed, non-blank; a
+                // blank edit keeps the previous/source name per
+                // `inspector::sanitize_multicam_angle_name` and is
+                // skipped here).
+                let names = inspector::multicam_angle_names(p);
+                let names_differ = s.angles.iter().any(|a| {
+                    let edited = names.get(&a.id).map(|n| n.trim()).unwrap_or("");
+                    !edited.is_empty() && edited != a.name.trim()
+                });
+                if names_differ {
+                    let mut rename_applied = false;
+                    if let Some(f) = self.project_file.as_mut() {
+                        if let Some(s2) = f
+                            .project
+                            .multicam_sources
+                            .iter_mut()
+                            .find(|x| x.id == p.source_id)
+                        {
+                            for angle in &mut s2.angles {
+                                if let Some(new_name) = names.get(&angle.id) {
+                                    let new_name = new_name.trim();
+                                    if !new_name.is_empty() {
+                                        angle.name = new_name.to_string();
+                                    }
+                                }
+                            }
+                            rename_applied = true;
+                        }
+                    }
+                    if rename_applied {
+                        multicam_applied = true;
+                        if !transition_applied {
+                            self.mark_dirty();
+                        }
+                    }
+                }
                 if p.audio_mode != s.audio {
                     multicam_applied =
                         self.set_multicam_audio_mode_for_source(&p.source_id, p.audio_mode.clone())
@@ -18098,6 +18337,588 @@ impl NativeEditorApp {
         self.status_line = format!("Selected all {} clips", self.timeline_clips.len());
     }
 
+    // -- clip clipboard (T2535, MIGRATION 3.4.14) ---------------------------
+    //
+    // Lib semantics followed exactly (T2195, `timeline.rs`):
+    // `copy_clips_to_clipboard` stores verbatim clones in ascending
+    // slice-index order; `paste_clips_from_clipboard` re-bases the
+    // earliest copied clip onto the target time preserving relative
+    // offsets, and with `track_override: None` preserves each copied
+    // clip's track. Web paste (`useKeyboardShortcuts.ts` "editing.paste")
+    // likewise pastes at the playhead, and its `copyClips` strips the
+    // media `groupId` so a pasted linked pair re-links to itself only;
+    // the lib paste preserves `group_id` verbatim and warns the caller
+    // to unlink, which `paste_clips` does by reminting collided groups.
+    // Web "Paste insert" (Clip menu, ⇧⌘V) is a ripple insert and there
+    // is no Edit-menu paste-overwrite, so native Paste is the
+    // non-ripple insert: `timeline_ops::insert_clip_at(.., false)`
+    // (the `add_pool_item_at` mirror insert — overlaps reject, nothing
+    // shifts) applied atomically over the whole clipboard, and no
+    // Shift+Paste chord/item is wired.
+
+    /// Indices the clip clipboard acts on: union of the
+    /// multi-selection set and both primary mirrors
+    /// (`selected_clip` / `timeline.selected`, set independently by
+    /// some paths/tests), expanded through the linked group when
+    /// `timeline.linked_selection` is on (web `editing.copy` copies
+    /// `getLinkedTimelineSelection(...)`), in-range, sorted/deduped.
+    fn clipboard_selection_indices(&self) -> Vec<usize> {
+        let primaries: Vec<usize> = [self.selected_clip, self.timeline.selected]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut indices = self.timeline.selection_set.selected_sorted();
+        indices.extend(primaries.iter().copied());
+        if self.timeline.linked_selection {
+            for &primary in &primaries {
+                indices.extend(timeline::linked_indices(
+                    &self.timeline_clips,
+                    Some(primary),
+                ));
+            }
+        }
+        indices.retain(|&idx| idx < self.timeline_clips.len());
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Whether Cut/Copy should be enabled (a selection exists).
+    fn clipboard_can_copy(&self) -> bool {
+        !self.clipboard_selection_indices().is_empty()
+    }
+
+    /// Whether Paste should be enabled (clipboard is non-empty).
+    fn clipboard_can_paste(&self) -> bool {
+        self.clip_clipboard
+            .as_ref()
+            .is_some_and(|clipboard| !clipboard.is_empty())
+    }
+
+    /// Capture the model/media templates for mirror clip `idx` (see
+    /// [`ClipClipboardSource`]); pure read.
+    fn clipboard_source_for(&self, idx: usize) -> ClipClipboardSource {
+        let media = self.clip_media.get(idx).cloned();
+        let model_clip_id = media
+            .as_ref()
+            .and_then(|meta| meta.model_clip_id.clone());
+        let model_clip = model_clip_id.as_deref().and_then(|cid| {
+            self.project_file.as_ref().and_then(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|track| track.clips.iter())
+                    .find(|clip| clip.id == cid)
+                    .cloned()
+            })
+        });
+        let text_id = match &media {
+            Some(meta) => meta.text_id.clone().or_else(|| {
+                if meta.kind == inspector::ClipKind::Text {
+                    meta.model_clip_id.clone()
+                } else {
+                    None
+                }
+            }),
+            None => None,
+        };
+        let text_clip = text_id.as_deref().and_then(|tid| {
+            self.text_clips
+                .iter()
+                .find(|clip| clip.id == tid)
+                .cloned()
+        });
+        let model_text_clip = text_id.as_deref().and_then(|tid| {
+            self.project_file.as_ref().and_then(|f| {
+                f.project
+                    .text_clips
+                    .as_ref()
+                    .and_then(|clips| clips.iter().find(|clip| clip.id == tid).cloned())
+            })
+        });
+        ClipClipboardSource {
+            media,
+            model_clip,
+            model_text_clip,
+            text_clip,
+        }
+    }
+
+    /// Snapshot `indices` into the app clipboard via the lib
+    /// [`timeline::copy_clips_to_clipboard`] (plus the per-clip model
+    /// templates the mirror cannot carry). Returns `false` (existing
+    /// clipboard kept, no dirty) when nothing valid was copied.
+    /// Selection-only: never marks dirty.
+    fn copy_clips_from_selection_indices(&mut self, indices: &[usize]) -> bool {
+        let clips = timeline::copy_clips_to_clipboard(&self.timeline_clips, indices);
+        if clips.clips.is_empty() {
+            self.status_line = "Nothing to copy: select a clip first".to_string();
+            return false;
+        }
+        // The lib stores valid indices ascending/deduped; rebuild the
+        // same list so `sources` stays 1:1 with `clips.clips`.
+        let mut valid: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&idx| idx < self.timeline_clips.len())
+            .collect();
+        valid.sort_unstable();
+        valid.dedup();
+        debug_assert_eq!(valid.len(), clips.clips.len());
+        let sources: Vec<ClipClipboardSource> =
+            valid.iter().map(|&idx| self.clipboard_source_for(idx)).collect();
+        let count = clips.clips.len();
+        self.clip_clipboard = Some(AppClipClipboard { clips, sources });
+        self.status_line = format!(
+            "Copied {count} clip{}",
+            if count == 1 { "" } else { "s" }
+        );
+        true
+    }
+
+    /// Copy the current selection (Edit > Copy / Ctrl+C).
+    fn copy_selected_clips(&mut self) -> bool {
+        let indices = self.clipboard_selection_indices();
+        self.copy_clips_from_selection_indices(&indices)
+    }
+
+    /// Delete the mirror clips at `indices` (descending, so earlier
+    /// indices stay valid), mirroring the editor delete outcome:
+    /// `timeline::delete_selected` removes the mirror clip (locked
+    /// tracks are skipped, in-progress drags repaired by that op),
+    /// the index-aligned `clip_media` row and any text view/model
+    /// entry go too, the typed media clip is removed when no
+    /// surviving mirror still references its (possibly shared) id,
+    /// then selection clears, undo resets + re-syncs, and the
+    /// project is dirtied last (model write-back before
+    /// `mark_dirty`). Returns how many clips were removed.
+    fn delete_clips_at_indices(&mut self, indices: &[usize]) -> usize {
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&idx| idx < self.timeline_clips.len())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut deleted = 0usize;
+        for &idx in sorted.iter().rev() {
+            let Some(clip) = self.timeline_clips.get(idx).cloned() else {
+                continue;
+            };
+            if !self.timeline.can_edit_track(clip.track) {
+                continue;
+            }
+            let media = self.clip_media.get(idx).cloned();
+            self.timeline.selected = Some(idx);
+            if !timeline::delete_selected(&mut self.timeline, &mut self.timeline_clips) {
+                continue;
+            }
+            deleted += 1;
+            if idx < self.clip_media.len() {
+                self.clip_media.remove(idx);
+            }
+            let text_id = match &media {
+                Some(meta) => meta.text_id.clone().or_else(|| {
+                    if meta.kind == inspector::ClipKind::Text {
+                        meta.model_clip_id.clone()
+                    } else {
+                        None
+                    }
+                }),
+                None => None,
+            };
+            if let Some(tid) = text_id {
+                self.text_clips.retain(|text| text.id != tid);
+                if let Some(f) = &mut self.project_file {
+                    let _ = text_clip::remove_text_from_project(&mut f.project, &tid);
+                }
+            } else if let Some(cid) =
+                media.as_ref().and_then(|meta| meta.model_clip_id.clone())
+            {
+                // Split/duplicate clones share one model id; only drop
+                // the typed clip once no mirror references it any more.
+                let still_referenced = self
+                    .clip_media
+                    .iter()
+                    .any(|meta| meta.model_clip_id.as_deref() == Some(cid.as_str()));
+                if !still_referenced {
+                    if let Some(f) = &mut self.project_file {
+                        for track in &mut f.project.timeline.tracks {
+                            track.clips.retain(|model_clip| model_clip.id != cid);
+                        }
+                    }
+                }
+            }
+        }
+        if deleted > 0 {
+            timeline::clear_clip_selection(&mut self.timeline);
+            self.selected_clip = None;
+            self.inspector_props = None;
+            self.inspector_synced_to = None;
+            self.inspector_seeded_for = None;
+            self.undo_stack.clear();
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+        }
+        deleted
+    }
+
+    /// Cut = copy + delete (Edit > Cut / Ctrl+X): snapshots the
+    /// selected clips on editable tracks (web cut copies
+    /// `editableIds()` only), then deletes exactly those rows.
+    /// Returns `false` (clipboard and timeline untouched) when no
+    /// selected clip sits on an unlocked track.
+    fn cut_selected_clips(&mut self) -> bool {
+        let editable: Vec<usize> = self
+            .clipboard_selection_indices()
+            .into_iter()
+            .filter(|&idx| {
+                self.timeline_clips
+                    .get(idx)
+                    .is_some_and(|clip| self.timeline.can_edit_track(clip.track))
+            })
+            .collect();
+        if editable.is_empty() {
+            self.status_line =
+                "Nothing to cut: select a clip on an unlocked track first".to_string();
+            return false;
+        }
+        if !self.copy_clips_from_selection_indices(&editable) {
+            return false;
+        }
+        let deleted = self.delete_clips_at_indices(&editable);
+        if deleted == 0 {
+            self.status_line = "Nothing to cut: selected clips are on locked tracks".to_string();
+            return false;
+        }
+        self.status_line = format!(
+            "Cut {deleted} clip{}",
+            if deleted == 1 { "" } else { "s" }
+        );
+        true
+    }
+
+    /// Paste the clipboard at the playhead on the copied clips'
+    /// original tracks (Edit > Paste / Ctrl+V): rebased via
+    /// [`timeline::paste_clips_from_clipboard`] (earliest copied
+    /// clip at the playhead, relative offsets/tracks preserved),
+    /// collided link groups reminted so a pasted linked pair links
+    /// to itself only, then inserted atomically with
+    /// `timeline_ops::insert_clip_at(.., ripple = false)` (the
+    /// `add_pool_item_at` insert — a positive-length overlap or a
+    /// locked target track rejects the whole paste untouched).
+    /// Only after the mirror insert succeeds are new typed model
+    /// clips minted: a verbatim clone of the captured source clip
+    /// (in/out, volume, metadata, effects) under a fresh id with the
+    /// pasted timing/track, or [`model_clip_for_pool`] when the
+    /// source had no typed clip; text clips clone their native +
+    /// model text entries under a fresh text id. The selection
+    /// moves to the pasted clips, the undo mirror re-syncs, and the
+    /// project is dirtied last. Empty clipboard / invalid playhead
+    /// is a no-op apart from `status_line`.
+    fn paste_clips(&mut self) -> bool {
+        let Some(payload) = self.clip_clipboard.clone() else {
+            self.status_line = "Clipboard is empty: copy a clip first".to_string();
+            return false;
+        };
+        if payload.is_empty() || payload.sources.len() != payload.clips.clips.len() {
+            self.status_line = "Clipboard is empty: copy a clip first".to_string();
+            return false;
+        }
+        let at_sec = self.transport.playhead_sec as f32;
+        let mut scratch: Vec<timeline::TimelineClip> = Vec::new();
+        if timeline::paste_clips_from_clipboard(&payload.clips, &mut scratch, at_sec, None)
+            .is_empty()
+        {
+            self.status_line = "Cannot paste: invalid playhead position".to_string();
+            return false;
+        }
+        // Unlink from still-present sources: the lib preserves
+        // `group_id` verbatim, so remint each group that collides
+        // with a surviving clip (one fresh id per collided group
+        // keeps the pasted pair linked to each other).
+        let existing_groups: HashSet<String> = self
+            .timeline_clips
+            .iter()
+            .filter_map(|clip| clip.group_id.clone())
+            .filter(|group_id| !group_id.is_empty())
+            .collect();
+        let mut group_remap: BTreeMap<String, String> = BTreeMap::new();
+        for clip in &mut scratch {
+            if let Some(group_id) = clip.group_id.clone() {
+                if existing_groups.contains(&group_id) {
+                    let fresh = group_remap
+                        .entry(group_id)
+                        .or_insert_with(|| project_io::fresh_id("group"));
+                    clip.group_id = Some(fresh.clone());
+                }
+            }
+        }
+        if let Some(clip) = scratch
+            .iter()
+            .find(|clip| !clip.duration_sec.is_finite() || clip.duration_sec <= 0.0)
+        {
+            self.status_line = format!(
+                "Cannot paste \"{}\": copied clip has no duration",
+                clip.label
+            );
+            return false;
+        }
+        if let Some(clip) = scratch
+            .iter()
+            .find(|clip| !self.timeline.can_edit_track(clip.track))
+        {
+            self.status_line = format!(
+                "Cannot paste on {}: track is locked",
+                timeline::default_track_name(clip.track)
+            );
+            return false;
+        }
+        // Atomic mirror insert into a working copy: non-ripple
+        // `insert_clip_at` pushes at the end and rejects overlaps,
+        // so any failure leaves the live timeline (and the typed
+        // model, not yet touched) completely unchanged.
+        let old_len = self.timeline_clips.len();
+        let mut working = self.timeline_clips.clone();
+        for clip in &scratch {
+            if !crate::timeline_ops::insert_clip_at(
+                &mut working,
+                clip.clone(),
+                clip.start_sec,
+                false,
+            ) {
+                self.status_line = format!(
+                    "Cannot paste at {:.2}s on {}: overlaps an existing clip",
+                    clip.start_sec,
+                    timeline::default_track_name(clip.track)
+                );
+                return false;
+            }
+        }
+        if working.len() != old_len + scratch.len() {
+            self.status_line = "Cannot paste: could not place every copied clip".to_string();
+            return false;
+        }
+        let pasted_indices: Vec<usize> = (old_len..working.len()).collect();
+        self.timeline_clips = working;
+        // Materialise typed tracks up to the furthest pasted track
+        // (the `add_pool_item_at` pattern: filler Video tracks, each
+        // pasted track typed by its first pasted clip's kind).
+        let pasted_kinds: Vec<inspector::ClipKind> = payload
+            .sources
+            .iter()
+            .map(|source| {
+                if source.text_clip.is_some() || source.model_text_clip.is_some() {
+                    inspector::ClipKind::Text
+                } else {
+                    source
+                        .media
+                        .as_ref()
+                        .map(|meta| meta.kind)
+                        .unwrap_or(inspector::ClipKind::Video)
+                }
+            })
+            .collect();
+        if self.project_file.is_some() {
+            if let Some(max_track) = scratch.iter().map(|clip| clip.track).max() {
+                let mut kind_for_track: BTreeMap<usize, inspector::ClipKind> =
+                    BTreeMap::new();
+                for (clip, kind) in scratch.iter().zip(pasted_kinds.iter()) {
+                    kind_for_track.entry(clip.track).or_insert(*kind);
+                }
+                if let Some(f) = &mut self.project_file {
+                    while f.project.timeline.tracks.len() <= max_track {
+                        let i = f.project.timeline.tracks.len();
+                        let (track_type, track_name) = match kind_for_track.get(&i) {
+                            Some(kind) => {
+                                (track_type_for_kind(*kind), format!("{} {}", kind.label(), i))
+                            }
+                            None => (model::TrackType::Video, format!("Video {i}")),
+                        };
+                        f.project
+                            .timeline
+                            .tracks
+                            .push(empty_track(format!("track-{}", i + 1), track_type, track_name));
+                    }
+                }
+            }
+        }
+        // Mint one model clip + `clip_media` row per pasted clip.
+        let mut new_media_refs: Vec<ClipMediaRef> = Vec::with_capacity(scratch.len());
+        for (i, pasted) in scratch.iter().enumerate() {
+            let source = &payload.sources[i];
+            let is_text = source.text_clip.is_some()
+                || source.model_text_clip.is_some()
+                || matches!(
+                    source.media.as_ref().map(|meta| meta.kind),
+                    Some(inspector::ClipKind::Text)
+                );
+            if is_text {
+                let new_text_id = loop {
+                    let candidate = project_io::fresh_id("text");
+                    let in_native = self.text_clips.iter().any(|c| c.id == candidate);
+                    let in_model = self.project_file.as_ref().is_some_and(|f| {
+                        f.project
+                            .text_clips
+                            .as_ref()
+                            .is_some_and(|clips| clips.iter().any(|c| c.id == candidate))
+                    });
+                    if !in_native && !in_model {
+                        break candidate;
+                    }
+                };
+                let mut native = source.text_clip.clone().unwrap_or_else(|| {
+                    text_clip::TextClip::new(
+                        new_text_id.clone(),
+                        f64::from(pasted.start_sec),
+                        f64::from(pasted.duration_sec),
+                        text_clip::TextClipStyle::new(pasted.label.clone()),
+                    )
+                });
+                native.id = new_text_id.clone();
+                native.start_time = f64::from(pasted.start_sec);
+                native.duration = f64::from(pasted.duration_sec);
+                self.text_clips.push(native.clone());
+                if let Some(f) = &mut self.project_file {
+                    let track_id = f
+                        .project
+                        .timeline
+                        .tracks
+                        .get(pasted.track)
+                        .map(|track| track.id.clone())
+                        .unwrap_or_else(|| "track-1".to_string());
+                    if let Some(mut model_text) = source.model_text_clip.clone() {
+                        model_text.id = new_text_id.clone();
+                        model_text.track_id = track_id;
+                        model_text.start_time = f64::from(pasted.start_sec);
+                        model_text.duration = f64::from(pasted.duration_sec);
+                        model_text.text = native.style.text.clone();
+                        f.project
+                            .text_clips
+                            .get_or_insert_default()
+                            .push(model_text);
+                    } else {
+                        text_clip::add_text_to_project(&mut f.project, &native, &track_id);
+                    }
+                }
+                new_media_refs.push(ClipMediaRef {
+                    model_clip_id: Some(new_text_id.clone()),
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Text,
+                    text_id: Some(new_text_id),
+                });
+            } else {
+                let media_id = source
+                    .model_clip
+                    .as_ref()
+                    .map(|clip| clip.media_id.clone())
+                    .or_else(|| {
+                        source
+                            .media
+                            .as_ref()
+                            .and_then(|meta| meta.model_media_id.clone())
+                    })
+                    .unwrap_or_default();
+                let mut new_clip_id = project_io::fresh_id("clip");
+                while self.project_file.as_ref().is_some_and(|f| {
+                    f.project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .flat_map(|track| track.clips.iter())
+                        .any(|clip| clip.id == new_clip_id)
+                }) || self
+                    .clip_media
+                    .iter()
+                    .any(|meta| meta.model_clip_id.as_deref() == Some(new_clip_id.as_str()))
+                    || new_media_refs
+                        .iter()
+                        .any(|meta| meta.model_clip_id.as_deref() == Some(new_clip_id.as_str()))
+                {
+                    new_clip_id = project_io::fresh_id("clip");
+                }
+                if let Some(f) = &mut self.project_file {
+                    if pasted.track < f.project.timeline.tracks.len() {
+                        let track_id = f.project.timeline.tracks[pasted.track].id.clone();
+                        let model_clip = match &source.model_clip {
+                            Some(template) => {
+                                let mut cloned = template.clone();
+                                cloned.id = new_clip_id.clone();
+                                cloned.track_id = track_id;
+                                cloned.start_time = f64::from(pasted.start_sec);
+                                cloned.duration = f64::from(pasted.duration_sec);
+                                if !pasted.label.is_empty() {
+                                    cloned.label = Some(pasted.label.clone());
+                                }
+                                cloned.group_id = pasted.group_id.clone();
+                                cloned
+                            }
+                            None => model_clip_for_pool(
+                                new_clip_id.clone(),
+                                media_id.clone(),
+                                track_id,
+                                pasted.label.clone(),
+                                f64::from(pasted.start_sec),
+                                f64::from(pasted.duration_sec),
+                            ),
+                        };
+                        f.project.timeline.tracks[pasted.track]
+                            .clips
+                            .push(model_clip);
+                    }
+                }
+                let mut media_ref = source.media.clone().unwrap_or(ClipMediaRef {
+                    model_clip_id: None,
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+                media_ref.model_clip_id = Some(new_clip_id);
+                if media_ref.model_media_id.is_none() && !media_id.is_empty() {
+                    media_ref.model_media_id = Some(media_id);
+                }
+                media_ref.text_id = None;
+                new_media_refs.push(media_ref);
+            }
+        }
+        self.clip_media.extend(new_media_refs);
+        let first_start = pasted_indices
+            .first()
+            .and_then(|&idx| self.timeline_clips.get(idx))
+            .map(|clip| clip.start_sec)
+            .unwrap_or(at_sec);
+        timeline::clear_clip_selection(&mut self.timeline);
+        for &idx in &pasted_indices {
+            self.timeline.selection_set.toggle(idx);
+        }
+        self.timeline.selected = pasted_indices.first().copied();
+        self.selected_clip = pasted_indices.first().copied();
+        let max_end = scratch
+            .iter()
+            .map(|clip| f64::from(clip.end_sec()))
+            .fold(0.0, f64::max);
+        if max_end > self.transport.duration_sec {
+            self.transport.set_duration(max_end);
+        }
+        self.inspector_synced_to = None;
+        self.reconcile_inspector();
+        if let Some(first) = self.selected_clip {
+            self.load_preview_for_selection(first);
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = format!(
+            "Pasted {} clip{} at {:.2}s",
+            scratch.len(),
+            if scratch.len() == 1 { "" } else { "s" },
+            first_start
+        );
+        true
+    }
+
     /// App-level file/edit chords (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3):
     /// `Ctrl/Cmd+S` save, `Ctrl/Cmd+Shift+S` save-as, `Ctrl/Cmd+O`
     /// open, `Ctrl/Cmd+E` export, `Ctrl/Cmd+Z` undo, and
@@ -18107,8 +18928,12 @@ impl NativeEditorApp {
     /// welcome flow's `new_project_from_welcome` needs a chosen
     /// spec, so the chord only navigates like the menu item),
     /// `Ctrl/Cmd+A` select all ([`Self::select_all_clips`], the
-    /// Edit > Select All fn), and `Ctrl/Cmd+J` collaboration
-    /// window toggle (`collab_open`). Every chord dispatches
+    /// Edit > Select All fn), `Ctrl/Cmd+J` collaboration
+    /// window toggle (`collab_open`), and `Ctrl/Cmd+X/C/V`
+    /// cut/copy/paste ([`Self::cut_selected_clips`] /
+    /// [`Self::copy_selected_clips`] / [`Self::paste_clips`], the
+    /// Edit-menu fns; gated by the same text-edit guard below, so
+    /// in-field text copy/paste is never stolen). Every chord dispatches
     /// to the exact fn its menu item calls (Save/Save-As above,
     /// `open_project_dialog` + [`Self::open_project_path`],
     /// [`Self::open_export_dialog`], [`Self::do_undo`]/[`Self::do_redo`]),
@@ -18200,6 +19025,16 @@ impl NativeEditorApp {
             }
             Some(AppShortcut::ToggleCollab) => {
                 self.collab_open = !self.collab_open;
+            }
+            // T2535: identical bodies to the Edit-menu items.
+            Some(AppShortcut::Cut) => {
+                self.cut_selected_clips();
+            }
+            Some(AppShortcut::Copy) => {
+                self.copy_selected_clips();
+            }
+            Some(AppShortcut::Paste) => {
+                self.paste_clips();
             }
             None => {}
         }
@@ -24392,6 +25227,323 @@ mod tests {
         assert!(!app.add_pool_item_at(id, 5.0, 1));
         let file = app.project_file.as_ref().expect("typed project");
         assert_eq!(file.project.timeline.tracks[1].clips.len(), 1);
+    }
+
+    #[test]
+    fn copy_then_paste_mints_model_and_mirror_at_playhead() {
+        // T2535: copy snapshots the selected mirror clip; paste at
+        // the playhead creates a mirror row + a NEW typed model clip
+        // on the same track carrying the source in/out, volume and
+        // metadata verbatim, and moves the selection to the paste.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let id = app.media_pool.add_path("paste-test.mp4");
+        assert!(app.add_pool_item_at(id, 0.0, 0));
+        let (source_id, media_id) = {
+            let file = app.project_file.as_ref().expect("typed project");
+            let source = &file.project.timeline.tracks[0].clips[0];
+            (source.id.clone(), source.media_id.clone())
+        };
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let source = &mut file.project.timeline.tracks[0].clips[0];
+            source.in_point = 1.25;
+            source.out_point = 6.25;
+            source.volume = 0.42;
+            source.metadata = Some(serde_json::json!({ "t2535": true }));
+        }
+        app.dirty = false;
+        // `add_pool_item_at` selected the source via `selected_clip`.
+        assert!(app.clipboard_can_copy());
+        assert!(!app.clipboard_can_paste());
+        assert!(app.copy_selected_clips());
+        assert!(app.clipboard_can_paste());
+        assert!(app.status_line.contains("Copied 1"), "status: {}", app.status_line);
+        assert!(!app.dirty, "copy alone never dirties");
+
+        app.transport.set_duration(30.0);
+        app.transport.seek(10.0);
+        assert!(app.paste_clips(), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert_eq!(app.clip_media.len(), 2, "clip_media stays index-aligned");
+        let pasted = &app.timeline_clips[1];
+        assert_eq!(pasted.track, 0, "paste keeps the copied clip's track");
+        assert_eq!(pasted.start_sec, 10.0, "earliest copied clip lands at the playhead");
+        assert_eq!(pasted.duration_sec, 5.0);
+        assert_eq!(app.selected_clip, Some(1), "selection moves to the pasted clip");
+        assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(app.timeline.selection_set.selected_sorted(), vec![1]);
+        assert!(app.dirty, "paste dirties after the model write-back");
+        assert_eq!(app.undo_clips.borrow().len(), 2, "undo mirror re-synced");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let track_clips = &file.project.timeline.tracks[0].clips;
+        assert_eq!(track_clips.len(), 2);
+        let pasted_model = track_clips
+            .iter()
+            .find(|clip| clip.start_time == 10.0)
+            .expect("pasted model clip at the playhead");
+        assert_ne!(pasted_model.id, source_id, "paste mints a fresh model id");
+        assert_eq!(pasted_model.media_id, media_id);
+        assert_eq!(pasted_model.track_id, file.project.timeline.tracks[0].id);
+        assert_eq!(pasted_model.duration, 5.0);
+        assert_eq!(pasted_model.in_point, 1.25, "copied in-point");
+        assert_eq!(pasted_model.out_point, 6.25, "copied out-point");
+        assert_eq!(pasted_model.volume, 0.42, "copied volume");
+        assert_eq!(
+            pasted_model.metadata,
+            Some(serde_json::json!({ "t2535": true })),
+            "copied metadata"
+        );
+        assert_eq!(
+            app.clip_media[1].model_clip_id.as_deref(),
+            Some(pasted_model.id.as_str()),
+            "pasted mirror row points at the new model clip"
+        );
+        assert_eq!(
+            app.clip_media[0].model_clip_id.as_deref(),
+            Some(source_id.as_str()),
+            "source row keeps its model id"
+        );
+    }
+
+    #[test]
+    fn cut_removes_source_rows_and_paste_restores_at_playhead() {
+        // T2535: Cut = copy + delete of exactly the selected rows
+        // (mirror, clip_media and typed model clip), then Paste
+        // re-creates the clip at the playhead under a fresh id.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let id = app.media_pool.add_path("cut-test.mp4");
+        assert!(app.add_pool_item_at(id, 0.0, 0));
+        assert!(app.add_pool_item_at(id, 7.0, 0));
+        let source_model_id = app.clip_media[0].model_clip_id.clone().expect("source id");
+        app.timeline.select_clip_only(0);
+        app.selected_clip = Some(0);
+        app.dirty = false;
+
+        assert!(app.cut_selected_clips(), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.timeline_clips[0].start_sec, 7.0, "follower survives, gap left");
+        assert_eq!(app.clip_media.len(), 1);
+        assert_eq!(app.selected_clip, None);
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 1, "typed source removed");
+        assert_eq!(file.project.timeline.tracks[0].clips[0].start_time, 7.0);
+        assert!(app.dirty, "cut dirties");
+        assert!(app.clipboard_can_paste(), "cut filled the clipboard");
+
+        app.transport.set_duration(30.0);
+        app.transport.seek(20.0);
+        assert!(app.paste_clips(), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 2);
+        let pasted = app.timeline_clips.last().expect("pasted mirror clip");
+        assert_eq!((pasted.track, pasted.start_sec), (0, 20.0));
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 2);
+        let pasted_model = file.project.timeline.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.start_time == 20.0)
+            .expect("pasted model clip");
+        assert_ne!(pasted_model.id, source_model_id, "paste mints a fresh id");
+    }
+
+    #[test]
+    fn paste_with_empty_clipboard_is_a_noop() {
+        // T2535: no copy yet -> paste disabled at the menu and a
+        // no-op here (status only, no dirty); copy with no selection
+        // likewise leaves the (empty) clipboard untouched.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.clip_clipboard.is_none());
+        assert!(!app.clipboard_can_paste());
+        assert!(!app.clipboard_can_copy());
+        assert!(!app.paste_clips());
+        assert!(app.status_line.contains("Clipboard is empty"), "status: {}", app.status_line);
+        assert!(!app.copy_selected_clips());
+        assert!(app.status_line.contains("Nothing to copy"), "status: {}", app.status_line);
+        assert!(app.clip_clipboard.is_none());
+        assert!(app.timeline_clips.is_empty());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn paste_rejects_overlap_and_locked_track_atomically() {
+        // T2535: Paste is the non-ripple insert, so a positive-length
+        // overlap (or a locked target track) rejects the WHOLE paste
+        // with mirror and model untouched (add_pool_item_at pattern).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let id = app.media_pool.add_path("overlap-test.mp4");
+        assert!(app.add_pool_item_at(id, 0.0, 0));
+        assert!(app.copy_selected_clips());
+        app.dirty = false;
+
+        app.transport.seek(2.0);
+        assert!(!app.paste_clips(), "status: {}", app.status_line);
+        assert!(app.status_line.contains("overlaps"), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.clip_media.len(), 1);
+        assert_eq!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips.len(),
+            1,
+            "rejected paste adds no model clip"
+        );
+        assert!(!app.dirty, "rejected paste never dirties");
+
+        assert!(app.timeline.toggle_track_locked(0));
+        app.transport.set_duration(30.0);
+        app.transport.seek(10.0);
+        assert!(!app.paste_clips(), "status: {}", app.status_line);
+        assert!(app.status_line.contains("locked"), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn paste_preserves_relative_offsets_tracks_and_relinks_group() {
+        // T2535 multi-clip paste: relative offsets and per-clip
+        // tracks preserved (lib `track_override: None`), and the
+        // pasted linked pair gets one FRESH shared group id (the lib
+        // preserves `group_id` verbatim; web strips it on copy) so
+        // it links to itself, never back to the still-present source.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        for (track, start, label) in [(0usize, 0.0f32, "video"), (1usize, 0.5f32, "audio")] {
+            let mut clip =
+                timeline::TimelineClip::new(track, start, 2.0, label, egui::Color32::RED);
+            clip.group_id = Some("group-source".to_string());
+            app.timeline_clips.push(clip);
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: None,
+                model_media_id: Some(format!("media-{label}")),
+                path: Some(PathBuf::from(format!("{label}.mp4"))),
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        }
+        app.select_all_clips();
+        assert!(app.copy_selected_clips());
+        app.transport.seek(10.0);
+        assert!(app.paste_clips(), "status: {}", app.status_line);
+        assert_eq!(app.timeline_clips.len(), 4);
+        assert_eq!(app.clip_media.len(), 4);
+        let pasted_video = &app.timeline_clips[2];
+        let pasted_audio = &app.timeline_clips[3];
+        assert_eq!((pasted_video.track, pasted_video.start_sec), (0, 10.0));
+        assert_eq!(
+            (pasted_audio.track, pasted_audio.start_sec),
+            (1, 10.5),
+            "relative offset from the earliest copied clip is preserved"
+        );
+        assert_eq!(pasted_video.group_id, pasted_audio.group_id, "pair stays linked");
+        assert_ne!(
+            pasted_video.group_id.as_deref(),
+            Some("group-source"),
+            "pasted group is reminted, not the source group"
+        );
+        assert_eq!(
+            app.timeline_clips[0].group_id.as_deref(),
+            Some("group-source"),
+            "source pair keeps its group"
+        );
+        assert_eq!(app.timeline.selection_set.selected_sorted(), vec![2, 3]);
+        assert!(app
+            .clip_media
+            .iter()
+            .skip(2)
+            .all(|meta| meta.model_clip_id.is_some()
+                && meta.model_clip_id != app.clip_media[0].model_clip_id));
+    }
+
+    #[test]
+    fn clip_clipboard_chords_respect_text_edit_focus() {
+        // T2535/T2272: Ctrl+C fires through `handle_app_shortcuts`
+        // with a button focused, but neither copy nor paste steals
+        // the chord while a text edit holds focus (the existing
+        // text-edit-only gate in `handle_app_shortcuts`).
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn key_events(key: egui::Key, modifiers: Modifiers) -> Vec<Event> {
+            vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let id = app.media_pool.add_path("chord-test.mp4");
+        assert!(app.add_pool_item_at(id, 0.0, 0));
+        assert!(!app.clipboard_can_paste());
+
+        // Focused button: Ctrl+C copies.
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                response.request_focus();
+            });
+        });
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(egui::Key::C, ctrl),
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_app_shortcuts(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("Activate");
+                });
+            },
+        );
+        assert!(app.clipboard_can_paste(), "Ctrl+C must copy with a button focused");
+
+        // Focused text edit: Ctrl+V stays with the field (no paste,
+        // no status change, no dirty).
+        app.transport.set_duration(30.0);
+        app.transport.seek(10.0);
+        app.dirty = false;
+        let status_before = app.status_line.clone();
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(egui::Key::V, ctrl),
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_app_shortcuts(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(app.timeline_clips.len(), 1, "Ctrl+V must not paste over a text edit");
+        assert_eq!(app.status_line, status_before);
+        assert!(!app.dirty);
     }
 
     #[test]
@@ -30731,6 +31883,107 @@ mod tests {
     }
 
     #[test]
+    fn apply_drift_models_table() {
+        // T2536 pure store half (no decode): `None` and unknown
+        // angles are skipped, usable models are stored negated by
+        // `apply_drift_analysis` (T2524) with `angle.offset`
+        // untouched, and the return counts only applied models.
+        fn model(
+            intercept_seconds: f64,
+            seconds_per_second: f64,
+            confidence: f64,
+        ) -> crate::multicam::MulticamDriftModel {
+            crate::multicam::MulticamDriftModel {
+                intercept_seconds,
+                seconds_per_second,
+                parts_per_million: seconds_per_second * 1_000_000.0,
+                confidence,
+                observations: Vec::new(),
+            }
+        }
+        fn source() -> crate::multicam::MulticamSource {
+            let angle = |id: &str, offset: f64| crate::multicam::MulticamAngle {
+                id: id.to_string(),
+                name: format!("Angle {id}"),
+                media_id: format!("media-{id}"),
+                offset,
+                drift_intercept_seconds: 0.0,
+                drift_seconds_per_second: 0.0,
+                duration: 20.0,
+                color: "#ef4444".to_string(),
+                extra: BTreeMap::new(),
+            };
+            crate::multicam::MulticamSource {
+                id: "mcsrc_drift".to_string(),
+                name: "Drift Take".to_string(),
+                angles: vec![angle("a1", 0.0), angle("a2", 1.5), angle("a3", -0.25)],
+                sync_method: "audio".to_string(),
+                confidence: None,
+                audio: crate::multicam::MulticamAudioMode::Follow,
+                created_at: 1,
+                extra: BTreeMap::new(),
+            }
+        }
+
+        let mut source = source();
+        let applied = apply_drift_models(
+            &mut source,
+            &[
+                // Reference: no model, skipped.
+                ("a1".to_string(), None),
+                // Usable model: stored negated, offset untouched.
+                ("a2".to_string(), Some(model(0.2, 0.00005, 0.9))),
+                // Unknown angle: skipped.
+                ("nope".to_string(), Some(model(1.0, 0.001, 1.0))),
+                // Zero-drift usable model: applied, offset untouched.
+                ("a3".to_string(), Some(model(0.0, 0.0, 0.7))),
+            ],
+        );
+        assert_eq!(applied, 2);
+        let [a1, a2, a3] = source.angles.as_slice() else {
+            panic!("three angles");
+        };
+        assert_eq!(a1.offset, 0.0);
+        assert_eq!(a1.drift_intercept_seconds, 0.0);
+        assert_eq!(a1.drift_seconds_per_second, 0.0);
+        assert_eq!(a2.offset, 1.5, "constant offset stays; drift layers on it");
+        assert_eq!(a2.drift_intercept_seconds, -0.2);
+        assert_eq!(a2.drift_seconds_per_second, -0.00005);
+        assert_eq!(a3.offset, -0.25, "zero-drift model leaves offset untouched");
+        assert_eq!(a3.drift_intercept_seconds, 0.0);
+        assert_eq!(a3.drift_seconds_per_second, 0.0);
+
+        // Zero-confidence and non-finite models are refused by
+        // `apply_drift_analysis` and skipped without counting or
+        // writing anything.
+        let mut source = source();
+        let applied = apply_drift_models(
+            &mut source,
+            &[
+                ("a2".to_string(), Some(model(0.2, 0.00005, 0.0))),
+                ("a2".to_string(), Some(model(f64::NAN, 0.0, 1.0))),
+                ("a2".to_string(), None),
+            ],
+        );
+        assert_eq!(applied, 0);
+        assert_eq!(source.angles[1].offset, 1.5);
+        assert_eq!(source.angles[1].drift_intercept_seconds, 0.0);
+        assert_eq!(source.angles[1].drift_seconds_per_second, 0.0);
+
+        // Production stays decode-gated: with media absent on
+        // disk the attempt refuses outright (no offsets, no drift
+        // models), exactly as the dialog/from-selection fallback
+        // tests above pin end to end.
+        assert_eq!(
+            multicam_audio_sync_attempt(&[
+                Some(PathBuf::from("cam1-does-not-exist-t2536.mov")),
+                Some(PathBuf::from("cam2-does-not-exist-t2536.mov")),
+            ]),
+            None
+        );
+    }
+
+    #[test]
     fn create_multicam_source_from_selection_creates_source_and_tags_clips() {
         // T2472: two selected clips over distinct media create a
         // two-angle source; both clips are tagged with their own
@@ -32196,20 +33449,6 @@ mod tests {
         assert_eq!(app.export_job_id, None);
         assert!(app.export_runner.is_none());
         assert!(app.export_handle.is_none());
-
-        // §10.5 burn-in reject on the native path (typed project).
-        let mut app = NativeEditorApp::blank(settings::Settings::default());
-        app.project_file = Some(minimal_project_file(&state));
-        app.export_dialog.burn_in_captions = true;
-        app.start_export();
-        match &app.export_dialog.result {
-            Some(Err(message)) => assert!(
-                message.contains("caption burn-in is not supported"),
-                "{message}"
-            ),
-            other => panic!("expected burn-in reject, got {other:?}"),
-        }
-        assert_eq!(app.export_job_id, None);
     }
 
     #[test]
@@ -32551,6 +33790,73 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(queue.len(), 0, "sei gate enqueues nothing");
         }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_burn_in_without_subtitles_gates_before_enqueue() {
+        // T2534: dialog burn-in on but no typed-project subtitles:
+        // the carrier gate fails named (never a silent uncaptioned
+        // export) through the SEI gate pattern, nothing enqueued.
+        let (mut app, queue_dir) = native_start_effects_app("burnin-empty", Vec::new());
+        app.export_dialog.burn_in_captions = true;
+
+        app.start_export();
+
+        let expected = "The caption track has no captions to burn in.";
+        assert_eq!(app.export_job_id, None, "no job claimed on the burn-in gate");
+        assert!(app.export_handle.is_none());
+        assert!(app.export_runner.is_none());
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert_eq!(message, expected),
+            other => panic!("expected burn-in gate dialog failure, got {other:?}"),
+        }
+        assert_eq!(app.status_line, format!("Export failed: {expected}"));
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 0, "burn-in gate enqueues nothing");
+        }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_burn_in_with_subtitles_claims_native_job() {
+        // T2534: burn-in on with a typed-project subtitle attaches
+        // the plan carrier before enqueue: a claimed job is only
+        // reachable past the gate, and the start status carries the
+        // ", captions burned in" clause. (Plan consumed by worker;
+        // claimed job/handle are the observable pattern, as SEI.)
+        let (mut app, queue_dir) = native_start_effects_app("burnin", Vec::new());
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model());
+        app.export_dialog.burn_in_captions = true;
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("burn-in native job claimed");
+        assert!(
+            app.status_line.contains(", captions burned in"),
+            "start status carries the burn-in clause: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "single enqueue on the burn-in path");
+            assert!(queue.get(job_id).is_some(), "claimed job in queue");
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
         let _ = std::fs::remove_dir_all(&queue_dir);
     }
 
@@ -33914,11 +35220,28 @@ mod tests {
             app_shortcut_for(egui::Key::J, ctrl),
             Some(AppShortcut::ToggleCollab)
         );
+        // T2535 plain Cut/Copy/Paste chords (clipboard backing landed).
+        assert_eq!(
+            app_shortcut_for(egui::Key::X, ctrl),
+            Some(AppShortcut::Cut)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::C, ctrl),
+            Some(AppShortcut::Copy)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::V, ctrl),
+            Some(AppShortcut::Paste)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::V, command),
+            Some(AppShortcut::Paste),
+            "platform command (Cmd on macOS) counts like Ctrl"
+        );
 
         // Exactness: bare keys and Alt combos never match, and Shift
         // does not leak into the plain Open/Export/Y chords (nor the
-        // T2190 N/A/J chords). Cut/Copy/Paste (X/C/V) are deliberately
-        // unclassified: no clip clipboard backing exists yet.
+        // T2190 N/A/J chords or the T2535 X/C/V chords).
         assert_eq!(app_shortcut_for(egui::Key::S, Modifiers::NONE), None);
         assert_eq!(app_shortcut_for(egui::Key::S, ctrl_alt), None);
         assert_eq!(app_shortcut_for(egui::Key::Z, Modifiers::NONE), None);
@@ -33931,9 +35254,12 @@ mod tests {
         assert_eq!(app_shortcut_for(egui::Key::N, Modifiers::NONE), None);
         assert_eq!(app_shortcut_for(egui::Key::A, ctrl_alt), None);
         assert_eq!(app_shortcut_for(egui::Key::J, ctrl_alt), None);
-        assert_eq!(app_shortcut_for(egui::Key::X, ctrl), None);
-        assert_eq!(app_shortcut_for(egui::Key::C, ctrl), None);
-        assert_eq!(app_shortcut_for(egui::Key::V, ctrl), None);
+        assert_eq!(app_shortcut_for(egui::Key::X, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::C, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::V, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::X, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::C, ctrl_alt), None);
+        assert_eq!(app_shortcut_for(egui::Key::V, ctrl_alt), None);
     }
 
     #[test]

@@ -59,8 +59,10 @@
 //! - [`run_next_in_background_native`] + [`NativeExportPlan`]: the
 //!   native-direct (cuts-only timeline) runner
 //!   (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3): steps the observed
-//!   `crate::export` stage runners (mixdown, optional loudness, video,
-//!   mux, finish) for one extracted plan under one temp dir, maps
+//!   `crate::export` stage runners (mixdown, optional loudness, video
+//!   -- with optional caption burn-in inside it when the plan carries
+//!   a [`BurnInPlan`] (T2534) -- mux, finish) for one extracted plan
+//!   under one temp dir, maps
 //!   observer-reported stage-local fractions (plus stage-endpoint
 //!   floors) onto `Running{progress01}` with the spec weights
 //!   ([`stage_progress01`]), shares the runner cancel flag with every
@@ -2801,7 +2803,13 @@ impl ExportRunner {
     /// `'mixdown'`
     /// (only for a non-empty `plan.audio_clips`), optional stage
     /// `'loudness'` (only when the runner's loudnorm toggle is on and
-    /// a mixdown WAV was produced), stage `'video'`, stage `'mux'`,
+    /// a mixdown WAV was produced), stage `'video'` (with optional
+    /// caption burn-in inside it, T2534: only when the plan carries
+    /// a [`BurnInPlan`] -- the ASS sidecar is written to the temp
+    /// dir's deterministic `captions.ass` path and the observed
+    /// burn-in concat runner runs; burn-in with active xfade joins
+    /// hard-fails named at `'video'`, never silently dropped),
+    /// stage `'mux'`,
     /// optional stage `'sei'` (T2330 M2+M3; only when the plan
     /// carries a non-empty `sei_schedule`: the blocking
     /// `embed_sei_into_mp4_file` pass over the mux partial, whose
@@ -2853,8 +2861,10 @@ impl ExportRunner {
     /// (the stage runners `exists()`-check it before spawning, so a
     /// bare `PATH` name fails named at the first stage that needs it).
     /// The legacy-only runner inputs (`config.wav_path`,
-    /// `config.total_frames`, `config.duration_sec`, effects,
-    /// burn-in) are ignored here: `total_frames == 0` is the expected
+    /// `config.total_frames`, `config.duration_sec`, effects, and
+    /// the legacy runner `burn_in_ass` field) are ignored here
+    /// (caption burn-in on this path comes from `plan.burn_in`,
+    /// T2534): `total_frames == 0` is the expected
     /// native config and must not trip the legacy pipe gate (spec §6).
     /// `plan.duration_sec` is the progress denominator for the
     /// observed video/mux stages (the mixdown observer derives its
@@ -2929,6 +2939,33 @@ impl ExportRunner {
         let sei_index = stages_run
             .iter()
             .position(|stage| *stage == NativeExportStage::Sei);
+        // Caption burn-in validation before any stage/spawn (T2534;
+        // spec §8 validation-before-spawn, §10.4 probe gate): burn-in
+        // with active xfade joins has no observed runner yet (see
+        // the `burn_in` field docs on `NativeExportPlan`), so that
+        // combination hard-fails named here rather than silently
+        // dropping the captions; otherwise the `subtitles` filter is
+        // probe-gated exactly as in
+        // `crate::export::run_native_export_with_options` (the probe
+        // exists-checks the program itself, so a missing ffmpeg
+        // lands on the same named error). The ASS sidecar itself is
+        // written later, just before stage `'video'` consumes it.
+        // Skipped entirely (no spawn) when the plan carries no
+        // burn-in -- every pre-existing row is byte-identical.
+        if plan.burn_in_runs() {
+            if crate::export::xfade_joins_active(&plan.xfade_joins) {
+                return Err("stage 'video': caption burn-in with xfade joins is not \
+                            supported on the native queue path yet"
+                    .to_string());
+            }
+            let subtitles_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
+                .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
+            if !subtitles_available {
+                return Err("stage 'extract': caption burn-in unavailable (ffmpeg has no \
+                            'subtitles' filter)"
+                    .to_string());
+            }
+        }
         // Shared progress sink: every per-stage observer and every
         // endpoint floor below forwards through this one monotonic
         // guard into `on_progress` (which, on the background path,
@@ -3075,12 +3112,35 @@ impl ExportRunner {
         // runner/builder; empty/all-`None` joins keep the observed
         // concat stage byte-identically. `stages_run` is unchanged
         // either way (the `'video'` stage still runs).
+        // T2534: a `plan.burn_in` carrier writes its ASS sidecar to
+        // the deterministic temp path (`BurnInPlan::write_ass_in` ->
+        // `TempExportDir::captions_ass_path`) and selects the
+        // observed burn-in concat runner inside this same `'video'`
+        // stage -- no separate stage, no weight change (the
+        // `crate::export` burn-in model and the xfade precedent).
+        // The xfade branch is unreachable with burn-in: the
+        // pre-stage validation above hard-fails that combination
+        // named, so `burn_in_ass_path` is `None` there.
+        let burn_in_ass_path = match &plan.burn_in {
+            Some(burn_in) => Some(burn_in.write_ass_in(&temp)?),
+            None => None,
+        };
         if crate::export::xfade_joins_active(&plan.xfade_joins) {
             crate::export::run_xfade_stage_observed(
                 &ffmpeg,
                 &video_clips,
                 &plan.xfade_joins,
                 &video_path,
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else if let Some(burn_in_ass) = burn_in_ass_path.as_deref() {
+            crate::export::run_concat_stage_observed_with_burnin(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                Some(burn_in_ass),
                 &observer,
                 plan.duration_sec,
             )
@@ -3931,6 +3991,112 @@ fn native_loudness_fallback_warning(stage_error: &str) -> String {
     format!("{stage_error}; exporting the unnormalized mixdown instead")
 }
 
+/// Caption burn-in carrier for [`NativeExportPlan`] stage `'video'`
+/// (T2534, spec §10.5 Phase 3 queue side): a plain-data snapshot of
+/// everything the `'video'` stage needs to draw captions into the
+/// picture -- the cue text source and the ASS style. The cues are
+/// the text source (not plain text): `crate::captions` ASS writers
+/// take `&[CaptionCueView]` (`build_ass_with_style` /
+/// `build_ass(cues)`), and app-side derivation is
+/// `timeline.subtitles` -> `CaptionCueView::from_model` per cue (the
+/// extractor's exact cue derivation in
+/// `crate::export::run_native_export_with_options`, the `'sei'`
+/// precedent) -- see the app-wiring follow-up on
+/// [`NativeExportPlan::burn_in`]. The style is the full
+/// `crate::captions::AssStyle` snapshot (font name/size, primary
+/// colour, outline, alignment, PlayRes) copied verbatim; the panel
+/// owns the live value (`CaptionsPanelState::ass_style`), this
+/// carrier only freezes it for the job. No output path is carried:
+/// the sidecar path is derived deterministically inside the job's
+/// temp dir at run time ([`BurnInPlan::ass_path_in`]), like every
+/// other stage scratch path.
+///
+/// Deliberately *not* persisted: `ExportSettings` carries no
+/// burn-in field (verified: output geometry/bitrates/format plus
+/// `sei_embed` only) and the dialog toggle is dialog-state only
+/// (the loudnorm/range precedent), so
+/// [`ExportSettingsSnapshot`] and every persisted golden are
+/// unchanged by this carrier -- plans are built at export start and
+/// never serialized.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BurnInPlan {
+    /// Caption cues to burn in, verbatim (start/end/text/speaker;
+    /// blank/degenerate cues are dropped by the ASS builder at
+    /// write time, exactly as in `crate::captions::build_ass`).
+    pub cues: Vec<crate::captions::CaptionCueView>,
+    /// ASS style snapshot, verbatim (sanitized by
+    /// `build_ass_with_style` at write time).
+    pub style: crate::captions::AssStyle,
+}
+
+impl BurnInPlan {
+    /// A burn-in carrier from verbatim cues + style (no
+    /// validation or sanitizing here: cue selection/sorting and
+    /// style sanitizing are the ASS builder's, at write time).
+    pub fn new(
+        cues: Vec<crate::captions::CaptionCueView>,
+        style: crate::captions::AssStyle,
+    ) -> Self {
+        Self { cues, style }
+    }
+
+    /// A burn-in carrier from verbatim cues with the default ASS
+    /// style (`AssStyle::default()` -- the former fixed T722
+    /// style, so [`Self::write_ass_in`] output matches
+    /// `crate::captions::build_ass`).
+    pub fn from_cues(cues: Vec<crate::captions::CaptionCueView>) -> Self {
+        Self::new(cues, crate::captions::AssStyle::default())
+    }
+
+    /// Settings-toggle form of [`Self::new`] (T2534): `enabled ==
+    /// false` yields `None` (no burn-in -- the byte-identical legacy
+    /// plan); `true` keeps `cues`/`style` verbatim as `Some`. The
+    /// `enabled` flag is the dialog/export toggle the plan builders
+    /// already pattern-match on (`ExportSettings::sei_embed` for
+    /// `'sei'`; for burn-in the dialog-state `burn_in_captions`,
+    /// which is deliberately not an `ExportSettings` field -- see
+    /// the struct docs).
+    pub fn from_enabled(
+        enabled: bool,
+        cues: Vec<crate::captions::CaptionCueView>,
+        style: crate::captions::AssStyle,
+    ) -> Option<Self> {
+        enabled.then(|| Self::new(cues, style))
+    }
+
+    /// The deterministic ASS sidecar path for this carrier inside
+    /// one job temp dir: `TempExportDir::captions_ass_path()`
+    /// (`<temp>/captions.ass`, the spec §5 scratch-layout name --
+    /// the same naming pattern as `wav_path()` /
+    /// `captioned_partial_path()`). Pure naming: writes nothing.
+    pub fn ass_path_in(&self, temp: &crate::export::TempExportDir) -> PathBuf {
+        temp.captions_ass_path()
+    }
+
+    /// Write this carrier's ASS sidecar into `temp` at
+    /// [`Self::ass_path_in`] and return that path (truncating any
+    /// pre-existing file there, like `captions::write_ass_file`):
+    /// the document is `captions::build_ass_with_style(&cues,
+    /// &style)` (style sanitized inside the builder; an empty cue
+    /// list writes the bare header document with an empty
+    /// `[Events]` section). `temp` already exists (the caller
+    /// created it), so no parent creation is needed. Errors name
+    /// the `stage 'video'` stage (the sidecar feeds stage
+    /// `'video'`'s `subtitles` filter) and the path. Blocking file
+    /// IO only -- no ffmpeg spawn.
+    pub fn write_ass_in(
+        &self,
+        temp: &crate::export::TempExportDir,
+    ) -> Result<PathBuf, String> {
+        let path = self.ass_path_in(temp);
+        let ass = crate::captions::build_ass_with_style(&self.cues, &self.style);
+        std::fs::write(&path, ass).map_err(|e| {
+            format!("stage 'video': failed to write ASS file {}: {e}", path.display())
+        })?;
+        Ok(path)
+    }
+}
+
 /// The extracted native-export plan a queue job runs (T1535,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §12 Phase 1/2): exactly the
 /// extractor's output -- the cuts-only video specs, the mixdown
@@ -3941,9 +4107,10 @@ fn native_loudness_fallback_warning(stage_error: &str) -> String {
 /// carries it onto the worker thread; the job itself still supplies
 /// the [`ExportSettings`] (output path/format/audio bitrate) at
 /// claim time, exactly like the legacy runners. The T2330
-/// `sei_schedule` carrier rides the same struct (populated app-side
-/// after the `From` tuple conversion, which yields `None` -- see
-/// the field docs).
+/// `sei_schedule` carrier and the T2534 `burn_in` carrier ride the
+/// same struct (populated app-side after the `From` tuple
+/// conversion, which yields `None` for both -- see the field
+/// docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeExportPlan {
     /// Video clips for stage `'video'`, in concat (slice) order.
@@ -3986,6 +4153,32 @@ pub struct NativeExportPlan {
     /// Stage `'video'` still runs under joins — `stages_run` is
     /// unchanged.
     pub xfade_joins: Vec<Option<crate::export::XfadeJoin>>,
+    /// Caption burn-in carrier for stage `'video'` (T2534):
+    /// `Some(plan)` writes the plan's ASS sidecar into the job temp
+    /// dir (`BurnInPlan::write_ass_in`) and selects
+    /// `crate::export::run_concat_stage_observed_with_burnin`
+    /// inside stage `'video'`; `None` (the [`Self::new`] /
+    /// `From`-tuple default) keeps the plain observed concat/xfade
+    /// runners byte-identically. Unlike `'sei'` this is NOT a
+    /// separate stage: `crate::export` threads burn-in through
+    /// stage `'video'` (`NativeExportStages::burn_in_ass` ->
+    /// `run_concat_stage_with_burnin`), so [`Self::stages_run`] and
+    /// the spec §6 weights are unchanged by this carrier (the
+    /// xfade precedent). Burn-in with active xfade joins hard-fails
+    /// named at `'video'` in `execute_native` before any spawn --
+    /// `crate::export` has no observed xfade burn-in runner yet
+    /// (STOP-report hunk in the T2534 report) -- never a silent
+    /// drop. The `subtitles` filter is probe-gated in
+    /// `execute_native` before any stage. App wiring follow-up
+    /// (exact hunks in the T2534 report): `app.rs` `start_export`
+    /// hard-reject removal plus `start_native_export` attaching
+    /// `BurnInPlan::from_enabled(burn_in_captions, cues, style)`
+    /// (cues from `timeline.subtitles` via
+    /// `CaptionCueView::from_model`, style from the captions panel
+    /// state) before `run_next_in_background_native`; until then
+    /// this carrier is dormant on the app path, exactly like
+    /// `sei_schedule` was before its T2382 wiring.
+    pub burn_in: Option<BurnInPlan>,
 }
 
 impl NativeExportPlan {
@@ -4003,6 +4196,7 @@ impl NativeExportPlan {
             duration_sec,
             sei_schedule: None,
             xfade_joins: Vec::new(),
+            burn_in: None,
         }
     }
 
@@ -4038,12 +4232,37 @@ impl NativeExportPlan {
         self.sei_schedule.as_ref().is_some_and(|schedule| !schedule.is_empty())
     }
 
+    /// Attach the caption burn-in carrier (T2534), builder form of
+    /// assigning [`Self::burn_in`] directly (the
+    /// `with_sei_schedule` precedent). `None` keeps the plain
+    /// observed `'video'` runners byte-identically; `Some` burns
+    /// in inside stage `'video'` (see [`Self::burn_in_runs`]).
+    pub fn with_burn_in(mut self, burn_in: Option<BurnInPlan>) -> Self {
+        self.burn_in = burn_in;
+        self
+    }
+
+    /// Whether caption burn-in runs for this plan: the carrier is
+    /// present (the stage gate; an empty cue list still writes the
+    /// header-only ASS document and burns nothing visible -- the
+    /// app wiring owns refusing an enabled toggle with nothing to
+    /// burn, exactly like the `'sei'` empty-schedule refusal).
+    /// There is no separate stage: when this runs, the `'video'`
+    /// stage runs the burn-in concat runner instead of the plain
+    /// one (see [`Self::stages_run`]).
+    fn burn_in_runs(&self) -> bool {
+        self.burn_in.is_some()
+    }
+
     /// The stages this plan runs, in order, for a loudnorm toggle:
     /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
     /// toggle is on *and* there are audio clips to measure,
     /// `'video'` and `'mux'` always, `'sei'` iff
     /// [`Self::sei_runs`] (after `'mux'`, before `'finish'`).
+    /// Caption burn-in ([`Self::burn_in_runs`]) adds no stage: it
+    /// runs inside `'video'` (xfade precedent), so this list and
+    /// every §6 weight row are identical with burn-in on or off.
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
         let mut stages = Vec::with_capacity(6);
         if self
@@ -7867,6 +8086,196 @@ mod tests {
     }
 
     #[test]
+    fn native_plan_carries_burn_in_and_stage_selection_unchanged() {
+        // T2534: `new`/both `From` forms yield no burn-in carrier
+        // (byte-identical legacy plans); `with_burn_in` /
+        // `BurnInPlan::from_enabled` populate it verbatim (style
+        // fields copied); and `stages_run`/§6 weights are unchanged
+        // by burn-in -- it rides inside stage `'video'` (xfade
+        // precedent, the `crate::export` model), unlike the
+        // separate `'sei'` stage.
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        let cue = || crate::captions::CaptionCueView::new(0.0, 1.0, "Hello burn-in", None);
+        let style = crate::captions::AssStyle {
+            font_name: "Inter".to_string(),
+            font_size: 28,
+            primary_color: (1, 2, 3),
+            outline_width: 4,
+            alignment: 8,
+            play_res_x: 1280,
+            play_res_y: 720,
+        };
+        let carrier = BurnInPlan::new(vec![cue()], style.clone());
+
+        // Defaults: `new` and the From-tuples carry no burn-in.
+        assert_eq!(native_plan(false).burn_in, None);
+        assert!(!native_plan(false).burn_in_runs());
+        let from_tuple3: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0).into();
+        let from_tuple4: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0, Vec::new()).into();
+        assert_eq!(from_tuple3.burn_in, None);
+        assert_eq!(from_tuple4.burn_in, None);
+
+        // Builder + enabled-toggle plumbing copy fields verbatim.
+        let with = native_plan(true).with_burn_in(Some(carrier.clone()));
+        assert_eq!(with.burn_in, Some(carrier.clone()));
+        assert!(with.burn_in_runs());
+        assert_eq!(native_plan(true).with_burn_in(None).burn_in, None);
+        assert_eq!(
+            BurnInPlan::from_enabled(false, vec![cue()], style.clone()),
+            None
+        );
+        assert_eq!(
+            BurnInPlan::from_enabled(true, vec![cue()], style.clone()),
+            Some(carrier.clone())
+        );
+        // `from_cues`: default style (build_ass-compatible).
+        assert_eq!(
+            BurnInPlan::from_cues(vec![cue()]).style,
+            crate::captions::AssStyle::default()
+        );
+        let carried = with.burn_in.as_ref().expect("burn-in carrier");
+        assert_eq!(carried.style.font_name, "Inter");
+        assert_eq!(carried.style.font_size, 28);
+        assert_eq!(carried.style.primary_color, (1, 2, 3));
+        assert_eq!(carried.style.outline_width, 4);
+        assert_eq!(carried.style.alignment, 8);
+        assert_eq!(carried.style.play_res_x, 1280);
+        assert_eq!(carried.style.play_res_y, 720);
+        assert_eq!(carried.cues.len(), 1);
+        assert_eq!(carried.cues[0].text, "Hello burn-in");
+
+        // Stage selection identical on/off, both plan rows.
+        assert_eq!(with.stages_run(true), vec![Mixdown, Loudness, Video, Mux]);
+        assert_eq!(with.stages_run(true), native_plan(true).stages_run(true));
+        assert_eq!(
+            native_plan(false)
+                .with_burn_in(Some(carrier))
+                .stages_run(false),
+            vec![Video, Mux]
+        );
+        // Weights identical on/off: the video-only row boundary is
+        // the unchanged §6 row (video .80 / mux .10 over .90).
+        let run = [Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 1.0), 1.0));
+    }
+
+    #[test]
+    fn burn_in_plan_writes_deterministic_ass_sidecar() {
+        // T2534: the ASS path is the temp dir's deterministic
+        // `captions.ass` (`TempExportDir` naming pattern, like
+        // `wav_path()`), and `write_ass_in` materializes
+        // `build_ass_with_style` output there (custom style + cue
+        // text visible); empty cues write the bare header document.
+        let temp =
+            crate::export::TempExportDir::create("burn-in-test").expect("temp dir");
+        let style = crate::captions::AssStyle {
+            font_name: "Inter".to_string(),
+            ..crate::captions::AssStyle::default()
+        };
+        let plan = BurnInPlan::new(
+            vec![crate::captions::CaptionCueView::new(
+                0.0,
+                1.0,
+                "Hello burn-in",
+                None,
+            )],
+            style,
+        );
+        assert_eq!(plan.ass_path_in(&temp), temp.path().join("captions.ass"));
+        let path = plan.write_ass_in(&temp).expect("ASS sidecar writes");
+        assert_eq!(path, temp.path().join("captions.ass"));
+        let text = std::fs::read_to_string(&path).expect("sidecar reads");
+        assert!(text.contains("Hello burn-in"), "{text}");
+        assert!(text.contains("Inter"), "{text}");
+        assert!(text.contains("[Script Info]"), "{text}");
+
+        let empty = BurnInPlan::from_cues(Vec::new());
+        let path = empty.write_ass_in(&temp).expect("empty ASS writes");
+        let text = std::fs::read_to_string(&path).expect("sidecar reads");
+        assert!(text.contains("[Script Info]"), "{text}");
+        assert!(text.contains("[Events]"), "{text}");
+    }
+
+    #[test]
+    fn native_burn_in_without_subtitles_filter_fails_before_stages_and_preserves_output() {
+        // T2534 probe gate: a burn-in plan against a missing ffmpeg
+        // fails the `subtitles` probe with the exact named error
+        // before any stage (the audio plan would otherwise fail at
+        // `'mixdown'`), and the sentinel output is untouched.
+        let output = native_sentinel_output("burnin");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let plan = native_plan(true).with_burn_in(Some(BurnInPlan::from_cues(vec![
+            crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
+        ])));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'extract': caption burn-in unavailable (ffmpeg has no \
+                 'subtitles' filter)"
+            ),
+            other => panic!("expected Failed at burn-in probe, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_burn_in_with_xfade_joins_fails_named_at_video_stage() {
+        // T2534: no observed xfade burn-in runner exists in
+        // `crate::export` yet, so the combination hard-fails named
+        // (never silently dropped) before any spawn.
+        use crate::export::XfadeJoin;
+        use crate::transitions::TransitionAlignment;
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let queue = shared(queue);
+        let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
+        let plan = native_plan(false)
+            .with_xfade_joins(vec![Some(join)])
+            .with_burn_in(Some(BurnInPlan::from_cues(vec![
+                crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
+            ])));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'video': caption burn-in with xfade joins is not supported \
+                 on the native queue path yet"
+            ),
+            other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+    }
+
+    #[test]
     fn native_sei_stage_selection_and_weights() {
         use NativeExportStage::{Loudness, Mixdown, Mux, Sei, Video};
         let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
@@ -8696,4 +9105,6 @@ mod tests {
         queue.jobs[0].label = "a (renamed)".to_string();
         assert_eq!(snapshot[0].label, "a");
     }
+}
+  }
 }
