@@ -185,6 +185,23 @@
 //! path is unchanged); the export-queue path resolves the segment
 //! itself and selects these runners directly.
 //!
+//! Per-clip colour grading (T2565, MIGRATION 3.5.4 remainder): the
+//! project extractor carries each clip's persisted
+//! `model::ClipColorGrading` verbatim on its
+//! [`ExportClipSpec::color_grading`], and the shared per-input chain
+//! in the concat/xfade builders renders white balance then the
+//! colour grade (`crate::color::color_grade_filter_chain` over
+//! `color_grade_state_from_color_grading`) after `scale=` (and after
+//! the xfade `fps=`/`format=` normalisation) -- i.e. WB -> grade per
+//! input, BEFORE the terminal queue-level LUT and burn-in segments
+//! above, matching the preview composition (WB, grade, LUT,
+//! subtitles). Identity grading (`None`, or a present grading whose
+//! white balance and grade are both neutral) emits no segment, so
+//! ungraded argv stays byte-identical. Grading sub-shapes with no
+//! filter-chain mapping (clip LUT tables, tone, vignette, non-flat
+//! hue curves) still reject by name at extract (and in the builders,
+//! for hand-built specs) -- see `color_grading_unsupported_reason`.
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2361,6 +2378,22 @@ pub struct ExportClipSpec {
     /// intermediate and `in_sec`/`out_sec`/`timeline_start`
     /// unchanged (frame alignment preserved).
     pub stabilization: Option<VidstabSettings>,
+    /// Persisted per-clip colour grading (T2565), cloned verbatim
+    /// from `Clip.color_grading` by the project extractor (every
+    /// speed segment / range-trimmed spec of the clip carries the
+    /// same value); `None` is the ungraded majority and the legacy
+    /// shape. The concat/xfade builders render it per input after
+    /// `scale=` -- white balance ([`white_balance_filter_segment`])
+    /// then the grade chain
+    /// (`crate::color::color_grade_filter_chain` over
+    /// `color_grade_state_from_color_grading`) -- before the
+    /// terminal queue LUT / burn-in segments. A present-but-neutral
+    /// grading emits no filter segment (byte-identical argv).
+    /// Sub-shapes the chain cannot express reject by name at
+    /// extract and in [`validate_concat_export_clips`] (see
+    /// `color_grading_unsupported_reason`); black gap segments
+    /// always carry `None`.
+    pub color_grading: Option<model::ClipColorGrading>,
 }
 
 /// Whether `spec` is a black gap-fill segment (T2559, MIGRATION
@@ -2371,9 +2404,9 @@ pub struct ExportClipSpec {
 /// whose `source` is empty, `in_sec` is `0`, `out_sec` is the gap
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
-/// `fps` is the project frame rate, and `stabilization` is `None`
-/// (see [`black_gap_export_spec`]). The sentinel adds no field to
-/// [`ExportClipSpec`] (existing struct literals stay valid); the
+/// `fps` is the project frame rate, `stabilization` is `None`, and
+/// `color_grading` is `None` (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
+/// [`ExportClipSpec`]; the
 /// concat builders key on it: [`build_concat_export_args`] renders
 /// the segment from an ffmpeg `color=c=black` filtergraph source
 /// (no `-i` input), while [`build_xfade_export_args`] rejects it by
@@ -2387,10 +2420,12 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization` `None`. Pure constructor: nothing is
+/// `speed` 1.0, `stabilization`/`color_grading` `None`. Pure
+/// constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
 /// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
-/// speed, stabilization requested) by name before building argv.
+/// speed, stabilization or colour grading requested) by name before
+/// building argv.
 pub fn black_gap_export_spec(
     duration_sec: f64,
     timeline_start: f64,
@@ -2408,6 +2443,7 @@ pub fn black_gap_export_spec(
         speed: 1.0,
         fps,
         stabilization: None,
+        color_grading: None,
     }
 }
 
@@ -2757,6 +2793,166 @@ pub fn xfade_joins_active(joins: &[Option<XfadeJoin>]) -> bool {
     joins.iter().any(|join| join.is_some())
 }
 
+/// Format one white-balance `colorbalance` offset compactly (up to
+/// 4 decimal places, trailing zeros and a bare dot trimmed, `-0`
+/// normalised to `0`) -- the same rule as the grade builders' shared
+/// formatter in `crate::color` (private there), duplicated here so
+/// the white-balance and grade segments agree byte-for-byte on
+/// shared values.
+fn format_wb_gain_offset(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.4}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// Build the ffmpeg `colorbalance` segment for a persisted grading's
+/// white balance (T2565), e.g.
+/// `"colorbalance=rh=0.8631:gh=-0.25:bh=-0.8984"` for web offsets
+/// `temperature = 100, tint = 100`. `None` at identity -- the panel
+/// white balance sanitizes to exactly 6500 K / tint 0 (absent fields
+/// and non-finite offsets read as neutral, per
+/// [`crate::color::white_balance_from_color_grading`]).
+///
+/// Mapping: the kelvin/tint gains from
+/// [`crate::color::kelvin_to_rgb_gains`] (green-normalised blackbody
+/// gains) become the ffmpeg `colorbalance` HIGHLIGHTS offsets
+/// `rh`/`gh`/`bh = gain - 1`, clamped to the filter's `-2..=2`
+/// parameter range, formatted with [`format_wb_gain_offset`], and
+/// omitted when the formatted offset is `0` -- the same gain mapping
+/// `crate::color::wheels_filter_chain` uses for wheel gain. This is
+/// an approximation, documented rather than hidden: `colorbalance`
+/// parameters are additive tonal offsets, not multipliers, so the
+/// segment moves full white by exactly `gain - 1` and other levels
+/// only approximately (a multiplicative curve cannot express gains
+/// above `1`). No other builder in this module carried white
+/// balance before this slice.
+pub fn white_balance_filter_segment(grading: &model::ClipColorGrading) -> Option<String> {
+    let (kelvin, tint) = crate::color::white_balance_from_color_grading(grading);
+    if kelvin == crate::color::WHITE_BALANCE_DEFAULT_KELVIN && tint == 0.0 {
+        return None;
+    }
+    let (red_gain, green_gain, blue_gain) =
+        crate::color::kelvin_to_rgb_gains(kelvin, tint as f32);
+    let mut params: Vec<String> = Vec::new();
+    for (name, gain) in [("rh", red_gain), ("gh", green_gain), ("bh", blue_gain)] {
+        let offset = (f64::from(gain) - 1.0).clamp(-2.0, 2.0);
+        let text = format_wb_gain_offset(offset);
+        if text != "0" {
+            params.push(format!("{name}={text}"));
+        }
+    }
+    if params.is_empty() {
+        None
+    } else {
+        Some(format!("colorbalance={}", params.join(":")))
+    }
+}
+
+/// The per-input colour-grading filter segment for one spec (T2565):
+/// white balance first, then the grade chain, joined with `,` -- the
+/// preview composition order (WB -> grade; the queue-level LUT and
+/// burn-in segments stay terminal, after the concat/xfade fold).
+/// Empty when the grading is `None` or neutral on both halves, so
+/// ungraded argv is byte-identical to before this slice. Pure.
+fn color_grading_filter_segment(grading: &model::ClipColorGrading) -> Option<String> {
+    let grade_state = crate::color::color_grade_state_from_color_grading(grading);
+    let segments: Vec<String> = vec![
+        white_balance_filter_segment(grading),
+        crate::color::color_grade_filter_chain(&grade_state),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join(","))
+    }
+}
+
+/// The first colour-grading sub-shape the export filter chain cannot
+/// express, by short field name (T2565), or `None` when the whole
+/// grading renders through white balance + the grade chain.
+/// Rejected (no builder/conversion path exists for them, so
+/// accepting them would silently drop the look):
+///
+/// - `lut` / `input_lut`: persisted JSON LUT tables (the queue-level
+///   `.cube` LUT segment is a separate, project-level input);
+/// - `tone`: Lumetri basic-correction values;
+/// - `vignette`: a vignette with non-zero `amount` (amount exactly
+///   `0` is off regardless of shape);
+/// - `hue_curves`: any hue-curve point off the flat neutral line
+///   `y == 0.5`.
+///
+/// Everything else renders via the documented
+/// `color_grade_state_from_color_grading` conversion (wheels, HSL
+/// sector means, master curves) -- those panel-state approximations
+/// are the conversion's defined semantics in `crate::color`, not
+/// silent drops introduced here. Unknown `extra` keys and the
+/// `pipeline_version` tag carry no renderable native semantics and
+/// do not reject on their own (a non-flat hue curve rejects at any
+/// pipeline version). Pure.
+fn color_grading_unsupported_reason(grading: &model::ClipColorGrading) -> Option<&'static str> {
+    if grading
+        .lut
+        .as_ref()
+        .is_some_and(|lut| !lut.is_null())
+    {
+        return Some("lut");
+    }
+    if grading
+        .input_lut
+        .as_ref()
+        .is_some_and(|lut| !lut.is_null())
+    {
+        return Some("input_lut");
+    }
+    if let Some(tone) = &grading.tone {
+        if tone.exposure != 0.0
+            || tone.contrast != 0.0
+            || tone.highlights != 0.0
+            || tone.shadows != 0.0
+            || tone.whites != 0.0
+            || tone.blacks != 0.0
+        {
+            return Some("tone");
+        }
+    }
+    if grading
+        .vignette
+        .as_ref()
+        .is_some_and(|vignette| vignette.amount != 0.0)
+    {
+        return Some("vignette");
+    }
+    if let Some(hue_curves) = &grading.hue_curves {
+        let curves = [
+            &hue_curves.hue_vs_sat,
+            &hue_curves.hue_vs_hue,
+            &hue_curves.hue_vs_luma,
+            &hue_curves.luma_vs_sat,
+        ];
+        if curves
+            .iter()
+            .any(|curve| curve.iter().any(|point| point.y != 0.5))
+        {
+            return Some("hue_curves");
+        }
+    }
+    None
+}
+
 /// Validate concat/xfade builder clip specs (shared by
 /// [`build_concat_export_args`] and [`build_xfade_export_args`]):
 /// every named rejection the concat builder has always made, with
@@ -2797,6 +2993,12 @@ fn validate_concat_export_clips(
                 return Err(format!(
                     "clips[{index}] is a black gap segment (empty source) but \
                      stabilization is requested: there is no source to stabilize"
+                ));
+            }
+            if clip.color_grading.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     color_grading is requested: there is no source to grade"
                 ));
             }
             if !clip.fps.is_finite() || clip.fps <= 0.0 {
@@ -2853,6 +3055,18 @@ fn validate_concat_export_clips(
                 clip.fps
             ));
         }
+        // Colour grading (T2565): rendered per input by the shared
+        // chain builder; only the sub-shapes with no filter-chain
+        // mapping reject here (the extractor names the same shapes
+        // at stage 'extract'). A neutral grading emits no segment.
+        if let Some(grading) = &clip.color_grading {
+            if let Some(field) = color_grading_unsupported_reason(grading) {
+                return Err(format!(
+                    "clips[{index}].color_grading.{field} is not supported yet \
+                     (the export filter chain cannot express it)"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2860,7 +3074,7 @@ fn validate_concat_export_clips(
 /// One per-input filter chain for the concat/xfade builders (T2462
 /// extraction of the chain `build_concat_export_args` used to inline,
 /// so both builders emit byte-identical per-input segments):
-/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[<label>]`,
+/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[,<grading chain>][<label>]`,
 /// where `i` is the ffmpeg input index (T2559: counted over file
 /// inputs only, so black gap segments -- which have no `-i` -- do not
 /// shift later inputs; with no gaps it equals the spec index).
@@ -2868,6 +3082,12 @@ fn validate_concat_export_clips(
 /// [`build_xfade_export_args`]), `,fps=<fps>,format=yuv420p` is
 /// appended after the `scale=` so every input handed to `xfade`
 /// shares frame rate and pixel format (`xfade` requires both).
+/// The spec's colour grading (T2565, see
+/// [`ExportClipSpec::color_grading`]) is spliced after that
+/// normalisation -- white balance then grade chain, via
+/// `color_grading_filter_segment` -- so in the xfade builder the
+/// graded per-input labels still feed the joins exactly as the
+/// speed segments do; a `None`/neutral grading splices nothing.
 /// Assumes the clip already passed [`validate_concat_export_clips`].
 fn concat_export_clip_chain(
     input_index: usize,
@@ -2901,8 +3121,19 @@ fn concat_export_clip_chain(
     } else {
         String::new()
     };
+    // Colour grading (T2565): white balance then grade chain, after
+    // `scale=` and any xfade normalisation, before the `[label]`
+    // the concat/xfade fold consumes. `None` (and neutral) splices
+    // nothing, keeping legacy argv byte-identical.
+    let grading_chain = match &clip.color_grading {
+        Some(grading) => match color_grading_filter_segment(grading) {
+            Some(segment) => format!(",{segment}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
     format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec)
     )
@@ -3039,6 +3270,12 @@ fn export_args_with_filter_graph(
 /// - `timeline_start` is validated but not used to place clips (see
 ///   [`ExportClipSpec`]): trim/`setpts` re-bases each clip and `concat`
 ///   joins them back-to-back in slice order.
+/// - Per-clip colour grading (T2565): a spec's `color_grading`
+///   renders after its `scale=` as white balance then grade chain
+///   (see [`white_balance_filter_segment`]); `None`/neutral emits
+///   nothing, so ungraded argv is byte-identical to before. The
+///   queue-level LUT/burn-in segments still append after the
+///   concat, so the full order is WB -> grade -> LUT -> burn-in.
 /// - Black gap segments (T2559, see [`export_spec_is_black_gap`]):
 ///   a spec with an empty `source` contributes no `-i` input and
 ///   renders as `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[v{i}]`
@@ -3144,7 +3381,10 @@ pub fn build_concat_export_args(
 /// join is present — `,fps=<spec.fps>,format=yuv420p` after the
 /// `scale=` on *every* input, because `xfade` requires one frame
 /// rate and pixel format across both streams; `fps` is validated
-/// finite and `> 0` on every clip in that case (named `Err`).
+/// finite and `> 0` on every clip in that case (named `Err`). A
+/// spec's colour grading (T2565) splices after that normalisation,
+/// per input, before the join fold -- the same point as the speed
+/// segments -- so graded labels feed each join unchanged.
 ///
 /// Duration accounting: each spec occupies
 /// `(out_sec - in_sec) / speed` timeline seconds. The accumulated
@@ -8070,7 +8310,7 @@ pub fn export_specs_from_project_gapfilled(
 /// build; disabled/absent stabilization maps to `None` and never
 /// rejects, mirroring disabled effects),
 /// non-identity transform or a crop, non-`normal` blend mode,
-/// color grading / chroma key / time interpolation /
+/// chroma key / time interpolation /
 /// object removal, image media, visible
 /// text/shape/svg/sticker clip collections,
 /// a source range (`in_point + source span`) exceeding the
@@ -8083,6 +8323,12 @@ pub fn export_specs_from_project_gapfilled(
 /// item is absent from the library, or its `metadata.duration` is
 /// the `0.0` unknown sentinel / non-finite / non-positive -- never
 /// rejects: the clip proceeds unguarded, exactly as before §8.
+/// A present `color_grading` (T2565) is carried verbatim on every
+/// spec of the clip ([`ExportClipSpec::color_grading`]) and rendered
+/// per input by the builders (white balance then grade chain); only
+/// its sub-shapes with no filter-chain mapping (clip LUT tables,
+/// tone, vignette, non-flat hue curves -- see
+/// `color_grading_unsupported_reason`) reject by name.
 /// Audio clips are deliberately not past-end-guarded here (§8's
 /// sketch covers the video [`ExportClipSpec`]s only; the delegated
 /// mixdown extractor handles audio spans separately).
@@ -8398,11 +8644,19 @@ fn export_specs_from_project_core(
                 ));
             }
         }
-        if clip.color_grading.is_some() {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: color_grading is not supported yet \
-                 (cuts-only P0)"
-            ));
+        // Colour grading (T2565): no longer a blanket reject. The
+        // grading clones onto every spec below and renders per input
+        // (white balance, then the grade chain); only sub-shapes
+        // with no filter-chain mapping reject, by name -- never a
+        // silent drop of the look.
+        if let Some(grading) = &clip.color_grading {
+            if let Some(field) = color_grading_unsupported_reason(grading) {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: color_grading.{field} is not \
+                     supported yet (cuts-only P0; the export filter chain cannot \
+                     express it)"
+                ));
+            }
         }
         if clip.chroma_key.is_some() {
             return Err(format!(
@@ -8551,6 +8805,7 @@ fn export_specs_from_project_core(
                     speed: segment.speed,
                     fps: project.settings.frame_rate,
                     stabilization,
+                    color_grading: clip.color_grading.clone(),
                 },
             ));
             cursor += segment.timeline_duration;
@@ -8647,6 +8902,7 @@ fn export_specs_from_project_core(
                     speed: spec.speed,
                     fps: spec.fps,
                     stabilization: spec.stabilization,
+                    color_grading: spec.color_grading.clone(),
                 },
             ));
         }
@@ -13278,6 +13534,7 @@ mod tests {
             speed: 1.0,
             fps: 30.0,
             stabilization: None,
+            color_grading: None,
         }
     }
 
@@ -13815,6 +14072,143 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(a, expected);
+    }
+
+    // --- per-clip colour grading (T2565) -------------------------------
+
+    fn export_grading_from_json(value: serde_json::Value) -> model::ClipColorGrading {
+        serde_json::from_value(value).expect("grading fixture must parse")
+    }
+
+    #[test]
+    fn white_balance_filter_segment_identity_none_and_warm_gains_exact() {
+        // Identity: absent/default grading and explicit neutral web
+        // offsets both read as exactly 6500 K / tint 0.
+        assert_eq!(
+            white_balance_filter_segment(&model::ClipColorGrading::default()),
+            None
+        );
+        let neutral = export_grading_from_json(serde_json::json!({
+            "temperature": 0, "tint": 0
+        }));
+        assert_eq!(white_balance_filter_segment(&neutral), None);
+
+        // temperature 100 -> 2000 K; tint 100 -> native tint 1.0.
+        // Helland gains there are (1.8631, 0.75, 0.1016), so the
+        // highlights offsets (gain - 1) are as pinned.
+        let warm = export_grading_from_json(serde_json::json!({
+            "temperature": 100, "tint": 100
+        }));
+        assert_eq!(
+            white_balance_filter_segment(&warm),
+            Some("colorbalance=rh=0.8631:gh=-0.25:bh=-0.8984".to_string())
+        );
+        // Temperature only: the green gain is 1.0, so `gh` is omitted.
+        let warm_only = export_grading_from_json(serde_json::json!({"temperature": 100}));
+        assert_eq!(
+            white_balance_filter_segment(&warm_only),
+            Some("colorbalance=rh=0.8631:bh=-0.8984".to_string())
+        );
+    }
+
+    #[test]
+    fn concat_identity_grading_is_byte_identical_to_no_grading() {
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let plain =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("plain build");
+        let plain_graph = str_args(&plain).join(" ");
+        assert!(!plain_graph.contains("colorbalance"), "{plain_graph}");
+
+        for grading in [
+            model::ClipColorGrading::default(),
+            export_grading_from_json(serde_json::json!({"temperature": 0, "tint": 0})),
+        ] {
+            let mut graded: Vec<ExportClipSpec> = clips.iter().cloned().collect();
+            graded[0].color_grading = Some(grading.clone());
+            graded[1].color_grading = Some(grading);
+            let with_grading = build_concat_export_args(&graded, Path::new("joined.mp4"))
+                .expect("identity grading build");
+            assert_eq!(with_grading, plain);
+        }
+    }
+
+    #[test]
+    fn concat_wb_then_grade_segment_per_input_before_concat_label() {
+        let mut clips = vec![
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        // Warm WB (2000 K) + uniform +0.5 HSL saturation (the grade
+        // chain's `eq` segment); clip 1 stays ungraded.
+        clips[0].color_grading = Some(export_grading_from_json(serde_json::json!({
+            "temperature": 100,
+            "hsl": {
+                "hue": [0, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            }
+        })));
+        let args = build_concat_export_args(&clips, Path::new("joined.mp4")).expect("build");
+        let graph = str_args(&args).join(" ");
+        // WB -> grade order, spliced after `scale=` and before the
+        // per-input `[v0]` label the concat node consumes.
+        assert!(
+            graph.contains(
+                "scale=1920:1080:flags=lanczos,colorbalance=rh=0.8631:bh=-0.8984,eq=saturation=1.5[v0]"
+            ),
+            "{graph}"
+        );
+        assert_eq!(graph.matches("colorbalance=").count(), 1, "{graph}");
+        assert!(graph.contains("[v0][v1]concat=n=2:v=1:a=0[v]"), "{graph}");
+    }
+
+    #[test]
+    fn xfade_grading_segment_per_input_before_join() {
+        use crate::transitions::TransitionAlignment;
+        let mut clips = vec![
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1280, 720),
+        ];
+        clips[1].color_grading = Some(
+            export_grading_from_json(serde_json::json!({"temperature": 100})),
+        );
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let args =
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4")).expect("xfade build");
+        let graph = str_args(&args).join(" ");
+        // Same splice point as the speed segments: after scale +
+        // xfade fps/format normalisation on clip 1's input, before
+        // its `[v1]` label feeds the join.
+        assert!(
+            graph.contains(
+                "fps=30,format=yuv420p,colorbalance=rh=0.8631:bh=-0.8984[v1]"
+            ),
+            "{graph}"
+        );
+        let wb_at = graph.find("colorbalance=").expect("wb segment");
+        let join_at = graph.find("xfade=").expect("xfade join");
+        assert!(wb_at < join_at, "{graph}");
+    }
+
+    #[test]
+    fn grading_unsupported_subshape_rejects_in_builder_by_name() {
+        let mut clips = vec![concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        clips[0].color_grading = Some(export_grading_from_json(serde_json::json!({
+            "hueCurves": {
+                "hueVsSat": [{"x": 0, "y": 0.5}, {"x": 0.5, "y": 0.9}, {"x": 1, "y": 0.5}]
+            }
+        })));
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("non-flat hue curves must reject");
+        assert!(err.contains("clips[0].color_grading.hue_curves"), "{err}");
     }
 
     #[test]
@@ -15392,6 +15786,7 @@ mod tests {
                     speed: 1.0,
                     fps: 30.0,
                     stabilization: None,
+                    color_grading: None,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -15403,6 +15798,7 @@ mod tests {
                     speed: 1.0,
                     fps: 30.0,
                     stabilization: None,
+                    color_grading: None,
                 },
             ]
         );
@@ -15425,6 +15821,71 @@ mod tests {
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("extract with derived duration");
         assert_eq!(duration, 4.0);
+    }
+
+    #[test]
+    fn export_specs_color_grading_carried_identity_wb_and_named_rejects() {
+        // The fixture stores clips reversed: tracks[0].clips[1] is
+        // clip-a (timeline [0, 2.5)), i.e. extracted spec 0.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["colorGrading"] =
+            serde_json::json!({"temperature": 0, "tint": 0});
+        let project = export_spec_fx_parse(value.clone());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("identity grading extracts");
+        assert_eq!(
+            video[0].color_grading,
+            Some(export_grading_from_json(
+                serde_json::json!({"temperature": 0, "tint": 0})
+            ))
+        );
+        assert_eq!(video[1].color_grading, None);
+        // Identity grading: byte-identical argv to the ungraded specs.
+        let mut ungraded = video.clone();
+        ungraded[0].color_grading = None;
+        assert_eq!(
+            build_concat_export_args(&video, Path::new("joined.mp4")).expect("graded build"),
+            build_concat_export_args(&ungraded, Path::new("joined.mp4")).expect("plain build")
+        );
+
+        // Warm WB grading extracts, is carried verbatim, and renders
+        // its colorbalance segment on clip-a's input.
+        value["timeline"]["tracks"][0]["clips"][1]["colorGrading"] =
+            serde_json::json!({"temperature": 100, "tint": 100});
+        let project = export_spec_fx_parse(value.clone());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("warm grading extracts");
+        assert!(video[0].color_grading.is_some());
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("build");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains(",colorbalance=rh=0.8631:gh=-0.25:bh=-0.8984[v0]"),
+            "{graph}"
+        );
+
+        // Unsupported sub-shapes still reject by name at extract.
+        value["timeline"]["tracks"][0]["clips"][1]["colorGrading"] = serde_json::json!({
+            "hueCurves": {
+                "hueVsSat": [{"x": 0, "y": 0.5}, {"x": 0.5, "y": 0.9}, {"x": 1, "y": 0.5}]
+            }
+        });
+        let project = export_spec_fx_parse(value.clone());
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("non-flat hue curves must reject");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(
+            err.contains("clip clip-a: color_grading.hue_curves"),
+            "{err}"
+        );
+
+        value["timeline"]["tracks"][0]["clips"][1]["colorGrading"] =
+            serde_json::json!({"tone": {"exposure": 0.5}});
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("tone must reject");
+        assert!(err.contains("clip clip-a: color_grading.tone"), "{err}");
     }
 
     // --- xfade transition extraction: Model-B source handles (T2462) --
@@ -16955,6 +17416,7 @@ mod tests {
                     speed: 1.0,
                     fps: 30.0,
                     stabilization: None,
+                    color_grading: None,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -16966,6 +17428,7 @@ mod tests {
                     speed: 1.0,
                     fps: 30.0,
                     stabilization: None,
+                    color_grading: None,
                 },
             ]
         );
@@ -17009,6 +17472,7 @@ mod tests {
                 speed: 1.0,
                 fps: 30.0,
                 stabilization: None,
+                color_grading: None,
             }]
         );
         assert_eq!(duration, 0.5);
@@ -17039,6 +17503,7 @@ mod tests {
                 speed: 1.0,
                 fps: 30.0,
                 stabilization: None,
+                color_grading: None,
             }]
         );
         assert_eq!(duration, 1.5);
@@ -17070,6 +17535,7 @@ mod tests {
                 speed: 1.0,
                 fps: 30.0,
                 stabilization: None,
+                color_grading: None,
             }]
         );
         assert_eq!(duration, 1.0);
@@ -17247,6 +17713,7 @@ mod tests {
                 speed: 1.0,
                 fps: 30.0,
                 stabilization: None,
+                color_grading: None,
             }]
         );
         assert_eq!(audio.len(), 1, "{audio:?}");
@@ -17299,6 +17766,7 @@ mod tests {
                 speed: 1.0,
                 fps: 30.0,
                 stabilization: None,
+                color_grading: None,
             }]
         );
         assert!(audio.is_empty(), "{audio:?}");

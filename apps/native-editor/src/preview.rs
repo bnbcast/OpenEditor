@@ -30,10 +30,18 @@
 //! `scale=...` segment in the same single `-vf` argument (mirroring
 //! export's T762 composition; [`PreviewPane`] does the same for its
 //! grabbed stills when [`PreviewPane::effects`] yield a chain — see
-//! [`PreviewPane::set_effects`]), while [`PreviewPane`] itself grabs
-//! the full frame and paints the pane's crop ([`PreviewPane::crop`] /
-//! [`PreviewPane::set_crop`]) as a
-//! UV sub-rect of the texture (see [`crop_uv_rect`]) (no rotation or
+//! [`PreviewPane::set_effects`]), while [`PreviewPane`] itself also
+//! consumes its crop ([`PreviewPane::crop`] /
+//! [`PreviewPane::set_crop`], T2564): the grab and the decode pump put
+//! the [`crop_filter_string`] crop before the `scale=...` to the
+//! *cropped* dimensions ([`cropped_grab_dims`]), so the texture and
+//! the retained [`PreviewPane::frame_rgba`] hold cropped pixels at
+//! cropped dims — scopes therefore measure the cropped program output
+//! (mirroring web, whose scopes read the composited program canvas
+//! *after* the renderer's crop) — and [`PreviewPane::ui`] paints the
+//! texture at full UV ([`PreviewPane::paint_uv_rect`]; applying
+//! [`crop_uv_rect`] there would double-crop). [`crop_uv_rect`] remains
+//! the pure UV mapping for uncropped full-frame textures (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Paused/still
 //! display is paced by ffmpeg spawns; continuous playing display uses
@@ -806,9 +814,13 @@ pub(crate) fn build_frame_args_with_effects_os(
 /// UV sub-rect of a full-frame texture that a display crop shows:
 /// `left .. 1-right` by `top .. 1-bottom` of [`CropRect::sanitized`].
 /// `None`, `None`-equivalent, and identity/invalid crops yield the full
-/// `0..=1` UV rect. Pure. [`PreviewPane::ui`] paints the frame texture
-/// through this rect (and fits the picture to the cropped aspect), so a
-/// crop set on the pane is visible without re-grabbing the frame.
+/// `0..=1` UV rect. Pure. For an *uncropped* full-frame texture (the
+/// free grab functions without a crop, or a caller-supplied frame).
+/// The pane's own program texture is no longer painted through this
+/// rect (T2564): its grab/pump already crop the pixels, so
+/// [`PreviewPane::ui`] paints full UV via
+/// [`PreviewPane::paint_uv_rect`] (which is `crop_uv_rect(None)`) —
+/// painting `crop_uv_rect(pane.crop)` there would double-crop.
 pub fn crop_uv_rect(crop: Option<&CropRect>) -> Rect {
     let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     let Some(crop) = crop else {
@@ -822,6 +834,40 @@ pub fn crop_uv_rect(crop: Option<&CropRect>) -> Rect {
         Pos2::new(clean.left, clean.top),
         Pos2::new(1.0 - clean.right, 1.0 - clean.bottom),
     )
+}
+
+/// The effective grab/pump crop (T2564): `crop` sanitised
+/// ([`CropRect::sanitized`]), with the identity rect normalised to
+/// `None`. `None`/identity therefore means "no crop filter, source
+/// dimensions" and yields byte-identical grab/pump argv to the
+/// pre-crop baseline. Pure.
+pub(crate) fn effective_crop(crop: Option<CropRect>) -> Option<CropRect> {
+    crop.map(|c| c.sanitized())
+        .filter(|c| *c != CropRect::default())
+}
+
+/// Grab/pump geometry for `crop` on a `src_w`x`src_h` source (T2564):
+/// `(effective_crop, grab_width, grab_height)`. A non-identity crop
+/// that maps to a non-empty source-pixel rect (see
+/// [`CropRect::apply_to_source_px`]) yields that crop and the cropped
+/// pixel dims, so the ffmpeg `crop=...` filter scales the cropped
+/// region to exactly those dims (no aspect distortion, retained
+/// frame at cropped dims). `None`/identity crops — and crops whose
+/// rounded rect collapses to zero size on a tiny source, where no
+/// cropped grab is representable — fall back to `(None, src_w,
+/// src_h)`: the exact baseline full-frame grab. Pure.
+pub(crate) fn cropped_grab_dims(
+    crop: Option<&CropRect>,
+    src_w: u32,
+    src_h: u32,
+) -> (Option<CropRect>, u32, u32) {
+    let Some(eff) = crop.and_then(|c| effective_crop(Some(*c))) else {
+        return (None, src_w, src_h);
+    };
+    match eff.apply_to_source_px(src_w, src_h) {
+        Some((_, _, w, h)) if w > 0 && h > 0 => (Some(eff), w, h),
+        _ => (None, src_w, src_h),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,16 +1576,60 @@ pub fn pump_config_for_with_effects(
     fps: f64,
     effects: &[crate::effects::EffectState],
 ) -> FramePumpConfig {
+    pump_config_for_with_crop_and_effects(source, playhead_sec, fps, None, effects)
+}
+
+/// Like [`pump_config_for_with_effects`], but also consuming the
+/// pane's crop (T2564) so pumped frames are cropped exactly like
+/// grabbed stills: the config dims become the *cropped* dims (see
+/// [`cropped_grab_dims`] over the capped source dims) and the
+/// `vf_chain` carries `<crop_filter>,scale=<cropped W>:<cropped H>`
+/// ahead of any effects chain. `crate::playback::build_decode_args`
+/// appends that chain after its own leading `scale=Wc:Hc`, giving
+/// `-vf scale=Wc:Hc,crop=iw*...:...,scale=Wc:Hc[,<effects>]` in the
+/// single `-vf` element: the leading scale lands the decoded frame
+/// at the cropped size (where the `iw`/`ih` crop fractions mean the
+/// same fractions of the source), the crop cuts the visible region,
+/// and the second scale restores exactly `Wc`x`Hc` decoded bytes —
+/// preceded by the effects chain position (after the final scale,
+/// mirroring the grab path's `crop,scale,<chain>` composition), so
+/// pumped and grabbed frames agree pixel-region for pixel-region.
+///
+/// `None`/identity crops (and collapse fallbacks, see
+/// [`cropped_grab_dims`]) yield exactly the
+/// [`pump_config_for_with_effects`] config — dims and `vf_chain`
+/// included — so this builder is a strict extension. Pure; the
+/// `Some`-chain path goes through `with_vf_chain`'s sanitised copy
+/// exactly as documented on [`pump_config_for_with_effects`].
+pub fn pump_config_for_with_crop_and_effects(
+    source: &PreviewSource,
+    playhead_sec: f64,
+    fps: f64,
+    crop: Option<&CropRect>,
+    effects: &[crate::effects::EffectState],
+) -> FramePumpConfig {
+    let src_w = source.width.min(PUMP_MAX_DIMENSION);
+    let src_h = source.height.min(PUMP_MAX_DIMENSION);
+    let (eff_crop, width, height) = cropped_grab_dims(crop, src_w, src_h);
     let plain = FramePumpConfig {
         source: source.path.clone(),
-        width: source.width.min(PUMP_MAX_DIMENSION),
-        height: source.height.min(PUMP_MAX_DIMENSION),
+        width,
+        height,
         fps: effective_fps(fps),
         start_sec: sanitize_sec(playhead_sec),
         loop_mode: crate::playback::PumpLoopMode::Off,
         vf_chain: None,
     };
-    match crate::effects::ffmpeg_filter_chain(effects) {
+    let crop_chain = eff_crop
+        .as_ref()
+        .and_then(|c| crop_filter_string(Some(c)))
+        .map(|filter| format!("{filter},scale={width}:{height}"));
+    let chain = match (crop_chain, crate::effects::ffmpeg_filter_chain(effects)) {
+        (Some(crop_chain), Some(effects_chain)) => Some(format!("{crop_chain},{effects_chain}")),
+        (Some(crop_chain), None) => Some(crop_chain),
+        (None, effects_chain) => effects_chain,
+    };
+    match chain {
         Some(chain) => plain.with_vf_chain(chain),
         None => plain,
     }
@@ -2241,12 +2331,15 @@ struct FrameMessage {
 
 /// Dedupe key for "the frame at the current playhead was already
 /// requested": `(path, frame_index, width, height,
-/// effects_fingerprint)`. Keying on the frame index (not rounded
+/// effects_fingerprint, crop_fingerprint)`. Keying on the frame index (not rounded
 /// milliseconds) keeps dedupe correct above 1000 fps, where two
 /// distinct frames can share a millisecond; the effects fingerprint
 /// (see [`effects_fingerprint_local`]) keeps a frame grabbed under one
-/// effects chain from deduping a re-grab under a different one.
-type RequestKey = (PathBuf, i64, u32, u32, u64);
+/// effects chain from deduping a re-grab under a different one, and
+/// the crop fingerprint (see [`crop_fingerprint_local`], T2564) does
+/// the same across crops — a crop change re-grabs the cropped pixels
+/// instead of deduping against the uncropped still.
+type RequestKey = (PathBuf, i64, u32, u32, u64, u64);
 
 /// Local fingerprint of the visible effects chain for `effects`
 /// (T1223): FNV-1a (64-bit) over the bytes of
@@ -2260,7 +2353,14 @@ pub(crate) fn effects_fingerprint_local(effects: &[crate::effects::EffectState])
     let Some(chain) = crate::effects::ffmpeg_filter_chain(effects) else {
         return 0;
     };
-    // FNV-1a 64-bit: offset basis 14695981039346656037, prime 1099511628211.
+    fingerprint_filter_chain(&chain)
+}
+
+/// FNV-1a 64-bit fingerprint of one ffmpeg filter-chain string (the
+/// shared core of [`effects_fingerprint_local`] and
+/// [`crop_fingerprint_local`]): offset basis `14695981039346656037`,
+/// prime `1099511628211`. Pure.
+fn fingerprint_filter_chain(chain: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in chain.as_bytes() {
         hash ^= u64::from(*byte);
@@ -2269,27 +2369,48 @@ pub(crate) fn effects_fingerprint_local(effects: &[crate::effects::EffectState])
     hash
 }
 
+/// Local fingerprint of the effective grab crop (T2564): FNV-1a over
+/// the bytes of [`crop_filter_string`]'s `crop=...` expression, or
+/// `0` when the crop yields no filter (`None`, identity, or invalid
+/// after sanitising) — exactly the cases that grab the full frame.
+/// Deliberately local like [`effects_fingerprint_local`]: two crops
+/// that sanitize to the same filter string (e.g. an out-of-band edge
+/// vs its clamped spelling) share a fingerprint, and a crop change
+/// that alters the filter string always changes it. Pure.
+pub(crate) fn crop_fingerprint_local(crop: Option<&CropRect>) -> u64 {
+    match crop_filter_string(crop) {
+        Some(chain) => fingerprint_filter_chain(&chain),
+        None => 0,
+    }
+}
+
 /// The effects fingerprint a pumped frame may honestly be stamped
-/// with (T1301): `Some(effects_fingerprint)` only when the running
-/// pump's own vf fingerprint
+/// with (T1301; expected-fingerprint form T2564): `Some(effects_fp)`
+/// only when the running pump's own vf fingerprint
 /// ([`FramePumpConfig::vf_chain_fingerprint`] of the config the pump
-/// was started with) *equals* [`effects_fingerprint_local`] of the
-/// pane's current effects — both hash the same
-/// [`crate::effects::ffmpeg_filter_chain`] string with the same
-/// FNV-1a, and both are `0` for no chain, so an uneffected pump with
-/// uneffected pane effects honestly stamps `Some(0)`. On any mismatch
-/// (the pump was started under a different chain than the pane's
-/// current effects — e.g. effects changed underneath a running pump,
-/// or the kept texture across a pause predates the change) returns
-/// `None`: the pumped texture is *not* a frame under the current
-/// effects and must not be stamped as one, or the grab dedupe would
-/// suppress the effected re-grab it still needs. Pure.
+/// was started with) equals `expected_vf_fingerprint` — the
+/// fingerprint of the *full* wanted pump chain for the pane's
+/// current crop+effects+dims (see
+/// [`pump_config_for_with_crop_and_effects`], built by the caller).
+/// With no crop the wanted chain is exactly the effects chain, so
+/// the expected fingerprint is [`effects_fingerprint_local`] (or `0`
+/// for no chain) and this reduces to the T1301 check: an uneffected
+/// pump with uneffected pane effects honestly stamps `Some(0)`. With
+/// a crop the wanted chain additionally carries the
+/// `<crop>,scale=...` segment, so a pump started uncropped (or under
+/// a stale crop) no longer matches. On any mismatch — effects or
+/// crop changed underneath a running pump, or the kept texture
+/// across a pause predates the change — returns `None`: the pumped
+/// texture is *not* a frame under the current crop+effects and must
+/// not be stamped as one, or the grab dedupe would suppress the
+/// re-grab it still needs. Pure.
 pub(crate) fn honest_pumped_effects_fingerprint(
     pump_vf_fingerprint: u64,
+    expected_vf_fingerprint: u64,
     effects: &[crate::effects::EffectState],
 ) -> Option<u64> {
-    let effects_fingerprint = effects_fingerprint_local(effects);
-    (pump_vf_fingerprint == effects_fingerprint).then_some(effects_fingerprint)
+    (pump_vf_fingerprint == expected_vf_fingerprint)
+        .then(|| effects_fingerprint_local(effects))
 }
 
 fn request_key(
@@ -2297,6 +2418,7 @@ fn request_key(
     playhead_sec: f64,
     fps: f64,
     effects_fingerprint: u64,
+    crop_fingerprint: u64,
 ) -> RequestKey {
     (
         source.path.clone(),
@@ -2304,6 +2426,7 @@ fn request_key(
         source.width,
         source.height,
         effects_fingerprint,
+        crop_fingerprint,
     )
 }
 
@@ -2353,13 +2476,18 @@ fn grab_frame_oversized_error(width: u32, height: u32) -> String {
 /// (see the module docs).
 pub struct PreviewPane {
     pub transport: TransportState,
-    /// Display crop painted as a UV sub-rect of the frame texture in
-    /// [`Self::ui`] (see [`crop_uv_rect`]); `None` (the default) shows
-    /// the full frame. Set it directly or via [`Self::set_crop`]. This
-    /// does not change the ffmpeg grab (full frame, uncropped) and so
-    /// does not force a re-grab when it changes; the ffmpeg-side crop
-    /// filters remain available as free functions
-    /// ([`grab_frame_with_crop`]).
+    /// Pixel crop consumed by the ffmpeg grab and the decode pump
+    /// (T2564): both put [`crop_filter_string`] before their
+    /// `scale=...` to the cropped dims (see [`cropped_grab_dims`]),
+    /// so the texture and the retained [`Self::frame_rgba`] hold
+    /// cropped pixels and scopes measure the cropped program output
+    /// (as web's program-canvas scopes do). `None` (the default) is
+    /// the uncropped full frame. Set it via [`Self::set_crop`] (a
+    /// direct write bypasses sanitising/invalidation, but every
+    /// consumer re-sanitises on read). Changing it forces a re-grab
+    /// (see [`Self::set_crop`]); the painted UV is always full (see
+    /// [`Self::paint_uv_rect`]) — this field is *not* a paint UV.
+    /// Caller-owned: `load_source`/`clear_source` do not reset it.
     pub crop: Option<CropRect>,
     /// Display zoom percent for the painted program texture (T2301):
     /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
@@ -2809,16 +2937,57 @@ impl PreviewPane {
         Self::default()
     }
 
-    /// Set the display crop painted as a UV sub-rect (see the [`crop`]
-    /// field). The rect is sanitised; an identity crop normalises to
-    /// `None` (full frame). Does not force a re-grab: the grabbed frame
-    /// is always the full frame, only its painting changes.
+    /// Set the pixel crop consumed by the grab/pump (T2564; see the
+    /// [`crop`] field). The rect is sanitised; an identity crop
+    /// normalises to `None` (full frame, byte-identical baseline
+    /// grab/pump argv). Unlike the pre-T2564 UV-only setter this
+    /// *does* change the grabbed pixels, so when the effective crop
+    /// actually changes it invalidates the current grab (clears
+    /// `last_attempted_key` / `last_grabbed_frame`, the same
+    /// mechanism [`Self::set_effects`] uses) so the next
+    /// [`Self::request_frame_if_needed`] re-grabs even at the same
+    /// paused frame index, now cropped; re-setting the same
+    /// effective crop (e.g. an embedder mirroring the selected
+    /// clip's crop every frame) invalidates nothing. The crop
+    /// fingerprint is also folded into every [`RequestKey`], so a
+    /// stale key can never dedupe a grab for the new crop. A running
+    /// pump keeps the crop it was started with until `sync_pump`
+    /// notices the wanted config changed and restarts it (see
+    /// [`pump_config_for_with_crop_and_effects`]). Paint is
+    /// unaffected directly: the texture pixels themselves are now
+    /// cropped, so [`Self::ui`] paints full UV
+    /// ([`Self::paint_uv_rect`]).
     ///
     /// [`crop`]: PreviewPane::crop
     pub fn set_crop(&mut self, crop: Option<CropRect>) {
-        self.crop = crop
-            .map(|c| c.sanitized())
-            .filter(|c| *c != CropRect::default());
+        let next = effective_crop(crop);
+        let changed = effective_crop(self.crop) != next;
+        self.crop = next;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
+    }
+
+    /// The effective grab/pump crop (T2564): the [`crop`] field
+    /// sanitised with identity normalised to `None` (see
+    /// [`effective_crop`]), so a direct field write of garbage still
+    /// grabs sanely. `None` grabs the full frame.
+    ///
+    /// [`crop`]: PreviewPane::crop
+    fn grab_crop(&self) -> Option<CropRect> {
+        effective_crop(self.crop)
+    }
+
+    /// UV rect the program texture is painted through in [`Self::ui`]
+    /// (T2564): always the full `0..=1` rect, because the grab/pump
+    /// already cropped the texture's pixels to the cropped dims —
+    /// painting a [`crop_uv_rect`] sub-rect would crop twice. (This
+    /// is `crop_uv_rect(None)`.) Embedders painting the pane texture
+    /// manually (e.g. a multicam tile snapshot) must use this rect,
+    /// *not* `crop_uv_rect(pane.crop)`.
+    pub fn paint_uv_rect(&self) -> Rect {
+        crop_uv_rect(None)
     }
 
     /// Set the display zoom percent painted in [`Self::ui`] (T2301;
@@ -3009,23 +3178,41 @@ impl PreviewPane {
     /// pump just supplied at this playhead — e.g. the texture kept
     /// across a pause.
     ///
-    /// Honesty (T1301): `pumped_vf_fingerprint` is the vf fingerprint
-    /// of the config the texture's pump was started with (callers
-    /// capture it from `pump.config()` — in the pause branch, before
-    /// `stop_pump` drops the pump). The trackers are stamped with the
-    /// current effects fingerprint *only* when
-    /// [`honest_pumped_effects_fingerprint`] confirms the two match
-    /// (since T1301 a pump started under the current effects really
-    /// was effected via its vf chain, so the stamp is true). On a
-    /// mismatch the texture is not a frame under the current effects:
-    /// both trackers are cleared instead of stamped, so the next grab
-    /// re-grabs the still under the current chain rather than being
-    /// deduped against a stale-effects pumped frame. (Previously this
+    /// Honesty (T1301; crop-aware T2564): `pumped_vf_fingerprint` is
+    /// the vf fingerprint of the config the texture's pump was
+    /// started with (callers capture it from `pump.config()` — in
+    /// the pause branch, before `stop_pump` drops the pump). The
+    /// trackers are stamped with the current effects + crop
+    /// fingerprints *only* when
+    /// [`honest_pumped_effects_fingerprint`] confirms that
+    /// fingerprint equals the wanted full-chain fingerprint for the
+    /// pane's current crop+effects+dims (built here via
+    /// [`pump_config_for_with_crop_and_effects`]; since T1301 a pump
+    /// started under the current chain really was rendered under it
+    /// via its vf chain, so the stamp is true). On a mismatch the
+    /// texture is not a frame under the current crop+effects: both
+    /// trackers are cleared instead of stamped, so the next grab
+    /// re-grabs the still under the current chain/crop rather than
+    /// being deduped against a stale pumped frame. (Previously this
     /// stamped the current effects fingerprint unconditionally, which
     /// claimed uneffected/old-chain pumped frames were current —
     /// the T1223 dishonesty bug T1301 fixes.)
     fn align_grab_trackers_to_current(&mut self, pumped_vf_fingerprint: u64) {
-        match honest_pumped_effects_fingerprint(pumped_vf_fingerprint, &self.effects) {
+        let grab_crop = self.grab_crop();
+        let expected_vf_fingerprint = self.source.as_ref().map(|source| {
+            pump_config_for_with_crop_and_effects(
+                source,
+                self.transport.playhead_sec,
+                self.transport.frame_rate,
+                grab_crop.as_ref(),
+                &self.effects,
+            )
+            .vf_chain_fingerprint()
+        });
+        let honest = expected_vf_fingerprint.and_then(|expected| {
+            honest_pumped_effects_fingerprint(pumped_vf_fingerprint, expected, &self.effects)
+        });
+        match honest {
             Some(effects_fingerprint) => {
                 if let Some(source) = self.source.clone() {
                     self.last_grabbed_frame = Some(frame_index(
@@ -3037,6 +3224,7 @@ impl PreviewPane {
                         self.transport.playhead_sec,
                         self.transport.frame_rate,
                         effects_fingerprint,
+                        crop_fingerprint_local(grab_crop.as_ref()),
                     ));
                 }
             }
@@ -3291,7 +3479,9 @@ impl PreviewPane {
     /// consumers that need pixel samples — colour scopes above all
     /// (T1653): `Some((pixels, width, height))` with
     /// `pixels.len() == width * height * 4` (8-bit RGBA, as grabbed/
-    /// pumped, full size, no downscale), or `None` when no frame has
+    /// pumped, at the grabbed dims — the *cropped* dims when a crop
+    /// is set (T2564), so scopes measure the cropped program output
+    /// — no downscale), or `None` when no frame has
     /// been applied yet, after a source load/clear, or after the
     /// current texture was cleared by a failed/oversized frame (the
     /// retained buffer always describes the frame the texture is
@@ -3607,11 +3797,12 @@ impl PreviewPane {
     }
 
     /// Start a pump for the current source at the current playhead
-    /// (config from [`pump_config_for_with_effects`] over the pane's
-    /// current [`Self::effects`]: source path, pane/source dims
-    /// capped, `fps` = transport frame rate, start at the playhead,
-    /// and the effects `vf_chain` when the pane's effects yield one,
-    /// so pumped frames are effected like grabbed stills),
+    /// (config from [`pump_config_for_with_crop_and_effects`] over
+    /// the pane's current crop ([`Self::grab_crop`]) and
+    /// [`Self::effects`]: source path, cropped dims capped, `fps` =
+    /// transport frame rate, start at the playhead, and the
+    /// crop+effects `vf_chain` when they yield one, so pumped frames
+    /// are cropped/effected like grabbed stills),
     /// using [`ffmpeg_path`]. On success records the pacing start
     /// tracking (start playhead + wall-clock instant, T760) and clears
     /// any held frame; on failure records the error and
@@ -3625,10 +3816,12 @@ impl PreviewPane {
         if source.width == 0 || source.height == 0 || source.path.as_os_str().is_empty() {
             return false;
         }
-        let config = pump_config_for_with_effects(
+        let grab_crop = self.grab_crop();
+        let config = pump_config_for_with_crop_and_effects(
             &source,
             self.transport.playhead_sec,
             self.transport.frame_rate,
+            grab_crop.as_ref(),
             &self.effects,
         );
         // Timeline origin for pacing (T760): frames from this pump get
@@ -3920,9 +4113,16 @@ impl PreviewPane {
         // wanted `vf_chain_fingerprint` vs the running pump's, while
         // `start_sec` (excluded in `pump_config_needs_restart`) keeps
         // normal playhead advance from restarting every tick.
+        let grab_crop = self.grab_crop();
         let config_changed = self.pump.as_ref().is_some_and(|pump| {
             self.source.as_ref().is_some_and(|source| {
-                let want = pump_config_for_with_effects(source, playhead, fps, &self.effects);
+                let want = pump_config_for_with_crop_and_effects(
+                    source,
+                    playhead,
+                    fps,
+                    grab_crop.as_ref(),
+                    &self.effects,
+                );
                 pump_config_needs_restart(&want, pump.config())
             })
         });
@@ -4122,6 +4322,7 @@ impl PreviewPane {
             self.transport.playhead_sec,
             self.transport.frame_rate,
             effects_fingerprint_local(&self.effects),
+            crop_fingerprint_local(self.grab_crop().as_ref()),
         );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -4195,6 +4396,15 @@ impl PreviewPane {
             } else {
                 Vec::new()
             };
+        // T2564: the pane crop is consumed here (was hardcoded `None`,
+        // UV-paint-only): the timed grabs crop before scaling to the
+        // *cropped* dims (see `cropped_grab_dims`), so the texture and
+        // the retained RGBA/scopes are cropped pixels at cropped dims.
+        // No/identity crop yields `(None, width, height)` — exactly the
+        // pre-T2564 baseline argv. The worker converts at the grabbed
+        // dims; `poll` retains at the image's own size.
+        let (grab_crop, grab_width, grab_height) =
+            cropped_grab_dims(self.crop.as_ref(), width, height);
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
@@ -4206,9 +4416,9 @@ impl PreviewPane {
                         &ffmpeg_path(),
                         &path,
                         time_sec,
-                        width,
-                        height,
-                        None,
+                        grab_width,
+                        grab_height,
+                        grab_crop.as_ref(),
                         FFMPEG_GRAB_TIMEOUT,
                         Some(&cancel),
                     )
@@ -4217,9 +4427,9 @@ impl PreviewPane {
                         &ffmpeg_path(),
                         &path,
                         time_sec,
-                        width,
-                        height,
-                        None,
+                        grab_width,
+                        grab_height,
+                        grab_crop.as_ref(),
                         &grab_effects,
                         FFMPEG_GRAB_TIMEOUT,
                         Some(&cancel),
@@ -4233,7 +4443,7 @@ impl PreviewPane {
                 // The buffer is *moved* through the channel (no extra
                 // copy on this thread); `poll`'s retain clones it
                 // once, one-off per grab.
-                .map(|rgba| (rgba_to_color_image(&rgba, width, height), Some(rgba)));
+                .map(|rgba| (rgba_to_color_image(&rgba, grab_width, grab_height), Some(rgba)));
                 let (result, rgba) = match grabbed {
                     Ok((Ok(image), rgba)) => (Ok(image), rgba),
                     Ok((Err(e), _)) => (Err(e), None),
@@ -4328,10 +4538,12 @@ impl PreviewPane {
 
             let mut drew_texture = false;
             if let Some(texture) = &self.texture {
-                // Fit the *cropped* aspect (visible fractions of the texture)
-                // and paint through the crop's UV sub-rect, so a crop set on
-                // the pane (`self.crop`) is actually shown.
-                let uv = crop_uv_rect(self.crop.as_ref());
+                // Fit the texture's own aspect and paint full UV
+                // (T2564): the grab/pump already cropped the pixels to
+                // the cropped dims, so the cropped aspect *is* the
+                // texture aspect — a `crop_uv_rect(self.crop)` sub-rect
+                // here would double-crop.
+                let uv = self.paint_uv_rect();
                 let tex_size = self.texture_size();
                 let effective = Vec2::new(tex_size.x * uv.width(), tex_size.y * uv.height());
                 let fitted = fit_size(effective, rect.size());
@@ -5928,8 +6140,8 @@ mod tests {
             enabled: true,
         }];
         let fp = effects_fingerprint_local(&visible);
-        let plain = request_key(&source, 0.0, 30.0, 0);
-        let effected = request_key(&source, 0.0, 30.0, fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp, 0);
         assert_ne!(plain, effected, "same frame, different chain: different key");
         assert_eq!(plain.4, 0);
         assert_eq!(effected.4, fp);
@@ -6482,6 +6694,193 @@ mod tests {
     }
 
     #[test]
+    fn cropped_grab_dims_identity_and_collapse_fall_back_to_full_frame() {
+        // No crop / identity crop: baseline full-frame geometry.
+        assert_eq!(cropped_grab_dims(None, 1280, 720), (None, 1280, 720));
+        assert_eq!(
+            cropped_grab_dims(Some(&CropRect::default()), 1280, 720),
+            (None, 1280, 720)
+        );
+        // Non-identity crop: cropped pixel dims (edges rounded to
+        // nearest: 1280x720, l/t/r/b = .1/.2/.3/.05 ->
+        // x=128, y=144, x2=896, y2=684 -> 768x540).
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        assert_eq!(
+            cropped_grab_dims(Some(&crop), 1280, 720),
+            (Some(crop.sanitized()), 768, 540)
+        );
+        // A sliver crop on a tiny source rounds to zero size: no
+        // cropped grab is representable, so fall back to the full
+        // frame uncropped rather than grabbing 0xN.
+        let sliver = CropRect::new(0.45, 0.45, 0.45, 0.45);
+        assert_eq!(cropped_grab_dims(Some(&sliver), 2, 2), (None, 2, 2));
+        // Zero source dims fall back too (callers reject pre-spawn).
+        assert_eq!(cropped_grab_dims(Some(&crop), 0, 720), (None, 0, 720));
+    }
+
+    #[test]
+    fn pane_grab_args_identity_is_baseline_and_crop_is_golden_at_cropped_dims() {
+        // The exact argv the spawn path builds (both timed branches
+        // share `build_frame_args_with_effects_os`): identity/no crop
+        // must be byte-identical to the pre-T2564 baseline, in both
+        // the plain and effected branches.
+        let baseline = build_frame_args_os(Path::new("in.mov"), 1.5, 1280, 720, None);
+        for crop in [None, Some(&CropRect::default())] {
+            let (eff, w, h) = cropped_grab_dims(crop, 1280, 720);
+            assert_eq!(
+                build_frame_args_with_effects_os(
+                    Path::new("in.mov"),
+                    1.5,
+                    w,
+                    h,
+                    eff.as_ref(),
+                    &[]
+                ),
+                baseline,
+                "identity crop {crop:?} takes the baseline argv"
+            );
+        }
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        let (eff, w, h) = cropped_grab_dims(Some(&CropRect::default()), 1280, 720);
+        assert_eq!(
+            build_frame_args_with_effects_os(Path::new("in.mov"), 1.5, w, h, eff.as_ref(), &visible),
+            build_frame_args_with_effects_os(Path::new("in.mov"), 1.5, 1280, 720, None, &visible),
+            "identity crop leaves the effected argv untouched too"
+        );
+
+        // A real crop: filter before scale to the *cropped* dims, in
+        // the plain branch and (chain after scale) the effected one.
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let (eff, w, h) = cropped_grab_dims(Some(&crop), 1280, 720);
+        assert_eq!((w, h), (768, 540));
+        let args = build_frame_args_with_effects_os(Path::new("in.mov"), 1.5, w, h, eff.as_ref(), &[]);
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some("crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,scale=768:540"),
+            "{args:?}"
+        );
+        let args = build_frame_args_with_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            w,
+            h,
+            eff.as_ref(),
+            &visible,
+        );
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some(
+                "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,scale=768:540,\
+                 eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
+            ),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn pane_set_crop_change_invalidates_grab_trackers_same_value_keeps() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+
+        // None -> crop at a paused frame: trackers cleared so the
+        // cropped still re-grabs (the crop fingerprint in the key
+        // alone cannot, `should_grab` gates on the frame tracker).
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            0,
+        ));
+        pane.set_crop(Some(crop));
+        assert_eq!(pane.crop, Some(crop.sanitized()));
+        assert_eq!(pane.last_grabbed_frame(), None, "crop change invalidates");
+        assert!(pane.last_attempted_key.is_none(), "crop change invalidates");
+
+        // Re-setting the same effective crop (every-frame mirror):
+        // nothing invalidated.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            crop_fingerprint_local(Some(&crop)),
+        ));
+        pane.set_crop(Some(crop));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "same crop keeps trackers");
+        assert!(pane.last_attempted_key.is_some());
+
+        // A different crop invalidates again; clearing to identity
+        // (None) is also a change from a real crop.
+        pane.set_crop(Some(CropRect::new(0.2, 0.2, 0.3, 0.05)));
+        assert_eq!(pane.last_grabbed_frame(), None, "different crop invalidates");
+        pane.last_grabbed_frame = Some(7);
+        pane.set_crop(Some(CropRect::default()));
+        assert_eq!(pane.crop, None, "identity normalises to None");
+        assert_eq!(pane.last_grabbed_frame(), None, "crop -> identity invalidates");
+
+        // Identity -> identity (None spelled either way): no change.
+        pane.last_grabbed_frame = Some(7);
+        pane.set_crop(None);
+        pane.set_crop(Some(CropRect::default()));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "identity -> identity keeps");
+    }
+
+    #[test]
+    fn pane_paint_uv_rect_is_always_full_even_with_a_crop() {
+        // T2564: the grab/pump crop the pixels, so paint UV is full;
+        // `crop_uv_rect(pane.crop)` would double-crop. The pure
+        // helper itself is unchanged (still maps a full-frame crop).
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.paint_uv_rect(), full);
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        pane.set_crop(Some(crop));
+        assert_eq!(pane.paint_uv_rect(), full, "cropped pixels paint full UV");
+        assert_eq!(pane.paint_uv_rect(), crop_uv_rect(None));
+        assert_ne!(
+            crop_uv_rect(pane.crop.as_ref()),
+            full,
+            "the old UV-subrect paint would double-crop (regression guard)"
+        );
+    }
+
+    #[test]
+    fn request_key_includes_crop_fingerprint() {
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let crop = CropRect::new(0.1, 0.1, 0.1, 0.1);
+        let crop_fp = crop_fingerprint_local(Some(&crop));
+        assert_ne!(crop_fp, 0);
+        assert_eq!(crop_fingerprint_local(None), 0);
+        assert_eq!(crop_fingerprint_local(Some(&CropRect::default())), 0);
+        // Raw spellings that sanitize to the same filter share it.
+        let raw = CropRect {
+            left: 0.1,
+            top: 0.1,
+            right: 0.1,
+            bottom: 0.1,
+        };
+        assert_eq!(crop_fingerprint_local(Some(&raw)), crop_fp);
+
+        let plain = request_key(&source, 0.0, 30.0, 0, 0);
+        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp);
+        assert_ne!(plain, cropped, "same frame, different crop: different key");
+        assert_eq!(plain.5, 0);
+        assert_eq!(cropped.5, crop_fp);
+    }
+
+    #[test]
     fn play_at_end_restarts_from_zero() {
         let mut t = TransportState::new(2.0);
         t.seek(2.0);
@@ -6750,8 +7149,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0, 0);
-        let k1 = request_key(&source, 0.0011, 1000.0, 0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);
@@ -8156,6 +8555,85 @@ mod tests {
     }
 
     #[test]
+    fn pump_config_with_crop_threads_crop_chain_at_cropped_dims_and_defaults_to_baseline() {
+        let source = PreviewSource::new("clip.mov", 1280, 720);
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+
+        // No crop (None and identity spellings): exactly the
+        // pre-T2564 effects builder — same dims, same chain, same
+        // fingerprint, same decode argv.
+        let baseline = pump_config_for_with_effects(&source, 2.5, 24.0, &visible);
+        for none_crop in [None, Some(&CropRect::default())] {
+            let config =
+                pump_config_for_with_crop_and_effects(&source, 2.5, 24.0, none_crop, &visible);
+            assert_eq!(config, baseline, "crop {none_crop:?} is the baseline config");
+            assert_eq!(
+                crate::playback::build_decode_args(&config),
+                crate::playback::build_decode_args(&baseline)
+            );
+        }
+        assert_eq!(
+            pump_config_for_with_crop_and_effects(&source, 2.5, 24.0, None, &[]),
+            pump_config_for(&source, 2.5, 24.0),
+            "no crop, no effects: the plain baseline"
+        );
+
+        // Real crop, no effects: cropped dims + crop/re-scale chain.
+        // Playback appends the chain after its own leading scale, so
+        // the single -vf element crops the visible region between
+        // two scales to the cropped dims (see builder docs).
+        let config = pump_config_for_with_crop_and_effects(&source, 2.5, 24.0, Some(&crop), &[]);
+        assert_eq!((config.width, config.height), (768, 540), "cropped dims");
+        assert_eq!(
+            config.vf_chain.as_deref(),
+            Some("crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,scale=768:540")
+        );
+        assert_ne!(config.vf_chain_fingerprint(), 0);
+        let args = crate::playback::build_decode_args(&config);
+        let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
+        assert_eq!(args.iter().filter(|a| a.to_str() == Some("-vf")).count(), 1);
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some(
+                "scale=768:540,crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
+                 scale=768:540"
+            ),
+            "{args:?}"
+        );
+
+        // Real crop + effects: effects chain after the re-scale,
+        // mirroring the grab path's crop,scale,<chain> composition.
+        let config =
+            pump_config_for_with_crop_and_effects(&source, 2.5, 24.0, Some(&crop), &visible);
+        assert_eq!((config.width, config.height), (768, 540));
+        assert_eq!(
+            config.vf_chain.as_deref(),
+            Some(
+                "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,scale=768:540,\
+                 eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
+            )
+        );
+        assert_ne!(
+            config.vf_chain_fingerprint(),
+            effects_fingerprint_local(&visible),
+            "the wanted fingerprint covers crop+effects, not effects alone"
+        );
+
+        // A crop change is a config change: `sync_pump` restarts the
+        // running pump onto the cropped chain (dims + fingerprint).
+        let plain = pump_config_for(&source, 0.0, 30.0);
+        assert!(pump_config_needs_restart(&config, &plain), "crop picks up on next sync");
+        assert!(pump_config_needs_restart(&plain, &config), "and back");
+    }
+
+    #[test]
     fn pump_config_needs_restart_on_fingerprint_and_config_change_not_on_start_advance() {
         let source = PreviewSource::new("clip.mov", 640, 360);
         let visible = [crate::effects::EffectState {
@@ -8237,32 +8715,79 @@ mod tests {
         }];
         let fp = effects_fingerprint_local(&visible);
         assert_ne!(fp, 0);
+        // With no crop the expected fingerprint *is* the effects
+        // fingerprint (0 when no chain), per the T2564 form.
+        let expected = |effects: &[crate::effects::EffectState]| {
+            effects_fingerprint_local(effects)
+        };
 
         // Match (pump ran under the current effects): stamp it.
-        assert_eq!(honest_pumped_effects_fingerprint(fp, &visible), Some(fp));
+        assert_eq!(
+            honest_pumped_effects_fingerprint(fp, expected(&visible), &visible),
+            Some(fp)
+        );
         // Uneffected pump under visible effects: no stamp.
-        assert_eq!(honest_pumped_effects_fingerprint(0, &visible), None);
+        assert_eq!(
+            honest_pumped_effects_fingerprint(0, expected(&visible), &visible),
+            None
+        );
         // Effected pump whose effects were since removed: no stamp.
-        assert_eq!(honest_pumped_effects_fingerprint(fp, &[]), None);
-        assert_eq!(honest_pumped_effects_fingerprint(fp, &[crate::effects::EffectState::default()]), None);
+        assert_eq!(honest_pumped_effects_fingerprint(fp, expected(&[]), &[]), None);
+        assert_eq!(
+            honest_pumped_effects_fingerprint(
+                fp,
+                expected(&[crate::effects::EffectState::default()]),
+                &[crate::effects::EffectState::default()]
+            ),
+            None
+        );
         // A different chain's fingerprint: no stamp.
         let mut other = visible[0].clone();
         other.blur_px = 4.0;
         assert_eq!(
             honest_pumped_effects_fingerprint(
-                effects_fingerprint_local(&[other]),
+                effects_fingerprint_local(std::slice::from_ref(&other)),
+                expected(&visible),
                 &visible
             ),
             None
         );
         // Neither side effected: honestly stamps 0 (baseline).
-        assert_eq!(honest_pumped_effects_fingerprint(0, &[]), Some(0));
+        assert_eq!(honest_pumped_effects_fingerprint(0, expected(&[]), &[]), Some(0));
         assert_eq!(
             honest_pumped_effects_fingerprint(
                 0,
+                expected(&[crate::effects::EffectState::default()]),
                 &[crate::effects::EffectState::default()]
             ),
             Some(0)
+        );
+
+        // Crop form (T2564): the wanted chain carries the crop
+        // segment, so its fingerprint differs from the effects-only
+        // one. A pump that ran under the full wanted chain stamps;
+        // the same effects chain *without* the crop segment (an
+        // uncropped pump under a cropped pane) does not.
+        let source = PreviewSource::new("clip.mov", 1280, 720);
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let cropped = pump_config_for_with_crop_and_effects(
+            &source,
+            0.0,
+            30.0,
+            Some(&crop),
+            &visible,
+        );
+        let cropped_fp = cropped.vf_chain_fingerprint();
+        assert_ne!(cropped_fp, fp, "crop segment changes the wanted fingerprint");
+        assert_eq!(
+            honest_pumped_effects_fingerprint(cropped_fp, cropped_fp, &visible),
+            Some(fp),
+            "pump under the full crop+effects chain stamps the effects fingerprint"
+        );
+        assert_eq!(
+            honest_pumped_effects_fingerprint(fp, cropped_fp, &visible),
+            None,
+            "uncropped pump under a cropped pane: no stamp"
         );
     }
 
@@ -8284,7 +8809,7 @@ mod tests {
         // Pump ran under the current effects: stamped, so the grab
         // dedupe does not immediately re-grab this frame.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99));
+        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99));
         pane.align_grab_trackers_to_current(fp);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
@@ -8306,6 +8831,43 @@ mod tests {
         pane.align_grab_trackers_to_current(0);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         assert_eq!(pane.last_attempted_key.as_ref().map(|k| k.4), Some(0));
+    }
+
+    #[test]
+    fn align_grab_trackers_stamps_cropped_pump_and_clears_uncropped_one() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 1280, 720));
+        pane.transport.playhead_sec = 1.0; // frame 30 at the default 30 fps
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        pane.set_crop(Some(crop));
+        let source = PreviewSource::new("clip.mov", 1280, 720);
+        let wanted = pump_config_for_with_crop_and_effects(
+            &source,
+            1.0,
+            30.0,
+            Some(&crop),
+            &[],
+        );
+        let wanted_fp = wanted.vf_chain_fingerprint();
+        assert_ne!(wanted_fp, 0, "cropped pump chain fingerprint");
+
+        // Pump ran under the wanted crop chain: stamped with both
+        // fingerprints, so the grab dedupe does not re-grab (the
+        // cropped texture is already the frame at this playhead).
+        pane.last_grabbed_frame = Some(7);
+        pane.align_grab_trackers_to_current(wanted_fp);
+        assert_eq!(pane.last_grabbed_frame(), Some(30));
+        let key = pane.last_attempted_key.clone().expect("stamped key");
+        assert_eq!(key.4, 0, "no effects chain");
+        assert_eq!(key.5, crop_fingerprint_local(Some(&crop)), "stamp carries the crop");
+
+        // Pump ran uncropped (baseline fingerprint 0) under a
+        // cropped pane: cleared, so the cropped still grab fires.
+        pane.last_grabbed_frame = Some(30);
+        pane.last_attempted_key = Some(key);
+        pane.align_grab_trackers_to_current(0);
+        assert_eq!(pane.last_grabbed_frame(), None, "uncropped pump clears grabbed tracker");
+        assert!(pane.last_attempted_key.is_none(), "uncropped pump clears attempted key");
     }
 
     #[test]

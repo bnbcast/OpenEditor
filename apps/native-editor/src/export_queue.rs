@@ -7771,6 +7771,7 @@ mod tests {
             speed: 1.0,
             fps: 30.0,
             stabilization: None,
+            color_grading: None,
         }
     }
 

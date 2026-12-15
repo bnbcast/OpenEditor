@@ -21220,15 +21220,15 @@ impl NativeEditorApp {
                 .set_external_playing(self.pump_mirror_playing());
         }
         self.preview.set_effects(vec![self.effect_state.clone()]);
-        // T2560: mirror the current clip's crop (playhead clip else
-        // selected, `current_preview_crop`) into the pane beside
-        // `set_effects`, so `PreviewPane::ui` paints the frame
-        // through `crop_uv_rect` at the cropped aspect. Identity /
-        // absent crop resolves to `None` (full frame, unchanged).
-        // The pane's own grab stays full-frame (`spawn_grab` in
-        // `preview.rs` passes crop `None`); the display crop is the
-        // UV paint, and the multicam grid's active tile below reads
-        // the same `pane.crop` for its manual paint.
+        // T2560/T2564: mirror the current clip's crop (playhead clip
+        // else selected, `current_preview_crop`) into the pane
+        // beside `set_effects`. The pane's grab+pump now consume
+        // `pane.crop` (cropped pixels at cropped dims; scopes then
+        // measure the cropped program output, matching web), so
+        // tile paint below must use full UV (`paint_uv_rect`), not
+        // `crop_uv_rect(pane.crop)` — that would double-crop.
+        // Identity / absent crop resolves to `None` (full frame,
+        // unchanged).
         let preview_crop = self.current_preview_crop();
         self.preview.set_crop(preview_crop);
 
@@ -22053,9 +22053,7 @@ impl NativeEditorApp {
                                     (
                                         handle.id(),
                                         self.preview.texture_size(),
-                                        crate::preview::crop_uv_rect(
-                                            self.preview.crop.as_ref(),
-                                        ),
+                                        self.preview.paint_uv_rect(),
                                     )
                                 })
                             } else {
@@ -22067,9 +22065,7 @@ impl NativeEditorApp {
                                             (
                                                 handle.id(),
                                                 pane.texture_size(),
-                                                crate::preview::crop_uv_rect(
-                                                    pane.crop.as_ref(),
-                                                ),
+                                                pane.paint_uv_rect(),
                                             )
                                         })
                                     })
