@@ -3669,6 +3669,173 @@ pub(crate) struct MulticamPaneTarget {
     pub media_time_sec: f64,
 }
 
+/// Program-pane target for a nest (`compound:`) clip under the playhead
+/// (T2614): the fully-built pane source for the innermost inner clip's
+/// media (dims scaled by the header Quality exactly like
+/// [`MulticamPaneTarget`]) and the nest-local mapped media time the
+/// canonical bridge writes into the pane transport each frame. The
+/// nest clip's own `compound:<seq id>` media id names no file, so
+/// without this target the canonical pane stayed empty/black over a
+/// nest clip (the selection loader cannot resolve a path for it).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NestedPaneTarget {
+    pub source: crate::preview::PreviewSource,
+    pub media_time_sec: f64,
+}
+
+/// Maximum nest expansions [`nested_preview_target`] follows (T2614):
+/// web renders nests recursively with no depth cap; preview v1 caps
+/// at 8 expansions (on top of the visited-set cycle guard) and beyond
+/// that yields no target — an honest empty pane, never a fake frame.
+const NESTED_PREVIEW_MAX_DEPTH: usize = 8;
+
+/// Constant forward rate for the preview nest time map (T2614):
+/// [`crate::speed::clamp_rate`] on the clip's model `speed` (`None`
+/// counts as 1.0, as does a non-finite rate). Reversed, speed-
+/// keyframed (ramp), or freeze-framed clips yield `None` — the linear
+/// map does not hold for them (the multicam pane target's retimed
+/// refusal, and export's nest-expansion rejects, set the precedent).
+/// Pure.
+fn nested_preview_speed(clip: &model::Clip) -> Option<f64> {
+    if clip.reversed.unwrap_or(false)
+        || clip
+            .speed_keyframes
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+        || clip
+            .freeze_frames
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+    {
+        return None;
+    }
+    Some(crate::speed::clamp_rate(clip.speed.unwrap_or(1.0)))
+}
+
+/// Whether `clip`'s timeline span contains `t` (T2614): finite start,
+/// sanitized positive duration, `start <= t < start + duration`
+/// (end-exclusive, like `multicam_clip_under_playhead`). Pure.
+fn nested_preview_span_contains(clip: &model::Clip, t: f64) -> bool {
+    let duration = clip.effective_duration();
+    clip.start_time.is_finite()
+        && duration > 0.0
+        && t >= clip.start_time
+        && t < clip.start_time + duration
+}
+
+/// Rich nest-preview resolution (T2614): the innermost ordinary
+/// clip's media id, its media time at the canonical playhead, and its
+/// source span (`duration * rate`, the pane-duration fallback). The
+/// public [`nested_preview_target`] is this minus the span.
+///
+/// Outer clip: the first stored nest clip containing the playhead in
+/// the live timeline (`project.timeline` — the canonical timeline
+/// [`model::Project::active_timeline`] returns; only nest clips
+/// compete, mirroring `multicam_clip_under_playhead`'s tagged-only
+/// scan, ordinary clips neither show nor hide a nest). Nest-local
+/// time is `in_point + (t - start) * rate` per level (constant-rate,
+/// forward only — see [`nested_preview_speed`]). Inner clip: the
+/// first stored visible (`!hidden`) visual track (`Video` | `Image`
+/// — the kinds a `PreviewSource` can show; `Text`/`Graphics`/`Audio`
+/// tracks are skipped) holding a clip at the local time. Stored
+/// order is front-most-first in this model (export's painter-order
+/// note: the timeline stores the front-most track at index 0), so
+/// first-stored is the topmost visible visual track for preview v1 —
+/// web composites painter-ordered tracks, this single-pane preview
+/// shows only that topmost inner clip. A nested inner clip recurses
+/// via the loop: visited sequence ids refuse cycles, expansions cap
+/// at [`NESTED_PREVIEW_MAX_DEPTH`], and a dangling `compound:` id
+/// (no stored sequence) resolves to `None`. Pure; no I/O.
+fn nested_preview_resolution(
+    project: &model::Project,
+    playhead_sec: f64,
+) -> Option<(String, f64, f64)> {
+    if !playhead_sec.is_finite() {
+        return None;
+    }
+    let mut current: &model::Clip = project
+        .timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| {
+            clip.is_nested_sequence_clip() && nested_preview_span_contains(clip, playhead_sec)
+        })?;
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut local_time = playhead_sec;
+    for _ in 0..NESTED_PREVIEW_MAX_DEPTH {
+        let seq_id = current.nested_sequence_id()?.to_string();
+        if !visited.insert(seq_id) {
+            return None; // cycle: a sequence reachable from itself
+        }
+        let sequence = project.sequence_for_nest_clip(current)?;
+        let nest_speed = nested_preview_speed(current)?;
+        if !current.in_point.is_finite() {
+            return None;
+        }
+        local_time = current.in_point + (local_time - current.start_time) * nest_speed;
+        if !local_time.is_finite() {
+            return None;
+        }
+        let inner: &model::Clip = sequence
+            .timeline
+            .tracks
+            .iter()
+            .filter(|track| {
+                !track.hidden
+                    && matches!(
+                        track.track_type,
+                        model::TrackType::Video | model::TrackType::Image
+                    )
+            })
+            .find_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| nested_preview_span_contains(clip, local_time))
+            })?;
+        if inner.is_nested_sequence_clip() {
+            current = inner;
+            continue;
+        }
+        let inner_speed = nested_preview_speed(inner)?;
+        if !inner.in_point.is_finite() {
+            return None;
+        }
+        let media_time = inner.in_point + (local_time - inner.start_time) * inner_speed;
+        if !media_time.is_finite() {
+            return None;
+        }
+        let source_span_sec = inner.effective_duration() * inner_speed;
+        return Some((inner.media_id.clone(), media_time, source_span_sec));
+    }
+    None // deeper than the cap: no preview (honest empty pane)
+}
+
+/// Nest-clip preview target at the canonical playhead (T2614): when
+/// the playhead clip is a nest (`compound:<seq id>`), the innermost
+/// inner clip's media id (the path key — the pane builder resolves it
+/// typed-library-first, then pool-by-id, exactly like
+/// `multicam_pane_target`) and its media time
+/// (`inner.in_point + (local - inner.start) * inner.speed`, with
+/// `local` mapped through each nest level's
+/// `in_point + (t - start) * speed`). `None` outside every nest span,
+/// for a dangling/cyclic/over-deep nest, on a gap in the nested
+/// sequence's visible visual tracks, and for retimed (reversed /
+/// ramp / freeze) nest or inner clips. Pure; see
+/// [`nested_preview_resolution`] for track-order and depth rules.
+/// The pane builder consumes the rich resolution directly (it also
+/// needs the source span), so this two-tuple form is the factored
+/// pure surface the table test pins.
+#[allow(dead_code)]
+pub(crate) fn nested_preview_target(
+    project: &model::Project,
+    playhead_sec: f64,
+) -> Option<(String, f64)> {
+    nested_preview_resolution(project, playhead_sec)
+        .map(|(media_id, media_time_sec, _source_span_sec)| (media_id, media_time_sec))
+}
+
 /// Multicam multiview grid selector (T2503, web `MulticamMonitor`
 /// grid parity): how many tile columns the Multicam tab paints.
 /// `Auto` derives columns from the angle count; the fixed grids
@@ -18988,6 +19155,74 @@ impl NativeEditorApp {
         })
     }
 
+    /// Pane target for a nest clip under the canonical playhead in the
+    /// Program pane (T2614): [`nested_preview_resolution`] maps the
+    /// playhead through the nest clip (and any nested-in-nested chain)
+    /// to the innermost inner clip's media id + media time, then that
+    /// media is resolved exactly like `multicam_pane_target` resolves
+    /// an angle (typed library `media_path` first, then the pool by
+    /// stringified pool id; pool-by-path probed duration/fps, then
+    /// typed metadata, then the inner clip's source-span fallback via
+    /// `preview_source_duration_sec`), dims scaled by the header
+    /// Quality (`scaled_dims`, T2302). `None` when no nest clip is
+    /// under the playhead (or resolution fails per
+    /// [`nested_preview_target`]) or the innermost media cannot be
+    /// resolved to a path — the Program bridge then keeps its plain
+    /// copy-in, exactly as a dangling nest showed (nothing) before.
+    fn nested_program_pane_target(&self) -> Option<NestedPaneTarget> {
+        let file = self.project_file.as_ref()?;
+        let (media_id, media_time_sec, source_span_sec) =
+            nested_preview_resolution(&file.project, self.transport.playhead_sec)?;
+        let mut target_path: Option<PathBuf> = None;
+        let mut typed_duration_sec: Option<f64> = None;
+        let mut typed_frame_rate: Option<f64> = None;
+        if let Some(item) = file
+            .project
+            .media_library
+            .items
+            .iter()
+            .find(|m| m.id == media_id)
+        {
+            target_path = media_path(item);
+            typed_duration_sec = Some(item.metadata.duration);
+            typed_frame_rate = Some(item.metadata.frame_rate);
+        }
+        if target_path.is_none() {
+            target_path = self
+                .media_pool
+                .items()
+                .iter()
+                .find(|item| format!("{}", item.id) == media_id)
+                .map(|item| item.path.clone());
+        }
+        let target_path = target_path?;
+        let pooled = self
+            .media_pool
+            .items()
+            .iter()
+            .find(|item| item.path == target_path);
+        let pool_duration_sec = pooled
+            .and_then(|item| item.duration_sec)
+            .or(typed_duration_sec);
+        let pool_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .or(typed_frame_rate);
+        let (composition_w, composition_h) = self.composition_dims();
+        let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
+        Some(NestedPaneTarget {
+            source: crate::preview::PreviewSource {
+                path: target_path,
+                width,
+                height,
+                duration_sec: preview_source_duration_sec(pool_duration_sec, source_span_sec),
+                frame_rate: pool_frame_rate
+                    .filter(|fps| fps.is_finite() && *fps > 0.0)
+                    .unwrap_or_else(|| self.transport.frame_rate()),
+            },
+            media_time_sec: media_time_sec.max(0.0),
+        })
+    }
+
     /// Fully-resolved multiview tile targets for `clip` (T2503): one
     /// [`MulticamTileTarget`] per angle of the clip's source, in
     /// source order, each resolved exactly like
@@ -21337,6 +21572,14 @@ impl NativeEditorApp {
             if let Some(cr) = crop_seed {
                 props.crop = Some(cr);
             }
+            // T2615: seed Green Screen snapshot (resolved,
+            // clip-local; effect params win over typed field).
+            if let Some(gs) = model_clip
+                .as_ref()
+                .and_then(|c| inspector::greenscreen_props_from_model_clip(c))
+            {
+                props.greenscreen = Some(gs);
+            }
             // T2604: seed Masking snapshot from the typed project
             // masks (always resolved when a project is at hand).
             if let (Some(clip), Some(f)) = (model_clip.as_ref(), self.project_file.as_ref()) {
@@ -21701,6 +21944,7 @@ impl NativeEditorApp {
         };
         let mut clip_changed = false;
         let mut crop_applied = false;
+        let mut greenscreen_applied = false;
         {
             let Some(f) = self.project_file.as_mut() else {
                 return false;
@@ -21730,6 +21974,17 @@ impl NativeEditorApp {
                     }
                     clip.transform.crop = next;
                     crop_applied = true;
+                }
+            }
+            // T2615: Green Screen writes at the same mut-clip
+            // boundary (unconditional, like crop). NOTE: export
+            // still rejects chroma_key at extract until the
+            // colorkey builder lands — the write is persistence,
+            // not a silent drop.
+            if let Some(p) = &view.greenscreen {
+                if inspector::greenscreen_props_differ_from_model(p, clip) {
+                    clip.chroma_key = p.to_model_chroma_key_option();
+                    greenscreen_applied = true;
                 }
             }
         }
@@ -21878,11 +22133,15 @@ impl NativeEditorApp {
         // sync undo + dirty here; when either fired above their
         // autosave snapshots already include the crop write (it ran
         // inside the mut block, before both).
-        if crop_applied && !clip_changed && !transition_applied && !multicam_applied {
+        if (crop_applied || greenscreen_applied)
+            && !clip_changed
+            && !transition_applied
+            && !multicam_applied
+        {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -24476,6 +24735,25 @@ impl NativeEditorApp {
         } else {
             None
         };
+        // T2614 nest bridge (Program tab only — Source and Multicam
+        // are unchanged): a nest clip's `compound:<seq id>` media id
+        // resolves to no pane file, so over a nest the canonical pane
+        // showed nothing. `nested_program_pane_target` maps the
+        // canonical playhead through the nested sequence (see
+        // `nested_preview_resolution`) to the innermost inner clip's
+        // media + media time; the branch below reloads on change via
+        // `load_source_preserving_playhead` (the multicam recording-
+        // cut reload pattern) and writes the media time in this same
+        // pre-paint block, exactly like the Multicam branch — the
+        // canonical playhead itself is never written. No target
+        // (no nest under the playhead, dangling/cyclic/over-deep
+        // nest, unresolvable inner media) falls through to the plain
+        // Program copy-in, as before.
+        let nested_target = if self.preview_tab == PreviewTab::Program {
+            self.nested_program_pane_target()
+        } else {
+            None
+        };
         if self.preview_tab == PreviewTab::Source {
             self.transport.pause();
             self.preview.set_external_playing(false);
@@ -24494,6 +24772,27 @@ impl NativeEditorApp {
                 self.preview.load_source(target.source.clone());
                 // T2302: `target.source` was built at the current
                 // quality (`scaled_dims` in `multicam_pane_target`).
+                self.preview_loaded_quality = self.preview_quality;
+            }
+            self.preview.transport.playhead_sec = target.media_time_sec;
+            self.preview.transport.duration_sec = target.source.duration_sec;
+            self.preview.transport.frame_rate = target.source.frame_rate;
+            self.preview.transport.playing = false;
+            self.preview
+                .set_external_playing(self.pump_mirror_playing());
+        } else if let Some(target) = nested_target {
+            // T2614: same pre-paint shape as the Multicam branch
+            // above, but a stale reload preserves the pane playhead
+            // across the load (`load_source_preserving_playhead`,
+            // the `record_multicam_cut` pattern) instead of resetting
+            // to 0 — the media-time write right after lands the
+            // inner clip's frame either way, in this same frame.
+            if preview_source_stale(self.preview.source(), &target.source) {
+                self.preview
+                    .load_source_preserving_playhead(target.source.clone());
+                // T2302: `target.source` was built at the current
+                // quality (`scaled_dims` in
+                // `nested_program_pane_target`).
                 self.preview_loaded_quality = self.preview_quality;
             }
             self.preview.transport.playhead_sec = target.media_time_sec;
@@ -24719,6 +25018,22 @@ impl NativeEditorApp {
                         self.preview.load_source(want);
                         self.preview_loaded_quality = self.preview_quality;
                     }
+                } else if let Some(target) = self.nested_program_pane_target() {
+                    // T2614: reload the nest's inner media at the new
+                    // size — `nested_program_pane_target` reads the
+                    // *current* quality, and the media-time write
+                    // keeps this frame on the inner frame (the next
+                    // frame's stale check then sees matching scaled
+                    // dims). Without this the selected-clip loader
+                    // below no-ops on a nest (no path) and its
+                    // canonical-playhead restore would paint one
+                    // frame at the timeline time.
+                    self.preview
+                        .load_source_preserving_playhead(target.source.clone());
+                    self.preview.transport.playhead_sec = target.media_time_sec;
+                    self.preview.transport.duration_sec = target.source.duration_sec;
+                    self.preview.transport.frame_rate = target.source.frame_rate;
+                    self.preview_loaded_quality = self.preview_quality;
                 } else if let Some(idx) = self.selected_clip {
                     self.load_preview_for_selection(idx);
                     // The loader's `set_source` reset the pane
@@ -45126,6 +45441,372 @@ mod tests {
             app.project_file.as_ref().expect("typed").project.list_sequences().len(),
             2,
             "no sequence created on refusal"
+        );
+    }
+
+    // -- nest preview resolution (T2614) ------------------------------------
+
+    /// One stored sequence on a cloned first-track template (T2614
+    /// fixture builder): the template track is Video + visible, its
+    /// id/clips/transitions are replaced and `hidden` forced off, so
+    /// `clips` are the sequence's only inner clips at local times.
+    fn t2614_preview_sequence(
+        project: &model::Project,
+        id: &str,
+        track_id: &str,
+        clips: Vec<model::Clip>,
+        duration: f64,
+    ) -> model::Sequence {
+        let mut track = project.timeline.tracks[0].clone();
+        track.id = track_id.to_string();
+        track.hidden = false;
+        track.clips = clips;
+        track.transitions.clear();
+        model::Sequence {
+            id: id.to_string(),
+            name: id.to_string(),
+            settings: project.settings.clone(),
+            timeline: model::Timeline {
+                tracks: vec![track],
+                subtitles: Vec::new(),
+                duration,
+                markers: Vec::new(),
+                beat_markers: None,
+                beat_analysis: None,
+                background_fill_mode: None,
+                layout_background_color: None,
+                master_audio_rack: None,
+                master_plugin_rack: None,
+                audio_buses: None,
+                mixer_snapshots: None,
+                extra: BTreeMap::new(),
+            },
+            in_point: None,
+            out_point: None,
+            color: None,
+            bin_id: None,
+            source_track_ids: None,
+            created_at: 0,
+            modified_at: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// The fixture project's `seq-inner` entry, mutably (T2614).
+    fn t2614_seq_inner_mut(project: &mut model::Project) -> &mut model::Sequence {
+        project
+            .sequences
+            .as_mut()
+            .expect("sequences")
+            .iter_mut()
+            .find(|s| s.id == "seq-inner")
+            .expect("seq-inner")
+    }
+
+    /// T2614 nest-preview fixture (dyadic times, exact in f64):
+    /// parent nest clip 10..14 (`compound:seq-inner`, in 1.0, rate 1)
+    /// on track 0; `seq-inner` holds inner-1 0..2 (media in 10.0) and
+    /// inner-2 2..4 (media in 20.0) on one visible video track. Typed
+    /// library items inner1/inner2/deep resolve to `*.mov` paths at
+    /// 30 s metadata duration (the `app_with_multicam_clip` pattern).
+    fn t2614_nested_preview_project() -> model::Project {
+        fn preview_media_item(id: &str, name: &str, path: &str) -> model::MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "type": "video",
+                "metadata": { "duration": 30.0, "frameRate": 30.0 },
+                "nativeSource": {
+                    "path": path, "codec": "", "width": 1920, "height": 1080,
+                    "frameRate": 30.0, "rotation": null
+                }
+            }))
+            .expect("typed media item fixture")
+        }
+        let mut project = t2603_multi_sequence_file().project;
+        let parent_track_id = project.timeline.tracks[0].id.clone();
+        project
+            .media_library
+            .items
+            .push(preview_media_item("media-inner1", "Inner 1", "inner1.mov"));
+        project
+            .media_library
+            .items
+            .push(preview_media_item("media-inner2", "Inner 2", "inner2.mov"));
+        project
+            .media_library
+            .items
+            .push(preview_media_item("media-deep", "Deep", "deep.mov"));
+        let mut inner_1 = model_clip_for_pool(
+            "inner-1".to_string(),
+            "media-inner1".to_string(),
+            "inner-t1".to_string(),
+            "Inner 1".to_string(),
+            0.0,
+            2.0,
+        );
+        inner_1.in_point = 10.0;
+        inner_1.out_point = 12.0;
+        let mut inner_2 = model_clip_for_pool(
+            "inner-2".to_string(),
+            "media-inner2".to_string(),
+            "inner-t1".to_string(),
+            "Inner 2".to_string(),
+            2.0,
+            2.0,
+        );
+        inner_2.in_point = 20.0;
+        inner_2.out_point = 22.0;
+        let inner_seq = t2614_preview_sequence(
+            &project,
+            "seq-inner",
+            "inner-t1",
+            vec![inner_1, inner_2],
+            4.0,
+        );
+        let mut nest = model_clip_for_pool(
+            "nest-1".to_string(),
+            "compound:seq-inner".to_string(),
+            parent_track_id,
+            "Nested".to_string(),
+            10.0,
+            4.0,
+        );
+        nest.in_point = 1.0;
+        nest.out_point = 5.0;
+        nest.metadata = Some(serde_json::json!({ "compoundClipId": "seq-inner" }));
+        project.timeline.tracks[0].clips = vec![nest];
+        project.timeline.tracks[0].transitions.clear();
+        project.timeline.duration = 20.0;
+        project
+            .sequences
+            .get_or_insert_with(Vec::new)
+            .push(inner_seq);
+        project
+    }
+
+    #[test]
+    fn nested_preview_target_table() {
+        // T2614 pure resolver table (fixture arithmetic above):
+        // parent 10.5 -> local 1.5 -> inner-1 media 11.5; parent 11.5
+        // -> local 2.5 -> inner-2 media 20.5.
+        let project = t2614_nested_preview_project();
+        assert_eq!(
+            nested_preview_target(&project, 10.5),
+            Some(("media-inner1".to_string(), 11.5))
+        );
+        assert_eq!(
+            nested_preview_target(&project, 11.5),
+            Some(("media-inner2".to_string(), 20.5))
+        );
+        // Outside the nest span (before, at the exclusive end, after).
+        assert_eq!(nested_preview_target(&project, 9.5), None);
+        assert_eq!(nested_preview_target(&project, 14.0), None);
+        assert_eq!(nested_preview_target(&project, 20.0), None);
+
+        // Dangling compound id (no stored sequence): no preview.
+        let mut dangling = project.clone();
+        dangling.timeline.tracks[0].clips[0].media_id = "compound:seq-missing".to_string();
+        dangling.timeline.tracks[0].clips[0].metadata =
+            Some(serde_json::json!({ "compoundClipId": "seq-missing" }));
+        assert_eq!(nested_preview_target(&dangling, 11.5), None);
+
+        // Nest speed scaling: rate 2 at parent 11.0 -> local
+        // 1 + (11 - 10) * 2 = 3 -> inner-2 media 20 + (3 - 2) = 21.0.
+        let mut sped = project.clone();
+        sped.timeline.tracks[0].clips[0].speed = Some(2.0);
+        assert_eq!(
+            nested_preview_target(&sped, 11.0),
+            Some(("media-inner2".to_string(), 21.0))
+        );
+        // Inner speed scaling: inner-1 rate 0.5 -> 10 + 1.5 * 0.5 = 10.75.
+        let mut inner_sped = project.clone();
+        t2614_seq_inner_mut(&mut inner_sped).timeline.tracks[0].clips[0].speed = Some(0.5);
+        assert_eq!(
+            nested_preview_target(&inner_sped, 10.5),
+            Some(("media-inner1".to_string(), 10.75))
+        );
+
+        // Nested-in-nest: seq-inner's second slot becomes a nest into
+        // seq-deep (deep-1 0..4, media in 100). Parent 12.5 -> local
+        // 3.5 -> deep local 1.5 -> media 101.5.
+        let mut nested = project.clone();
+        {
+            let mut deep_clip = model_clip_for_pool(
+                "deep-1".to_string(),
+                "media-deep".to_string(),
+                "deep-t1".to_string(),
+                "Deep".to_string(),
+                0.0,
+                4.0,
+            );
+            deep_clip.in_point = 100.0;
+            deep_clip.out_point = 104.0;
+            let deep_seq =
+                t2614_preview_sequence(&nested, "seq-deep", "deep-t1", vec![deep_clip], 4.0);
+            nested
+                .sequences
+                .as_mut()
+                .expect("sequences")
+                .push(deep_seq);
+            let mut nest_inner = model_clip_for_pool(
+                "nest-inner".to_string(),
+                "compound:seq-deep".to_string(),
+                "inner-t1".to_string(),
+                "Nested inner".to_string(),
+                2.0,
+                2.0,
+            );
+            nest_inner.in_point = 0.0;
+            nest_inner.out_point = 2.0;
+            nest_inner.metadata = Some(serde_json::json!({ "compoundClipId": "seq-deep" }));
+            t2614_seq_inner_mut(&mut nested).timeline.tracks[0].clips[1] = nest_inner;
+        }
+        assert_eq!(
+            nested_preview_target(&nested, 12.5),
+            Some(("media-deep".to_string(), 101.5))
+        );
+
+        // Cycle: the inner slot nests seq-inner into itself; the
+        // visited set refuses instead of looping.
+        let mut cyclic = project.clone();
+        {
+            let mut self_nest = model_clip_for_pool(
+                "nest-cycle".to_string(),
+                "compound:seq-inner".to_string(),
+                "inner-t1".to_string(),
+                "Cycle".to_string(),
+                2.0,
+                2.0,
+            );
+            self_nest.metadata = Some(serde_json::json!({ "compoundClipId": "seq-inner" }));
+            t2614_seq_inner_mut(&mut cyclic).timeline.tracks[0].clips[1] = self_nest;
+        }
+        assert_eq!(nested_preview_target(&cyclic, 12.5), None);
+
+        // Depth cap: a chain of nest sequences keeping local time at
+        // 1.0 (parent 10.0 -> local 1.0 at every level). 8 sequences
+        // reach ordinary media (100 + 1 = 101.0); 9 exceed the cap.
+        let make_chain = |levels: usize| {
+            let mut chained = project.clone();
+            for i in 0..levels {
+                let clip = if i + 1 == levels {
+                    let mut c = model_clip_for_pool(
+                        "deep-1".to_string(),
+                        "media-deep".to_string(),
+                        format!("chain-t{i}"),
+                        "Deep".to_string(),
+                        0.0,
+                        4.0,
+                    );
+                    c.in_point = 100.0;
+                    c.out_point = 104.0;
+                    c
+                } else {
+                    let mut c = model_clip_for_pool(
+                        format!("chain-nest-{i}"),
+                        format!("compound:chain-{}", i + 1),
+                        format!("chain-t{i}"),
+                        "Chain nest".to_string(),
+                        0.0,
+                        4.0,
+                    );
+                    c.in_point = 0.0;
+                    c.out_point = 4.0;
+                    c.metadata =
+                        Some(serde_json::json!({ "compoundClipId": format!("chain-{}", i + 1) }));
+                    c
+                };
+                let seq = t2614_preview_sequence(
+                    &chained,
+                    &format!("chain-{i}"),
+                    &format!("chain-t{i}"),
+                    vec![clip],
+                    4.0,
+                );
+                chained.sequences.as_mut().expect("sequences").push(seq);
+            }
+            chained.timeline.tracks[0].clips[0].media_id = "compound:chain-0".to_string();
+            chained.timeline.tracks[0].clips[0].metadata =
+                Some(serde_json::json!({ "compoundClipId": "chain-0" }));
+            chained
+        };
+        assert_eq!(
+            nested_preview_target(&make_chain(8), 10.0),
+            Some(("media-deep".to_string(), 101.0))
+        );
+        assert_eq!(nested_preview_target(&make_chain(9), 10.0), None);
+    }
+
+    #[test]
+    fn nested_program_pane_target_and_canonical_bridge_loads_inner_media() {
+        // T2614 app level (mirrors the multicam pane-target fixture):
+        // hand-seeded mirror row for the nest clip (path `None` — the
+        // rebuild state for an unresolvable `compound:` media id),
+        // no selection — the target keys off the canonical playhead.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let mut file = t2603_multi_sequence_file();
+        file.project = t2614_nested_preview_project();
+        app.project_file = Some(file);
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            10.0,
+            4.0,
+            "Nested",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("nest-1".to_string()),
+            model_media_id: Some("compound:seq-inner".to_string()),
+            path: None,
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.transport.playhead_sec = 9.5;
+        assert!(
+            app.nested_program_pane_target().is_none(),
+            "outside the nest span there is no target"
+        );
+
+        app.transport.playhead_sec = 11.5;
+        app.selected_clip = None;
+        let target = app
+            .nested_program_pane_target()
+            .expect("nest pane target at the playhead");
+        assert_eq!(target.source.path, PathBuf::from("inner2.mov"));
+        assert!((target.media_time_sec - 20.5).abs() < 1e-9);
+        assert_eq!(target.source.duration_sec, 30.0, "typed metadata duration");
+
+        // One headless Program frame (the multicam grid headless
+        // pattern; the fixture media files do not exist on disk, so
+        // this asserts the bridge sync, not pixels): the canonical
+        // bridge loads the inner file and writes its media time into
+        // the pane, leaving the canonical playhead untouched.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.central_preview_ui(ctx),
+        );
+        assert_eq!(app.preview_tab, PreviewTab::Program);
+        assert_eq!(
+            app.preview.source_path(),
+            Some(std::path::Path::new("inner2.mov"))
+        );
+        assert!(
+            (app.preview.transport.playhead_sec - 20.5).abs() < 1e-9,
+            "pane clock is the inner media time: {}",
+            app.preview.transport.playhead_sec
+        );
+        assert!(
+            (app.transport.playhead_sec - 11.5).abs() < 1e-9,
+            "canonical playhead preserved: {}",
+            app.transport.playhead_sec
         );
     }
 }

@@ -242,6 +242,72 @@
 //! motion-path mode diagrams for the text/motion sections) is
 //! likewise audit-only here. See [`MASK_TRACKING_NOTE`].
 //!
+//! Green screen section (T2615, migration 3.5.6):
+//! [`render_greenscreen_section`] mounts in [`render_inspector`]
+//! after Masking for visual kinds whenever the view carries a
+//! [`ClipPropsView::greenscreen`] snapshot, mirroring the web
+//! Effects-tab "Green Screen" section (`EffectsTab.tsx:293-301` ->
+//! `GreenScreenSection.tsx`, the `"chromaKey"` effect: key colour
+//! plus tolerance / edge-softness / spill-suppression sliders
+//! `0..=1`). Read-first verdict (T2615): `model::Clip` carries
+//! *typed* chroma settings (`model::ChromaKeySettings` on
+//! `Clip::chroma_key`, `types/timeline.ts:362-368`), and web keeps
+//! a second spelling — the `"chromaKey"` entry in `clip.effects`
+//! whose `params` the section actually edits (a newly enabled key
+//! seeds its params from `clip.chromaKey` when present). So,
+//! following web display precedence, `from_model_clip*` seeds the
+//! snapshot via [`greenscreen_props_from_model_clip`] from the
+//! first `"chromaKey"` effect when one is present, else from the
+//! typed settings, else the resolved disabled defaults (green key,
+//! tolerance `0.3`, edge softness `0.1`, spill `0` — the web slider
+//! / engine fallbacks); [`ClipPropsView::new`] has no clip and
+//! stays `None`. The section is editable view state (toggle,
+//! key-colour picker, threshold sliders — editors only while
+//! enabled, like web) but neither preview nor export applies a
+//! key natively: `preview.rs` grabs through `crop_filter_string`
+//! plus the brightness/contrast/saturation/blur effects chain only
+//! (no `colorkey`/`chromakey` segment), `effects.rs` has no
+//! chroma-key `EffectState` field or kind, and `export.rs`
+//! rejects a clip carrying `chroma_key` settings (and any enabled
+//! `"chromaKey"` effect, an unsupported kind) at its extract
+//! stage. So [`ClipPropsView::apply_to_model_clip`] never writes
+//! the snapshot back and neither `changed_fields` list reports
+//! it; the app host (STOP-reported hunks) re-seeds with
+//! [`greenscreen_props_from_model_clip`] in `reconcile_inspector`
+//! and, on apply, diffs with [`greenscreen_props_differ_from_model`]
+//! and writes [`GreenScreenProps::to_model_chroma_key_option`]
+//! into `clip.chroma_key` plus `mark_dirty` — which export will
+//! reject by name until its filter builder lands (see
+//! [`GREENSCREEN_APPLY_NOTE`]). The web preview eyedropper
+//! ("Pick color from preview", the `color-monitor-store` key
+//! picker) has no native counterpart and is not offered; the
+//! section's colour button is the ordinary egui picker.
+//! UltraKey audit (T2615, no UI added): web `UltraKeyControls`
+//! edits a *separate* pro effect (`"ultra-key"`):
+//! key colour as `keyR`/`keyG`/`keyB` `0..255` ints plus
+//! transparency/highlight/shadow/tolerance/pedestal,
+//! choke/soften/contrast/midPoint, desaturate/range/spill/luma
+//! and colour-correction groups and an output view — matte maths
+//! (`ultra-key.ts`) with no native `EffectState` field, filter
+//! mapping, preview or export path (an enabled native
+//! `"ultra-key"` effect is an unsupported kind at export), so no
+//! UltraKey controls are offered rather than fake ones, and the
+//! chroma-key snapshot above does not seed from an `"ultra-key"`
+//! effect. Behind-subject audit (T2615, no UI added): web
+//! `BehindSubjectSection` toggles `TextClip.behindSubject` and
+//! loads a person-segmentation engine to composite text behind
+//! the subject; natively the model carrier exists
+//! (`model::TextClip::behind_subject`, preserved by
+//! `text_clip.rs`) but there is no segmentation engine, subject
+//! mask, preview composite or export handling. PiP audit
+//! (T2615, no UI added): web `PiPSection` is preset buttons plus
+//! sliders over the clip's ordinary `transform`
+//! (position/scale/border-radius/opacity — no PiP model field);
+//! the native Transform section already edits position/scale/
+//! opacity on the same fields (model-backed), and export
+//! currently rejects a non-identity transform at its extract
+//! stage, so no duplicate preset panel is added here.
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -573,6 +639,41 @@ pub const DEFAULT_EXPANSION_PX: f32 = 0.0;
 /// non-finite sanitize fallback (web rejects non-finite opacity at
 /// save time, `clip-masks.ts:43-44`).
 pub const DEFAULT_MASK_OPACITY: f32 = 1.0;
+/// Honest scope note shown in the Green Screen section (T2615):
+/// chroma keying is view-only natively — preview grabs frames
+/// through the crop + brightness/contrast/saturation/blur chain
+/// only (no key segment), `effects.rs` has no chroma-key kind,
+/// and the export extract stage rejects a clip carrying
+/// `chroma_key` settings (and any enabled `"chromaKey"` effect),
+/// so the section's edits save nowhere until the app host applies
+/// them (and export still rejects them by name — see
+/// [`ClipPropsView::greenscreen`]).
+pub const GREENSCREEN_APPLY_NOTE: &str =
+    "Chroma key is view-only — preview doesn't apply the key and export doesn't render it yet (a chroma-key clip is rejected at export), so edits save nowhere until the app applies them";
+/// Minimum green-screen threshold (tolerance / edge softness /
+/// spill suppression): the web sliders run `0..=1`
+/// (`GreenScreenSection.tsx` `PropertySlider` min/max).
+pub const MIN_GREENSCREEN_THRESHOLD: f32 = 0.0;
+/// Maximum green-screen threshold (see [`MIN_GREENSCREEN_THRESHOLD`]).
+pub const MAX_GREENSCREEN_THRESHOLD: f32 = 1.0;
+/// Default key tolerance (`0..=1`): the web slider fallback and
+/// engine read (`readEffectNumber(params.tolerance, 0.3)`), also
+/// the non-finite sanitize fallback.
+pub const DEFAULT_GREENSCREEN_TOLERANCE: f32 = 0.3;
+/// Default edge softness (`0..=1`): the web slider fallback and
+/// engine read (`edgeSoftness, 0.1`), also the non-finite
+/// sanitize fallback.
+pub const DEFAULT_GREENSCREEN_EDGE_SOFTNESS: f32 = 0.1;
+/// Default spill suppression (`0..=1`): the web slider fallback
+/// and engine read (`spillSuppression, 0`), also the non-finite
+/// sanitize fallback.
+pub const DEFAULT_GREENSCREEN_SPILL_SUPPRESSION: f32 = 0.0;
+/// Default key colour (`[r, g, b]`, each `0..=1`): pure green —
+/// the web hex fallback (`g ?? 1`, r/b `?? 0` in
+/// `GreenScreenSection.tsx`) and engine default
+/// (`keyColor || { r: 0, g: 1, b: 0 }`), also the per-channel
+/// non-finite / missing sanitize fallbacks.
+pub const DEFAULT_GREENSCREEN_KEY_COLOR: [f32; 3] = [0.0, 1.0, 0.0];
 
 /// One loudness target preset of the Loudness section's target
 /// combo box (T2582): the web clip inspector's three presets
@@ -2019,6 +2120,60 @@ pub struct ClipPropsView {
     /// expansion `-100..=100` px, opacity `0..=1`, path fractions
     /// `0..=1`; blank/duplicate mask ids dropped).
     pub masks: Option<MaskProps>,
+    /// Green-screen (chroma-key) snapshot for the Green Screen
+    /// section (T2615, migration 3.5.6): enabled flag, key colour
+    /// (`0..=1` channels), tolerance / edge softness / spill
+    /// suppression (see [`GreenScreenProps`]); `None` only on
+    /// unseeded views ([`ClipPropsView::new`] — no clip to read).
+    /// Only shown for visual kinds when `Some` (see
+    /// [`render_inspector`], after Masking), mirroring the web
+    /// Effects-tab "Green Screen" section.
+    ///
+    /// Seeding verdict (read-first, T2615): the model carries
+    /// chroma keying twice over — typed settings on this clip
+    /// (`clip.chroma_key: Option<model::ChromaKeySettings>`,
+    /// `{enabled, keyColor{r,g,b}, tolerance, edgeSoftness,
+    /// spillSuppression}`, `types/timeline.ts:362-368`) and,
+    /// web-side, the `"chromaKey"` entry in `clip.effects` whose
+    /// `params` `GreenScreenSection.tsx` actually edits (seeding a
+    /// new effect's params from `clip.chromaKey` when present).
+    /// Following that display precedence, `from_model_clip*` seeds
+    /// the snapshot *resolved* via
+    /// [`greenscreen_props_from_model_clip`]: the first
+    /// `"chromaKey"` effect's params when present (any enabled
+    /// state), else the typed settings, else the resolved
+    /// disabled defaults (green key, tolerance
+    /// [`DEFAULT_GREENSCREEN_TOLERANCE`], edge softness
+    /// [`DEFAULT_GREENSCREEN_EDGE_SOFTNESS`], spill
+    /// [`DEFAULT_GREENSCREEN_SPILL_SUPPRESSION`]) so a key can be
+    /// created where none existed — the crop identity-seed
+    /// pattern (T2549), the data being clip-local.
+    ///
+    /// App-boundary seam (like [`crop`](Self::crop)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere —
+    /// `clip.chroma_key` (including unknown `extra` keys) and
+    /// every `clip.effects` entry are preserved untouched — and
+    /// neither `changed_fields` list reports it, so edits never
+    /// dirty the view; `refreshed_from_model` likewise preserves
+    /// it untouched. Persistence is the app host's job at apply
+    /// time (STOP-reported hunks): re-seed with
+    /// [`greenscreen_props_from_model_clip`] in
+    /// `reconcile_inspector`, then diff with
+    /// [`greenscreen_props_differ_from_model`] and write
+    /// [`GreenScreenProps::to_model_chroma_key_option`] (disabled
+    /// -> `None`) into `clip.chroma_key` plus `mark_dirty`. That
+    /// write is honest but not yet renderable: neither
+    /// `preview.rs` (crop + eq/gblur chain only) nor `export.rs`
+    /// (extract rejects any `chroma_key` clip by name, and any
+    /// enabled `"chromaKey"` effect as an unsupported kind)
+    /// applies a key, so an applied snapshot still fails export
+    /// by name until a `colorkey`/`chromakey` builder lands (see
+    /// [`GREENSCREEN_APPLY_NOTE`]). Sanitize by
+    /// [`sanitize`](Self::sanitize) via
+    /// [`sanitize_greenscreen_props`] (all unit fields `0..=1`,
+    /// non-finite -> per-field web defaults).
+    pub greenscreen: Option<GreenScreenProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -2171,6 +2326,7 @@ impl ClipPropsView {
             crop: None,
             loudness: None,
             masks: None,
+            greenscreen: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -2249,6 +2405,14 @@ impl ClipPropsView {
         // state, unlike the multicam blank-source drop).
         if let Some(masks) = self.masks.as_mut() {
             sanitize_mask_props(masks);
+        }
+        // Green screen snapshot (T2615): unit fields clamped to
+        // `0..=1` with per-field web fallbacks via
+        // `sanitize_greenscreen_props`. `Some` stays `Some`
+        // (a resolved disabled snapshot is a meaningful state,
+        // like the crop identity).
+        if let Some(greenscreen) = self.greenscreen.as_mut() {
+            sanitize_greenscreen_props(greenscreen);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -2626,6 +2790,12 @@ impl ClipPropsView {
             // project to read them from; the app host resolves it
             // via `mask_props_from_model_project` (see `masks`).
             masks: mask_props_from_model_clip(clip),
+            // Green screen snapshot (T2615): seeded *resolved*
+            // from the clip's `"chromaKey"` effect params when
+            // present, else its typed `chroma_key` settings, else
+            // the disabled defaults — clip-local data, so no
+            // app-host resolution is needed (see `greenscreen`).
+            greenscreen: greenscreen_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2793,7 +2963,13 @@ impl ClipPropsView {
     /// the typed `model::Project::masks` carrier, which this
     /// adapter cannot reach (it takes only `&mut model::Clip`) —
     /// the stored carrier is preserved untouched and the section
-    /// edits nothing to apply yet (see that field). All other
+    /// edits nothing to apply yet (see that field).
+    /// [`greenscreen`](Self::greenscreen) is likewise not written
+    /// (T2615 seam, crop-shaped): `clip.chroma_key` and every
+    /// `clip.effects` entry are preserved untouched; the app host
+    /// diffs with [`greenscreen_props_differ_from_model`] and
+    /// writes [`GreenScreenProps::to_model_chroma_key_option`] at
+    /// its boundary (see that field). All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -2967,7 +3143,14 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// [`ClipPropsView::apply_to_model_clip`]; although the crop lives
 /// on the clip at `transform.crop`, the app-boundary seam keeps it
 /// out of this list exactly like `multicam`, and the host diffs it
-/// against the clip via [`crop_props_differ_from_model`]), and
+/// against the clip via [`crop_props_differ_from_model`]),
+/// `greenscreen` (the Green Screen section's snapshot, T2615 —
+/// also not written back by
+/// [`ClipPropsView::apply_to_model_clip`]; although the settings
+/// live on the clip at `chroma_key` / in a `"chromaKey"` effect,
+/// the app-boundary seam keeps it out of this list exactly like
+/// `crop`, and the host diffs it against the clip via
+/// [`greenscreen_props_differ_from_model`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -3131,7 +3314,10 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// [`crop_props_differ_from_model`], not view-vs-view. The
 /// `loudness` snapshot (T2582) is likewise never reported by either
 /// list — it has no model counterpart to diff against at all (see
-/// [`ClipPropsView::loudness`]).
+/// [`ClipPropsView::loudness`]). The `greenscreen` snapshot
+/// (T2615) is likewise never reported here — it is diffed against
+/// the model clip by the app host via
+/// [`greenscreen_props_differ_from_model`], not view-vs-view.
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -3250,7 +3436,8 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// external model changes would need baseline-snapshot tracking by
 /// the caller, beyond this helper. Context and view-only
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
-/// `preserve_end`, `muted`, text fields, the transition snapshot)
+/// `preserve_end`, `muted`, text fields, the transition snapshot,
+/// the greenscreen snapshot)
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), and the base speed rate
@@ -5460,6 +5647,424 @@ fn show_mask_controls(ui: &mut egui::Ui, masks: &mut MaskProps) {
     ui.label(egui::RichText::new(MASK_TRACKING_NOTE).small().weak());
 }
 
+/// Editable green-screen (chroma-key) snapshot for the Green
+/// Screen section (T2615, migration 3.5.6): one clip's key switch,
+/// key colour, and matte thresholds — the unit-field spelling of
+/// both model carriers (`model::ChromaKeySettings` on
+/// `Clip::chroma_key` and the `"chromaKey"` effect's `params`:
+/// `keyColor{r,g,b}`, `tolerance`, `edgeSoftness`,
+/// `spillSuppression`; all `0..=1`, colour channels as fractions
+/// — web `GreenScreenSection.tsx` stores `0..1` floats and renders
+/// the sliders `0..=1` formatted as percents). Stored on
+/// [`ClipPropsView::greenscreen`]; see that field for the
+/// seeding precedence and the app-boundary apply seam — this
+/// struct writes nothing to the model itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GreenScreenProps {
+    /// Whether the key is on (web effect toggle:
+    /// `effect.enabled !== false`; the typed settings' `enabled`).
+    pub enabled: bool,
+    /// Key-colour red channel, `0..=1` (model `keyColor.r` /
+    /// effect `params.keyColor.r`).
+    pub key_r: f32,
+    /// Key-colour green channel, `0..=1` (model `keyColor.g`).
+    pub key_g: f32,
+    /// Key-colour blue channel, `0..=1` (model `keyColor.b`).
+    pub key_b: f32,
+    /// Key tolerance (`similarity`), `0..=1` (model `tolerance` /
+    /// effect `params.tolerance`; web default
+    /// [`DEFAULT_GREENSCREEN_TOLERANCE`]).
+    pub tolerance: f32,
+    /// Edge softness (feather/blend width), `0..=1` (model
+    /// `edge_softness` / effect `params.edgeSoftness`; web
+    /// default [`DEFAULT_GREENSCREEN_EDGE_SOFTNESS`]).
+    pub edge_softness: f32,
+    /// Spill suppression, `0..=1` (model `spill_suppression` /
+    /// effect `params.spillSuppression`; web default
+    /// [`DEFAULT_GREENSCREEN_SPILL_SUPPRESSION`]).
+    pub spill_suppression: f32,
+    /// Whether the snapshot was seeded from the clip's stored
+    /// key data (`true` — including the resolved disabled-default
+    /// seed for a clip carrying neither spelling, see
+    /// [`greenscreen_props_from_model_clip`]) or is an unseeded
+    /// placeholder (`false`, the [`Default`]). The section shows
+    /// an honest unavailable note and no editors while `false`,
+    /// and [`greenscreen_props_differ_from_model`] never reports
+    /// a diff for one (the crop unresolved rule, T2549). Unlike
+    /// multicam/masking there is no second data level to resolve
+    /// from, so `from_model_clip*` always seeds `true`.
+    pub resolved: bool,
+}
+
+impl Default for GreenScreenProps {
+    /// The unresolved placeholder: disabled, the green default
+    /// key colour and web-default thresholds, not seeded.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_r: DEFAULT_GREENSCREEN_KEY_COLOR[0],
+            key_g: DEFAULT_GREENSCREEN_KEY_COLOR[1],
+            key_b: DEFAULT_GREENSCREEN_KEY_COLOR[2],
+            tolerance: DEFAULT_GREENSCREEN_TOLERANCE,
+            edge_softness: DEFAULT_GREENSCREEN_EDGE_SOFTNESS,
+            spill_suppression: DEFAULT_GREENSCREEN_SPILL_SUPPRESSION,
+            resolved: false,
+        }
+    }
+}
+
+impl GreenScreenProps {
+    /// Sanitize in place (see [`sanitize_greenscreen_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_greenscreen_props(self);
+    }
+
+    /// The typed model spelling of this snapshot:
+    /// `Some(model::ChromaKeySettings)` (sanitized on a copy,
+    /// `extra` empty) while enabled, or `None` while disabled —
+    /// so callers can store an absent `Clip::chroma_key` instead
+    /// of a disabled record (the export extract stage rejects
+    /// *any* present `chroma_key`, enabled or not, so `None` is
+    /// the only disabled spelling that stays exportable). Pure
+    /// conversion (reads the sanitized copy only); callers must
+    /// gate the write on [`greenscreen_props_differ_from_model`]
+    /// so an unresolved placeholder never lands and an
+    /// `extra`-carrying stored record is not churned by an
+    /// unrelated apply. Note this is a *translation* when the
+    /// snapshot was seeded from a `"chromaKey"` effect: the
+    /// effect-params spelling is the web section's editing
+    /// surface, the typed field the model's — syncing both at
+    /// apply time is the app hunk's call (see
+    /// [`ClipPropsView::greenscreen`]).
+    pub fn to_model_chroma_key_option(&self) -> Option<model::ChromaKeySettings> {
+        if !self.enabled {
+            return None;
+        }
+        let mut clean = self.clone();
+        clean.sanitize();
+        Some(model::ChromaKeySettings {
+            enabled: true,
+            key_color: model::Rgb {
+                r: f64::from(clean.key_r),
+                g: f64::from(clean.key_g),
+                b: f64::from(clean.key_b),
+                extra: std::collections::BTreeMap::new(),
+            },
+            tolerance: f64::from(clean.tolerance),
+            edge_softness: f64::from(clean.edge_softness),
+            spill_suppression: f64::from(clean.spill_suppression),
+            extra: std::collections::BTreeMap::new(),
+        })
+    }
+}
+
+/// Clamp one green-screen unit field into `0..=1` (T2615; the
+/// shared range of the key-colour channels and the
+/// tolerance / edge-softness / spill-suppression sliders — web
+/// `GreenScreenSection.tsx` sliders are `min=0, max=1`): finite
+/// input saturates at the bounds (`-0.0` normalises to `0.0`);
+/// non-finite input falls back to `fallback` (callers pass the
+/// field's web default — see [`sanitize_greenscreen_props`]).
+/// `fallback` itself is trusted to be in range (every call site
+/// passes a `DEFAULT_GREENSCREEN_*` const). Pure.
+pub fn clamp_greenscreen_threshold(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_GREENSCREEN_THRESHOLD, MAX_GREENSCREEN_THRESHOLD);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Sanitize a [`GreenScreenProps`] snapshot in place (T2615):
+/// every unit field (key-colour channels, tolerance, edge
+/// softness, spill suppression) goes through
+/// [`clamp_greenscreen_threshold`] with its web-default fallback
+/// (green channel defaults for the colour, tolerance `0.3`, edge
+/// softness `0.1`, spill `0`), so out-of-range stored values
+/// saturate and non-finite ones read as the defaults the web
+/// engine itself falls back to. `enabled` and
+/// [`resolved`](GreenScreenProps::resolved) are left untouched,
+/// and a snapshot stays `Some` at the view level (unlike the
+/// multicam blank-id drop: disabled is a meaningful resolved
+/// state, exactly like the crop identity). Pure.
+pub fn sanitize_greenscreen_props(props: &mut GreenScreenProps) {
+    props.key_r =
+        clamp_greenscreen_threshold(props.key_r, DEFAULT_GREENSCREEN_KEY_COLOR[0]);
+    props.key_g =
+        clamp_greenscreen_threshold(props.key_g, DEFAULT_GREENSCREEN_KEY_COLOR[1]);
+    props.key_b =
+        clamp_greenscreen_threshold(props.key_b, DEFAULT_GREENSCREEN_KEY_COLOR[2]);
+    props.tolerance = clamp_greenscreen_threshold(props.tolerance, DEFAULT_GREENSCREEN_TOLERANCE);
+    props.edge_softness =
+        clamp_greenscreen_threshold(props.edge_softness, DEFAULT_GREENSCREEN_EDGE_SOFTNESS);
+    props.spill_suppression =
+        clamp_greenscreen_threshold(props.spill_suppression, DEFAULT_GREENSCREEN_SPILL_SUPPRESSION);
+}
+
+/// Read one `f64` unit field from a stored model value (T2615):
+/// finite input clamps into `0..=1` in `f64` first (so a huge
+/// finite stored value saturates at the bound instead of
+/// overflowing the `f32` cast to infinity) and then casts;
+/// non-finite input falls back to `fallback`. `-0.0` normalises
+/// to `0.0`. Pure helper for the seeding reads below.
+fn greenscreen_unit_from_model_f64(value: f64, fallback: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(
+            f64::from(MIN_GREENSCREEN_THRESHOLD),
+            f64::from(MAX_GREENSCREEN_THRESHOLD),
+        );
+        let unit = clamped as f32;
+        if unit == 0.0 {
+            0.0
+        } else {
+            unit
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Read one numeric effect param as `f64` (T2615): the
+/// `clip_pan_from_model` read shape — a JSON number yields its
+/// `f64`, anything else (absent, wrong-typed) yields `None` so
+/// the caller applies its web-default fallback. Pure.
+fn greenscreen_effect_number(effect: &model::Effect, key: &str) -> Option<f64> {
+    match effect.params.get(key) {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        _ => None,
+    }
+}
+
+/// Resolved green-screen snapshot from a model clip (T2615) —
+/// the seeding entry point for `from_model_clip*` and the app
+/// host's `reconcile_inspector` re-seed (STOP-reported hunk):
+/// always `Some`, [`resolved`](GreenScreenProps::resolved)
+/// `true`, because the key data is clip-local and fully readable
+/// here. Precedence mirrors web display (`GreenScreenSection`
+/// finds the effect on the clip; only a *new* effect seeds from
+/// the typed settings):
+///
+/// 1. The first `"chromaKey"` entry in `clip.effects` (exact
+///    spelling, any enabled state — `audio_effects` are never
+///    searched, the key is visual): `enabled` verbatim, colour
+///    from `params.keyColor.{r,g,b}` (`Value` object of `0..1`
+///    floats; missing/wrong-typed/non-finite channels fall back
+///    per-channel to [`DEFAULT_GREENSCREEN_KEY_COLOR`]), and
+///    `tolerance` / `edgeSoftness` / `spillSuppression` from the
+///    same-named numeric params with the web slider defaults
+///    (`0.3` / `0.1` / `0`) for absent/wrong-typed values — the
+///    web engine's `readEffectNumber` fallbacks.
+/// 2. Else the typed `clip.chroma_key` settings, clamped the
+///    same way.
+/// 3. Else the resolved disabled defaults (so the section can
+///    enable a key where none existed; its
+///    [`to_model_chroma_key_option`](GreenScreenProps::to_model_chroma_key_option)
+///    still converts back to `None`, and
+///    [`greenscreen_props_differ_from_model`] reports no diff
+///    against the absent key).
+///
+/// An `"ultra-key"` effect is deliberately *not* a seed source
+/// (a different pro effect with different params — see the
+/// module docs). Pure: reads `clip` only.
+pub fn greenscreen_props_from_model_clip(clip: &model::Clip) -> Option<GreenScreenProps> {
+    if let Some(effect) = clip.effects.iter().find(|e| e.effect_type == "chromaKey") {
+        let key_color = effect.params.get("keyColor");
+        let channel = |name: &str, fallback: f32| -> f32 {
+            match key_color.and_then(|color| color.get(name)).and_then(|v| v.as_f64()) {
+                Some(value) => greenscreen_unit_from_model_f64(value, fallback),
+                None => fallback,
+            }
+        };
+        let threshold = |key: &str, fallback: f32| -> f32 {
+            match greenscreen_effect_number(effect, key) {
+                Some(value) => greenscreen_unit_from_model_f64(value, fallback),
+                None => fallback,
+            }
+        };
+        let mut props = GreenScreenProps {
+            enabled: effect.enabled,
+            key_r: channel("r", DEFAULT_GREENSCREEN_KEY_COLOR[0]),
+            key_g: channel("g", DEFAULT_GREENSCREEN_KEY_COLOR[1]),
+            key_b: channel("b", DEFAULT_GREENSCREEN_KEY_COLOR[2]),
+            tolerance: threshold("tolerance", DEFAULT_GREENSCREEN_TOLERANCE),
+            edge_softness: threshold("edgeSoftness", DEFAULT_GREENSCREEN_EDGE_SOFTNESS),
+            spill_suppression: threshold("spillSuppression", DEFAULT_GREENSCREEN_SPILL_SUPPRESSION),
+            resolved: true,
+        };
+        props.sanitize();
+        return Some(props);
+    }
+    if let Some(settings) = &clip.chroma_key {
+        let mut props = GreenScreenProps {
+            enabled: settings.enabled,
+            key_r: greenscreen_unit_from_model_f64(
+                settings.key_color.r,
+                DEFAULT_GREENSCREEN_KEY_COLOR[0],
+            ),
+            key_g: greenscreen_unit_from_model_f64(
+                settings.key_color.g,
+                DEFAULT_GREENSCREEN_KEY_COLOR[1],
+            ),
+            key_b: greenscreen_unit_from_model_f64(
+                settings.key_color.b,
+                DEFAULT_GREENSCREEN_KEY_COLOR[2],
+            ),
+            tolerance: greenscreen_unit_from_model_f64(
+                settings.tolerance,
+                DEFAULT_GREENSCREEN_TOLERANCE,
+            ),
+            edge_softness: greenscreen_unit_from_model_f64(
+                settings.edge_softness,
+                DEFAULT_GREENSCREEN_EDGE_SOFTNESS,
+            ),
+            spill_suppression: greenscreen_unit_from_model_f64(
+                settings.spill_suppression,
+                DEFAULT_GREENSCREEN_SPILL_SUPPRESSION,
+            ),
+            resolved: true,
+        };
+        props.sanitize();
+        return Some(props);
+    }
+    Some(GreenScreenProps {
+        resolved: true,
+        ..GreenScreenProps::default()
+    })
+}
+
+/// Whether a green-screen snapshot's canonical model spelling
+/// differs from the model clip's (T2615) — the app host's
+/// apply-time diff (the crop snapshot's
+/// [`crop_props_differ_from_model`] precedent; here the
+/// comparison target is the clip itself, since the key is
+/// clip-local): both sides canonicalize through
+/// [`GreenScreenProps::to_model_chroma_key_option`] — the
+/// snapshot's own, and the seeded snapshot's (so whichever
+/// spelling seeded it — `"chromaKey"` effect params or typed
+/// `chroma_key` settings — an untouched snapshot never differs,
+/// unknown `extra` keys never churn, and a representation-only
+/// difference such as a stored `f64` that sanitizes to the
+/// seeded `f32` never materializes a write). Canonical-disabled
+/// semantics: a disabled snapshot converts to `None`, so turning
+/// the key off differs exactly when the model still carries an
+/// enabled key (applying it clears `clip.chroma_key`), and
+/// colour/threshold tweaks made *while disabled* never differ
+/// on their own — the section offers no editors while disabled
+/// (web parity), so there is nothing to lose. Always `false`
+/// for unresolved snapshots: there is no seeded model data to
+/// persist, so an unseeded placeholder never writes (the crop
+/// unresolved rule). Exact `==` on the converted settings,
+/// matching the file's no-epsilon convention. Pure: reads both
+/// inputs only.
+pub fn greenscreen_props_differ_from_model(props: &GreenScreenProps, clip: &model::Clip) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let seeded =
+        greenscreen_props_from_model_clip(clip).expect("greenscreen seed is always Some");
+    props.to_model_chroma_key_option() != seeded.to_model_chroma_key_option()
+}
+
+/// Render the Green Screen section (T2615, migration 3.5.6): a
+/// "Green Screen" collapsing section over a [`GreenScreenProps`]
+/// snapshot, sanitized first. An enable toggle labelled like
+/// web's (`"Enable chroma key"`); while enabled, a key-colour
+/// picker row (the ordinary egui colour button over the `0..=1`
+/// channels — web's preview eyedropper has no native counterpart
+/// and is not offered) and one percent slider per threshold
+/// (web `PropertySlider` shape: `0..=1`, shown as `%`), sanitized
+/// after each row; while disabled, the editors are hidden (web
+/// parity). Closes with [`GREENSCREEN_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — neither
+/// preview nor export applies the key natively (see the module
+/// docs), and persistence is the app host's apply (see
+/// [`ClipPropsView::greenscreen`]). An unresolved snapshot
+/// (placeholder — only manually built views; `from_model_clip*`
+/// always seeds resolved) shows an unavailable note with no
+/// editors. [`render_inspector`] calls this for visual kinds
+/// carrying a snapshot, after Masking; also callable standalone.
+pub fn render_greenscreen_section(ui: &mut egui::Ui, props: &mut GreenScreenProps) {
+    sanitize_greenscreen_props(props);
+    let _ = egui::CollapsingHeader::new("Green Screen")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_greenscreen_controls(ui, props);
+        });
+}
+
+/// Green-screen controls without the section heading (factored
+/// out of [`render_greenscreen_section`] like the
+/// multicam/crop/mask controls): the enable toggle, and — while
+/// enabled — the key-colour picker and threshold sliders.
+/// Sanitizes first (idempotent) and after each editor row.
+fn show_greenscreen_controls(ui: &mut egui::Ui, props: &mut GreenScreenProps) {
+    sanitize_greenscreen_props(props);
+    if !props.resolved {
+        ui.label(
+            egui::RichText::new(
+                "Green screen unavailable — no chroma-key settings were seeded for this clip",
+            )
+            .small()
+            .weak(),
+        );
+        ui.label(egui::RichText::new(GREENSCREEN_APPLY_NOTE).small().weak());
+        return;
+    }
+    ui.checkbox(&mut props.enabled, "Enable chroma key")
+        .on_hover_text("Key out the screen colour so the clip composites over what is below it");
+    if props.enabled {
+        // Key-colour picker (web `ColorPicker` shape): the egui
+        // colour button over the `0..=1` channels, alpha pinned
+        // opaque — the same widget+conversion the Text section's
+        // background colour uses. No preview eyedropper exists
+        // natively, so none is offered.
+        ui.horizontal(|ui| {
+            ui.label("Key color");
+            let mut color =
+                crate::text_clip::color32_from_rgba([props.key_r, props.key_g, props.key_b, 1.0]);
+            let color_response = egui::widgets::color_picker::color_edit_button_srgba(
+                ui,
+                &mut color,
+                egui::widgets::color_picker::Alpha::OnlyBlend,
+            );
+            // Write back only on an actual pick: the button's
+            // `u8` round-trip would otherwise quantize the
+            // `0..=1` channels (e.g. `0.25` -> `64/255`) on
+            // every render, drifting untouched snapshots.
+            if color_response.changed() {
+                props.key_r = f32::from(color.r()) / 255.0;
+                props.key_g = f32::from(color.g()) / 255.0;
+                props.key_b = f32::from(color.b()) / 255.0;
+            }
+        });
+        sanitize_greenscreen_props(props);
+        // One percent slider per threshold (web `PropertySlider`
+        // `0..=1` formatted as `%`): sanitize after each row so
+        // the stored snapshot is always in range for the next.
+        let threshold_row = |ui: &mut egui::Ui, value: &mut f32, text: &str| {
+            ui.add(
+                Slider::new(value, MIN_GREENSCREEN_THRESHOLD..=MAX_GREENSCREEN_THRESHOLD)
+                    .text(text)
+                    .clamping(egui::SliderClamping::Always)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+        };
+        threshold_row(ui, &mut props.tolerance, "Tolerance");
+        sanitize_greenscreen_props(props);
+        threshold_row(ui, &mut props.edge_softness, "Edge softness");
+        sanitize_greenscreen_props(props);
+        threshold_row(ui, &mut props.spill_suppression, "Spill suppression");
+        sanitize_greenscreen_props(props);
+    }
+    ui.label(egui::RichText::new(GREENSCREEN_APPLY_NOTE).small().weak());
+}
+
 /// Clamp a loudness target into `-40..=-5` LUFS (T2582): finite input
 /// saturates at the web custom-target bounds
 /// (`MIN_LOUDNESS_TARGET_LUFS` / `MAX_LOUDNESS_TARGET_LUFS` in
@@ -6079,20 +6684,23 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 7. `"Masking"` — visual kinds carrying a mask snapshot, via
 ///    [`render_mask_section`] (mounted T2599; see
 ///    [`ClipPropsView::masks`]).
-/// 8. `"Linked"` — only when the view carries a linked-group
+/// 8. `"Green Screen"` — visual kinds carrying a green-screen
+///    snapshot, via [`render_greenscreen_section`] (mounted
+///    T2615; see [`ClipPropsView::greenscreen`]).
+/// 9. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 9. `"Nested sequence"` — only when the view carries a nested-
-///    sequence snapshot (via `show_nested_sequence`).
-/// 10. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 10. `"Nested sequence"` — only when the view carries a nested-
+///     sequence snapshot (via `show_nested_sequence`).
+/// 11. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///     via [`render_inspector_section_isolated`]; the standalone
 ///     [`render_stabilization_section`] uses the same title.
-/// 11. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 12. `"Loudness"` — audio-carrying kinds carrying a loudness
+/// 12. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 13. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
 ///     see [`ClipPropsView::loudness`]).
-/// 13. `"Audio effects"` — audio-carrying kinds, via
+/// 14. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 14. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 15. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
@@ -6112,6 +6720,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Transform",
     "Crop",
     "Masking",
+    "Green Screen",
     "Linked",
     "Nested sequence",
     "Stabilization",
@@ -6172,8 +6781,8 @@ pub fn inspector_section_count() -> usize {
 /// clip: that gating stays in [`render_inspector`] (Timing for every
 /// kind, Speed and Transition for Video/Audio clips, Multicam when
 /// the view carries a multicam snapshot, Transform for
-/// visual kinds, Crop and Masking for visual kinds carrying a crop
-/// / mask snapshot,
+/// visual kinds, Crop, Masking and Green Screen for visual kinds
+/// carrying a crop / mask / green-screen snapshot,
 /// Linked / Nested sequence when the view carries
 /// those snapshots,
 /// Stabilization for video, Audio, Loudness (when the view carries
@@ -6199,8 +6808,8 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `14` — one tab per section title, so tab index == section index (see
-/// [`inspector_sections_for_tab`]).
+/// `15` (T2615 added `"Green Screen"`) — one tab per section title, so
+/// tab index == section index (see [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
 /// the same const's `len()`, so they cannot drift apart); this name is
@@ -6215,7 +6824,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `13`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `14`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -6693,13 +7302,15 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 3 => clip.multicam.is_some(),
                 4 => clip.kind.is_visual(),
                 5 => clip.kind.is_visual() && clip.crop.is_some(),
-                6 => clip.group_id.is_some(),
-                7 => clip.nested_sequence_id.is_some(),
-                8 => clip.kind.is_video(),
-                9 => clip.kind.has_audio(),
-                10 => clip.kind.has_audio() && clip.loudness.is_some(),
+                6 => clip.kind.is_visual() && clip.masks.is_some(),
+                7 => clip.kind.is_visual() && clip.greenscreen.is_some(),
+                8 => clip.group_id.is_some(),
+                9 => clip.nested_sequence_id.is_some(),
+                10 => clip.kind.is_video(),
                 11 => clip.kind.has_audio(),
-                12 => clip.kind.is_text(),
+                12 => clip.kind.has_audio() && clip.loudness.is_some(),
+                13 => clip.kind.has_audio(),
+                14 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -7025,6 +7636,30 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     }
                     if let Some(masks) = clip.masks.as_mut() {
                         render_mask_section(ui, masks);
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Green Screen (T2615, migration 3.5.6): placed after
+            // Masking (its visual-effect neighbour), before
+            // Linked, and shown for visual kinds when the view
+            // carries a green-screen snapshot (seeded resolved by
+            // `from_model_clip*` — from the `"chromaKey"` effect
+            // when present, else the typed `chroma_key` settings,
+            // else the disabled defaults; see
+            // `ClipPropsView::greenscreen`). The section edits
+            // the snapshot only; neither preview nor export
+            // applies the key yet, and its own
+            // `GREENSCREEN_APPLY_NOTE` says as much in-panel.
+            if clip.kind.is_visual() {
+                let greenscreen_is_some = clip.greenscreen.is_some();
+                if greenscreen_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Green Screen") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(greenscreen) = clip.greenscreen.as_mut() {
+                        render_greenscreen_section(ui, greenscreen);
                     }
                     ui.add_space(8.0);
                 }
@@ -11398,8 +12033,8 @@ mod tests {
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
-        // Crop / Masking / Linked / Nested sequence / Stabilization /
-        // Audio / Loudness / Audio effects / Text).
+        // Crop / Masking / Green Screen / Linked / Nested sequence /
+        // Stabilization / Audio / Loudness / Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -11410,6 +12045,7 @@ mod tests {
                 "Transform",
                 "Crop",
                 "Masking",
+                "Green Screen",
                 "Linked",
                 "Nested sequence",
                 "Stabilization",
@@ -11420,7 +12056,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 14);
+        assert_eq!(inspector_section_count(), 15);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -11436,13 +12072,14 @@ mod tests {
         assert_eq!(inspector_section_tab("Transform"), 4);
         assert_eq!(inspector_section_tab("Crop"), 5);
         assert_eq!(inspector_section_tab("Masking"), 6);
-        assert_eq!(inspector_section_tab("Linked"), 7);
-        assert_eq!(inspector_section_tab("Nested sequence"), 8);
-        assert_eq!(inspector_section_tab("Stabilization"), 9);
-        assert_eq!(inspector_section_tab("Audio"), 10);
-        assert_eq!(inspector_section_tab("Loudness"), 11);
-        assert_eq!(inspector_section_tab("Audio effects"), 12);
-        assert_eq!(inspector_section_tab("Text"), 13);
+        assert_eq!(inspector_section_tab("Green Screen"), 7);
+        assert_eq!(inspector_section_tab("Linked"), 8);
+        assert_eq!(inspector_section_tab("Nested sequence"), 9);
+        assert_eq!(inspector_section_tab("Stabilization"), 10);
+        assert_eq!(inspector_section_tab("Audio"), 11);
+        assert_eq!(inspector_section_tab("Loudness"), 12);
+        assert_eq!(inspector_section_tab("Audio effects"), 13);
+        assert_eq!(inspector_section_tab("Text"), 14);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -11455,7 +12092,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 14);
+        assert_eq!(inspector_tab_count(), 15);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -11470,6 +12107,7 @@ mod tests {
             "Transform",
             "Crop",
             "Masking",
+            "Green Screen",
             "Linked",
             "Nested sequence",
             "Stabilization",
@@ -11500,7 +12138,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [14, 15, 100, usize::MAX] {
+        for tab in [15, 16, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -11510,18 +12148,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (13, "Text").
-        assert_eq!(inspector_tab_count(), 14);
+        // out-of-bounds clamps to the last tab (14, "Text").
+        assert_eq!(inspector_tab_count(), 15);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [14, 15, 100, usize::MAX] {
+        for tab in [15, 16, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 13, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 14, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -11541,10 +12179,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [14, usize::MAX] {
+        for forged in [15, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 13, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 14, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -11564,10 +12202,12 @@ mod tests {
         assert!(pending_inspector_tab_scroll(Some(3), "Multicam"));
         assert!(pending_inspector_tab_scroll(Some(5), "Crop"));
         assert!(pending_inspector_tab_scroll(Some(6), "Masking"));
-        assert!(pending_inspector_tab_scroll(Some(11), "Loudness"));
-        assert!(pending_inspector_tab_scroll(Some(13), "Text"));
+        assert!(pending_inspector_tab_scroll(Some(7), "Green Screen"));
+        assert!(pending_inspector_tab_scroll(Some(12), "Loudness"));
+        assert!(pending_inspector_tab_scroll(Some(14), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(13), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(14), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(15), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -11601,6 +12241,7 @@ mod tests {
             "CollapsingHeader::new(\"Transform\")",
             "render_crop_section(ui, crop)",
             "render_mask_section(ui, masks)",
+            "render_greenscreen_section(ui, greenscreen)",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
@@ -11630,6 +12271,7 @@ mod tests {
             "CollapsingHeader::new(\"Multicam\")",
             "CollapsingHeader::new(\"Crop\")",
             "CollapsingHeader::new(\"Masking\")",
+            "CollapsingHeader::new(\"Green Screen\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Loudness\")",
@@ -12594,6 +13236,426 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.crop, None);
+    }
+
+    // --- green screen snapshot (T2615, migration 3.5.6) ---
+
+    /// Model clip carrying typed chroma-key settings (exact binary
+    /// fractions so the f64 -> f32 -> f64 round trip is exact) plus
+    /// an unknown extra key.
+    fn keyed_model_clip() -> crate::model::Clip {
+        let mut clip = sample_model_clip();
+        clip.chroma_key = Some(crate::model::ChromaKeySettings {
+            enabled: true,
+            key_color: crate::model::Rgb {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                extra: std::collections::BTreeMap::new(),
+            },
+            tolerance: 0.5,
+            edge_softness: 0.25,
+            spill_suppression: 0.125,
+            extra: std::collections::BTreeMap::from([(
+                "futureKeyField".to_string(),
+                serde_json::json!("future"),
+            )]),
+        });
+        clip
+    }
+
+    /// Model clip carrying a `"chromaKey"` effect with params
+    /// (exact binary fractions).
+    fn chroma_key_effect_clip() -> crate::model::Clip {
+        let mut clip = sample_model_clip();
+        clip.effects = vec![crate::model::Effect {
+            id: "fx-key".to_string(),
+            effect_type: "chromaKey".to_string(),
+            params: std::collections::BTreeMap::from([
+                (
+                    "keyColor".to_string(),
+                    serde_json::json!({"r": 0.25, "g": 0.5, "b": 0.75}),
+                ),
+                ("tolerance".to_string(), serde_json::json!(0.5)),
+                ("edgeSoftness".to_string(), serde_json::json!(0.25)),
+                ("spillSuppression".to_string(), serde_json::json!(0.125)),
+            ]),
+            enabled: true,
+            metadata: None,
+            extra: std::collections::BTreeMap::new(),
+        }];
+        clip
+    }
+
+    #[test]
+    fn greenscreen_props_from_model_seeding_and_precedence() {
+        // Absent key (neither spelling): resolved disabled defaults
+        // (green key, web tolerance/edge/spill fallbacks), in the
+        // free helper and in `from_model_clip*`; `new()` (no clip)
+        // stays `None` and `Default` is the unresolved placeholder.
+        let plain = sample_model_clip();
+        let seeded = greenscreen_props_from_model_clip(&plain).expect("always seeds Some");
+        assert!(seeded.resolved);
+        assert!(!seeded.enabled);
+        assert_eq!(seeded.key_r, DEFAULT_GREENSCREEN_KEY_COLOR[0]);
+        assert_eq!(seeded.key_g, DEFAULT_GREENSCREEN_KEY_COLOR[1]);
+        assert_eq!(seeded.key_b, DEFAULT_GREENSCREEN_KEY_COLOR[2]);
+        assert_eq!(seeded.tolerance, DEFAULT_GREENSCREEN_TOLERANCE);
+        assert_eq!(seeded.edge_softness, DEFAULT_GREENSCREEN_EDGE_SOFTNESS);
+        assert_eq!(seeded.spill_suppression, DEFAULT_GREENSCREEN_SPILL_SUPPRESSION);
+        assert_eq!(seeded.to_model_chroma_key_option(), None);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).greenscreen,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").greenscreen, None);
+        assert_eq!(GreenScreenProps::default().resolved, false);
+        assert!(!GreenScreenProps::default().enabled);
+
+        // Typed settings: fields map exactly, resolved, and convert
+        // back to the same settings (extra keys have no snapshot
+        // counterpart and drop on conversion — the differ never
+        // churns them, see the differ test).
+        let keyed = keyed_model_clip();
+        let seeded = greenscreen_props_from_model_clip(&keyed).expect("typed seeds");
+        assert!(seeded.resolved);
+        assert!(seeded.enabled);
+        assert_eq!(seeded.key_r, 0.25);
+        assert_eq!(seeded.key_g, 0.5);
+        assert_eq!(seeded.key_b, 0.75);
+        assert_eq!(seeded.tolerance, 0.5);
+        assert_eq!(seeded.edge_softness, 0.25);
+        assert_eq!(seeded.spill_suppression, 0.125);
+        assert_eq!(
+            ClipPropsView::from_model_clip(&keyed).greenscreen,
+            Some(seeded.clone())
+        );
+        let model = seeded
+            .to_model_chroma_key_option()
+            .expect("enabled converts to Some");
+        assert!(model.enabled);
+        assert_eq!(model.key_color.r, 0.25);
+        assert_eq!(model.key_color.g, 0.5);
+        assert_eq!(model.key_color.b, 0.75);
+        assert_eq!(model.tolerance, 0.5);
+        assert_eq!(model.edge_softness, 0.25);
+        assert_eq!(model.spill_suppression, 0.125);
+        assert!(model.extra.is_empty());
+        assert!(model.key_color.extra.is_empty());
+
+        // `"chromaKey"` effect params: same values from the effect.
+        let effect_clip = chroma_key_effect_clip();
+        let seeded = greenscreen_props_from_model_clip(&effect_clip).expect("effect seeds");
+        assert!(seeded.enabled);
+        assert_eq!(seeded.key_r, 0.25);
+        assert_eq!(seeded.key_g, 0.5);
+        assert_eq!(seeded.key_b, 0.75);
+        assert_eq!(seeded.tolerance, 0.5);
+        assert_eq!(seeded.edge_softness, 0.25);
+        assert_eq!(seeded.spill_suppression, 0.125);
+
+        // Effect wins over typed settings when both are present
+        // (web display precedence), in either enabled state.
+        let mut both = chroma_key_effect_clip();
+        both.chroma_key = keyed_model_clip().chroma_key;
+        let seeded = greenscreen_props_from_model_clip(&both).expect("both seed");
+        assert!(seeded.enabled);
+        assert_eq!(seeded.key_r, 0.25);
+        both.effects[0].enabled = false;
+        let seeded = greenscreen_props_from_model_clip(&both).expect("disabled effect seeds");
+        assert!(!seeded.enabled);
+        assert_eq!(seeded.key_r, 0.25);
+
+        // Empty/wrong-typed/out-of-range params fall back per field
+        // to the web defaults (missing channel -> green default).
+        let mut sparse = sample_model_clip();
+        sparse.effects = vec![crate::model::Effect {
+            id: "fx-sparse".to_string(),
+            effect_type: "chromaKey".to_string(),
+            params: std::collections::BTreeMap::from([
+                (
+                    "keyColor".to_string(),
+                    serde_json::json!({"r": 2.0, "g": -1.0}),
+                ),
+                ("tolerance".to_string(), serde_json::json!("high")),
+                ("edgeSoftness".to_string(), serde_json::json!(2.0)),
+                ("spillSuppression".to_string(), serde_json::json!(-0.5)),
+            ]),
+            enabled: true,
+            metadata: None,
+            extra: std::collections::BTreeMap::new(),
+        }];
+        let seeded = greenscreen_props_from_model_clip(&sparse).expect("sparse seeds");
+        assert!(seeded.enabled);
+        assert_eq!(seeded.key_r, 1.0);
+        assert_eq!(seeded.key_g, 0.0);
+        assert_eq!(seeded.key_b, 0.0);
+        assert_eq!(seeded.tolerance, DEFAULT_GREENSCREEN_TOLERANCE);
+        assert_eq!(seeded.edge_softness, 1.0);
+        assert_eq!(seeded.spill_suppression, 0.0);
+    }
+
+    #[test]
+    fn greenscreen_sanitize_clamps_and_fallbacks() {
+        // Out-of-range saturates; non-finite falls back per field
+        // (r channel and tolerance shown here, the rest below);
+        // `-0.0` normalises; the snapshot stays `Some` (disabled /
+        // identity is a meaningful resolved state).
+        let mut view = ClipPropsView::new(ClipKind::Video, "c");
+        view.greenscreen = Some(GreenScreenProps {
+            enabled: true,
+            key_r: f32::NAN,
+            key_g: -2.0,
+            key_b: 3.0,
+            tolerance: f32::INFINITY,
+            edge_softness: -0.0,
+            spill_suppression: 2.0,
+            resolved: true,
+        });
+        view.sanitize();
+        let props = view.greenscreen.expect("snapshot stays Some");
+        assert_eq!(props.key_r, DEFAULT_GREENSCREEN_KEY_COLOR[0]);
+        assert_eq!(props.key_g, 0.0);
+        assert_eq!(props.key_b, 1.0);
+        assert_eq!(props.tolerance, DEFAULT_GREENSCREEN_TOLERANCE);
+        assert_eq!(props.edge_softness, 0.0);
+        assert!(props.edge_softness.is_sign_positive());
+        assert_eq!(props.spill_suppression, 1.0);
+        assert!(props.enabled);
+        assert!(props.resolved);
+
+        // Remaining non-finite fallbacks (g channel, edge, spill).
+        let mut props = GreenScreenProps {
+            enabled: false,
+            key_r: 0.25,
+            key_g: f32::NEG_INFINITY,
+            key_b: 0.75,
+            tolerance: 0.5,
+            edge_softness: f32::NAN,
+            spill_suppression: f32::INFINITY,
+            resolved: true,
+        };
+        props.sanitize();
+        assert_eq!(props.key_g, DEFAULT_GREENSCREEN_KEY_COLOR[1]);
+        assert_eq!(props.edge_softness, DEFAULT_GREENSCREEN_EDGE_SOFTNESS);
+        assert_eq!(props.spill_suppression, DEFAULT_GREENSCREEN_SPILL_SUPPRESSION);
+        assert_eq!(props.key_r, 0.25);
+        assert_eq!(props.tolerance, 0.5);
+
+        // In-range values are kept verbatim (idempotent sanitize).
+        let mut props = GreenScreenProps {
+            enabled: true,
+            key_r: 0.25,
+            key_g: 0.5,
+            key_b: 0.75,
+            tolerance: 0.5,
+            edge_softness: 0.25,
+            spill_suppression: 0.125,
+            resolved: true,
+        };
+        let before = props.clone();
+        sanitize_greenscreen_props(&mut props);
+        assert_eq!(props, before);
+    }
+
+    #[test]
+    fn greenscreen_differ_and_to_model_cases() {
+        // Freshly seeded snapshots never differ (typed settings,
+        // effect params, and absent-key spellings alike).
+        let keyed = keyed_model_clip();
+        let seeded = greenscreen_props_from_model_clip(&keyed).expect("seeded");
+        assert!(!greenscreen_props_differ_from_model(&seeded, &keyed));
+
+        let effect_clip = chroma_key_effect_clip();
+        let effect_seeded =
+            greenscreen_props_from_model_clip(&effect_clip).expect("seeded");
+        assert!(!greenscreen_props_differ_from_model(&effect_seeded, &effect_clip));
+
+        let plain = sample_model_clip();
+        let identity = greenscreen_props_from_model_clip(&plain).expect("seeded defaults");
+        assert!(!greenscreen_props_differ_from_model(&identity, &plain));
+
+        // Enabling with default settings differs against an absent
+        // key; disabling differs against an enabled key (applying
+        // writes `None`, clearing); any enabled-field edit differs.
+        let mut enabled = identity.clone();
+        enabled.enabled = true;
+        assert!(greenscreen_props_differ_from_model(&enabled, &plain));
+        assert!(enabled.to_model_chroma_key_option().is_some());
+
+        let mut disabled = seeded.clone();
+        disabled.enabled = false;
+        assert!(greenscreen_props_differ_from_model(&disabled, &keyed));
+        assert_eq!(disabled.to_model_chroma_key_option(), None);
+
+        let mut edited = seeded.clone();
+        edited.tolerance = 0.75;
+        assert!(greenscreen_props_differ_from_model(&edited, &keyed));
+        let mut recoloured = seeded.clone();
+        recoloured.key_r = 0.0;
+        assert!(greenscreen_props_differ_from_model(&recoloured, &keyed));
+
+        // Canonical-disabled semantics: tweaks made while disabled
+        // convert to `None` on both sides, so they never differ on
+        // their own (the section offers no editors while disabled).
+        let mut disabled_tweaks = identity.clone();
+        disabled_tweaks.key_r = 1.0;
+        disabled_tweaks.tolerance = 0.9;
+        assert!(!greenscreen_props_differ_from_model(&disabled_tweaks, &plain));
+
+        // Cross-clip: the enabled typed seed differs from an
+        // unkeyed model clip.
+        assert!(greenscreen_props_differ_from_model(&seeded, &plain));
+
+        // Conversion sanitizes on a copy: out-of-range / non-finite
+        // editable values land as their clamped/fallback spellings.
+        let mut wild = seeded.clone();
+        wild.tolerance = 2.0;
+        wild.key_r = f32::NAN;
+        let model = wild
+            .to_model_chroma_key_option()
+            .expect("enabled converts to Some");
+        assert_eq!(model.tolerance, 1.0);
+        assert_eq!(model.key_color.r, 0.0);
+
+        // Unresolved placeholders never differ (nothing seeded to
+        // persist), whatever their fields hold.
+        let mut placeholder = GreenScreenProps::default();
+        placeholder.enabled = true;
+        placeholder.tolerance = 0.9;
+        assert!(!placeholder.resolved);
+        assert!(!greenscreen_props_differ_from_model(&placeholder, &keyed));
+        assert!(!greenscreen_props_differ_from_model(&placeholder, &plain));
+    }
+
+    #[test]
+    fn greenscreen_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2615): `apply_to_model_clip` preserves
+        // `chroma_key` (incl. unknown extra keys) and the
+        // `"chromaKey"` effect untouched, and neither
+        // changed-fields list reports the snapshot — the app host
+        // diffs via `greenscreen_props_differ_from_model`.
+        let mut clip = keyed_model_clip();
+        clip.effects = chroma_key_effect_clip().effects;
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.greenscreen = Some(GreenScreenProps {
+            enabled: true,
+            key_r: 1.0,
+            key_g: 0.0,
+            key_b: 0.5,
+            tolerance: 0.75,
+            edge_softness: 0.5,
+            spill_suppression: 0.25,
+            resolved: true,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        let chroma_before = clip.chroma_key.clone();
+        let effects_before = clip.effects.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.chroma_key, chroma_before);
+        assert_eq!(clip.effects, effects_before);
+
+        let mut baseline_clip = keyed_model_clip();
+        baseline_clip.effects = chroma_key_effect_clip().effects;
+        ClipPropsView::from_model_clip(&baseline_clip).apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn greenscreen_section_and_inspector_render_headless() {
+        // Standalone section over a resolved, in-range snapshot:
+        // rendering alone mutates nothing (enabled and disabled).
+        let enabled = GreenScreenProps {
+            enabled: true,
+            key_r: 0.25,
+            key_g: 0.5,
+            key_b: 0.75,
+            tolerance: 0.5,
+            edge_softness: 0.25,
+            spill_suppression: 0.125,
+            resolved: true,
+        };
+        let mut props = enabled.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_greenscreen_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, enabled);
+
+        let mut props = GreenScreenProps {
+            resolved: true,
+            ..GreenScreenProps::default()
+        };
+        let expected_disabled = props.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_greenscreen_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props, expected_disabled);
+
+        // Unresolved placeholder also renders headlessly (the
+        // honest unavailable section) and stays unresolved.
+        let mut props = GreenScreenProps::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_greenscreen_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props, GreenScreenProps::default());
+
+        // Full inspector, resolved snapshot seeded by hand on a
+        // `new` view: selection + snapshot survive the render.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.greenscreen = Some(enabled.clone());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.greenscreen, Some(enabled));
+
+        // Full inspector from_model_clip* (resolved seed incl. the
+        // stored typed settings): survives render untouched.
+        let clip = keyed_model_clip();
+        let seeded = greenscreen_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.greenscreen, seeded);
+
+        // None case: an unseeded `new` view renders the inspector
+        // without a Green Screen section and keeps the field `None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.greenscreen, None);
     }
 
     // --- loudness snapshot (T2582, migration 3.5.11) ---
