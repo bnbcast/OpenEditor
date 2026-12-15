@@ -234,7 +234,19 @@
 //! segment, so uncropped argv stays byte-identical. Malformed
 //! stored crops (non-finite or out-of-frame fractions) reject by
 //! name at extract and in the builders -- see
-//! `crop_malformed_reason`.
+//! `crop_malformed_reason`. Keyframed crop (T2712 audit): crop
+//! is NOT an animated channel -- web
+//! `VideoEngine.getAnimatedTransform`
+//! (`packages/core/src/video/video-engine.ts:4140-4241`) evaluates
+//! only the position/scale/rotation/opacity lanes and returns
+//! `crop: base.crop` frozen, and no web panel/motion lane list
+//! carries a crop property (the `transform.crop.*` descriptors
+//! in `packages/core/src/animation/keyframe-properties.ts:153-188`
+//! have no evaluator consumer for video clips). Crop lanes
+//! therefore reject by name at extract like every other
+//! non-transform property -- see
+//! `clip_keyframe_unsupported_reason` -- and are never segmented
+//! into per-piece static snapshots.
 //!
 //! Per-clip chroma key (T2616, MIGRATION 3.5.6 remainder): the
 //! project extractor resolves each clip's effective key -- the
@@ -3939,7 +3951,10 @@ fn segment_keyframed_mask_specs(
 /// transform's opacity), so it is supported here; the panel's
 /// audio `"volume"`/`"pan"` lanes, effect channels (`"blur"`,
 /// `effect.*`, pro-effect and plugin properties), animated
-/// colour-grading channels, and every other spelling are not.
+/// colour-grading channels, crop lanes (`"transform.crop.*"` /
+/// `"crop.*"`, T2712: `getAnimatedTransform` freezes
+/// `crop: base.crop`, so crop stays the static
+/// [`ExportClipSpec::crop`] only), and every other spelling are not.
 const KEYFRAMED_TRANSFORM_PROPERTIES: [&str; 6] = [
     "position.x",
     "position.y",
@@ -10958,8 +10973,11 @@ struct XfadeCutPlan {
 /// unknown kind (not a `TransitionKind::from_wire_str`); a kind with
 /// no ffmpeg `xfade` equivalent (`xfade_transition_name` is `None`
 /// — 10 kinds map, the other 36 reject by name, `morphCut`/`glitch`
-/// included); not pair-shaped (`edge` set, or `clip_b_id` absent);
-/// a deviating segmented param (see below); unknown
+/// included — `morphCut` via its own named reject below, before
+/// the segmented-param loop); not pair-shaped (`edge` set, or
+/// `clip_b_id` absent — an edge-shaped `morphCut` rejects here with
+/// the shape message, as every kind does); a deviating segmented
+/// param (see below); unknown
 /// `clip_a_id`/`clip_b_id`; a pair that is not ADJACENT in the
 /// sorted clip order; a duplicate transition for an
 /// already-claimed adjacency. `params.holdDuration` is accepted
@@ -10989,6 +11007,20 @@ struct XfadeCutPlan {
 /// unknown wire value -- rejects as `transition <kind> with
 /// <key>=<value> is not supported by the native exporter yet`
 /// before the unmapped-kind reject below.
+///
+/// Morph Cut (T2713): `morphCut` never reaches that loop. It
+/// rejects first with its own message naming the kind + every
+/// stored param rendered in the T2557 `key=value` style (web
+/// `quality`/`curve` included -- neither is a segmented key, so the
+/// loop would never name them; `params={}` when absent), the
+/// missing ffmpeg `xfade` equivalent, and the optical-flow warp
+/// rationale: the web morph-cut is a custom analysed-displacement
+/// morph, which the native exporter cannot render and must not
+/// silently substitute with the different-looking `dissolve`/`fade`
+/// (the web engine's own dissolve fallback is analysis-gated, with
+/// a status message -- not an unconditional silent substitute).
+/// No param edit can make `morphCut` exportable, so naming only a
+/// deviating segmented key would mislead.
 ///
 /// Geometry per adjacent pair (cut = `A.start_time +
 /// A.effective_duration()`, `D` = per-kind clamped stored duration,
@@ -11057,6 +11089,48 @@ fn validate_track_xfade_transitions(
                 track.id, transition.clip_a_id
             ));
         };
+        // Morph Cut (T2713): named reject before the segmented-param
+        // loop below. ffmpeg `xfade` has no morph transition and no
+        // param edit can make this kind exportable -- the web
+        // morph-cut is a custom optical-flow warp morph (analysed
+        // displacement fields warping both sides toward each other,
+        // then a confidence-weighted dissolve; web
+        // `morph-cut/types.ts`), so naming only a deviating segmented
+        // key (T2557 style) would mislead the user into fixing that
+        // param and expecting a morph. Render every stored param
+        // (`quality`/`curve` included -- neither is a segmented key,
+        // so the loop below would never name them) in the T2557
+        // `key=value` style, and never silently substitute the
+        // different-looking `dissolve`/`fade` look.
+        if kind == crate::transitions::TransitionKind::MorphCut {
+            let rendered_params = if transition.params.is_empty() {
+                "{}".to_string()
+            } else {
+                transition
+                    .params
+                    .iter()
+                    .map(|(key, value)| {
+                        let rendered = value
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| value.to_string());
+                        format!("{key}={rendered}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: transition \
+                 {} with params={rendered_params} is not supported by the native \
+                 exporter yet (ffmpeg xfade has no morphCut transition and this \
+                 kind has no ffmpeg xfade equivalent; the web morph-cut is a \
+                 custom optical-flow warp morph, which the native exporter \
+                 cannot render and must not silently substitute with \
+                 dissolve/fade; remove or change the morphCut transition, then \
+                 export again)",
+                track.id, transition.transition_type
+            ));
+        }
         // Segmented params (T2557): never silently drop an edited
         // `direction`/`orientation`/`axis`/`corner`. Absent or
         // at-default (`param_default_for`) values keep the kind-only
@@ -22220,6 +22294,65 @@ mod tests {
     }
 
     #[test]
+    fn export_specs_crop_keyframe_property_rejects_named() {
+        // T2712: crop is a static Transform field, not a web
+        // keyframe channel -- `getAnimatedTransform` returns
+        // `crop: base.crop` and evaluates only the six transform
+        // lanes, so no crop lane (the `transform.crop.*` catalog
+        // spelling or the short `crop.*` spelling) is ever
+        // segmented into a per-piece static snapshot. Each
+        // spelling rejects at extract naming its property (the
+        // `clip_keyframe_unsupported_reason` inventory).
+        for property in [
+            "transform.crop.x",
+            "transform.crop.y",
+            "transform.crop.width",
+            "transform.crop.height",
+            "crop.x",
+            "crop.y",
+            "crop.width",
+            "crop.height",
+        ] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            export_test_clip_by_id(&mut project, "clip-a").keyframes = vec![
+                export_test_transform_keyframe(0, 0.0, property, 0.5),
+            ];
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("crop keyframe lane must reject");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a:")
+                    && err.contains(&format!("keyframe property \"{property}\""))
+                    && err.contains("not supported yet"),
+                "{err}"
+            );
+        }
+        // Mixed supported + crop lanes: the crop lane still
+        // rejects by name -- segmentation must not bake the
+        // position.x lane and silently drop the crop lane beside
+        // it -- and a valid static crop on the same clip does
+        // not rescue it.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_crop(
+            &mut project,
+            "clip-a",
+            export_test_crop(0.125, 0.0, 0.5, 1.0),
+        );
+        export_test_clip_by_id(&mut project, "clip-a").keyframes = vec![
+            export_test_transform_keyframe(0, 0.0, "position.x", 0.0),
+            export_test_transform_keyframe(1, 1.0, "position.x", 100.0),
+            export_test_transform_keyframe(2, 1.0, "crop.width", 0.25),
+        ];
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("mixed crop lane must reject");
+        assert!(
+            err.starts_with("stage 'extract': clip clip-a:")
+                && err.contains("keyframe property \"crop.width\"")
+                && err.contains("not supported yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn export_specs_ranged_keyframed_transform_segments_retained_span() {
         // Range [1.5, 4.0) retains clip-a's tail [1.5, 2.5): the
         // clip-local key at 2.0 (absolute 2.0, clip starts at 0)
@@ -23330,6 +23463,66 @@ mod tests {
             let project = export_spec_fx_parse(value);
             let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect_err("bad xfade transition must fail extraction");
+            assert!(err.starts_with("stage 'extract':"), "{err}");
+            for needle in needles {
+                assert!(err.contains(needle), "expected {needle:?} in: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_specs_xfade_morph_cut_rejects_naming_kind_and_params() {
+        // T2713: morphCut has its own named reject (before the
+        // T2557 segmented-param loop and the generic unmapped-kind
+        // reject): the message names the kind + every stored param
+        // in `key=value` form (`params={}` when absent), the missing
+        // ffmpeg `xfade` equivalent, and the optical-flow warp
+        // rationale -- and never silently substitutes dissolve/fade.
+        let cases: Vec<(serde_json::Value, &[&str])> = vec![
+            (
+                serde_json::json!({}),
+                &[
+                    "t1",
+                    "morphCut",
+                    "params={}",
+                    "has no ffmpeg xfade equivalent",
+                    "optical-flow",
+                    "dissolve/fade",
+                    "is not supported by the native exporter yet",
+                ],
+            ),
+            (
+                serde_json::json!({"quality": "high"}),
+                &["t1", "morphCut", "params=quality=high", "optical-flow"],
+            ),
+            (
+                serde_json::json!({"quality": "low", "curve": "linear"}),
+                &["t1", "morphCut", "quality=low", "curve=linear"],
+            ),
+            // A deviating segmented param on morphCut is named inside
+            // the morph reject (kind + params), not routed to the
+            // T2557 loop: no param edit can make morphCut exportable.
+            (
+                serde_json::json!({"direction": "right", "quality": "high"}),
+                &["t1", "morphCut", "direction=right", "quality=high", "params="],
+            ),
+        ];
+        for (params, needles) in cases {
+            let mut value = export_spec_fx_base();
+            export_spec_fx_add_transitions(
+                &mut value,
+                vec![export_spec_fx_transition(
+                    "t1",
+                    "clip-a",
+                    "clip-b",
+                    "morphCut",
+                    1.0,
+                    params,
+                )],
+            );
+            let project = export_spec_fx_parse(value);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("morphCut transition must fail extraction");
             assert!(err.starts_with("stage 'extract':"), "{err}");
             for needle in needles {
                 assert!(err.contains(needle), "expected {needle:?} in: {err}");

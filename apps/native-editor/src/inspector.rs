@@ -367,7 +367,8 @@
 //! and [`ANCHOR_APPLY_NOTE`]).
 //!
 //! Warp Stabilizer section (T2689, migration 3.5.5 PARTIAL):
-//! [`render_warp_section`] mounts in [`render_inspector`] after
+//! [`render_warp_section_with_stabilization_enabled`] mounts in
+//! [`render_inspector`] after
 //! Stabilization for video kinds whenever the view carries a
 //! [`ClipPropsView::warp`] snapshot, mirroring the web inspector's
 //! "Warp Stabilizer" section (`StabilizationSection.tsx` — the
@@ -398,33 +399,40 @@
 //! barrel/pincushion `amount`/`zoom`/`compensate`,
 //! `pro-effects.ts` — a different engine, also not implemented
 //! natively). So, following the masking precedent (T2599),
-//! `from_model_clip*` seeds a *resolved read-only* snapshot via
+//! `from_model_clip*` seeds a *resolved* snapshot via
 //! [`warp_props_from_model_clip`] parsed from the opaque
 //! stabilization value (normalized settings plus an analysis
 //! readout: validity per web `isWarpAnalysis`, frame count,
 //! motion-value count — the full motion array is never copied
 //! into the view); [`ClipPropsView::new`] has no clip and stays
-//! `None`. The section renders labels only — no editors:
-//! neither preview (no stabilization read in `preview.rs` at
-//! all) nor export consumes a warp setting or analysis
-//! (`export.rs` derives its vidstab spec from the legacy
+//! `None`. The section was a labels-only readout at T2689; it is
+//! editable view state since T2710 (the explicit decision the
+//! T2689 STOP-report asked for: keep editing the opaque nested
+//! keys, no typed carrier): Result / Method / Framing /
+//! Rolling Shutter Ripple combo boxes plus Smoothness and Crop
+//! Less / Smooth More `0..=100` DragValues (the web conditional
+//! rows), enabled only while [`warp_editors_enabled`] holds —
+//! stored settings, a valid analysis, and the legacy
+//! stabilization toggle (web's `enabled`, `StabilizationSection
+//! .tsx`). Still no native consumer honours an edit: neither
+//! preview (no stabilization read in `preview.rs` at all) nor
+//! export consumes a warp setting or analysis (`export.rs`
+//! derives its vidstab spec from the legacy
 //! [`StabilizationState`] only, and has no warp/remap/displace
-//! filter builder), and there is no native analysis worker, so
-//! warp controls would be fake editing. Editing is STOP-
-//! reported: it needs first a typed model carrier for
-//! `WarpSettings`/`WarpAnalysis` (or an explicit decision to
-//! keep editing the opaque nested keys), a native analysis
-//! worker (web `analyseWarpFootage`), a preview warp apply and
-//! an export filter builder (vidstab cannot express the web
-//! settings; a remap/displace-style builder would have to be
-//! derived from `plan.ts`) — see [`ClipPropsView::warp`] and
-//! [`WARP_APPLY_NOTE`]. [`ClipPropsView::apply_to_model_clip`]
-//! never writes the snapshot back (its stabilization merge
-//! preserves the stored `warp`/`warpAnalysis` keys untouched)
-//! and neither `changed_fields` list reports it; the pure
-//! seams a future editable slice would apply through are
-//! [`warp_props_differ_from_model`] and
-//! [`WarpProps::to_model_warp_value`].
+//! filter builder), and there is no native analysis worker
+//! (web `analyseWarpFootage`) — those remain the STOP-reported
+//! tail (a preview warp apply and an export filter builder
+//! derived from `plan.ts`; vidstab cannot express the web
+//! settings) — see [`ClipPropsView::warp`] and
+//! [`WARP_APPLY_NOTE`]. Persistence is the app host's apply: it
+//! diffs with [`warp_props_differ_from_model`] and writes
+//! [`merge_warp_into_stabilization_value`] into
+//! `clip.stabilization` (STOP-reported app hunk, T2710).
+//! [`ClipPropsView::apply_to_model_clip`] itself never writes
+//! the snapshot back (its stabilization merge preserves the
+//! stored `warp`/`warpAnalysis` keys untouched) and neither
+//! `changed_fields` list reports it, so warp edits alone never
+//! dirty the view — the crop/blend app-boundary seam.
 //!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
@@ -768,17 +776,16 @@ pub const DEFAULT_EXPANSION_PX: f32 = 0.0;
 /// non-finite sanitize fallback (web rejects non-finite opacity at
 /// save time, `clip-masks.ts:43-44`).
 pub const DEFAULT_MASK_OPACITY: f32 = 1.0;
-/// Honest scope note shown in the Green Screen section (T2615):
-/// chroma keying is view-only natively — preview grabs frames
-/// through the crop + brightness/contrast/saturation/blur chain
-/// only (no key segment), `effects.rs` has no chroma-key kind,
-/// and the export extract stage rejects a clip carrying
-/// `chroma_key` settings (and any enabled `"chromaKey"` effect),
-/// so the section's edits save nowhere until the app host applies
-/// them (and export still rejects them by name — see
-/// [`ClipPropsView::greenscreen`]).
+/// Honest scope note shown in the Green Screen section (T2615,
+/// corrected after T2616/T2617): chroma keying is now applied —
+/// the preview grab chain (`preview.rs` `set_chroma_key`) and
+/// the export extractor (`chroma_key_filter_segment`, colorkey +
+/// despill) both render the typed `chroma_key` carrier. The
+/// `effects.rs` `"chromaKey"` effect kind remains unrendered by
+/// the global effects chain (sole renderer is the typed-carrier
+/// segment; see [`ClipPropsView::greenscreen`]).
 pub const GREENSCREEN_APPLY_NOTE: &str =
-    "Chroma key is view-only — preview doesn't apply the key and export doesn't render it yet (a chroma-key clip is rejected at export), so edits save nowhere until the app applies them";
+    "Chroma key applies in preview and export via the typed clip settings (colorkey + despill); a legacy \"chromaKey\" effect entry is not rendered by the effects chain";
 /// Minimum green-screen threshold (tolerance / edge softness /
 /// spill suppression): the web sliders run `0..=1`
 /// (`GreenScreenSection.tsx` `PropertySlider` min/max).
@@ -865,13 +872,24 @@ pub const WARP_ANALYSIS_VERSION: u64 = 4;
 /// `frameCount * WARP_FRAME_STRIDE` motion values.
 pub const WARP_FRAME_STRIDE: usize = 8;
 /// Honest scope note shown in the Warp Stabilizer section
-/// (T2689): the warp settings and analysis are stored opaquely
-/// inside the clip's stabilization value, and no native
-/// analysis, preview or export path consumes them (export's
-/// vidstab pass is driven by the legacy stabilization subset
-/// only), so this readout edits and saves nothing.
+/// (T2689, editable T2710): the warp settings and analysis are
+/// stored opaquely inside the clip's stabilization value, and
+/// no native analysis, preview or export path consumes them
+/// (export's vidstab pass is driven by the legacy stabilization
+/// subset only), so the editors below are view state whose
+/// persistence is the app host's apply-time merge (see
+/// [`ClipPropsView::warp`]).
 pub const WARP_APPLY_NOTE: &str =
-    "Warp settings + analysis are stored inside this clip's stabilization value and no native analysis, preview or export path consumes them yet (export stabilization runs vidstab from the legacy settings above) — this readout is view-only and edits save nowhere";
+    "Warp settings live inside this clip's stabilization value — edits save via the app's inspector apply, and no native analysis, preview or export path consumes them yet (export stabilization runs vidstab from the legacy settings above)";
+/// Honest disabled-editors note shown in the Warp Stabilizer
+/// section when [`warp_editors_enabled`] is false (T2710): web
+/// only shows the warp settings while the stabilizer is enabled
+/// (`StabilizationSection.tsx`: `enabled = stabilization.enabled
+/// && analysed`), so natively the editors render disabled until
+/// stored warp settings, a valid analysis, and the legacy
+/// Stabilization toggle above all hold.
+pub const WARP_EDITORS_DISABLED_NOTE: &str =
+    "Warp settings edit once this clip has stored warp settings and a valid warp analysis, with stabilization enabled above";
 /// Honest empty-state label shown in the Warp Stabilizer section
 /// when the clip carries no stored `warpAnalysis` (T2689).
 pub const WARP_NO_ANALYSIS_LABEL: &str = "No warp analysis stored";
@@ -1591,6 +1609,448 @@ pub fn merged_volume_db(values: &[f32]) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Multi-clip snapshot merges (T2709, migration 3.5.1 remainder):
+/// pure unanimity helpers for the per-clip snapshot fields of
+/// [`ClipPropsView`] (`transition` / `multicam` / `crop` / `loudness`
+/// / `masks` / `greenscreen` / `blend` / `anchor` / `warp`), used by
+/// the app host to build the multi-selection seed view instead of
+/// blanket-clearing every snapshot to `None` (which hid unanimous
+/// sections) or leaking the first clip's snapshot (which showed
+/// first-clip masking / green-screen / loudness values as if they
+/// were shared).
+///
+/// Web parity (read-first, `MultiClipInspector.tsx`): the web
+/// multi inspector renders *no* crop / masking / green-screen /
+/// blending / anchor / warp / loudness / transition / multicam
+/// section at all — only Essential Sound + Audio Channels (when
+/// any selected clip has audio), Batch Transform, Batch Text,
+/// Batch Effects, Selection Actions and, for >= 2 timeline clips,
+/// Compound Clip. Its mixed handling for the transform scalars it
+/// does show is an *average* plus a `"Mixed"` badge
+/// (`hasMixedValues`, tolerance `1e-3` against the first value),
+/// never a hidden section. The native multi contract (T2540,
+/// pre-existing) differs deliberately: mixed scalars clear to the
+/// neutral default and a stored baseline keeps untouched cleared
+/// fields from writing back. Within that contract these helpers
+/// add the snapshot analogue: a snapshot section in multi mode
+/// shows only a value *every* selected clip shares (the first
+/// view's sanitized snapshot — never an average, the
+/// [`merged_scalar`] rule); a mixed snapshot clears to `None`,
+/// which hides the section and disables its tab in
+/// [`render_inspector`] (crop / masking / green-screen / blending
+/// are `is_visual() && is_some()`, warp is `is_video() && is_some()`,
+/// loudness is `has_audio() && is_some()`, multicam is `is_some()`;
+/// the Transition section is kind-gated instead, see
+/// [`merge_transition`]). The single exception is masking, whose
+/// mixed result is the unresolved placeholder (see
+/// [`merge_mask_props`]).
+///
+/// Shared rules: every helper is pure (reads `views` only);
+/// comparisons run on sanitized clones (each snapshot's own
+/// `sanitize_*_props`); a `None` member snapshot counts as mixed
+/// (presence must be unanimous too); an unresolved member
+/// (`resolved == false`) counts as mixed wherever the snapshot
+/// carries a `resolved` flag — an unseeded placeholder never
+/// fabricates a resolved merged value (the T2505 unresolved
+/// rule, as in every `*_props_differ_from_*` fn). Empty input
+/// merges to `None` everywhere (masking: see its doc). The app
+/// host's `merge_inspector_seed_views` call sites and the
+/// doc updates they need are STOP-reported with this slice —
+/// this module only provides the helpers.
+fn unanimous_snapshot<T: Clone + PartialEq>(values: Vec<Option<T>>) -> Option<T> {
+    let first = values.first()?.clone()?;
+    if values.iter().all(|value| value.as_ref() == Some(&first)) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Merge one optional measured readout (T2709, the loudness
+/// helper's per-field rule): `Some(None)` when every entry is
+/// `None` (unanimously unmeasured), `Some(Some(first))` when
+/// every entry is `Some` and [`merged_scalar`] agrees, and
+/// `None` (mixed) for empty input, mixed presence, or mixed
+/// values. Pure.
+fn merge_optional_scalar(values: &[Option<f64>]) -> Option<Option<f64>> {
+    match values.first()? {
+        None => values.iter().all(|value| value.is_none()).then_some(None),
+        Some(_) => {
+            let mut present = Vec::with_capacity(values.len());
+            for value in values {
+                present.push((*value)?);
+            }
+            merged_scalar(&present).map(Some)
+        }
+    }
+}
+
+/// Merge the Transition snapshot pair's cut (T2709): `Some` the
+/// first view's per-kind-sanitized [`crate::transitions::CutTransition`]
+/// when every view carries one and all sanitized cuts compare
+/// equal (kind + duration + alignment + `params`, exact `==` —
+/// the compare the app host's apply-time diff uses against the
+/// stored cut), else `None` (any absent or mixed cut).
+///
+/// Gating note: unlike the other snapshots the Transition section
+/// is *not* `is_some()`-gated in [`render_inspector`] (it renders
+/// for Video/Audio kinds either way), so `None` here shows the
+/// section's unseeded placeholder (`"No transition selected"`,
+/// cut-0 draft) rather than hiding it — exactly the pre-T2709
+/// multi behaviour for the mixed case. A unanimous cut shows its
+/// real values at the placeholder `"Cut 1"` label unless
+/// [`merge_transition_cut_index`] also kept the index: the cuts
+/// after different clips are different cuts, so a mixed index
+/// clears, and the section's copy-back then records the
+/// placeholder cut `0`. Multi-mode apply does not persist the
+/// Transition snapshot (see the app-side STOP report), so that
+/// placeholder index can never write. Pure.
+pub fn merge_transition(views: &[ClipPropsView]) -> Option<crate::transitions::CutTransition> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| {
+                view.transition.as_ref().map(|cut| {
+                    let mut clean = cut.clone();
+                    clean.sanitize_per_kind();
+                    clean
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Merge the Transition snapshot's cut index (T2709): `Some(i)`
+/// only when every view carries `Some(i)` for the same `i`, else
+/// `None` (any absent or differing index). Pair with
+/// [`merge_transition`]; an index kept without a unanimous cut
+/// would name a cut the merged view does not show, so the app
+/// host clears the index whenever the merged cut is `None`.
+/// Pure.
+pub fn merge_transition_cut_index(views: &[ClipPropsView]) -> Option<usize> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| view.transition_cut_index)
+            .collect(),
+    )
+}
+
+/// Merge the Multicam snapshot (T2709): `Some` the first view's
+/// sanitized [`MulticamProps`] when every view carries one and
+/// all sanitized snapshots compare equal (source id/name, active
+/// angle id, angle rows including `is_active` and offsets, audio
+/// mode, and `resolved` — exact `==` after
+/// [`sanitize_multicam_props`], which also re-derives each row's
+/// `is_active` from the active angle id), else `None`. A blank
+/// (after trimming) source id counts as absent, mirroring
+/// `sanitize_multicam_view`'s drop rule in
+/// [`ClipPropsView::sanitize`].
+///
+/// Honest scope: equal snapshots require the same *active* angle,
+/// so the common multi-angle selection (clips of one source at
+/// different angles) merges to `None` and the section hides —
+/// the merged view cannot name several active angles at once,
+/// and a source-level partial merge (shared angles/audio with a
+/// dropped active marker) would misrepresent the rows the
+/// section edits. Unanimous *unresolved* tag-only snapshots do
+/// merge (same source + same active angle, no angles seeded):
+/// the section then shows its unavailable note, as single-clip
+/// does. `None` hides the Multicam section and its tab. Pure.
+pub fn merge_multicam_props(views: &[ClipPropsView]) -> Option<MulticamProps> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| {
+                view.multicam.as_ref().and_then(|props| {
+                    let mut clean = props.clone();
+                    sanitize_multicam_props(&mut clean);
+                    if clean.source_id.is_empty() {
+                        None
+                    } else {
+                        Some(clean)
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Merge the Crop snapshot (T2709): `Some` the first view's
+/// sanitized [`CropProps`] ([`resolved`](CropProps::resolved)
+/// `true`) when every view carries a resolved snapshot and all
+/// sanitized rects compare equal (exact `==` on the sanitized
+/// rects — the [`crop_props_differ_from_model`] compare), else
+/// `None`. An identity rect is a real unanimous value here (it
+/// merges to `Some`), exactly as it seeds single-clip. `None`
+/// hides the Crop section and its tab. Pure.
+pub fn merge_crop_props(views: &[ClipPropsView]) -> Option<CropProps> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| {
+                view.crop
+                    .as_ref()
+                    .filter(|crop| crop.resolved)
+                    .map(|crop| {
+                        let mut clean = crop.clone();
+                        sanitize_crop_props(&mut clean);
+                        clean
+                    })
+            })
+            .collect(),
+    )
+}
+
+/// Merge the Loudness snapshot (T2709): `Some` a sanitized
+/// [`LoudnessProps`] built field-wise unanimously when every
+/// view carries a snapshot — target LUFS via [`merged_scalar`]
+/// over the sanitized targets, `custom_target` all-equal, and
+/// each measured readout ([`integrated_lufs`](LoudnessProps::integrated_lufs)
+/// / true peak / loudness range) via [`merge_optional_scalar`]
+/// (unanimously unmeasured stays `None`; mixed presence or
+/// values clears the whole snapshot) — else `None`. The
+/// one-shot `measure_requested` / `normalize_requested` flags
+/// never propagate from a member view (they are per-view
+/// requests, cleared in the merge like the app host's
+/// speed-ramp clear), so a merged snapshot that is otherwise
+/// unanimous always carries both flags `false`. `None` hides
+/// the Loudness section and its tab. Pure.
+pub fn merge_loudness_props(views: &[ClipPropsView]) -> Option<LoudnessProps> {
+    let mut cleaned = Vec::with_capacity(views.len());
+    for view in views {
+        let mut props = view.loudness.as_ref()?.clone();
+        sanitize_loudness_props(&mut props);
+        cleaned.push(props);
+    }
+    let target_lufs = merged_scalar(
+        &cleaned
+            .iter()
+            .map(|props| props.target_lufs)
+            .collect::<Vec<f64>>(),
+    )?;
+    let custom_target = cleaned.first()?.custom_target;
+    if !cleaned.iter().all(|props| props.custom_target == custom_target) {
+        return None;
+    }
+    let integrated_lufs = merge_optional_scalar(
+        &cleaned
+            .iter()
+            .map(|props| props.integrated_lufs)
+            .collect::<Vec<Option<f64>>>(),
+    )?;
+    let true_peak_dbtp = merge_optional_scalar(
+        &cleaned
+            .iter()
+            .map(|props| props.true_peak_dbtp)
+            .collect::<Vec<Option<f64>>>(),
+    )?;
+    let loudness_range_lu = merge_optional_scalar(
+        &cleaned
+            .iter()
+            .map(|props| props.loudness_range_lu)
+            .collect::<Vec<Option<f64>>>(),
+    )?;
+    let mut merged = LoudnessProps {
+        integrated_lufs,
+        true_peak_dbtp,
+        loudness_range_lu,
+        target_lufs,
+        custom_target,
+        measure_requested: false,
+        normalize_requested: false,
+    };
+    merged.sanitize();
+    Some(merged)
+}
+
+/// Merge the Masking snapshot (T2709): masks are per-clip
+/// project-level lists, so unanimity means *identical lists* —
+/// `Some` the first view's sanitized [`MaskProps`] when every
+/// view carries a resolved snapshot and all sanitized entry
+/// lists compare equal (exact `==` on the sanitized
+/// [`MaskEntryProps`] vecs, entry order included — combine modes
+/// are positional; the same sanitized-list compare
+/// [`mask_props_differ_from_typed_masks`] runs against the
+/// stored carrier). Every other non-empty case — mixed lists,
+/// mixed presence, or any unresolved member — merges to
+/// `Some(`[`MaskProps::unresolved`](MaskProps::unresolved)`)`,
+/// the honest placeholder the section already renders for
+/// unseeded masks (unavailable note, no readout, and neither
+/// mask differ ever writes it). Masking is the one
+/// [`Option`] snapshot whose mixed result is `Some`: `None`
+/// (returned only for empty input) would hide the section and
+/// disable its tab, claiming the selection has no masking state
+/// at all, where the unresolved placeholder states the true
+/// fact — masks exist per clip but were not merged. Pure.
+pub fn merge_mask_props(views: &[ClipPropsView]) -> Option<MaskProps> {
+    if views.is_empty() {
+        return None;
+    }
+    let cleaned: Vec<Option<MaskProps>> = views
+        .iter()
+        .map(|view| {
+            view.masks.as_ref().map(|props| {
+                let mut clean = props.clone();
+                sanitize_mask_props(&mut clean);
+                clean
+            })
+        })
+        .collect();
+    match unanimous_snapshot(cleaned) {
+        Some(first) if first.resolved => Some(first),
+        _ => Some(MaskProps::unresolved()),
+    }
+}
+
+/// Merge the Green Screen snapshot (T2709): `Some` the first
+/// view's sanitized [`GreenScreenProps`] when every view carries
+/// a resolved snapshot and all canonical model spellings compare
+/// equal — [`GreenScreenProps::to_model_chroma_key_option`]
+/// equality, the [`greenscreen_props_differ_from_model`]
+/// compare — else `None`. Canonical semantics carry over
+/// deliberately: two *disabled* snapshots merge even when their
+/// (hidden, uneditable-while-disabled) colours/thresholds
+/// differ, because disabled converts to `None` on both sides and
+/// the differ treats those fields as don't-care while disabled;
+/// an enabled-vs-disabled pair never merges. `None` hides the
+/// Green Screen section and its tab. Pure.
+pub fn merge_greenscreen_props(views: &[ClipPropsView]) -> Option<GreenScreenProps> {
+    let cleaned: Vec<Option<GreenScreenProps>> = views
+        .iter()
+        .map(|view| {
+            view.greenscreen
+                .as_ref()
+                .filter(|props| props.resolved)
+                .map(|props| {
+                    let mut clean = props.clone();
+                    sanitize_greenscreen_props(&mut clean);
+                    clean
+                })
+        })
+        .collect();
+    let first = cleaned.first()?.clone()?;
+    let canonical = first.to_model_chroma_key_option();
+    if cleaned.iter().all(|props| {
+        props.as_ref().map(|p| p.to_model_chroma_key_option())
+            == Some(canonical.clone())
+    }) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Merge the Blending snapshot (T2709): `Some` the first view's
+/// sanitized [`BlendProps`] when every view carries a resolved
+/// snapshot and all canonical model spellings compare equal —
+/// the ([`to_model_blend_mode_option`](BlendProps::to_model_blend_mode_option),
+/// [`to_model_blend_opacity_option`](BlendProps::to_model_blend_opacity_option))
+/// pair, the [`blend_props_differ_from_model`] compare — else
+/// `None`. Canonical semantics carry over: Normal mode compares
+/// through its absent spelling, so Normal-at-80 against
+/// Normal-at-100 still mixes (the opacity options differ) even
+/// though the slider is hidden in Normal. `None` hides the
+/// Blending section and its tab. Pure.
+pub fn merge_blend_props(views: &[ClipPropsView]) -> Option<BlendProps> {
+    let cleaned: Vec<Option<BlendProps>> = views
+        .iter()
+        .map(|view| {
+            view.blend
+                .as_ref()
+                .filter(|props| props.resolved)
+                .map(|props| {
+                    let mut clean = props.clone();
+                    sanitize_blend_props(&mut clean);
+                    clean
+                })
+        })
+        .collect();
+    let first = cleaned.first()?.clone()?;
+    let canonical = (
+        first.to_model_blend_mode_option(),
+        first.to_model_blend_opacity_option(),
+    );
+    if cleaned.iter().all(|props| {
+        props.as_ref().map(|p| {
+            (
+                p.to_model_blend_mode_option(),
+                p.to_model_blend_opacity_option(),
+            )
+        }) == Some(canonical.clone())
+    }) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Merge the Anchor snapshot (T2709): `Some` an
+/// [`AnchorProps`] with each fraction merged via
+/// [`merged_scalar`] over the sanitized fractions (the multi
+/// scalar rule the app host applies to the other transform
+/// fields) and [`resolved`](AnchorProps::resolved) `true`, when
+/// every view carries a resolved snapshot and both axes agree;
+/// `None` when any view is absent/unresolved or either axis
+/// mixes. The Anchor rows live inside the (always-rendered for
+/// visual kinds) Transform section, so `None` hides the rows,
+/// not the section. Pure.
+pub fn merge_anchor_props(views: &[ClipPropsView]) -> Option<AnchorProps> {
+    let mut cleaned = Vec::with_capacity(views.len());
+    for view in views {
+        let anchor = view.anchor.as_ref().filter(|anchor| anchor.resolved)?;
+        let mut clean = anchor.clone();
+        sanitize_anchor_props(&mut clean);
+        cleaned.push(clean);
+    }
+    let x = merged_scalar(
+        &cleaned
+            .iter()
+            .map(|anchor| f64::from(anchor.x))
+            .collect::<Vec<f64>>(),
+    )?;
+    let y = merged_scalar(
+        &cleaned
+            .iter()
+            .map(|anchor| f64::from(anchor.y))
+            .collect::<Vec<f64>>(),
+    )?;
+    let mut merged = AnchorProps {
+        x: x as f32,
+        y: y as f32,
+        resolved: true,
+    };
+    merged.sanitize();
+    Some(merged)
+}
+
+/// Merge the Warp Stabilizer snapshot (T2709): `Some` the first
+/// view's sanitized [`WarpProps`] when every view carries a
+/// resolved snapshot and all sanitized snapshots compare equal
+/// (settings enums + percents + `settings_present` + analysis
+/// readout, exact `==` after [`sanitize_warp_props`] — the
+/// [`warp_props_differ_from_model`] compare), else `None`. The
+/// section is read-only, so a merged snapshot only ever changes
+/// what the readout shows, never what would be written. `None`
+/// hides the Warp Stabilizer section and its tab. Pure.
+pub fn merge_warp_props(views: &[ClipPropsView]) -> Option<WarpProps> {
+    unanimous_snapshot(
+        views
+            .iter()
+            .map(|view| {
+                view.warp
+                    .as_ref()
+                    .filter(|props| props.resolved)
+                    .map(|props| {
+                        let mut clean = props.clone();
+                        sanitize_warp_props(&mut clean);
+                        clean
+                    })
+            })
+            .collect(),
+    )
 }
 
 /// Kind of clip shown in the inspector; gates the kind-specific controls.
@@ -2605,26 +3065,31 @@ pub struct ClipPropsView {
     /// `isWarpAnalysis` verdict attached; absent/non-object
     /// values read as the resolved defaults with no analysis.
     ///
-    /// Read-only seam (like [`masks`](Self::masks), unlike the
-    /// editable [`blend`](Self::blend) snapshot): the section
-    /// renders labels only. `apply_to_model_clip` deliberately
+    /// App-boundary seam (like [`blend`](Self::blend) /
+    /// [`crop`](Self::crop), editable since T2710): the section
+    /// editors mutate only this snapshot, gated by
+    /// [`warp_editors_enabled`] (stored settings + valid
+    /// analysis + the legacy stabilization toggle — web's
+    /// `enabled` semantics). `apply_to_model_clip` deliberately
     /// does not write the snapshot anywhere — its stabilization
     /// merge preserves the stored `warp`/`warpAnalysis` keys
     /// (and every other unknown stabilization key) untouched —
-    /// and neither `changed_fields` list reports it, so a seeded
-    /// snapshot never dirties the view; `refreshed_from_model`
-    /// likewise preserves it untouched. There is no native
-    /// consumer to honour an edit yet: `preview.rs` never reads
-    /// stabilization, `export.rs` derives its vidstab spec from
-    /// the legacy [`StabilizationState`] only (no warp setting
-    /// or analysis is read, and there is no warp/remap/displace
-    /// filter builder), and no analysis worker exists natively.
-    /// Editing is STOP-reported (see the module docs): a typed
-    /// model carrier design for `WarpSettings`/`WarpAnalysis`,
-    /// then an analysis worker, a preview apply and an export
-    /// builder. The pure seams for that future slice are
-    /// [`warp_props_differ_from_model`] and
-    /// [`WarpProps::to_model_warp_value`]. Sanitized by
+    /// and neither `changed_fields` list reports it, so warp
+    /// edits alone never dirty the view; `refreshed_from_model`
+    /// likewise preserves it untouched. Persistence is the app
+    /// host's apply (STOP-reported hunk, T2710): when
+    /// [`warp_props_differ_from_model`] reports a diff, assign
+    /// `clip.stabilization =
+    /// Some(merge_warp_into_stabilization_value(
+    /// clip.stabilization.as_ref(), p))` plus `mark_dirty` —
+    /// the merge rewrites only the nested `warp` key, preserving
+    /// the legacy subset and `warpAnalysis` verbatim. There is
+    /// still no native consumer to honour an edit: `preview.rs`
+    /// never reads stabilization, `export.rs` derives its
+    /// vidstab spec from the legacy [`StabilizationState`] only
+    /// (no warp setting or analysis is read, and there is no
+    /// warp/remap/displace filter builder), and no analysis
+    /// worker exists natively. Sanitized by
     /// [`sanitize`](Self::sanitize) via [`sanitize_warp_props`]
     /// (percents `0..=100` with the web `50` fallback, analysis
     /// scalars finite-or-zeroed as documented there).
@@ -8478,8 +8943,8 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///     via [`render_inspector_section_isolated`]; the standalone
 ///     [`render_stabilization_section`] uses the same title.
 /// 13. `"Warp Stabilizer"` — video kinds carrying a warp
-///     snapshot, via [`render_warp_section`] (mounted T2689,
-///     read-only; see [`ClipPropsView::warp`]).
+///     snapshot, via [`render_warp_section_with_stabilization_enabled`]
+///     (mounted T2689, editable T2710; see [`ClipPropsView::warp`]).
 /// 14. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
 /// 15. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
@@ -8824,6 +9289,10 @@ impl Default for WarpResultKind {
 }
 
 impl WarpResultKind {
+    /// Every result, in web `WARP_RESULTS` order (T2710: the
+    /// Result combo box).
+    pub const ALL: &'static [Self; 2] = &[Self::SmoothMotion, Self::NoMotion];
+
     /// Read a stored web spelling; unknown spellings are `None`
     /// (callers fall back to the web default, as
     /// `normalizeWarpSettings` does).
@@ -8873,6 +9342,14 @@ impl Default for WarpMethodKind {
 }
 
 impl WarpMethodKind {
+    /// Every method, in web `WARP_METHODS` order (T2710: the
+    /// Method combo box).
+    pub const ALL: &'static [Self; 3] = &[
+        Self::Position,
+        Self::PositionScaleRotation,
+        Self::Perspective,
+    ];
+
     /// Read a stored web spelling; unknown spellings are `None`.
     pub fn from_web_str(value: &str) -> Option<Self> {
         match value {
@@ -8926,6 +9403,15 @@ impl Default for WarpFramingKind {
 }
 
 impl WarpFramingKind {
+    /// Every framing, in web `WARP_FRAMINGS` order (T2710: the
+    /// Framing combo box).
+    pub const ALL: &'static [Self; 4] = &[
+        Self::StabilizeOnly,
+        Self::StabilizeCrop,
+        Self::StabilizeCropAutoScale,
+        Self::SynthesizeEdges,
+    ];
+
     /// Read a stored web spelling; unknown spellings are `None`.
     pub fn from_web_str(value: &str) -> Option<Self> {
         match value {
@@ -8984,6 +9470,10 @@ impl Default for RollingShutterKind {
 }
 
 impl RollingShutterKind {
+    /// Every rolling-shutter mode, in web `ROLLING_SHUTTER_MODES`
+    /// order (T2710: the Rolling Shutter Ripple combo box).
+    pub const ALL: &'static [Self; 3] = &[Self::Off, Self::Automatic, Self::Enhanced];
+
     /// Read a stored web spelling; unknown spellings are `None`.
     pub fn from_web_str(value: &str) -> Option<Self> {
         match value {
@@ -9065,12 +9555,12 @@ impl WarpAnalysisProps {
 
 /// Warp Stabilizer snapshot for the Warp Stabilizer section
 /// (T2689, migration 3.5.5 PARTIAL): one clip's web warp
-/// settings plus its analysis readout, a read-only view clone
+/// settings plus its analysis readout, an editable view clone
 /// of the opaque nested keys inside `Clip.stabilization`
 /// (`stabilization.warp` / `stabilization.warpAnalysis`). See
 /// [`ClipPropsView::warp`] for the seeding verdict (no typed
-/// carrier exists), the read-only seam and the STOP-reported
-/// editing design — this struct writes nothing to the model.
+/// carrier exists) and the app-boundary apply seam (T2710) —
+/// this struct writes nothing to the model itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarpProps {
     /// Result mode (model `warp.result`).
@@ -9144,13 +9634,16 @@ impl WarpProps {
     }
 
     /// The settings as a stored web `warp` value (web shape,
-    /// `WarpSettings` in `types.ts:36-45`): the future editable
-    /// slice's write seam, gated on
-    /// [`warp_props_differ_from_model`]. Pure conversion on a
-    /// sanitized copy; no caller writes it today (see
-    /// [`ClipPropsView::warp`]). The analysis is NOT part of
-    /// this value — web keeps it as the sibling `warpAnalysis`
-    /// key, read out separately in [`WarpProps::analysis`].
+    /// `WarpSettings` in `types.ts:36-45`): the editable slice's
+    /// write seam (T2710), gated on
+    /// [`warp_props_differ_from_model`] and merged into the
+    /// stored stabilization value by
+    /// [`merge_warp_into_stabilization_value`] at the app
+    /// boundary. Pure conversion on a sanitized copy. The
+    /// analysis is NOT part of this value — web keeps it as the
+    /// sibling `warpAnalysis` key, read out separately in
+    /// [`WarpProps::analysis`] and preserved untouched by the
+    /// merge.
     pub fn to_model_warp_value(&self) -> serde_json::Value {
         let mut clean = self.clone();
         clean.sanitize();
@@ -9402,10 +9895,10 @@ pub fn warp_props_from_model_clip(clip: &model::Clip) -> Option<WarpProps> {
     Some(warp_props_from_model_value(clip.stabilization.as_ref()))
 }
 
-/// Whether a warp snapshot's readout differs from the warp
-/// data stored on the model clip (T2689) — the future
-/// editable slice's apply-time diff seam (the mask/blend
-/// differs are the precedents): `true` when the sanitized
+/// Whether a warp snapshot differs from the warp data stored
+/// on the model clip (T2689) — the editable slice's apply-time
+/// diff seam (the crop/blend differs are the precedents; T2710
+/// editors mutate the snapshot): `true` when the sanitized
 /// snapshot differs from the snapshot seeded by
 /// [`warp_props_from_model_clip`] — including
 /// [`settings_present`](WarpProps::settings_present), so a
@@ -9413,13 +9906,10 @@ pub fn warp_props_from_model_clip(clip: &model::Clip) -> Option<WarpProps> {
 /// web defaults still differs from an absent one (writing it
 /// would materialize the object). Always `false` for
 /// unresolved snapshots: there is no seeded model data to
-/// persist, so an unseeded placeholder never writes. The
-/// section is read-only today, so no UI path makes this return
-/// `true` — it is the tested contract an editable slice (typed
-/// carrier + analysis worker + preview/export consumers
-/// first) would diff against before writing
-/// [`WarpProps::to_model_warp_value`]. Pure: reads both inputs
-/// only.
+/// persist, so an unseeded placeholder never writes. Callers
+/// gate the write on this and persist a diff via
+/// [`merge_warp_into_stabilization_value`]. Pure: reads both
+/// inputs only.
 pub fn warp_props_differ_from_model(props: &WarpProps, clip: &model::Clip) -> bool {
     if !props.resolved {
         return false;
@@ -9428,6 +9918,57 @@ pub fn warp_props_differ_from_model(props: &WarpProps, clip: &model::Clip) -> bo
     sanitize_warp_props(&mut view_copy);
     let seeded = warp_props_from_model_clip(clip).expect("warp seed is always Some");
     view_copy != seeded
+}
+
+/// Whether the Warp Stabilizer editors may be interacted with
+/// (T2710) — the web enable semantics of
+/// `StabilizationSection.tsx` (`enabled = Boolean(
+/// stabilization?.enabled && analysed)`, where `analysed` is a
+/// stored `warpAnalysis` passing `isWarpAnalysis`): `true` only
+/// for a resolved snapshot with stored settings
+/// ([`settings_present`](WarpProps::settings_present)), a valid
+/// analysis readout ([`valid`](WarpAnalysisProps::valid)), and
+/// the legacy stabilization toggle on. [`render_inspector`]
+/// passes the view's `stabilization.enabled` (the same stored
+/// `stabilization.enabled` key the web toggle writes); the
+/// standalone [`render_warp_section`] assumes it on. Pure:
+/// reads `props` only.
+pub fn warp_editors_enabled(props: &WarpProps, stabilization_enabled: bool) -> bool {
+    props.resolved
+        && props.settings_present
+        && stabilization_enabled
+        && props
+            .analysis
+            .as_ref()
+            .map(|analysis| analysis.valid)
+            .unwrap_or(false)
+}
+
+/// Merge a warp snapshot's settings into a stored stabilization
+/// value under its nested `warp` key (T2710), preserving every
+/// other key — the legacy subset (`enabled`, `strength`,
+/// `cropMode`), the sibling `warpAnalysis`, and any unknown
+/// key — untouched (the [`stabilization_to_model_value`] merge
+/// shape, for the nested key): an object `existing` is cloned
+/// and only `warp` is overwritten with
+/// [`WarpProps::to_model_warp_value`]; an absent or non-object
+/// `existing` (string, array, number, bool, `null`) starts from
+/// an empty object `{}`, so the result is exactly
+/// `{"warp": …}` and nothing from the garbage value survives.
+/// The analysis is never read or rewritten here. Callers gate
+/// on [`warp_props_differ_from_model`] (an unresolved snapshot
+/// never differs, so a placeholder never materializes settings
+/// through this fn). Pure: `existing` is borrowed, not mutated.
+pub fn merge_warp_into_stabilization_value(
+    existing: Option<&serde_json::Value>,
+    warp: &WarpProps,
+) -> serde_json::Value {
+    let mut object = match existing.and_then(serde_json::Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    object.insert("warp".to_string(), warp.to_model_warp_value());
+    serde_json::Value::Object(object)
 }
 
 /// One-line readout summary of a warp snapshot (T2689): the
@@ -9494,33 +10035,66 @@ pub fn warp_props_summary(props: &WarpProps) -> String {
 }
 
 /// Render the Warp Stabilizer section (T2689, migration 3.5.5
-/// PARTIAL): a "Warp Stabilizer" collapsing section over a
-/// [`WarpProps`] snapshot, sanitized first. READ-ONLY readout
-/// (see [`ClipPropsView::warp`]): the normalized settings as
-/// labelled rows (smoothness only for Smooth Motion and crop
-/// less / smooth more only for crop framings — web parity
-/// with `StabilizationSection.tsx`), the analysis counts, and
-/// [`WARP_APPLY_NOTE`]. No editors are offered: there is no
-/// native warp analysis, preview apply, export builder or
-/// typed carrier to honour an edit, so sliders/combos here
-/// would be fake editing, and the stored per-frame motion is
-/// a measurement readout, not an editable mesh.
-/// [`render_inspector`] calls this for video kinds carrying a
-/// snapshot, after Stabilization; also callable standalone.
+/// PARTIAL; editable T2710): a "Warp Stabilizer" collapsing
+/// section over a [`WarpProps`] snapshot, sanitized first. The
+/// web settings are editors mutating only the snapshot (see
+/// [`ClipPropsView::warp`]): Result / Method / Framing /
+/// Rolling Shutter Ripple combo boxes, a Smoothness
+/// `DragValue` (`0..=100`, Smooth Motion only) and a Crop Less
+/// / Smooth More `DragValue` (`0..=100`, crop framings only) —
+/// web parity with `StabilizationSection.tsx`, whose fieldset
+/// it mirrors. The stored per-frame motion stays a measurement
+/// readout (analysis counts below), not an editable mesh.
+/// Neither preview nor export consumes a warp setting natively,
+/// and persistence is the app host's apply-time merge (see
+/// [`WARP_APPLY_NOTE`]).
+///
+/// This standalone form has no legacy stabilization state to
+/// read, so it assumes the stabilization toggle on and gates
+/// the editors on stored settings + a valid analysis only (see
+/// [`warp_editors_enabled`]); [`render_inspector`] calls
+/// [`render_warp_section_with_stabilization_enabled`] with the
+/// view's toggle for video kinds carrying a snapshot, after
+/// Stabilization.
 pub fn render_warp_section(ui: &mut egui::Ui, props: &mut WarpProps) {
+    render_warp_section_with_stabilization_enabled(ui, props, true);
+}
+
+/// Render the Warp Stabilizer section with the clip's legacy
+/// stabilization toggle (T2710): the form [`render_inspector`]
+/// uses, passing the view's `stabilization.enabled` — the same
+/// stored `stabilization.enabled` key web's Warp Stabilizer
+/// toggle writes — so the editors enable exactly per web
+/// (`stabilization.enabled && analysed`, plus stored settings;
+/// see [`warp_editors_enabled`]). Sanitizes first; the section
+/// body is [`show_warp_controls`].
+pub fn render_warp_section_with_stabilization_enabled(
+    ui: &mut egui::Ui,
+    props: &mut WarpProps,
+    stabilization_enabled: bool,
+) {
     sanitize_warp_props(props);
     let _ = egui::CollapsingHeader::new("Warp Stabilizer")
         .default_open(true)
         .show(ui, |ui| {
-            show_warp_controls(ui, props);
+            show_warp_controls(ui, props, stabilization_enabled);
         });
 }
 
 /// Warp controls without the section heading (factored out of
-/// [`render_warp_section`] like the mask/blend controls):
-/// the read-only settings + analysis readout. Sanitizes first
-/// (idempotent).
-fn show_warp_controls(ui: &mut egui::Ui, props: &mut WarpProps) {
+/// [`render_warp_section`] like the crop/blend controls): the
+/// settings editors, the analysis readout, and
+/// [`WARP_APPLY_NOTE`]. Sanitizes first (idempotent) and after
+/// each editor row. The editors render inside an
+/// enabled-scoped block: interactive only while
+/// [`warp_editors_enabled`] holds for `stabilization_enabled`,
+/// greyed (values still readable) otherwise, with
+/// [`WARP_EDITORS_DISABLED_NOTE`] explaining the gate.
+fn show_warp_controls(
+    ui: &mut egui::Ui,
+    props: &mut WarpProps,
+    stabilization_enabled: bool,
+) {
     sanitize_warp_props(props);
     if !props.resolved {
         ui.label(
@@ -9533,42 +10107,79 @@ fn show_warp_controls(ui: &mut egui::Ui, props: &mut WarpProps) {
         ui.label(egui::RichText::new(WARP_APPLY_NOTE).small().weak());
         return;
     }
-    ui.label(format!("Result: {}", props.result.label()));
-    if props.result == WarpResultKind::SmoothMotion {
-        ui.label(
-            egui::RichText::new(format!("Smoothness: {:.0}%", props.smoothness))
-                .small()
-                .weak(),
-        );
+    let editors_enabled = warp_editors_enabled(props, stabilization_enabled);
+    ui.add_enabled_ui(editors_enabled, |ui| {
+        // Result combo box (web `Choice` shape): every web
+        // result by its label; selection assigns the enum
+        // directly (invalid states are unrepresentable).
+        egui::ComboBox::from_label("Result")
+            .selected_text(props.result.label())
+            .show_ui(ui, |ui| {
+                for result in WarpResultKind::ALL {
+                    ui.selectable_value(&mut props.result, *result, result.label());
+                }
+            });
+        sanitize_warp_props(props);
+        // Smoothness percent (web parity): a `0..=100`
+        // DragValue offered only for Smooth Motion.
+        if props.result == WarpResultKind::SmoothMotion {
+            ui.horizontal(|ui| {
+                ui.label("Smoothness");
+                ui.add(
+                    DragValue::new(&mut props.smoothness)
+                        .range(MIN_WARP_PERCENT..=MAX_WARP_PERCENT)
+                        .speed(1.0)
+                        .suffix("%"),
+                );
+            });
+            sanitize_warp_props(props);
+        }
+        egui::ComboBox::from_label("Method")
+            .selected_text(props.method.label())
+            .show_ui(ui, |ui| {
+                for method in WarpMethodKind::ALL {
+                    ui.selectable_value(&mut props.method, *method, method.label());
+                }
+            });
+        sanitize_warp_props(props);
+        egui::ComboBox::from_label("Framing")
+            .selected_text(props.framing.label())
+            .show_ui(ui, |ui| {
+                for framing in WarpFramingKind::ALL {
+                    ui.selectable_value(&mut props.framing, *framing, framing.label());
+                }
+            });
+        sanitize_warp_props(props);
+        // Crop Less / Smooth More percent (web parity): a
+        // `0..=100` DragValue offered only for crop framings.
+        if props.is_cropping() {
+            ui.horizontal(|ui| {
+                ui.label("Crop Less / Smooth More");
+                ui.add(
+                    DragValue::new(&mut props.crop_less_smooth_more)
+                        .range(MIN_WARP_PERCENT..=MAX_WARP_PERCENT)
+                        .speed(1.0)
+                        .suffix("%"),
+                );
+            });
+            sanitize_warp_props(props);
+        }
+        egui::ComboBox::from_label("Rolling Shutter Ripple")
+            .selected_text(props.rolling_shutter.label())
+            .show_ui(ui, |ui| {
+                for rolling_shutter in RollingShutterKind::ALL {
+                    ui.selectable_value(
+                        &mut props.rolling_shutter,
+                        *rolling_shutter,
+                        rolling_shutter.label(),
+                    );
+                }
+            });
+        sanitize_warp_props(props);
+    });
+    if !editors_enabled {
+        ui.label(egui::RichText::new(WARP_EDITORS_DISABLED_NOTE).small().weak());
     }
-    ui.label(
-        egui::RichText::new(format!("Method: {}", props.method.label()))
-            .small()
-            .weak(),
-    );
-    ui.label(
-        egui::RichText::new(format!("Framing: {}", props.framing.label()))
-            .small()
-            .weak(),
-    );
-    if props.is_cropping() {
-        ui.label(
-            egui::RichText::new(format!(
-                "Crop Less / Smooth More: {:.0}%",
-                props.crop_less_smooth_more
-            ))
-            .small()
-            .weak(),
-        );
-    }
-    ui.label(
-        egui::RichText::new(format!(
-            "Rolling Shutter Ripple: {}",
-            props.rolling_shutter.label()
-        ))
-        .small()
-        .weak(),
-    );
     match &props.analysis {
         None => {
             ui.label(egui::RichText::new(WARP_NO_ANALYSIS_LABEL).small().weak());
@@ -10408,21 +11019,25 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 ui.add_space(8.0);
             }
 
-            // Warp Stabilizer (T2689, migration 3.5.5 PARTIAL:
-            // read-only readout of the web `warp`/`warpAnalysis`
-            // keys nested in the opaque stabilization value —
-            // no native analysis/preview/export consumer, see
-            // `ClipPropsView::warp`). Placed after Stabilization
-            // (its web home is the stabilization section) and
-            // shown for video kinds carrying a snapshot.
+            // Warp Stabilizer (T2689, migration 3.5.5 PARTIAL;
+            // editable T2710: editors mutate only the snapshot —
+            // persistence is the app host's apply-time merge, and
+            // no native analysis/preview/export consumer reads the
+            // settings yet, see `ClipPropsView::warp`). Placed
+            // after Stabilization (its web home is the
+            // stabilization section) and shown for video kinds
+            // carrying a snapshot. The legacy toggle rendered
+            // just above is the web `stabilization.enabled` half
+            // of the editors' enable gate, so it is passed along.
             if clip.kind.is_video() {
                 let warp_is_some = clip.warp.is_some();
                 if warp_is_some {
                     if pending_inspector_tab_scroll(pending_tab_scroll, "Warp Stabilizer") {
                         ui.scroll_to_cursor(Some(egui::Align::TOP));
                     }
+                    let warp_enabled = clip.stabilization.enabled;
                     if let Some(warp) = clip.warp.as_mut() {
-                        render_warp_section(ui, warp);
+                        render_warp_section_with_stabilization_enabled(ui, warp, warp_enabled);
                     }
                     ui.add_space(8.0);
                 }
@@ -15085,7 +15700,7 @@ mod tests {
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
-            "render_warp_section(ui, warp)",
+            "render_warp_section_with_stabilization_enabled(ui, warp, warp_enabled)",
             "CollapsingHeader::new(\"Audio\")",
             "render_loudness_section(ui, loudness)",
             "render_audio_effects_section(ui, &mut clip.audio_fx)",
@@ -15337,6 +15952,581 @@ mod tests {
         let merged = merged_volume_db(&[-0.0, 0.0]).expect("unanimous");
         assert_eq!(merged, 0.0);
         assert!(merged.is_sign_positive());
+    }
+
+    // --- multi-clip snapshot merges (T2709) ---
+
+    /// Bare video view for the T2709 merge tables (every snapshot
+    /// unset unless a case assigns one).
+    fn merge_view() -> ClipPropsView {
+        ClipPropsView::new(ClipKind::Video, "clip")
+    }
+
+    #[test]
+    fn merge_crop_props_table() {
+        let resolved = |left: f32, top: f32, right: f32, bottom: f32| {
+            let mut view = merge_view();
+            view.crop = Some(CropProps {
+                left,
+                top,
+                right,
+                bottom,
+                resolved: true,
+            });
+            view
+        };
+        let expected = |left: f32, top: f32, right: f32, bottom: f32| {
+            Some(CropProps {
+                left,
+                top,
+                right,
+                bottom,
+                resolved: true,
+            })
+        };
+        assert_eq!(merge_crop_props(&[]), None);
+        // Unanimous rect -> Some(resolved); identity included.
+        assert_eq!(
+            merge_crop_props(&[
+                resolved(0.1, 0.2, 0.1, 0.0),
+                resolved(0.1, 0.2, 0.1, 0.0),
+            ]),
+            expected(0.1, 0.2, 0.1, 0.0)
+        );
+        assert_eq!(
+            merge_crop_props(&[
+                resolved(0.0, 0.0, 0.0, 0.0),
+                resolved(0.0, 0.0, 0.0, 0.0),
+            ]),
+            expected(0.0, 0.0, 0.0, 0.0)
+        );
+        // Sanitized-equal edges merge (0.95 clamps to the 0.9 cap).
+        assert_eq!(
+            merge_crop_props(&[
+                resolved(0.95, 0.0, 0.0, 0.0),
+                resolved(0.9, 0.0, 0.0, 0.0),
+            ]),
+            expected(0.9, 0.0, 0.0, 0.0)
+        );
+        // Mixed rect / mixed presence / unresolved member: clear.
+        assert_eq!(
+            merge_crop_props(&[
+                resolved(0.1, 0.0, 0.0, 0.0),
+                resolved(0.2, 0.0, 0.0, 0.0),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_crop_props(&[resolved(0.1, 0.0, 0.0, 0.0), merge_view()]),
+            None
+        );
+        assert_eq!(merge_crop_props(&[merge_view(), merge_view()]), None);
+        let mut unresolved = merge_view();
+        unresolved.crop = Some(CropProps::default());
+        assert_eq!(
+            merge_crop_props(&[resolved(0.0, 0.0, 0.0, 0.0), unresolved]),
+            None,
+            "an unresolved member never fabricates a resolved merge"
+        );
+    }
+
+    #[test]
+    fn merge_blend_props_table() {
+        let view = |mode: BlendModeKind, opacity: f32, resolved_flag: bool| {
+            let mut view = merge_view();
+            view.blend = Some(BlendProps {
+                mode,
+                blend_opacity_percent: opacity,
+                resolved: resolved_flag,
+            });
+            view
+        };
+        let expected = |mode: BlendModeKind, opacity: f32| {
+            Some(BlendProps {
+                mode,
+                blend_opacity_percent: opacity,
+                resolved: true,
+            })
+        };
+        assert_eq!(merge_blend_props(&[]), None);
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Multiply, 50.0, true),
+                view(BlendModeKind::Multiply, 50.0, true),
+            ]),
+            expected(BlendModeKind::Multiply, 50.0)
+        );
+        // Normal/100 is a meaningful resolved state and merges.
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Normal, 100.0, true),
+                view(BlendModeKind::Normal, 100.0, true),
+            ]),
+            expected(BlendModeKind::Normal, 100.0)
+        );
+        // Sanitized-equal opacity merges (150 clamps to 100).
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Screen, 150.0, true),
+                view(BlendModeKind::Screen, 100.0, true),
+            ]),
+            expected(BlendModeKind::Screen, 100.0)
+        );
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Multiply, 50.0, true),
+                view(BlendModeKind::Screen, 50.0, true),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Multiply, 50.0, true),
+                view(BlendModeKind::Multiply, 60.0, true),
+            ]),
+            None
+        );
+        // Canonical compare: Normal opacity still distinguishes.
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Normal, 80.0, true),
+                view(BlendModeKind::Normal, 100.0, true),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_blend_props(&[view(BlendModeKind::Normal, 100.0, true), merge_view()]),
+            None
+        );
+        assert_eq!(
+            merge_blend_props(&[
+                view(BlendModeKind::Normal, 100.0, false),
+                view(BlendModeKind::Normal, 100.0, false),
+            ]),
+            None,
+            "unresolved placeholders never fabricate a resolved merge"
+        );
+    }
+
+    #[test]
+    fn merge_anchor_props_table() {
+        let view = |x: f32, y: f32, resolved_flag: bool| {
+            let mut view = merge_view();
+            view.anchor = Some(AnchorProps {
+                x,
+                y,
+                resolved: resolved_flag,
+            });
+            view
+        };
+        let expected = |x: f32, y: f32| {
+            Some(AnchorProps {
+                x,
+                y,
+                resolved: true,
+            })
+        };
+        assert_eq!(merge_anchor_props(&[]), None);
+        assert_eq!(
+            merge_anchor_props(&[view(0.5, 0.25, true), view(0.5, 0.25, true)]),
+            expected(0.5, 0.25)
+        );
+        // -0.0 sanitizes to +0.0 and merges with 0.0.
+        let merged = merge_anchor_props(&[view(-0.0, 0.5, true), view(0.0, 0.5, true)])
+            .expect("unanimous");
+        assert_eq!(
+            merged,
+            AnchorProps {
+                x: 0.0,
+                y: 0.5,
+                resolved: true,
+            }
+        );
+        assert!(merged.x.is_sign_positive());
+        assert_eq!(
+            merge_anchor_props(&[view(0.5, 0.5, true), view(0.25, 0.5, true)]),
+            None
+        );
+        assert_eq!(
+            merge_anchor_props(&[view(0.5, 0.5, true), view(0.5, 0.0, true)]),
+            None
+        );
+        assert_eq!(
+            merge_anchor_props(&[view(0.5, 0.5, true), merge_view()]),
+            None
+        );
+        assert_eq!(
+            merge_anchor_props(&[view(0.5, 0.5, false), view(0.5, 0.5, false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_greenscreen_props_table() {
+        let key = |enabled: bool, key_g: f32, tolerance: f32, resolved_flag: bool| {
+            let mut view = merge_view();
+            view.greenscreen = Some(GreenScreenProps {
+                enabled,
+                key_r: 0.0,
+                key_g,
+                key_b: 0.0,
+                tolerance,
+                edge_softness: 0.1,
+                spill_suppression: 0.0,
+                resolved: resolved_flag,
+            });
+            view
+        };
+        assert_eq!(merge_greenscreen_props(&[]), None);
+        let enabled =
+            merge_greenscreen_props(&[key(true, 1.0, 0.3, true), key(true, 1.0, 0.3, true)])
+                .expect("unanimous enabled key");
+        assert!(enabled.enabled && enabled.resolved);
+        assert_eq!(enabled.tolerance, 0.3);
+        // Canonical compare: disabled merges regardless of the
+        // hidden colour/threshold fields (both convert to None).
+        let disabled = merge_greenscreen_props(&[
+            key(false, 1.0, 0.3, true),
+            key(false, 0.5, 0.9, true),
+        ])
+        .expect("unanimous disabled key");
+        assert!(!disabled.enabled && disabled.resolved);
+        assert_eq!(
+            merge_greenscreen_props(&[key(true, 1.0, 0.3, true), key(true, 1.0, 0.4, true)]),
+            None
+        );
+        assert_eq!(
+            merge_greenscreen_props(&[key(true, 1.0, 0.3, true), key(false, 1.0, 0.3, true)]),
+            None
+        );
+        assert_eq!(
+            merge_greenscreen_props(&[key(true, 1.0, 0.3, true), merge_view()]),
+            None
+        );
+        assert_eq!(
+            merge_greenscreen_props(&[
+                key(false, 1.0, 0.3, false),
+                key(false, 1.0, 0.3, false),
+            ]),
+            None,
+            "unresolved placeholders never fabricate a resolved merge"
+        );
+    }
+
+    #[test]
+    fn merge_mask_props_table() {
+        let entry = |id: &str| {
+            let mut entry = MaskEntryProps::default();
+            entry.id = id.to_string();
+            entry
+        };
+        let view = |masks: Vec<MaskEntryProps>, resolved_flag: bool| {
+            let mut view = merge_view();
+            view.masks = Some(MaskProps {
+                masks,
+                resolved: resolved_flag,
+            });
+            view
+        };
+        // Empty selection is the only None case.
+        assert_eq!(merge_mask_props(&[]), None);
+        // Identical resolved lists merge, empty included.
+        assert_eq!(
+            merge_mask_props(&[
+                view(vec![entry("m1")], true),
+                view(vec![entry("m1")], true),
+            ]),
+            Some(MaskProps {
+                masks: vec![entry("m1")],
+                resolved: true,
+            })
+        );
+        assert_eq!(
+            merge_mask_props(&[view(vec![], true), view(vec![], true)]),
+            Some(MaskProps {
+                masks: vec![],
+                resolved: true,
+            })
+        );
+        // Everything else is the unresolved placeholder: mixed
+        // lists, mixed presence, unresolved members.
+        let unresolved = Some(MaskProps::unresolved());
+        assert_eq!(
+            merge_mask_props(&[view(vec![entry("m1")], true), view(vec![], true)]),
+            unresolved
+        );
+        assert_eq!(
+            merge_mask_props(&[
+                view(vec![entry("m1")], true),
+                view(vec![entry("m2")], true),
+            ]),
+            unresolved
+        );
+        assert_eq!(
+            merge_mask_props(&[view(vec![entry("m1")], true), merge_view()]),
+            unresolved
+        );
+        assert_eq!(
+            merge_mask_props(&[view(vec![], false), view(vec![], false)]),
+            unresolved
+        );
+    }
+
+    #[test]
+    fn merge_warp_props_table() {
+        let view = |smoothness: f32, settings_present: bool, resolved_flag: bool| {
+            let mut view = merge_view();
+            view.warp = Some(WarpProps {
+                smoothness,
+                settings_present,
+                resolved: resolved_flag,
+                ..WarpProps::default()
+            });
+            view
+        };
+        assert_eq!(merge_warp_props(&[]), None);
+        let merged = merge_warp_props(&[view(50.0, true, true), view(50.0, true, true)])
+            .expect("unanimous warp");
+        assert!(merged.resolved && merged.settings_present);
+        assert_eq!(merged.smoothness, 50.0);
+        assert_eq!(
+            merge_warp_props(&[view(50.0, true, true), view(60.0, true, true)]),
+            None
+        );
+        assert_eq!(
+            merge_warp_props(&[view(50.0, true, true), view(50.0, false, true)]),
+            None,
+            "stored-vs-absent settings differ even at the same values"
+        );
+        assert_eq!(
+            merge_warp_props(&[view(50.0, true, true), merge_view()]),
+            None
+        );
+        assert_eq!(
+            merge_warp_props(&[view(50.0, true, false), view(50.0, true, false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_loudness_props_table() {
+        let view = |props: LoudnessProps| {
+            let mut view = merge_view();
+            view.loudness = Some(props);
+            view
+        };
+        let measured = |target_lufs: f64| LoudnessProps {
+            integrated_lufs: Some(-20.0),
+            true_peak_dbtp: Some(-3.0),
+            loudness_range_lu: Some(8.0),
+            target_lufs,
+            ..LoudnessProps::default()
+        };
+        assert_eq!(merge_loudness_props(&[]), None);
+        // Unanimously unmeasured defaults merge.
+        assert_eq!(
+            merge_loudness_props(&[
+                view(LoudnessProps::default()),
+                view(LoudnessProps::default()),
+            ]),
+            Some(LoudnessProps::default())
+        );
+        // Unanimous measured snapshot merges field-for-field.
+        assert_eq!(
+            merge_loudness_props(&[view(measured(-16.0)), view(measured(-16.0))]),
+            Some(measured(-16.0))
+        );
+        // One-shot requests never propagate into the merge.
+        let mut requested = measured(-16.0);
+        requested.measure_requested = true;
+        requested.normalize_requested = true;
+        assert_eq!(
+            merge_loudness_props(&[view(requested), view(measured(-16.0))]),
+            Some(measured(-16.0))
+        );
+        // Mixed target / readout / presence / custom flag: clear.
+        assert_eq!(
+            merge_loudness_props(&[view(measured(-16.0)), view(measured(-14.0))]),
+            None
+        );
+        let mut other_peak = measured(-16.0);
+        other_peak.true_peak_dbtp = Some(-1.0);
+        assert_eq!(
+            merge_loudness_props(&[view(measured(-16.0)), view(other_peak)]),
+            None
+        );
+        assert_eq!(
+            merge_loudness_props(&[view(measured(-16.0)), view(LoudnessProps::default())]),
+            None
+        );
+        let mut custom = LoudnessProps::default();
+        custom.custom_target = true;
+        assert_eq!(
+            merge_loudness_props(&[
+                view(LoudnessProps::default()),
+                view(custom),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_loudness_props(&[view(LoudnessProps::default()), merge_view()]),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_multicam_props_table() {
+        let props = |active: &str, offset_b: f64, resolved_flag: bool| {
+            let (active_a, active_b) = if active == "angle_a" {
+                (true, false)
+            } else {
+                (false, true)
+            };
+            MulticamProps {
+                source_id: "src1".to_string(),
+                source_name: "Panel".to_string(),
+                active_angle_id: active.to_string(),
+                angles: vec![
+                    MulticamAngleRow {
+                        angle_id: "angle_a".to_string(),
+                        name: "Cam A".to_string(),
+                        media_id: "media-a".to_string(),
+                        offset_sec: 0.0,
+                        is_active: active_a,
+                    },
+                    MulticamAngleRow {
+                        angle_id: "angle_b".to_string(),
+                        name: "Cam B".to_string(),
+                        media_id: "media-b".to_string(),
+                        offset_sec: offset_b,
+                        is_active: active_b,
+                    },
+                ],
+                audio_mode: crate::multicam::MulticamAudioMode::Follow,
+                resolved: resolved_flag,
+            }
+        };
+        let view = |props: MulticamProps| {
+            let mut view = merge_view();
+            view.multicam = Some(props);
+            view
+        };
+        assert_eq!(merge_multicam_props(&[]), None);
+        assert_eq!(
+            merge_multicam_props(&[
+                view(props("angle_a", 2.5, true)),
+                view(props("angle_a", 2.5, true)),
+            ]),
+            Some(props("angle_a", 2.5, true))
+        );
+        // Same source, different active angle: mixed (no single
+        // active marker can represent both).
+        assert_eq!(
+            merge_multicam_props(&[
+                view(props("angle_a", 2.5, true)),
+                view(props("angle_b", 2.5, true)),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_multicam_props(&[
+                view(props("angle_a", 2.5, true)),
+                view(props("angle_a", 3.5, true)),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_multicam_props(&[view(props("angle_a", 2.5, true)), merge_view()]),
+            None
+        );
+        // Unanimous unresolved tag-only snapshots merge.
+        let unresolved = MulticamProps {
+            source_id: "src1".to_string(),
+            source_name: String::new(),
+            active_angle_id: "angle_a".to_string(),
+            angles: Vec::new(),
+            audio_mode: crate::multicam::MulticamAudioMode::Follow,
+            resolved: false,
+        };
+        assert_eq!(
+            merge_multicam_props(&[view(unresolved.clone()), view(unresolved.clone())]),
+            Some(unresolved)
+        );
+        // Blank source id counts as absent.
+        let mut blank = props("angle_a", 2.5, true);
+        blank.source_id = "  ".to_string();
+        assert_eq!(
+            merge_multicam_props(&[view(blank.clone()), view(blank)]),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_transition_props_table() {
+        use crate::transitions::TransitionKind;
+        let view = |kind: TransitionKind, duration_sec: f64, cut_index: Option<usize>| {
+            let mut view = merge_view();
+            view.transition = Some(crate::transitions::CutTransition::new(
+                kind,
+                duration_sec,
+            ));
+            view.transition_cut_index = cut_index;
+            view
+        };
+        assert_eq!(merge_transition(&[]), None);
+        // Unanimous cut merges even when the cut indices differ
+        // (different clips sit after different cuts).
+        assert_eq!(
+            merge_transition(&[
+                view(TransitionKind::Crossfade, 1.0, Some(2)),
+                view(TransitionKind::Crossfade, 1.0, Some(3)),
+            ]),
+            Some(crate::transitions::CutTransition::new(
+                TransitionKind::Crossfade,
+                1.0,
+            ))
+        );
+        assert_eq!(
+            merge_transition(&[
+                view(TransitionKind::Crossfade, 1.0, Some(0)),
+                view(TransitionKind::Crossfade, 0.5, Some(0)),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_transition(&[
+                view(TransitionKind::Crossfade, 1.0, Some(0)),
+                view(TransitionKind::DipToBlack, 1.0, Some(0)),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_transition(&[view(TransitionKind::Crossfade, 1.0, Some(0)), merge_view()]),
+            None
+        );
+        // Cut index merges only on unanimous Some(i).
+        assert_eq!(
+            merge_transition_cut_index(&[
+                view(TransitionKind::Crossfade, 1.0, Some(2)),
+                view(TransitionKind::Crossfade, 1.0, Some(2)),
+            ]),
+            Some(2)
+        );
+        assert_eq!(
+            merge_transition_cut_index(&[
+                view(TransitionKind::Crossfade, 1.0, Some(2)),
+                view(TransitionKind::Crossfade, 1.0, Some(3)),
+            ]),
+            None
+        );
+        assert_eq!(
+            merge_transition_cut_index(&[
+                view(TransitionKind::Crossfade, 1.0, Some(2)),
+                merge_view(),
+            ]),
+            None
+        );
+        assert_eq!(merge_transition_cut_index(&[]), None);
     }
 
     // --- multicam section (T2505) ---
@@ -18300,7 +19490,7 @@ mod tests {
             Some(serde_json::json!([1, 2, 3])),
             Some(serde_json::json!({})),
         ] {
-            let props = warp_props_from_model_value(value);
+            let props = warp_props_from_model_value(value.as_ref());
             assert!(props.resolved);
             assert!(!props.settings_present);
             assert_eq!(props.result, WarpResultKind::SmoothMotion);
@@ -18572,7 +19762,9 @@ mod tests {
         clip.stabilization = Some(sample_warp_stabilization_value());
         let mut view = ClipPropsView::from_model_clip(&clip);
         // Even a directly mutated snapshot is invisible to both
-        // changed-field lists (read-only seam, like masks).
+        // changed-field lists (app-boundary seam, like
+        // blend/crop: the app host writes it at apply time,
+        // `apply_to_model_clip` never does).
         view.warp.as_mut().expect("seeded").smoothness = 1.0;
         assert!(!has_unsynced_changes(&view, &clip));
         assert!(
@@ -18598,7 +19790,8 @@ mod tests {
     #[test]
     fn warp_section_and_inspector_render_headless() {
         // Standalone section over a resolved populated snapshot:
-        // rendering alone mutates nothing (read-only readout).
+        // rendering alone mutates nothing (the T2710 editors are
+        // present but untouched snapshots survive verbatim).
         let value = sample_warp_stabilization_value();
         let expected = warp_props_from_model_value(Some(&value));
         let mut props = expected.clone();
@@ -18672,6 +19865,208 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.warp, None);
+    }
+
+    #[test]
+    fn warp_editors_enabled_gates_on_settings_analysis_and_toggle() {
+        let value = sample_warp_stabilization_value();
+        let seeded = warp_props_from_model_value(Some(&value));
+        // Stored settings + valid analysis + toggle on: editable.
+        assert!(warp_editors_enabled(&seeded, true));
+        // Web `enabled` also needs the stabilization toggle.
+        assert!(!warp_editors_enabled(&seeded, false));
+
+        // No stored settings object (resolved defaults): locked.
+        let defaults = warp_props_from_model_value(None);
+        assert!(!warp_editors_enabled(&defaults, true));
+
+        // Stored settings but no analysis at all: locked.
+        let mut no_analysis = seeded.clone();
+        no_analysis.analysis = None;
+        assert!(!warp_editors_enabled(&no_analysis, true));
+
+        // Stored settings but an invalid analysis: locked.
+        let mut invalid = seeded.clone();
+        invalid.analysis.as_mut().expect("analysis").valid = false;
+        assert!(!warp_editors_enabled(&invalid, true));
+
+        // Unresolved placeholder: locked even with settings and
+        // a valid analysis filled in by hand.
+        let mut placeholder = WarpProps::default();
+        placeholder.settings_present = true;
+        placeholder.analysis = seeded.analysis.clone();
+        assert!(!warp_editors_enabled(&placeholder, true));
+    }
+
+    #[test]
+    fn warp_merge_into_stabilization_preserves_legacy_and_analysis_keys() {
+        let mut existing = sample_warp_stabilization_value();
+        existing["profile"] = serde_json::json!({"legacy": [1, 2, 3]});
+        existing["futureKey"] = serde_json::json!("kept");
+        let existing_before = existing.clone();
+
+        let mut edited = warp_props_from_model_value(Some(&existing));
+        edited.result = WarpResultKind::SmoothMotion;
+        edited.smoothness = 88.0;
+        edited.method = WarpMethodKind::Position;
+        edited.framing = WarpFramingKind::SynthesizeEdges;
+        edited.rolling_shutter = RollingShutterKind::Automatic;
+        edited.crop_less_smooth_more = 5.0;
+
+        let merged = merge_warp_into_stabilization_value(Some(&existing), &edited);
+        // Pure: the borrowed existing value is untouched.
+        assert_eq!(existing, existing_before);
+        // Only the nested `warp` key changed...
+        assert_eq!(merged["warp"], edited.to_model_warp_value());
+        assert_eq!(
+            merged["warp"],
+            serde_json::json!({
+                "result": "smoothMotion",
+                "smoothness": 88.0,
+                "method": "position",
+                "framing": "synthesizeEdges",
+                "rollingShutter": "automatic",
+                "cropLessSmoothMore": 5.0
+            })
+        );
+        // ...every sibling key survives verbatim, including the
+        // legacy subset and the analysis the merge never reads.
+        assert_eq!(merged["warpAnalysis"], existing_before["warpAnalysis"]);
+        assert_eq!(merged["enabled"], serde_json::json!(true));
+        assert_eq!(merged["strength"], serde_json::json!(25.0));
+        assert_eq!(merged["cropMode"], serde_json::json!("auto"));
+        assert_eq!(merged["profile"], existing_before["profile"]);
+        assert_eq!(merged["futureKey"], serde_json::json!("kept"));
+        assert_eq!(
+            merged.as_object().expect("merged object").len(),
+            existing_before.as_object().expect("existing object").len()
+        );
+
+        // Absent / garbage existing values start from `{}` (the
+        // `stabilization_to_model_value` garbage rule): exactly
+        // `{"warp": …}` and nothing else.
+        for existing in [
+            None,
+            Some(serde_json::json!("garbage")),
+            Some(serde_json::json!([1, 2, 3])),
+        ] {
+            let merged = merge_warp_into_stabilization_value(existing.as_ref(), &edited);
+            assert_eq!(
+                merged,
+                serde_json::json!({"warp": edited.to_model_warp_value()})
+            );
+        }
+    }
+
+    #[test]
+    fn warp_edit_differs_then_merge_round_trips_back_to_no_diff() {
+        let value = sample_warp_stabilization_value();
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(value.clone());
+        let seeded = warp_props_from_model_value(Some(&value));
+        // Untouched snapshot: no diff.
+        assert!(!warp_props_differ_from_model(&seeded, &clip));
+
+        // Every editable field, edited one at a time, differs
+        // (seeded sample: NoMotion / 73 / Perspective /
+        // StabilizeCrop / Enhanced / 20).
+        let mut edited = seeded.clone();
+        edited.result = WarpResultKind::SmoothMotion;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        let mut edited = seeded.clone();
+        edited.smoothness = 74.0;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        let mut edited = seeded.clone();
+        edited.method = WarpMethodKind::PositionScaleRotation;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        let mut edited = seeded.clone();
+        edited.framing = WarpFramingKind::StabilizeOnly;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        let mut edited = seeded.clone();
+        edited.rolling_shutter = RollingShutterKind::Off;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        let mut edited = seeded.clone();
+        edited.crop_less_smooth_more = 21.0;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+
+        // A combined edit merged into the clip's stabilization
+        // value round-trips: no diff remains and re-seeding
+        // reproduces the edited snapshot exactly, while the
+        // legacy subset and `warpAnalysis` stay verbatim.
+        let mut edited = seeded.clone();
+        edited.result = WarpResultKind::SmoothMotion;
+        edited.smoothness = 10.0;
+        edited.method = WarpMethodKind::Position;
+        edited.framing = WarpFramingKind::SynthesizeEdges;
+        edited.rolling_shutter = RollingShutterKind::Automatic;
+        edited.crop_less_smooth_more = 65.0;
+        assert!(warp_props_differ_from_model(&edited, &clip));
+        clip.stabilization = Some(merge_warp_into_stabilization_value(
+            clip.stabilization.as_ref(),
+            &edited,
+        ));
+        assert!(!warp_props_differ_from_model(&edited, &clip));
+        let reseeded = warp_props_from_model_clip(&clip).expect("seeded");
+        assert_eq!(reseeded, edited);
+        let stored = clip.stabilization.as_ref().expect("stored");
+        assert_eq!(stored["warpAnalysis"], value["warpAnalysis"]);
+        assert_eq!(stored["enabled"], serde_json::json!(true));
+        assert_eq!(stored["strength"], serde_json::json!(25.0));
+        assert_eq!(stored["cropMode"], serde_json::json!("auto"));
+    }
+
+    #[test]
+    fn warp_editors_render_headless_and_leave_snapshots_unchanged() {
+        // The `ALL` lists are the combo-box orders (web order).
+        assert_eq!(WarpResultKind::ALL.len(), 2);
+        assert_eq!(WarpMethodKind::ALL.len(), 3);
+        assert_eq!(WarpFramingKind::ALL.len(), 4);
+        assert_eq!(RollingShutterKind::ALL.len(), 3);
+        assert!(WarpResultKind::ALL.contains(&WarpResultKind::NoMotion));
+        assert!(WarpMethodKind::ALL.contains(&WarpMethodKind::Perspective));
+        assert!(WarpFramingKind::ALL.contains(&WarpFramingKind::SynthesizeEdges));
+        assert!(RollingShutterKind::ALL.contains(&RollingShutterKind::Enhanced));
+
+        // Enabled editors (stored settings + valid analysis):
+        // the standalone section assumes the toggle on and
+        // renders the combos/DragValues without mutating the
+        // untouched snapshot.
+        let value = sample_warp_stabilization_value();
+        let expected = warp_props_from_model_value(Some(&value));
+        assert!(warp_editors_enabled(&expected, true));
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_warp_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Gated form with the toggle off: editors disabled, the
+        // snapshot still untouched.
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_warp_section_with_stabilization_enabled(ui, &mut props, false);
+            });
+        });
+        assert_eq!(props, expected);
+
+        // Resolved defaults (no stored settings, no analysis):
+        // editors disabled even with the toggle on, untouched.
+        let defaults = warp_props_from_model_value(None);
+        let mut props = defaults.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_warp_section_with_stabilization_enabled(ui, &mut props, true);
+            });
+        });
+        assert_eq!(props, defaults);
     }
 
     #[test]

@@ -55,7 +55,11 @@
 //! [`apply_masks_to_rgba`]), and pumped frames are matted in
 //! `poll_pump` from their CPU `rgba` buffer (the pump decodes to
 //! CPU bytes, so live playback CAN be matted — at a per-applied-
-//! frame rasterize cost, no cache in v1). Only
+//! frame rasterize cost, no cache in v1; T2711: pumped frames
+//! wider than [`MASK_PUMP_RASTER_MAX_WIDTH`] rasterise their
+//! matte at half res instead, with the alpha plane nearest-
+//! upscaled — see [`rasterize_mask_alpha_bounded`] — while
+//! grabbed stills keep the exact full-res matte). Only
 //! `appliesTo=visibility` masks cut the picture in preview v1;
 //! `appliesTo=effects` masks and track-matte masks (whose source
 //! clip pixels the single-clip pane does not have) are skipped by
@@ -1585,6 +1589,97 @@ pub fn apply_masks_to_rgba(
         pixel[3] = ((a * matte as u32 + 127) / 255) as u8;
     }
     true
+}
+
+/// Width above which the *pump-path* matte rasterises at half res
+/// (T2711): live playback matted every applied frame at full
+/// frame size with no bound (fill + feather blur + expansion over
+/// up to the pump's 8192px/512MiB caps, per frame). Frames wider
+/// than this many pixels get a half-resolution alpha plane
+/// (feather/expansion scaled by the same factor, so their
+/// relative softness/spread is preserved) nearest-upscaled back
+/// to full size — a quarter of the raster pixels, at the cost of
+/// a blockier matte edge (each alpha texel covers ~2x2 frame
+/// pixels). Grabbed stills are one-off work and keep the exact
+/// full-res [`rasterize_mask_alpha`] path; only
+/// `apply_pane_masks_at` (the `poll_pump` seam) uses the bound.
+pub(crate) const MASK_PUMP_RASTER_MAX_WIDTH: u32 = 960;
+
+/// Raster dims for a pumped frame's matte (T2711): `(width,
+/// height)` unchanged at or below [`MASK_PUMP_RASTER_MAX_WIDTH`],
+/// half res (each axis ceiling-halved, so odd sizes keep full
+/// coverage) above it. Zero dimensions pass through (the caller
+/// treats them as "nothing to matte"). Pure.
+fn mask_pump_raster_dims(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || width <= MASK_PUMP_RASTER_MAX_WIDTH {
+        return (width, height);
+    }
+    ((width + 1) / 2, (height + 1) / 2)
+}
+
+/// Nearest-neighbour upscale of an `rw`x`rh` alpha plane to
+/// `width`x`height` (T2711): destination pixel `(x, y)` samples
+/// source `(x * rw / width, y * rh / height)` (integer floor; the
+/// result is always in range for `x < width`, `y < height`).
+/// Returns `None` for zero dims or a source plane that is not
+/// exactly `rw * rh`. Pure.
+fn upscale_mask_alpha_nearest(
+    alpha: &[u8],
+    rw: u32,
+    rh: u32,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    if rw == 0 || rh == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    if alpha.len() != (rw as usize).checked_mul(rh as usize)? {
+        return None;
+    }
+    let mut out = vec![0u8; (width as usize).checked_mul(height as usize)?];
+    for y in 0..height as usize {
+        let sy = (y as u64 * rh as u64 / height as u64) as usize;
+        let src_row = &alpha[sy * rw as usize..(sy + 1) * rw as usize];
+        let dst_row = &mut out[y * width as usize..(y + 1) * width as usize];
+        for (x, dst) in dst_row.iter_mut().enumerate() {
+            let sx = (x as u64 * rw as u64 / width as u64) as usize;
+            *dst = src_row[sx.min(rw as usize - 1)];
+        }
+    }
+    Some(out)
+}
+
+/// [`rasterize_mask_alpha`] with the pump-path size bound (T2711):
+/// frames wider than [`MASK_PUMP_RASTER_MAX_WIDTH`] rasterise at
+/// half res (see [`mask_pump_raster_dims`]; feather and expansion
+/// scaled by `rw / width` on a clone so they keep their relative
+/// effect, path fractions unchanged) and the alpha plane is
+/// nearest-upscaled to `width`x`height`, so callers apply it
+/// exactly like the full-res plane. At or below the bound — and
+/// for the `None` cases (zero dims, no rasterizable mask) — this
+/// is exactly [`rasterize_mask_alpha`]. Pure.
+pub(crate) fn rasterize_mask_alpha_bounded(
+    masks: &[crate::model::ProjectMask],
+    width: u32,
+    height: u32,
+    time_sec: f64,
+) -> Option<Vec<u8>> {
+    let (rw, rh) = mask_pump_raster_dims(width, height);
+    if (rw, rh) == (width, height) {
+        return rasterize_mask_alpha(masks, width, height, time_sec);
+    }
+    let scale = rw as f64 / width as f64;
+    let scaled: Vec<crate::model::ProjectMask> = masks
+        .iter()
+        .map(|mask| {
+            let mut scaled = mask.clone();
+            scaled.feathering *= scale;
+            scaled.expansion *= scale;
+            scaled
+        })
+        .collect();
+    let small = rasterize_mask_alpha(&scaled, rw, rh, time_sec)?;
+    upscale_mask_alpha_nearest(&small, rw, rh, width, height)
 }
 
 fn mask_path_fingerprint_text(path: &crate::model::BezierPath, out: &mut String) {
@@ -3451,7 +3546,17 @@ pub struct PreviewPane {
     /// and pumped frames are matted in `poll_pump` from their CPU
     /// `rgba` at each frame's timeline pts — the pump decodes to
     /// CPU bytes (`PumpedFrame::rgba`), so live playback is matted
-    /// too, at a per-applied-frame rasterize cost (no cache in v1).
+    /// too, at a per-applied-frame rasterize cost (no cache in
+    /// v1; T2711: pumped frames wider than
+    /// [`MASK_PUMP_RASTER_MAX_WIDTH`] rasterise the matte at half
+    /// res, nearest-upscaled — see
+    /// [`rasterize_mask_alpha_bounded`]). A *separate* pane
+    /// instance is only as matted as its own feed: the app feeds
+    /// masks to the main pane only, so non-active multicam tile
+    /// panes (separate instances; the active tile *is* the main
+    /// pane) stay raw — by design, since fed keyframe times are
+    /// remapped to the active clip's media clock (T2654), which
+    /// does not describe another angle's media.
     /// Only `appliesTo=visibility` `shape`/`drawn` masks cut the
     /// picture; `appliesTo=effects` masks and track-matte masks are
     /// skipped by the rasterizer (see [`mask_rasterizable`]). Empty
@@ -4107,10 +4212,25 @@ impl PreviewPane {
     /// `time_sec` and multiply them into `rgba` via
     /// [`apply_masks_to_rgba`], returning the masks fingerprint the
     /// frame was matted with (`0` when no mask rasterizes and the
-    /// frame is left untouched). Source dims for the crop remap
-    /// come from the loaded source (falling back to the frame dims
-    /// when no source is loaded). Per-applied-frame CPU cost, no
+    /// frame is left untouched). Per-applied-frame CPU cost, no
     /// caching in v1.
+    ///
+    /// Crop remap mirrors the pump config exactly (T2711 audit):
+    /// the frame's pixels were cropped by
+    /// [`pump_config_for_with_crop_chroma_and_effects`] over the
+    /// source dims *capped* at [`PUMP_MAX_DIMENSION`], so the
+    /// remap here uses those same capped source dims (falling
+    /// back to the frame dims when no source is loaded) and the
+    /// same collapse-aware effective crop
+    /// ([`cropped_grab_dims`] — a crop that collapses on the
+    /// source was never applied to the pixels, so its masks stay
+    /// unremapped, exactly as on the grab path). `sync_pump`
+    /// restarts (and clears held frames) whenever the wanted
+    /// crop changes, so the current crop here is the crop the
+    /// running pump produced these pixels with. Frames wider
+    /// than [`MASK_PUMP_RASTER_MAX_WIDTH`] rasterise at half res
+    /// via [`rasterize_mask_alpha_bounded`]; grabbed stills keep
+    /// the exact full-res matte.
     fn apply_pane_masks_at(&self, rgba: &mut [u8], width: u32, height: u32, time_sec: f64) -> u64 {
         let fingerprint = masks_fingerprint_local(&self.masks);
         if fingerprint == 0 {
@@ -4119,10 +4239,17 @@ impl PreviewPane {
         let (src_w, src_h) = self
             .source
             .as_ref()
-            .map(|source| (source.width, source.height))
+            .map(|source| {
+                (
+                    source.width.min(PUMP_MAX_DIMENSION),
+                    source.height.min(PUMP_MAX_DIMENSION),
+                )
+            })
             .unwrap_or((width, height));
-        let remapped = remap_masks_for_crop(&self.masks, self.grab_crop().as_ref(), src_w, src_h);
-        if let Some(alpha) = rasterize_mask_alpha(&remapped, width, height, time_sec) {
+        let pane_crop = self.grab_crop();
+        let (eff_crop, _, _) = cropped_grab_dims(pane_crop.as_ref(), src_w, src_h);
+        let remapped = remap_masks_for_crop(&self.masks, eff_crop.as_ref(), src_w, src_h);
+        if let Some(alpha) = rasterize_mask_alpha_bounded(&remapped, width, height, time_sec) {
             apply_masks_to_rgba(rgba, width, height, &alpha);
         }
         fingerprint
@@ -5915,8 +6042,10 @@ impl PreviewPane {
             let pane_height = (avail_y - 42.0 - error_reserve).max(48.0).min(avail_y);
             let (rect, _response) =
                 ui.allocate_exact_size(Vec2::new(avail.x, pane_height), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 4.0, Color32::from_gray(22));
+            {
+                let painter = ui.painter();
+                painter.rect_filled(rect, 4.0, Color32::from_gray(22));
+            }
 
             let mut drew_texture = false;
             // Copy the (Copy) texture id out so the planar-handle
@@ -5953,6 +6082,9 @@ impl PreviewPane {
                     // rect so a magnified-off-picture handle cannot be
                     // grabbed invisibly (see `interact_planar_quad`).
                     self.interact_planar_quad(ui, paint_rect, rect);
+                    // Re-acquire after the `&mut Ui` interact above
+                    // (the background painter borrow ended earlier).
+                    let painter = ui.painter();
                     if zoom_pct > PREVIEW_ZOOM_DEFAULT_PERCENT {
                         let clipped = painter.with_clip_rect(rect);
                         clipped.image(texture_id, paint_rect, uv, Color32::WHITE);
@@ -5987,6 +6119,7 @@ impl PreviewPane {
                 }
             }
             if !drew_texture {
+                let painter = ui.painter();
                 // T2248: the enriched empty state (muted play glyph +
                 // main line + weaker guidance line, clipped to the
                 // letterboxed rect) applies only when no frame at all
@@ -9578,6 +9711,109 @@ mod tests {
         assert_eq!(rgba[3], 255, "inside the triangle the alpha survives");
         assert_eq!(rgba[15], 0, "outside the triangle it is cut (row 3, col 0 alpha)");
         assert_eq!(rgba[0], 200, "colour channels untouched");
+    }
+
+    #[test]
+    fn mask_pump_raster_dims_and_upscale_nearest_table() {
+        // T2711: at/under the cap the raster is exact; above it,
+        // half res (ceiling per axis, so odd sizes keep coverage).
+        assert_eq!(mask_pump_raster_dims(960, 540), (960, 540));
+        assert_eq!(mask_pump_raster_dims(961, 540), (481, 270));
+        assert_eq!(mask_pump_raster_dims(1920, 1080), (960, 540));
+        assert_eq!(mask_pump_raster_dims(1921, 3), (961, 2));
+        assert_eq!(mask_pump_raster_dims(1, 1), (1, 1));
+        assert_eq!(mask_pump_raster_dims(0, 100), (0, 100), "zero passes through");
+        assert_eq!(mask_pump_raster_dims(100, 0), (100, 0), "zero passes through");
+
+        // Nearest upscale: each source texel covers a 2x2 block.
+        let up = upscale_mask_alpha_nearest(&[10, 20, 30, 40], 2, 2, 4, 4)
+            .expect("2x2 upscales to 4x4");
+        assert_eq!(
+            up,
+            vec![
+                10, 10, 20, 20, //
+                10, 10, 20, 20, //
+                30, 30, 40, 40, //
+                30, 30, 40, 40,
+            ]
+        );
+        // Degenerate inputs are rejected, never wrapped.
+        assert!(upscale_mask_alpha_nearest(&[10, 20], 2, 2, 4, 4).is_none(), "short source");
+        assert!(upscale_mask_alpha_nearest(&[10], 0, 1, 4, 4).is_none(), "zero source width");
+        assert!(upscale_mask_alpha_nearest(&[10], 1, 1, 0, 4).is_none(), "zero dst width");
+        assert!(upscale_mask_alpha_nearest(&[10], 1, 1, 4, 0).is_none(), "zero dst height");
+    }
+
+    #[test]
+    fn rasterize_mask_alpha_bounded_half_res_above_cap_exact_below() {
+        // Below the cap the bounded raster is the exact raster.
+        let exact = rasterize_mask_alpha(&[test_mask(LEFT_HALF)], 4, 4, 0.0)
+            .expect("exact matte");
+        let bounded = rasterize_mask_alpha_bounded(&[test_mask(LEFT_HALF)], 4, 4, 0.0)
+            .expect("bounded matte");
+        assert_eq!(bounded, exact, "at/under the cap: byte-identical");
+
+        // Nothing to matte stays nothing, wide or narrow.
+        assert!(rasterize_mask_alpha_bounded(&[], 1920, 4, 0.0).is_none());
+        assert!(rasterize_mask_alpha_bounded(&[test_mask(LEFT_HALF)], 0, 4, 0.0).is_none());
+
+        // Above the cap (964 wide -> 482 raster): full-size plane
+        // back, left half kept, right half cut, edge at the same
+        // fraction (dst x=481 samples raster x=240, inside;
+        // x=482 samples raster x=241, outside).
+        let plane = rasterize_mask_alpha_bounded(&[test_mask(LEFT_HALF)], 964, 4, 0.0)
+            .expect("half-res matte upscaled");
+        assert_eq!(plane.len(), 964 * 4);
+        assert_eq!(test_alpha_at(&plane, 964, 481, 0), 255);
+        assert_eq!(test_alpha_at(&plane, 964, 482, 0), 0);
+        assert_eq!(test_alpha_at(&plane, 964, 0, 3), 255);
+        assert_eq!(test_alpha_at(&plane, 964, 963, 3), 0);
+
+        // Feather survives the half-res pass (scaled, not
+        // dropped): the edge is soft somewhere along the row.
+        let mut feathered = test_mask(LEFT_HALF);
+        feathered.feathering = 20.0;
+        let soft = rasterize_mask_alpha_bounded(&[feathered], 964, 4, 0.0)
+            .expect("feathered half-res matte");
+        assert!(
+            soft.iter().any(|&a| (1..255).contains(&a)),
+            "feathered edge has intermediate alpha"
+        );
+    }
+
+    #[test]
+    fn pane_apply_pane_masks_at_remaps_for_cropped_pump_frame() {
+        // T2711 audit (c): the pump path must remap masks onto
+        // the cropped plane at the *cropped* frame dims, exactly
+        // as the grab path does — a full-frame left-half mask
+        // mattes nothing of a right-half crop, and a full-frame
+        // right-half mask mattes all of it.
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 8, 8));
+        pane.set_crop(Some(CropRect::new(0.5, 0.0, 0.0, 0.0)));
+        let (_, cw, ch) = cropped_grab_dims(pane.grab_crop().as_ref(), 8, 8);
+        assert_eq!((cw, ch), (4, 8), "pump config dims for the right-half crop");
+
+        pane.set_masks(vec![test_mask(LEFT_HALF)]);
+        let mut rgba = vec![200u8, 100, 50, 255].repeat((cw * ch) as usize);
+        assert_ne!(pane.apply_pane_masks_at(&mut rgba, cw, ch, 0.0), 0);
+        assert!(
+            rgba.chunks_exact(4).all(|px| px[3] == 0),
+            "left-half mask is entirely outside the right-half crop"
+        );
+
+        pane.set_masks(vec![test_mask(&[
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.5, 1.0),
+        ])]);
+        let mut rgba = vec![200u8, 100, 50, 255].repeat((cw * ch) as usize);
+        assert_ne!(pane.apply_pane_masks_at(&mut rgba, cw, ch, 0.0), 0);
+        assert!(
+            rgba.chunks_exact(4).all(|px| px[3] == 255),
+            "right-half mask covers the whole right-half crop"
+        );
     }
 
     #[test]

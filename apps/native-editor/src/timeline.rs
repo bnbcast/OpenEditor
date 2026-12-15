@@ -201,6 +201,42 @@
 //!   `audio/setFade` executor's origin rule — then `mark_dirty()`.
 //!   The mirror fields are already applied by `timeline_ui`, so the
 //!   app must not re-write them from the outcome.
+//! - Clip gain line (T2708, MIGRATION 3.4.12 remainder; native slice
+//!   of web `ClipGainLine.tsx`): [`TimelineClip::volume`] (the linear
+//!   clip gain, mirror of `model::Clip.volume` — seeded/applied by
+//!   the caller, see the STOP-report below) paints as a horizontal
+//!   line across the clip body (see [`clip_gain_line_points`]) on the
+//!   web's dB scale: unity (`1.0` = 0 dB) sits 40% down the body,
+//!   +12 dB at the top and −60 dB at the bottom with a logarithmic
+//!   knee below unity (web `clip-gain-geometry.ts` `dbToFraction` /
+//!   `packages/core` `volumeToDb`/`dbToVolume`; *not* a linear
+//!   `gain / 4` fraction — see [`clip_gain_line_y`]). Dragging the
+//!   line vertically (hit band ±[`GAIN_LINE_HIT_BAND_PX`], see
+//!   [`clip_gain_line_hit_test`]) reports the gain live as
+//!   [`TimelineOutcome::preview_gain_changed`] and on release as
+//!   [`TimelineOutcome::gain_changed`]; the mutating variants apply
+//!   both to the mirror field (like a trim) while
+//!   `timeline_ui_readonly` only reports. Only the line band
+//!   gain-drags — the rest of the clip body still moves/trims.
+//!   Divergences from web (documented, deliberate for this slice):
+//!   the web line is the clip's volume-*automation* curve (points +
+//!   segment drags committing `audio/addAutomation` via
+//!   `clip-gain-edit.ts`), painted only on audio clips on tracks
+//!   whose gain line is toggled visible; this slice edits the scalar
+//!   `clip.volume` and paints on every mirror clip (the mirror
+//!   carries no clip kind). STOP-report (app.rs apply, deliberately
+//!   not done here — this widget owns no model clips): (1) seed at
+//!   the mirror rebuild beside `.with_fades(..)`: add
+//!   `.with_volume(clip.volume as f32)` — `with_volume` clamps to
+//!   `0..=4` (the web automation ceiling; the model field itself is
+//!   only non-finite-sanitized at load, see `model::Clip::volume`).
+//!   (2) apply beside the fade block, on
+//!   `outcome.gain_changed` only (never the preview): resolve
+//!   `clip_media[changed.clip_index].model_clip_id`, find that clip
+//!   in `project_file.project.timeline.tracks`, and write
+//!   `clip.volume = changed.new_volume as f64`, then `mark_dirty()`.
+//!   The mirror field is already applied by `timeline_ui`, so the
+//!   app must not re-write it from the outcome.
 //! - Peer playheads (T2383, struct form T2581): [`PeerPlayhead`]
 //!   entries in [`TimelineState::peer_playheads`] paint as a 1.5px
 //!   coloured line down the track rows (below the ruler) plus a
@@ -412,14 +448,19 @@
 //!   T2056; no dimming of the rest), and drags/trims and
 //!   delete/duplicate still act on the single primary clip —
 //!   multi-clip edits remain a follow-up (see [`SelectionSet`]).
-//! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
-//!   wide; time zero starts to its right): per track row the header
-//!   name (custom [`TimelineState::track_names`] entry or the
-//!   `Track N` fallback) plus M/S/Lock/Eye mini buttons whose active
-//!   state follows [`TimelineState::track_header_button_active`].
-//!   Clicking a button applies its `toggle_track_*` toggle and reports
-//!   it as [`TimelineOutcome::header_toggled`]; clips on a hidden (Eye
-//!   off) track paint dimmed. A secondary click on a clip selects it
+//! - Track headers (T616, Automation T2707) paint in a left gutter
+//!   ([`TRACK_HEADER_WIDTH`] wide; time zero starts to its right):
+//!   per track row the header name (custom
+//!   [`TimelineState::track_names`] entry or the `Track N` fallback)
+//!   plus M/S/Lock/Eye/Auto mini buttons whose active state follows
+//!   [`TimelineState::track_header_button_active`]. Clicking a button
+//!   applies its `toggle_track_*` toggle and reports it as
+//!   [`TimelineOutcome::header_toggled`]; the Auto button instead
+//!   toggles [`TimelineState::automation_expanded`] for its track
+//!   (gated on no clip/transition/fade/automation-point drag in
+//!   progress, mirroring the T2640 toolbar-chip gate) and still
+//!   reports `header_toggled`; clips on a hidden (Eye off) track
+//!   paint dimmed. A secondary click on a clip selects it
 //!   (linked-aware) and opens its context menu (T617,
 //!   [`ClipContextAction::ALL`]); a chosen item sets the matching
 //!   outcome request flag via [`apply_clip_context_action`].
@@ -538,16 +579,21 @@ pub const TRANSITION_HANDLE_W_PX: f32 = 8.0;
 /// trim never shrinks them further (see [`trim_left_start_sec`]).
 pub const MIN_CLIP_DURATION_SEC: f32 = 0.1;
 /// Width of the left track-header gutter, in points. The gutter holds
-/// one header per track row (name + M/S/Lock/Eye mini buttons, see
-/// [`track_header_button_rect`]); the ruler/track area to its right
-/// starts at time zero. The gutter's *content* rects live inside the
-/// both-axis scroll area but are counter-translated by the frame's
+/// one header per track row (name + M/S/Lock/Eye/Auto mini buttons,
+/// see [`track_header_button_rect`]); the ruler/track area to its
+/// right starts at time zero. Width budget (T2707): five buttons now
+/// share the unchanged frozen width — `176 - 2*6` padding `- 4*4`
+/// gaps leaves `148` points, i.e. `29.6` points per button (down from
+/// `38` with four buttons: `176 - 12 - 3*4 = 152`); padding and gaps
+/// are unchanged and the row still ends exactly at the gutter edge,
+/// so no wider gutter is needed. The gutter's *content* rects live
+/// inside the both-axis scroll area but are counter-translated by the frame's
 /// horizontal scroll offset ([`frozen_track_header_rect`], T2246), so
 /// the painted gutter stays frozen at the viewport's left edge while
 /// the timeline scrolls beneath it; vertically it scrolls with its
 /// rows. The ruler's left strip above the gutter is the header corner.
 pub const TRACK_HEADER_WIDTH: f32 = 176.0;
-/// Height of one track-header mini button (M/S/Lock/Eye), in points.
+/// Height of one track-header mini button (M/S/Lock/Eye/Auto), in points.
 pub const TRACK_HEADER_BUTTON_HEIGHT: f32 = 18.0;
 /// Horizontal padding at both edges of a track header, in points.
 const TRACK_HEADER_PADDING_PX: f32 = 6.0;
@@ -594,6 +640,13 @@ where
     Ok(Color32::from_rgba_premultiplied(r, g, b, a))
 }
 
+/// Serde default for [`TimelineClip::volume`] (T2708): unity gain
+/// ([`CLIP_GAIN_DEFAULT`]), so pre-T2708 JSON without the field
+/// deserializes at rest level instead of silence (`0.0`).
+fn default_clip_gain() -> f32 {
+    CLIP_GAIN_DEFAULT
+}
+
 /// One clip on the timeline: a coloured block on one track row.
 ///
 /// Times are `f32` seconds (see the module docs for the `f64` transport
@@ -607,7 +660,9 @@ where
 /// `speed_rate` starts at `1.0`
 /// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]);
 /// `fade_in_sec`/`fade_out_sec` start at `0.0` (no fades — attach
-/// durations with [`TimelineClip::with_fades`]).
+/// durations with [`TimelineClip::with_fades`]); `volume` starts at
+/// `1.0` (unity clip gain — attach a level with
+/// [`TimelineClip::with_volume`]).
 ///
 /// Serde (T2585): derives `Serialize`/`Deserialize` so
 /// `undo::NamedVersions<TimelineClip>` persistence
@@ -756,6 +811,30 @@ pub struct TimelineClip {
     /// [`TimelineClip::new`] default) means no fade-out.
     #[serde(default)]
     pub fade_out_sec: f32,
+    /// Clip gain as a linear volume scalar (T2708, MIGRATION 3.4.12
+    /// remainder): the timeline mirror of the model clip's
+    /// `volume` (`model::Clip::volume`, `f64`, serde default `1.0`).
+    /// `1.0` (the [`TimelineClip::new`] default, and the serde
+    /// default via [`default_clip_gain`] so pre-T2708 JSON without
+    /// the field deserializes at unity, never silence) is rest
+    /// level (0 dB); set it with [`TimelineClip::with_volume`],
+    /// which clamps via [`sanitize_clip_gain`] to `0.0..=4.0` (the
+    /// web volume ceiling — `clampVolume` in
+    /// `packages/core/src/audio/volume-automation.ts`; the model
+    /// field itself is only non-finite-sanitized to `1.0` at load
+    /// (`model::sanitize_project`), and the native inspector's
+    /// slider narrows it further to `0..=1` — see
+    /// `crate::inspector::clamp_volume`). A value assigned directly
+    /// to this pub field is read back through
+    /// [`TimelineClip::sanitized_volume`] (finite values clamped to
+    /// `0.0..=4.0`, non-finite -> `1.0`) by the paint/drag helpers.
+    /// Painted as the clip gain line (see [`clip_gain_line_points`]);
+    /// dragging it reports [`TimelineOutcome::gain_changed`] — the
+    /// caller writes it back to `model::Clip::volume` (web instead
+    /// commits volume-automation points; see the module docs for
+    /// the documented divergence and the app.rs apply snippet).
+    #[serde(default = "default_clip_gain")]
+    pub volume: f32,
 }
 
 impl TimelineClip {
@@ -779,6 +858,7 @@ impl TimelineClip {
             speed_rate: 1.0,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
+            volume: CLIP_GAIN_DEFAULT,
         }
     }
 
@@ -911,6 +991,30 @@ impl TimelineClip {
             sanitize_non_negative(self.fade_in_sec),
             sanitize_non_negative(self.fade_out_sec),
         )
+    }
+
+    /// Set the clip gain (see the `volume` field) and return the
+    /// clip, for chaining off [`Self::new`] — the seeding shape
+    /// `app.rs` uses beside `with_fades` when it mirrors a model
+    /// clip's `volume`:
+    /// `TimelineClip::new(..).with_volume(clip.volume as f32)`. The
+    /// signature of [`Self::new`] is unchanged, so existing callers
+    /// simply get `volume: 1.0` (unity, no level change). The value
+    /// is clamped via [`sanitize_clip_gain`] to `0.0..=4.0`
+    /// (non-finite -> `1.0`), so a builder-made clip always lands
+    /// inside the web volume ceiling.
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = sanitize_clip_gain(volume);
+        self
+    }
+
+    /// The clip's [`Self::volume`] as paint/drag math reads it
+    /// (T2708): clamped to `0.0..=4.0` via [`sanitize_clip_gain`]
+    /// (non-finite -> `1.0`), without mutating the clip — so a gain
+    /// written straight into the pub field still reads back safely,
+    /// exactly like [`Self::sanitized_speed_rate`].
+    pub fn sanitized_volume(&self) -> f32 {
+        sanitize_clip_gain(self.volume)
     }
 
     /// End time on the timeline (`start_sec + duration_sec`), ignoring
@@ -1056,11 +1160,15 @@ pub fn timeline_clip_kind_label(clip: &TimelineClip) -> &'static str {
 // Track headers (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
-/// One mini button in a track header (T616), left to right: mute,
-/// solo, lock, eye. The M/S buttons drive [`TrackMixerState`]; Lock
-/// and Eye drive the `track_locked` / `track_hidden` maps on
-/// [`TimelineState`] (mirroring the project model's `Track.locked` /
-/// `Track.hidden`).
+/// One mini button in a track header (T616; Automation added T2707),
+/// left to right: mute, solo, lock, eye, automation. The M/S buttons
+/// drive [`TrackMixerState`]; Lock and Eye drive the `track_locked` /
+/// `track_hidden` maps on [`TimelineState`] (mirroring the project
+/// model's `Track.locked` / `Track.hidden`); Automation drives
+/// [`TimelineState::automation_expanded`] (see
+/// [`TimelineState::toggle_automation_expanded`]) via the header
+/// interaction pass, which handles it specially (drag-gated) rather
+/// than through [`TimelineState::toggle_track_header_button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackHeaderButton {
     /// Mute toggle (`TrackMixerState::muted`).
@@ -1071,50 +1179,64 @@ pub enum TrackHeaderButton {
     Lock,
     /// Show/hide toggle (`TimelineState::track_hidden`; on = visible).
     Eye,
+    /// Automation-lane expand toggle (`TimelineState::automation_expanded`;
+    /// on = expanded; T2707).
+    Automation,
 }
 
 impl TrackHeaderButton {
-    /// All four header buttons, in left-to-right painting order.
-    pub const ALL: [TrackHeaderButton; 4] = [
+    /// All five header buttons, in left-to-right painting order.
+    pub const ALL: [TrackHeaderButton; 5] = [
         TrackHeaderButton::Mute,
         TrackHeaderButton::Solo,
         TrackHeaderButton::Lock,
         TrackHeaderButton::Eye,
+        TrackHeaderButton::Automation,
     ];
 
-    /// Left-to-right position (0..=3) of this button in the header row.
+    /// Left-to-right position (0..=4) of this button in the header row.
     pub fn index(self) -> usize {
         match self {
             TrackHeaderButton::Mute => 0,
             TrackHeaderButton::Solo => 1,
             TrackHeaderButton::Lock => 2,
             TrackHeaderButton::Eye => 3,
+            TrackHeaderButton::Automation => 4,
         }
     }
 
-    /// Short painted label: `M`, `S`, `Lock`, `Eye`.
+    /// Short painted label: `M`, `S`, `Lock`, `Eye`, `Auto`. `Auto`
+    /// is the Automation abbreviation that fits the shared button
+    /// width alongside the four-character `Lock`/`Eye` labels (the
+    /// full word appears only in the tooltip);
+    /// `M`/`S` stay single letters like `Mute`/`Solo` abbreviate.
     pub fn label(self) -> &'static str {
         match self {
             TrackHeaderButton::Mute => "M",
             TrackHeaderButton::Solo => "S",
             TrackHeaderButton::Lock => "Lock",
             TrackHeaderButton::Eye => "Eye",
+            TrackHeaderButton::Automation => "Auto",
         }
     }
 
     /// Hover tooltip explaining this button, in full words (the
-    /// painted labels are the terse `M`/`S`/`Lock`/`Eye`): Mute
-    /// toggles `TrackMixerState::muted`, Solo toggles
+    /// painted labels are the terse `M`/`S`/`Lock`/`Eye`/`Auto`):
+    /// Mute toggles `TrackMixerState::muted`, Solo toggles
     /// `TrackMixerState::soloed`, Lock toggles `track_locked`
     /// (while locked, [`can_edit_track`] is false so edits to that
-    /// track's clips are blocked), and Eye toggles
-    /// `track_hidden` (on = visible).
+    /// track's clips are blocked), Eye toggles `track_hidden`
+    /// (on = visible), and Automation toggles
+    /// [`TimelineState::automation_expanded`] for the track (the
+    /// T2640 toolbar-chip wording without its track number — this
+    /// tooltip is track-agnostic, like the others).
     pub fn tooltip(self) -> &'static str {
         match self {
             TrackHeaderButton::Mute => "Mute track",
             TrackHeaderButton::Solo => "Solo track",
             TrackHeaderButton::Lock => "Lock track (edits blocked)",
             TrackHeaderButton::Eye => "Show/hide track",
+            TrackHeaderButton::Automation => "Show/hide automation lanes",
         }
     }
 }
@@ -1237,12 +1359,18 @@ pub(crate) fn timeline_content_height(rows: usize) -> f32 {
     OVERVIEW_HEIGHT + RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP
 }
 
-/// Paint rect for `button` inside a track `header` rect: four equal
+/// Paint rect for `button` inside a track `header` rect: five equal
 /// buttons in a row along the header's bottom edge (the name sits
 /// above them), in [`TrackHeaderButton::index`] order. Pure. A
 /// non-finite or inverted `header` yields an empty rect at the
 /// origin; a header narrower/shorter than the standard layout clamps
-/// the buttons instead of overflowing the header width.
+/// the buttons instead of overflowing the header width. Width budget
+/// (T2707): the horizontal layout is `padding + button + gap` between
+/// buttons, so the button row uses 4 gaps (was 3 for four buttons);
+/// at [`TRACK_HEADER_WIDTH`] that is `176 - 2*6 - 4*4 = 148` points
+/// split five ways (`29.6` each, down from `38` four ways) — the five
+/// rects still fit the unchanged frozen header width exactly, with
+/// the last button ending one padding inset from its right edge.
 pub fn track_header_button_rect(header: Rect, button: TrackHeaderButton) -> Rect {
     if !header.min.x.is_finite()
         || !header.min.y.is_finite()
@@ -1254,9 +1382,9 @@ pub fn track_header_button_rect(header: Rect, button: TrackHeaderButton) -> Rect
         return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
     }
     let available_w =
-        (header.width() - 2.0 * TRACK_HEADER_PADDING_PX - 3.0 * TRACK_HEADER_BUTTON_GAP_PX)
+        (header.width() - 2.0 * TRACK_HEADER_PADDING_PX - 4.0 * TRACK_HEADER_BUTTON_GAP_PX)
             .max(0.0);
-    let button_w = available_w / 4.0;
+    let button_w = available_w / 5.0;
     let button_h = TRACK_HEADER_BUTTON_HEIGHT.min(header.height()).max(0.0);
     let x = header.min.x
         + TRACK_HEADER_PADDING_PX
@@ -1382,15 +1510,18 @@ pub fn toggle_track_visible(hidden: &mut BTreeMap<usize, bool>, track: usize) ->
 const TRACK_HEADER_NAME_MAX_CHARS: usize = 24;
 
 /// Fill colour of an active (on) track-header mini button: red for
-/// Mute, green for Solo, amber for Lock, blue for Eye; inactive
-/// buttons paint [`track_header_button_inactive_color()`] (see the
-/// header painting in [`timeline_ui_readonly`]). Pure.
+/// Mute, green for Solo, amber for Lock, blue for Eye, violet for
+/// Automation (T2707 — distinct from Eye's blue; its label ink comes
+/// from [`text_color_for`], which meets WCAG AA on any fill);
+/// inactive buttons paint [`track_header_button_inactive_color()`]
+/// (see the header painting in [`timeline_ui_readonly`]). Pure.
 pub fn track_header_button_active_color(button: TrackHeaderButton) -> Color32 {
     match button {
         TrackHeaderButton::Mute => Color32::from_rgb(196, 74, 56),
         TrackHeaderButton::Solo => Color32::from_rgb(62, 160, 84),
         TrackHeaderButton::Lock => Color32::from_rgb(198, 150, 52),
         TrackHeaderButton::Eye => Color32::from_rgb(72, 124, 210),
+        TrackHeaderButton::Automation => Color32::from_rgb(128, 72, 196),
     }
 }
 
@@ -1414,7 +1545,7 @@ pub fn track_header_button_inactive_color() -> Color32 {
 /// the light theme. Semantic colours are deliberately NOT in here:
 /// the red playhead, the white selection outline/keyframe diamonds,
 /// clip and marker fills (caller/content colours) and the active
-/// M/S/Lock/Eye indicator hues
+/// M/S/Lock/Eye/Auto indicator hues
 /// ([`track_header_button_active_color`]) keep their hues in both
 /// themes, as do the alpha-black/white overlay strokes (header and
 /// clip outlines, trim handles), which read on either background.
@@ -1662,6 +1793,35 @@ struct FadeDrag {
     /// Current clamped fade-out the grip is being dragged to
     /// (initialised to the clip's fade-out at grab time).
     preview_fade_out_sec: f32,
+}
+
+/// An in-progress drag of one clip's gain line (T2708), anchored at
+/// grab time — the clip's painted rect and its original gain are
+/// snapshotted so a caller-side clip refresh mid-drag cannot feed
+/// back into the drag math, exactly as [`FadeDrag`] anchors its
+/// clip span. The preview gain is recomputed per frame from the
+/// pointer's y via [`clip_gain_at_y`] against the grab-time rect
+/// (the clip itself never moves during a gain drag — disjoint
+/// latch — so the rect is stable), reported live as
+/// [`TimelineOutcome::preview_gain_changed`], and painted in place
+/// of the clip's stored volume while active. Disjoint from
+/// [`ClipDrag`] / [`TransitionDrag`] / [`FadeDrag`]: at most one
+/// drag of any kind latches (the widget checks each against the
+/// others).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GainDrag {
+    /// Index into the clips slice being gain-dragged.
+    clip_index: usize,
+    /// Track row of the clip at grab time.
+    track: usize,
+    /// Clip rect (painted pixels) at grab time; the vertical span
+    /// every pointer-y gain formula measures against.
+    clip_rect: Rect,
+    /// Gain (sanitized) at grab time.
+    original_volume: f32,
+    /// Current clamped gain the line is being dragged to
+    /// (initialised to the clip's gain at grab time).
+    preview_volume: f32,
 }
 
 /// An in-progress drag of one track-automation point (T2635),
@@ -2072,10 +2232,11 @@ pub struct TimelineState {
     /// collapsed. The caller sets/replaces it (e.g. from its own
     /// per-track chrome) or flips it via
     /// [`Self::toggle_automation_expanded`] /
-    /// [`Self::set_automation_expanded`]; this widget paints no
-    /// expand toggle of its own (the track-header buttons are the
-    /// fixed M/S/Lock/Eye set). Empty by default = every lane
-    /// collapsed = the pre-T2635 timeline exactly.
+    /// [`Self::set_automation_expanded`]; since T2707 this widget
+    /// also paints its own expand toggle — the track headers'
+    /// Automation (`Auto`) button, handled specially (drag-gated)
+    /// in the header interaction pass. Empty by default = every
+    /// lane collapsed = the pre-T2635 timeline exactly.
     pub automation_expanded: BTreeSet<usize>,
     /// Selected clip as an index into the clips slice, if any.
     /// This remains the primary/anchor selection: the widget's
@@ -2187,6 +2348,11 @@ pub struct TimelineState {
     /// `transition_drag` / `automation_drag` (the widget checks each
     /// against the others before latching any).
     fade_drag: Option<FadeDrag>,
+    /// Active clip gain-line drag (T2708), if the pointer is
+    /// currently dragging a clip's gain line. Disjoint from `drag` /
+    /// `transition_drag` / `fade_drag` / `automation_drag` (the
+    /// widget checks each against the others before latching any).
+    gain_drag: Option<GainDrag>,
 }
 
 impl Default for TimelineState {
@@ -2216,6 +2382,7 @@ impl Default for TimelineState {
             drag: None,
             transition_drag: None,
             fade_drag: None,
+            gain_drag: None,
             automation_drag: None,
         }
     }
@@ -2354,8 +2521,9 @@ impl TimelineState {
     }
 
     /// Flip `track`'s automation-lane expanded flag (T2635) and
-    /// return the new value — the caller-chrome toggle handler
-    /// (this widget paints no expand toggle of its own).
+    /// return the new value — the caller-chrome toggle handler and,
+    /// since T2707, the handler the track headers' Automation button
+    /// calls (drag-gated there; see the header interaction pass).
     pub fn toggle_automation_expanded(&mut self, track: usize) -> bool {
         let expanded = !self.automation_expanded_for(track);
         self.set_automation_expanded(track, expanded);
@@ -2411,6 +2579,12 @@ impl TimelineState {
     /// (T2623).
     pub fn is_dragging_fade_handle(&self) -> bool {
         self.fade_drag.is_some()
+    }
+
+    /// Whether a clip gain-line drag is currently in progress
+    /// (T2708).
+    pub fn is_dragging_gain_line(&self) -> bool {
+        self.gain_drag.is_some()
     }
 
     /// Whether a track-automation point drag is currently in
@@ -2635,13 +2809,16 @@ impl TimelineState {
     /// Whether header `button` of `track` is in its on/active state
     /// (the highlighted paint state): Mute = [`Self::track_muted`],
     /// Solo = [`Self::track_soloed`], Lock = [`Self::track_locked`],
-    /// Eye = [`Self::track_visible`] (on = visible). Pure.
+    /// Eye = [`Self::track_visible`] (on = visible), Automation =
+    /// [`Self::automation_expanded_for`] (on = lane strip expanded,
+    /// T2707). Pure.
     pub fn track_header_button_active(&self, track: usize, button: TrackHeaderButton) -> bool {
         match button {
             TrackHeaderButton::Mute => self.track_muted(track),
             TrackHeaderButton::Solo => self.track_soloed(track),
             TrackHeaderButton::Lock => self.track_locked(track),
             TrackHeaderButton::Eye => self.track_visible(track),
+            TrackHeaderButton::Automation => self.automation_expanded_for(track),
         }
     }
 
@@ -2649,13 +2826,19 @@ impl TimelineState {
     /// `toggle_track_*` method and return the button's new active
     /// state (see [`Self::track_header_button_active`]; for Eye that
     /// is the new *visible* value). No other track (or flag) is
-    /// affected.
+    /// affected. Automation is deliberately a NO-OP here (T2707): it
+    /// returns the track's current expanded state unchanged, because
+    /// the widget's header interaction pass handles that button
+    /// specially — [`Self::toggle_automation_expanded`] gated on no
+    /// clip/transition/fade/automation-point drag being in progress
+    /// (the T2640 gate) — so a direct call must not bypass the gate.
     pub fn toggle_track_header_button(&mut self, track: usize, button: TrackHeaderButton) -> bool {
         match button {
             TrackHeaderButton::Mute => self.toggle_track_mute(track),
             TrackHeaderButton::Solo => self.toggle_track_solo(track),
             TrackHeaderButton::Lock => self.toggle_track_locked(track),
             TrackHeaderButton::Eye => self.toggle_track_eye(track),
+            TrackHeaderButton::Automation => self.automation_expanded_for(track),
         }
     }
 }
@@ -2795,6 +2978,35 @@ pub struct ClipFadeDurationChanged {
     pub new_fade_in_sec: f32,
     /// New fade-out duration in seconds, clamped (see the struct docs).
     pub new_fade_out_sec: f32,
+}
+
+/// A clip gain edit reported by the widget (T2708): clip
+/// `clip_index` on track `track` should play at linear gain
+/// `new_volume`. Reported live while the clip's gain line is
+/// dragged as [`TimelineOutcome::preview_gain_changed`] and once
+/// more on release as [`TimelineOutcome::gain_changed`], mirroring
+/// the `preview_fade_changed` / `fade_duration_changed` pair.
+///
+/// `new_volume` is an absolute linear gain (rest `1.0` = unity),
+/// already clamped timeline-side to `0.0..=4.0` (see
+/// [`sanitize_clip_gain`]), in this module's `f32`; a caller holding
+/// the `f64` model (`model::Clip::volume`) casts once at its
+/// boundary. [`timeline_ui`] / [`timeline_ui_vec`] apply the report
+/// to the mirror clip's `volume` live (like a fade);
+/// [`timeline_ui_readonly`] only reports it. Writing the final
+/// value through to the typed model is the caller's job — this
+/// widget owns no model clips, so no variant does it (see the
+/// module docs for the exact `app.rs` apply snippet). Divergence
+/// from web: the web gain line edits volume-*automation points*,
+/// not this scalar (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipGainChanged {
+    /// Slice index of the gained clip.
+    pub clip_index: usize,
+    /// Track row of the clip at grab time.
+    pub track: usize,
+    /// New linear clip gain, clamped (see the struct docs).
+    pub new_volume: f32,
 }
 
 /// An automation-point edit reported by the widget (T2635): on
@@ -2957,6 +3169,22 @@ pub struct TimelineOutcome {
     /// `app.rs`'s `clip_media[].model_clip_id`) — see
     /// [`ClipFadeDurationChanged`] and the module-docs apply snippet.
     pub fade_duration_changed: Option<ClipFadeDurationChanged>,
+    /// Live gain while a clip's gain line is being dragged (T2708,
+    /// the fade pair's preview half). With
+    /// [`timeline_ui`]/[`timeline_ui_vec`] the preview is already
+    /// applied to the mirror clip's `volume`;
+    /// [`timeline_ui_readonly`] callers apply it themselves if they
+    /// want a live model preview. Writing the final value to the
+    /// typed model is the caller's job in every variant (apply
+    /// `gain_changed` on release — see [`ClipGainChanged`]).
+    pub preview_gain_changed: Option<ClipGainChanged>,
+    /// Final gain of a gain-line drag that ended this frame (T2708,
+    /// the fade pair's final half). The caller writes `new_volume`
+    /// onto the model clip behind `clip_index` (resolved via its
+    /// index-aligned glue, e.g. `app.rs`'s
+    /// `clip_media[].model_clip_id`) — see [`ClipGainChanged`] and
+    /// the module-docs apply snippet.
+    pub gain_changed: Option<ClipGainChanged>,
     /// Live point while an automation point is being dragged
     /// (T2635, the trim pair's preview half). Reported only in
     /// every variant — the widget owns no model points; the caller
@@ -3048,12 +3276,16 @@ pub struct TimelineOutcome {
     /// editing actions it is carried explicitly because no edit is
     /// applied here for the caller to key off.
     pub properties_clip: Option<usize>,
-    /// A track-header mini button (M/S/Lock/Eye) was clicked this frame
-    /// (T616). The widget has already applied the matching
-    /// `TimelineState::toggle_track_*` toggle to its own state; this
-    /// reports which header was pressed so the caller can mirror it
-    /// into the project/mixer model (or just describe it). `None` when
-    /// no header button was pressed this frame.
+    /// A track-header mini button (M/S/Lock/Eye/Auto) was clicked this
+    /// frame (T616; Auto T2707). The widget has already applied the
+    /// matching toggle to its own state (`toggle_track_*` for
+    /// Mute/Solo/Lock/Eye; the drag-gated
+    /// [`TimelineState::toggle_automation_expanded`] for Automation);
+    /// this reports which header was pressed so the caller can mirror
+    /// it into the project/mixer model (or just describe it — for
+    /// Automation there is no model field to mirror: expansion is
+    /// view-local state here). `None` when no header button was
+    /// toggled this frame.
     pub header_toggled: Option<TrackHeaderPress>,
     /// A media-pool drag (`crate::media_pool::PoolDragPayload`, set by
     /// the pool row/cell drag source) was released over a valid
@@ -4882,6 +5114,9 @@ pub fn split_clip_at_time(clips: &mut Vec<TimelineClip>, clip_index: usize, at_s
     right_piece.peaks = original.peaks.clone();
     right_piece.thumb = original.thumb;
     right_piece.group_id = original.group_id.clone();
+    // The clip gain is a whole-clip scalar (T2708), so both pieces
+    // keep the original's level verbatim.
+    right_piece.volume = original.volume;
     let cut_local_sec = playhead - start_sec;
     right_piece.keyframe_secs = keyframe_secs_from(&original.keyframe_secs, cut_local_sec);
     clips[index].keyframe_secs = keyframe_secs_before(&original.keyframe_secs, cut_local_sec);
@@ -5038,6 +5273,9 @@ pub fn freeze_frame_at(
     freeze.peaks = original.peaks.clone();
     freeze.thumb = original.thumb;
     freeze.group_id = original.group_id.clone();
+    // The clip gain is a whole-clip scalar (T2708): the held copy
+    // keeps the original's level verbatim.
+    freeze.volume = original.volume;
     // Deliberately NOT copied: a frozen frame has no keyframed animation
     // over its hold, so the held copy's `keyframe_secs` stays empty (the
     // `TimelineClip::new` default, stated explicitly here).
@@ -5078,6 +5316,9 @@ pub fn freeze_frame_at(
     right_piece.peaks = original.peaks.clone();
     right_piece.thumb = original.thumb;
     right_piece.group_id = original.group_id.clone();
+    // The clip gain is a whole-clip scalar (T2708): the remainder
+    // keeps the original's level verbatim.
+    right_piece.volume = original.volume;
     // Split-style keyframe mapping at the local freeze cut (as in
     // `split_at_playhead`): the truncated left piece keeps only times
     // before the cut, and the remainder keeps times at/after it rebased
@@ -5463,6 +5704,9 @@ pub fn duplicate_selected(
     copy.thumb = original.thumb;
     copy.group_id = original.group_id.clone();
     copy.keyframe_secs = original.keyframe_secs.clone();
+    // The clip gain is a whole-clip scalar (T2708): the copy keeps
+    // the original's level verbatim.
+    copy.volume = original.volume;
     let new_index = index + 1;
     clips.insert(new_index, copy);
     adjust_drag_after_insert(state, new_index);
@@ -8120,6 +8364,309 @@ fn fade_change_from_drag(drag: &FadeDrag) -> ClipFadeDurationChanged {
 }
 
 // ---------------------------------------------------------------------------
+// Clip gain line (T2708, MIGRATION 3.4.12 remainder; pure helpers,
+// unit-tested below)
+// ---------------------------------------------------------------------------
+//
+// Audit (T2708): the model carried clip volume, the timeline mirror
+// did not.
+// - Model (persistence): `model::Clip::volume: f64` (serde default
+//   `1.0` via `default_one`); `model::sanitize_project` repairs only
+//   non-finite values to `1.0` (finite values are preserved verbatim
+//   even outside the editor ranges — see `sanitize_linear_gain`).
+//   The native inspector slider narrows the same field to `0..=1`
+//   (`crate::inspector::clamp_volume`, non-finite -> `1.0`).
+// - Web paint/drag (`ClipGainLine.tsx` + `clip-gain-geometry.ts` +
+//   `packages/core/src/audio/automation-edit.ts`): the gain line is
+//   NOT a plain horizontal volume line — it is the clip's
+//   volume-*automation* curve (implicit flat ends at `clip.volume`
+//   when no points exist), painted per segment with point discs,
+//   only on audio clips, only when the track's gain line is toggled
+//   visible (`gainLineTracks`) and the track is at least 48px tall
+//   (`GAIN_LINE_MIN_TRACK_HEIGHT`, `ClipComponent.tsx`), and skipped
+//   at `width <= 24`. Its vertical scale is dB-based, NOT linear
+//   `gain / 4`: `py(value) = dbToFraction(volumeToDb(value)) *
+//   height`, with `volumeToDb` = `20*log10` clamped to
+//   `-60..=+12` dB (`GAIN_DB_MIN`/`GAIN_DB_MAX`), `dbToVolume` the
+//   inverse (`<= -60` dB is silence `0`, else clamped to the volume
+//   ceiling `4` by `clampVolume`, `volume-automation.ts`), unity
+//   (0 dB) at `UNITY_FROM_BOTTOM = 0.6` (40% down from the top),
+//   linear above 0 dB and logarithmic below (knee 6 dB). Segment
+//   drags scale the automation points' dB and commit
+//   `audio/addAutomation` (via `clip-gain-edit.ts`); a click adds a
+//   point. `AudioClipFade.tsx` itself has no gain line (fade
+//   envelope only — `ClipGainLine` is its sibling overlay).
+// - Native mirror (this module, before T2708): [`TimelineClip`] had
+//   NO volume/gain field and no gain-line paint or drag. T2708 adds
+//   the mirror field (`volume`, default `1.0`), the scalar gain-line
+//   paint on the web dB scale above, and a vertical drag on the line
+//   (the fade-drag machinery). Documented divergences: this slice
+//   edits the scalar `clip.volume` (the app.rs STOP-report in the
+//   module docs writes it directly), not volume-automation points;
+//   it paints on every mirror clip (the mirror carries no
+//   audio/video kind, exactly like the T2623 fade grips); and the
+//   per-track visibility toggle / 48px track-height gate have no
+//   mirror state, so the web's `width <= 24` paint skip is the only
+//   gate carried over ([`GAIN_LINE_MIN_WIDTH_PX`]).
+
+/// Smallest clip gain this module writes, in linear volume
+/// (T2708): silence. Mirrors the web `clampVolume` floor
+/// (`VOLUME_MIN = 0`, `volume-automation.ts`) and
+/// [`AutomationLaneKind::Volume`]'s `value_min`.
+pub const CLIP_GAIN_MIN: f32 = 0.0;
+/// Largest clip gain this module writes, in linear volume (T2708):
+/// `+12` dB. Mirrors the web volume ceiling (`VOLUME_MAX = 4`,
+/// `clampVolume`) and [`AutomationLaneKind::Volume`]'s `value_max`;
+/// note the web dB range tops out at +12 dB (≈3.98), so the painted
+/// line for gains in `(3.98, 4.0]` sits at the body's top inset.
+pub const CLIP_GAIN_MAX: f32 = 4.0;
+/// Rest clip gain (T2708): unity (`1.0` = 0 dB). The
+/// [`TimelineClip::new`] default, the serde default
+/// ([`default_clip_gain`]), and the non-finite fallback of
+/// [`sanitize_clip_gain`] — matching `model::Clip::volume`'s serde
+/// default and `model::sanitize_linear_gain`.
+pub const CLIP_GAIN_DEFAULT: f32 = 1.0;
+/// Bottom of the gain line's dB scale (T2708): silence. Mirrors the
+/// web `GAIN_DB_MIN` (`automation-edit.ts`).
+pub const GAIN_LINE_DB_MIN: f32 = -60.0;
+/// Top of the gain line's dB scale (T2708): `+12` dB (≈3.98 linear;
+/// the `4.0` ceiling is +12.04 dB and clamps onto this top). Mirrors
+/// the web `GAIN_DB_MAX`.
+pub const GAIN_LINE_DB_MAX: f32 = 12.0;
+/// Fraction of the clip body height, measured up from the bottom,
+/// where unity (0 dB) sits (T2708). Mirrors the web
+/// `UNITY_FROM_BOTTOM` (`clip-gain-geometry.ts`).
+pub const GAIN_LINE_UNITY_FROM_BOTTOM: f32 = 0.6;
+/// Half-height of the gain line's drag hit band, in points (T2708):
+/// a press within this distance above/below the painted line grabs
+/// the line (the press frame itself is decided by egui hit-testing
+/// of [`clip_gain_line_hit_rect`]; [`clip_gain_line_hit_test`] is
+/// the pure predicate). The web segment hit stroke is wider
+/// (`strokeWidth 10`); this slice's narrower band keeps clip-body
+/// move/trim grabs intact away from the line.
+pub const GAIN_LINE_HIT_BAND_PX: f32 = 3.0;
+/// Inset of the gain line's vertical span inside the clip rect, in
+/// points (T2708): the painted line (and the drag's inverse span)
+/// maps onto `clip_rect` shrunk by this at top and bottom, so the
+/// extreme gains (`0` / `4`) still paint a visible line strictly
+/// inside the rect instead of on its border.
+pub const GAIN_LINE_INSET_PX: f32 = 1.0;
+/// Minimum clip rect width for the gain line to paint / be
+/// draggable, in points (T2708): at or below this the line is
+/// skipped entirely, mirroring the web gain line's
+/// `width <= 24` skip (`ClipGainLine.tsx`).
+pub const GAIN_LINE_MIN_WIDTH_PX: f32 = 24.0;
+/// dB knee of the gain line's below-unity logarithmic scale
+/// (T2708): mirrors the web `KNEE_DB` (`clip-gain-geometry.ts`).
+const GAIN_LINE_KNEE_DB: f32 = 6.0;
+
+/// `candidate` clamped into the legal clip-gain range
+/// `0.0..=4.0` (T2708): finite values clamp (and `-0.0` normalizes
+/// to `0.0`); non-finite values fall back to unity `1.0` — the
+/// `model::Clip::volume` load-repair and `crate::inspector` rules,
+/// and the same clamp [`AutomationLaneKind::Volume`] applies to
+/// lane values. Pure.
+pub fn sanitize_clip_gain(candidate: f32) -> f32 {
+    if candidate.is_finite() {
+        let clamped = candidate.clamp(CLIP_GAIN_MIN, CLIP_GAIN_MAX);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        CLIP_GAIN_DEFAULT
+    }
+}
+
+/// Linear clip gain -> dB on the web gain-line scale (T2708):
+/// `20 * log10(gain)`, clamped to
+/// [`GAIN_LINE_DB_MIN`]..=[`GAIN_LINE_DB_MAX`]; silence (and any
+/// non-positive/non-finite input, via [`sanitize_clip_gain`]) reads
+/// as the `-60` dB floor — the web `volumeToDb` rule
+/// (`automation-edit.ts`). Pure.
+fn clip_gain_volume_to_db(volume: f32) -> f32 {
+    let volume = sanitize_clip_gain(volume);
+    if volume <= 0.0 {
+        GAIN_LINE_DB_MIN
+    } else {
+        (20.0 * volume.log10()).clamp(GAIN_LINE_DB_MIN, GAIN_LINE_DB_MAX)
+    }
+}
+
+/// dB -> linear clip gain on the web gain-line scale (T2708): the
+/// bottom [`GAIN_LINE_DB_MIN`] is silence `0.0` (not −60 dB audio),
+/// anything above is `10^(db/20)` clamped to `0.0..=4.0` — the web
+/// `dbToVolume` rule. Pure.
+fn clip_gain_db_to_volume(db: f32) -> f32 {
+    if !db.is_finite() || db <= GAIN_LINE_DB_MIN {
+        0.0
+    } else {
+        sanitize_clip_gain(10f32.powf(db / 20.0))
+    }
+}
+
+/// Fraction of the body height from the top (`0.0` = top edge,
+/// `1.0` = bottom) for a dB value on the web gain-line scale
+/// (T2708): unity (0 dB) at `1 - `[`GAIN_LINE_UNITY_FROM_BOTTOM`],
+/// linear above 0 dB up to [`GAIN_LINE_DB_MAX`] at the top,
+/// logarithmic below (knee [`GAIN_LINE_KNEE_DB`]) down to
+/// [`GAIN_LINE_DB_MIN`] at the bottom — the web `dbToFraction`
+/// (`clip-gain-geometry.ts`). Pure.
+fn clip_gain_db_to_fraction(db: f32) -> f32 {
+    let clamped = if db.is_finite() {
+        db.clamp(GAIN_LINE_DB_MIN, GAIN_LINE_DB_MAX)
+    } else {
+        GAIN_LINE_DB_MIN
+    };
+    let unity_from_top = 1.0 - GAIN_LINE_UNITY_FROM_BOTTOM;
+    if clamped >= 0.0 {
+        unity_from_top * (1.0 - clamped / GAIN_LINE_DB_MAX)
+    } else {
+        let log_span = (1.0 + -GAIN_LINE_DB_MIN / GAIN_LINE_KNEE_DB).ln();
+        unity_from_top
+            + GAIN_LINE_UNITY_FROM_BOTTOM * ((1.0 + -clamped / GAIN_LINE_KNEE_DB).ln() / log_span)
+    }
+}
+
+/// Inverse of [`clip_gain_db_to_fraction`] (T2708): the fraction is
+/// clamped to `0.0..=1.0` first (a pointer dragged past either body
+/// edge saturates at the scale's ends) — the web `fractionToDb`.
+/// Pure.
+fn clip_gain_fraction_to_db(fraction: f32) -> f32 {
+    if !fraction.is_finite() {
+        return GAIN_LINE_DB_MIN;
+    }
+    let fraction = fraction.clamp(0.0, 1.0);
+    let unity_from_top = 1.0 - GAIN_LINE_UNITY_FROM_BOTTOM;
+    if fraction <= unity_from_top {
+        GAIN_LINE_DB_MAX * (1.0 - fraction / unity_from_top)
+    } else {
+        let log_span = (1.0 + -GAIN_LINE_DB_MIN / GAIN_LINE_KNEE_DB).ln();
+        let below = (fraction - unity_from_top) / GAIN_LINE_UNITY_FROM_BOTTOM;
+        -GAIN_LINE_KNEE_DB * ((below * log_span).exp() - 1.0)
+    }
+}
+
+/// The gain line's vertical span inside `clip_rect` (T2708):
+/// `(top_y, bottom_y)` = the rect shrunk by
+/// [`GAIN_LINE_INSET_PX`] at both ends, so the extreme line
+/// positions stay visibly inside the clip. `None` when the rect is
+/// non-finite, inverted/empty, at or below
+/// [`GAIN_LINE_MIN_WIDTH_PX`] wide, or too short to hold the inset
+/// span. Pure.
+fn clip_gain_body_span(clip_rect: Rect) -> Option<(f32, f32)> {
+    if !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= GAIN_LINE_MIN_WIDTH_PX
+    {
+        return None;
+    }
+    let top_y = clip_rect.min.y + GAIN_LINE_INSET_PX;
+    let bottom_y = clip_rect.max.y - GAIN_LINE_INSET_PX;
+    if bottom_y <= top_y {
+        None
+    } else {
+        Some((top_y, bottom_y))
+    }
+}
+
+/// Painted y of the gain line for `volume` inside a clip at
+/// `clip_rect` (T2708): the web dB scale of
+/// [`clip_gain_db_to_fraction`] mapped over the inset body span
+/// ([`clip_gain_body_span`]) — unity `1.0` at 40% down the body,
+/// `4.0` at the top inset, `0.0` at the bottom inset. `volume` is
+/// sanitized first ([`sanitize_clip_gain`]). `None` on the
+/// [`clip_gain_body_span`] rejects. Pure.
+pub fn clip_gain_line_y(clip_rect: Rect, volume: f32) -> Option<f32> {
+    let (top_y, bottom_y) = clip_gain_body_span(clip_rect)?;
+    let fraction = clip_gain_db_to_fraction(clip_gain_volume_to_db(volume));
+    Some(top_y + fraction * (bottom_y - top_y))
+}
+
+/// Painted gain-line segment for a clip at `clip_rect` with
+/// `volume` (T2708): the two endpoints of the horizontal line
+/// across the full rect width at [`clip_gain_line_y`], ready for
+/// `Painter::line_segment`. Empty exactly when
+/// [`clip_gain_line_y`] is `None` (the web likewise paints no gain
+/// line on too-narrow clips). Pure.
+pub fn clip_gain_line_points(clip_rect: Rect, volume: f32) -> Vec<Pos2> {
+    match clip_gain_line_y(clip_rect, volume) {
+        Some(y) => vec![Pos2::new(clip_rect.min.x, y), Pos2::new(clip_rect.max.x, y)],
+        None => Vec::new(),
+    }
+}
+
+/// Clip gain at pointer y `pointer_y` inside a clip at `clip_rect`
+/// (T2708 — the pure drag-state → intent math): the inverse of
+/// [`clip_gain_line_y`] over the same inset body span (pointer y
+/// outside the span saturates at the scale ends — bottom `0.0`,
+/// top ≈3.98 at +12 dB), so a vertical drag of the line is the
+/// exact inverse of the paint. `None` on the
+/// [`clip_gain_body_span`] rejects or a non-finite `pointer_y`.
+/// Pure.
+pub fn clip_gain_at_y(clip_rect: Rect, pointer_y: f32) -> Option<f32> {
+    let (top_y, bottom_y) = clip_gain_body_span(clip_rect)?;
+    if !pointer_y.is_finite() {
+        return None;
+    }
+    let fraction = (pointer_y - top_y) / (bottom_y - top_y);
+    Some(clip_gain_db_to_volume(clip_gain_fraction_to_db(fraction)))
+}
+
+/// Whether `pos` grabs the gain line of a clip at `clip_rect` with
+/// `volume` (T2708): inside the rect's x span (both bounds
+/// inclusive, mirroring [`fade_handle_hit_test`]) and within
+/// ±[`GAIN_LINE_HIT_BAND_PX`] of the painted line y. `false` on
+/// the [`clip_gain_line_y`] rejects (too narrow/short/non-finite)
+/// or a non-finite `pos`. Pure.
+pub fn clip_gain_line_hit_test(clip_rect: Rect, volume: f32, pos: Pos2) -> bool {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return false;
+    }
+    let Some(line_y) = clip_gain_line_y(clip_rect, volume) else {
+        return false;
+    };
+    pos.x >= clip_rect.min.x
+        && pos.x <= clip_rect.max.x
+        && (pos.y - line_y).abs() <= GAIN_LINE_HIT_BAND_PX
+}
+
+/// Drag hit rect of the gain line (T2708): the full clip width by
+/// the ±[`GAIN_LINE_HIT_BAND_PX`] band around the painted line at
+/// `volume` (unclipped — the widget gutters it like the other
+/// handle rects). `None` exactly when [`clip_gain_line_y`] is
+/// `None`. Pure.
+pub fn clip_gain_line_hit_rect(clip_rect: Rect, volume: f32) -> Option<Rect> {
+    let line_y = clip_gain_line_y(clip_rect, volume)?;
+    Some(Rect::from_min_max(
+        Pos2::new(clip_rect.min.x, line_y - GAIN_LINE_HIT_BAND_PX),
+        Pos2::new(clip_rect.max.x, line_y + GAIN_LINE_HIT_BAND_PX),
+    ))
+}
+
+/// Hover tooltip for the gain line (T2708): what the vertical drag
+/// does. Pure.
+pub fn clip_gain_tooltip() -> &'static str {
+    "Clip gain — drag to adjust volume"
+}
+
+/// The [`ClipGainChanged`] intent a gain-line drag currently points
+/// at (T2708): the drag's snapshotted identity plus its preview
+/// gain. Used for both the live preview and the release report so
+/// the two can never disagree about which clip a gain edit belongs
+/// to.
+fn gain_change_from_drag(drag: &GainDrag) -> ClipGainChanged {
+    ClipGainChanged {
+        clip_index: drag.clip_index,
+        track: drag.track,
+        new_volume: drag.preview_volume,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Track automation lanes (T2635, MIGRATION 3.4.12 remainder; pure
 // helpers, unit-tested below)
 // ---------------------------------------------------------------------------
@@ -9319,6 +9866,21 @@ fn apply_move_and_trim(clips: &mut [TimelineClip], outcome: &TimelineOutcome) {
             clip.fade_out_sec = fade.new_fade_out_sec;
         }
     }
+    // Gain line (T2708): the gain is an absolute mirror scalar, so
+    // live preview and final writes are the same idempotent assign
+    // as a fade's. The typed-model write-back is the caller's job
+    // (see `ClipGainChanged`); this only keeps the mirror — what
+    // this widget paints next frame — in step.
+    if let Some(gain) = outcome.preview_gain_changed {
+        if let Some(clip) = clips.get_mut(gain.clip_index) {
+            clip.volume = gain.new_volume;
+        }
+    }
+    if let Some(gain) = outcome.gain_changed {
+        if let Some(clip) = clips.get_mut(gain.clip_index) {
+            clip.volume = gain.new_volume;
+        }
+    }
 }
 
 /// Show the timeline, mutating `clips` in place: ruler seeks update
@@ -9522,6 +10084,14 @@ pub fn timeline_ui_readonly(
         .is_some_and(|drag| drag.clip_index >= clips.len())
     {
         state.fade_drag = None;
+    }
+    // T2708: the same shrink prune for a gain-line drag whose clip a
+    // caller-side slice replacement removed since the last frame.
+    if state
+        .gain_drag
+        .is_some_and(|drag| drag.clip_index >= clips.len())
+    {
+        state.gain_drag = None;
     }
     // T2047: the same shrink prune for the multi-selection — a
     // caller-side slice replacement via `timeline_ui` /
@@ -9925,12 +10495,14 @@ pub fn timeline_ui_readonly(
             // pointer — never latch a clip drag over it. T2623: the
             // same for a fade-grip drag (its corner widgets are
             // created after this loop, so they win the press frame
-            // itself; this stops a mid-drag reclip).
+            // itself; this stops a mid-drag reclip). T2708: the same
+            // for a gain-line drag (its band widgets likewise).
             if response.drag_started()
                 && !blade_mode
                 && clip_editable
                 && state.transition_drag.is_none()
                 && state.fade_drag.is_none()
+                && state.gain_drag.is_none()
             {
                 state.select_clip(clips, index);
                 if state.drag.is_none() {
@@ -10223,6 +10795,7 @@ pub fn timeline_ui_readonly(
                     && state.drag.is_none()
                     && state.transition_drag.is_none()
                     && state.fade_drag.is_none()
+                    && state.gain_drag.is_none()
                 {
                     if let Some(resolved) = resolved {
                         let neighbour_span = |clip_index: usize| {
@@ -10375,6 +10948,7 @@ pub fn timeline_ui_readonly(
                     && state.drag.is_none()
                     && state.transition_drag.is_none()
                     && state.fade_drag.is_none()
+                    && state.gain_drag.is_none()
                 {
                     state.select_clip(clips, index);
                     let (fade_in_at_grab, fade_out_at_grab) =
@@ -10542,6 +11116,7 @@ pub fn timeline_ui_readonly(
                 && automation_delete_gesture(alt_clicked, response.secondary_clicked())
                 && state.drag.is_none()
                 && state.transition_drag.is_none()
+                && state.gain_drag.is_none()
                 && state.automation_drag.is_none()
             {
                 if let Some(point) = hit_index.and_then(|index| {
@@ -10565,6 +11140,7 @@ pub fn timeline_ui_readonly(
                 && !alt_held
                 && state.drag.is_none()
                 && state.transition_drag.is_none()
+                && state.gain_drag.is_none()
                 && state.automation_drag.is_none()
             {
                 if let Some(point_index) = hit_index {
@@ -10636,6 +11212,7 @@ pub fn timeline_ui_readonly(
                 && hit_index.is_none()
                 && state.drag.is_none()
                 && state.transition_drag.is_none()
+                && state.gain_drag.is_none()
                 && state.automation_drag.is_none()
             {
                 if let Some(pos) = pointer_pos {
@@ -10659,7 +11236,7 @@ pub fn timeline_ui_readonly(
             }
         }
 
-        // ---- interaction: track headers (M/S/Lock/Eye) ----
+        // ---- interaction: track headers (M/S/Lock/Eye/Auto) ----
         // T2246 (#1): moved from before the clip loop to *after* it.
         // With headers frozen at the viewport's left edge, a clip
         // scrolled horizontally passes *underneath* the gutter on
@@ -10679,7 +11256,19 @@ pub fn timeline_ui_readonly(
         // `toggle_track_*` toggle to `state` and reports the press in
         // the outcome (the caller mirrors it into the
         // project/mixer model). Buttons are painted in the painting
-        // pass below, from the same state.
+        // pass below, from the same state. Automation (T2707) is the
+        // one exception: it does not go through
+        // `toggle_track_header_button` (a documented no-op for that
+        // variant) but flips `automation_expanded` via
+        // `toggle_automation_expanded`, gated on no drag of any kind
+        // being in progress — clip (`is_dragging`), transition handle
+        // (`is_dragging_transition_handle`), fade handle
+        // (`is_dragging_fade_handle`) or automation point
+        // (`is_dragging_automation_point`) — the same four-way gate
+        // the T2640 toolbar chips used, so a release landing over a
+        // header button can never toggle mid-drag; a gated click
+        // neither toggles nor reports. An applied Automation toggle
+        // still reports `header_toggled` like the other buttons.
         state.ensure_track_headers(rows);
         for track in 0..rows {
             let header_rect = frozen_track_header_rect(canvas.min, track, header_offset_x_px);
@@ -10696,8 +11285,30 @@ pub fn timeline_ui_readonly(
                 let pressed = header_response.clicked();
                 header_response.on_hover_text(button.tooltip());
                 if pressed {
-                    state.toggle_track_header_button(track, button);
-                    outcome.header_toggled = Some(TrackHeaderPress { track, button });
+                    match button {
+                        TrackHeaderButton::Automation => {
+                            // T2707 (see the pass comment above): the
+                            // drag gate is read from `state` here, so
+                            // a still-latched drag of any kind blocks
+                            // the toggle (and its report).
+                            if !state.is_dragging()
+                                && !state.is_dragging_transition_handle()
+                                && !state.is_dragging_fade_handle()
+                                && !state.is_dragging_automation_point()
+                            {
+                                state.toggle_automation_expanded(track);
+                                outcome.header_toggled =
+                                    Some(TrackHeaderPress { track, button });
+                            }
+                        }
+                        TrackHeaderButton::Mute
+                        | TrackHeaderButton::Solo
+                        | TrackHeaderButton::Lock
+                        | TrackHeaderButton::Eye => {
+                            state.toggle_track_header_button(track, button);
+                            outcome.header_toggled = Some(TrackHeaderPress { track, button });
+                        }
+                    }
                 }
             }
         }
@@ -11961,8 +12572,8 @@ pub fn timeline_ui_readonly(
             crate::waveform::paint_waveform_overview_in_rect(ui, overview_rect, &[], 0.0, 0.0);
         }
 
-        // Track headers in the left gutter (name + M/S/Lock/Eye mini
-        // buttons; clicks are handled in the interaction pass above),
+        // Track headers in the left gutter (name + M/S/Lock/Eye/Auto
+        // mini buttons; clicks are handled in the interaction pass above),
         // the header corner above them, and the gutter separator at
         // time zero. T2246 (#1): painted *after* the clips and the
         // overview strip above — with the gutter frozen at the
@@ -12012,7 +12623,7 @@ pub fn timeline_ui_readonly(
                     let button_rect = track_header_button_rect(header_rect, button);
                     let active = state.track_header_button_active(track, button);
                     let fill = if active {
-                        // Semantic indicator hues (mute/solo/lock/eye)
+                        // Semantic indicator hues (mute/solo/lock/eye/automation)
                         // stay fixed in both themes.
                         track_header_button_active_color(button)
                     } else {
@@ -16167,7 +16778,8 @@ mod tests {
         // Solo 3.30, Lock 2.69 and Eye 4.13 all failed WCAG AA). The
         // fills come from the actual colour fns, not copies. Maximin
         // ratios: Mute (white) 4.79, Solo (black) 6.36, Lock (black)
-        // 7.81, Eye (black) 5.09, inactive (white) 12.34.
+        // 7.81, Eye (black) 5.09, Automation (white) 5.77, inactive
+        // (white) 12.34.
         for button in TrackHeaderButton::ALL {
             let fill = track_header_button_active_color(button);
             let ink = text_color_for(fill);
@@ -18009,6 +18621,7 @@ mod tests {
         assert!(!state.track_header_button_active(0, TrackHeaderButton::Solo));
         assert!(!state.track_header_button_active(0, TrackHeaderButton::Lock));
         assert!(state.track_header_button_active(0, TrackHeaderButton::Eye));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Automation));
 
         // Mute/Solo/Lock/Eye toggles return the new active state and
         // touch only their own track.
@@ -18033,6 +18646,23 @@ mod tests {
         assert!(state.toggle_track_header_button(0, TrackHeaderButton::Eye));
         assert!(state.track_visible(0));
 
+        // Automation (T2707): `toggle_track_header_button` is a
+        // documented NO-OP for this variant — it returns the current
+        // expanded state unchanged, because the header interaction
+        // pass toggles via `toggle_automation_expanded` (drag-gated).
+        // The active state itself follows `automation_expanded_for`.
+        assert!(!state.toggle_track_header_button(0, TrackHeaderButton::Automation));
+        assert!(!state.automation_expanded_for(0));
+        assert!(state.toggle_automation_expanded(0));
+        assert!(state.automation_expanded_for(0));
+        assert!(state.track_header_button_active(0, TrackHeaderButton::Automation));
+        assert!(!state.track_header_button_active(1, TrackHeaderButton::Automation));
+        // Still a no-op once expanded: returns `true`, changes nothing.
+        assert!(state.toggle_track_header_button(0, TrackHeaderButton::Automation));
+        assert!(state.automation_expanded_for(0));
+        assert!(!state.toggle_automation_expanded(0));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Automation));
+
         // Toggling mute back off reports inactive again.
         assert!(!state.toggle_track_header_button(0, TrackHeaderButton::Mute));
         assert!(!state.track_muted(0));
@@ -18043,6 +18673,15 @@ mod tests {
             track_header_button_active_color(TrackHeaderButton::Mute),
             track_header_button_active_color(TrackHeaderButton::Solo)
         );
+        for button in TrackHeaderButton::ALL {
+            if button != TrackHeaderButton::Automation {
+                assert_ne!(
+                    track_header_button_active_color(TrackHeaderButton::Automation),
+                    track_header_button_active_color(button),
+                    "Automation active colour must differ from {button:?}"
+                );
+            }
+        }
         let press = TrackHeaderPress {
             track: 2,
             button: TrackHeaderButton::Eye,
@@ -18056,11 +18695,13 @@ mod tests {
 
     #[test]
     fn track_header_button_tooltips_are_full_words() {
-        // T2222: full-word tooltips (painted labels stay M/S/Lock/Eye).
-        // Semantics verified against the toggle handlers: Mute ->
-        // `track_mixer[].muted`, Solo -> `track_mixer[].soloed`,
-        // Lock -> `track_locked` (edits blocked via
-        // `can_edit_track`), Eye -> `track_hidden` (on = visible).
+        // T2222: full-word tooltips (painted labels stay
+        // M/S/Lock/Eye/Auto). Semantics verified against the toggle
+        // handlers: Mute -> `track_mixer[].muted`, Solo ->
+        // `track_mixer[].soloed`, Lock -> `track_locked` (edits
+        // blocked via `can_edit_track`), Eye -> `track_hidden`
+        // (on = visible), Automation (T2707) -> `automation_expanded`
+        // (on = expanded).
         assert_eq!(TrackHeaderButton::Mute.tooltip(), "Mute track");
         assert_eq!(TrackHeaderButton::Solo.tooltip(), "Solo track");
         assert_eq!(
@@ -18068,10 +18709,116 @@ mod tests {
             "Lock track (edits blocked)"
         );
         assert_eq!(TrackHeaderButton::Eye.tooltip(), "Show/hide track");
+        assert_eq!(
+            TrackHeaderButton::Automation.tooltip(),
+            "Show/hide automation lanes"
+        );
+        assert_eq!(TrackHeaderButton::Automation.label(), "Auto");
+        assert_eq!(TrackHeaderButton::Automation.index(), 4);
         for button in TrackHeaderButton::ALL {
             assert!(!button.tooltip().is_empty());
             assert_ne!(button.tooltip(), button.label());
         }
+    }
+
+    #[test]
+    fn track_header_button_rects_five_fit_frozen_header_width() {
+        // T2707: five buttons (4 gaps) share the unchanged frozen
+        // header width. Standard header: 176 - 2*6 padding - 4*4
+        // gaps = 148 points for buttons, 29.6 each (was 38 each for
+        // four buttons / 3 gaps), ending one padding inset from the
+        // right edge — no wider gutter needed. X offsets below are
+        // from the header's left edge: 6 + i * (29.6 + 4).
+        assert_eq!(TrackHeaderButton::ALL.len(), 5);
+        let header = Rect::from_min_size(
+            Pos2::new(10.0, 20.0),
+            Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
+        );
+        let mut previous_max_x: Option<f32> = None;
+        for (index, button) in TrackHeaderButton::ALL.into_iter().enumerate() {
+            assert_eq!(button.index(), index, "{button:?} position");
+            assert_eq!(TrackHeaderButton::ALL[index], button);
+            let rect = track_header_button_rect(header, button);
+            assert!(
+                (rect.width() - 29.6).abs() < 0.01,
+                "{button:?} width {} != 29.6",
+                rect.width()
+            );
+            assert!((rect.height() - TRACK_HEADER_BUTTON_HEIGHT).abs() < 0.01);
+            let expected_min_x = header.min.x + 6.0 + index as f32 * (29.6 + 4.0);
+            assert!(
+                (rect.min.x - expected_min_x).abs() < 0.01,
+                "{button:?} min.x {} != {expected_min_x}",
+                rect.min.x
+            );
+            assert!(
+                (rect.min.y - (header.max.y - 4.0 - TRACK_HEADER_BUTTON_HEIGHT)).abs() < 0.01,
+                "{button:?} min.y {}",
+                rect.min.y
+            );
+            // No overlap with the previous button, and every button
+            // (including Automation, last) stays inside the padded
+            // header width.
+            if let Some(previous_max_x) = previous_max_x {
+                assert!(
+                    rect.min.x >= previous_max_x,
+                    "{button:?} overlaps previous button"
+                );
+            }
+            assert!(rect.max.x <= header.max.x - 6.0 + 0.01, "{button:?} rect {rect:?}");
+            previous_max_x = Some(rect.max.x);
+        }
+        let last = track_header_button_rect(header, TrackHeaderButton::Automation);
+        assert!(
+            (last.max.x - (header.max.x - 6.0)).abs() < 0.01,
+            "Automation rect {last:?} must end at the right padding inset"
+        );
+        // A narrower header still fits all five (buttons shrink via
+        // the same available-width formula instead of overflowing).
+        let narrow = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(100.0, TRACK_HEIGHT));
+        for button in TrackHeaderButton::ALL {
+            let rect = track_header_button_rect(narrow, button);
+            assert!(rect.width() > 0.0, "{button:?} rect {rect:?}");
+            assert!(rect.max.x <= narrow.max.x - 6.0 + 0.01, "{button:?} rect {rect:?}");
+            assert!(rect.min.x >= narrow.min.x, "{button:?} rect {rect:?}");
+        }
+    }
+
+    #[test]
+    fn track_header_button_active_state_table() {
+        // T2707 active-state table for `track_header_button_active`:
+        // defaults are off for every button except Eye (visible),
+        // and Automation tracks `automation_expanded_for` exactly,
+        // per track, without disturbing the other flags.
+        let mut state = TimelineState::default();
+        for track in [0usize, 2] {
+            assert!(!state.track_header_button_active(track, TrackHeaderButton::Mute));
+            assert!(!state.track_header_button_active(track, TrackHeaderButton::Solo));
+            assert!(!state.track_header_button_active(track, TrackHeaderButton::Lock));
+            assert!(state.track_header_button_active(track, TrackHeaderButton::Eye));
+            assert!(!state.track_header_button_active(track, TrackHeaderButton::Automation));
+            assert_eq!(
+                state.track_header_button_active(track, TrackHeaderButton::Automation),
+                state.automation_expanded_for(track)
+            );
+        }
+        state.set_automation_expanded(0, true);
+        for track in [0usize, 2] {
+            assert_eq!(
+                state.track_header_button_active(track, TrackHeaderButton::Automation),
+                state.automation_expanded_for(track),
+                "track {track}"
+            );
+        }
+        assert!(state.track_header_button_active(0, TrackHeaderButton::Automation));
+        assert!(!state.track_header_button_active(2, TrackHeaderButton::Automation));
+        // Flipping Automation back off leaves M/S/Lock/Eye untouched.
+        assert!(!state.toggle_automation_expanded(0));
+        assert!(!state.track_header_button_active(0, TrackHeaderButton::Automation));
+        assert!(!state.track_muted(0));
+        assert!(!state.track_soloed(0));
+        assert!(!state.track_locked(0));
+        assert!(state.track_visible(0));
     }
 
     #[test]

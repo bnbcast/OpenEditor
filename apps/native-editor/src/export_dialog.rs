@@ -754,10 +754,10 @@ fn sanitize_dimension_json(value: &Value, field: &str) -> Result<u32, String> {
     ))
 }
 
-/// Serialize `settings` to a flat JSON object with exactly the eight
+/// Serialize `settings` to a flat JSON object with exactly the nine
 /// [`ExportSettings`] field names (`output_path`, `width`, `height`,
 /// `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps`, `format`,
-/// `sei_embed`).
+/// `sei_embed`, `burn_in_captions`).
 ///
 /// Values are sanitized with the same rules
 /// [`settings_from_json_value`] applies on the way back in (dimensions
@@ -891,8 +891,9 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
 /// stored dialog state -- because the caller owns the queue (in
 /// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
 /// location too; [`ExportDialogState`] deliberately stays exactly the
-/// settings, dialog-only burn-in/loudnorm toggles, range fields and
-/// source dimensions, and run-result fields documented on it.
+/// settings (including the persisted `burn_in_captions` flag,
+/// T2569), the dialog-only loudnorm toggle, range fields and source
+/// dimensions, and run-result fields documented on it.
 pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
     save_queue_to_path(queue, path)
 }
@@ -1059,9 +1060,10 @@ fn write_named_presets_map_atomically(
 /// `name` is trimmed: a blank (empty or whitespace-only) name is an
 /// `Err` and nothing is written, and the trimmed name is the stored
 /// key. Only the settings are stored, via the existing
-/// [`ExportDialogState::snapshot_settings_json`] (the eight
-/// [`ExportSettings`] fields, sanitized as there): the dialog-only
-/// burn-in/loudnorm toggles, range fields and source dimensions are
+/// [`ExportDialogState::snapshot_settings_json`] (the nine
+/// [`ExportSettings`] fields, sanitized as there, including the
+/// persisted `burn_in_captions` flag, T2569): the dialog-only
+/// loudnorm toggle, range fields and source dimensions are
 /// deliberately *not* persisted, exactly as in a plain settings
 /// snapshot.
 pub fn save_named_export_preset(
@@ -1094,8 +1096,10 @@ pub fn save_named_export_preset(
 /// `settings` are returned, so missing fields fall back to
 /// [`ExportSettings::default`] and present values are sanitized
 /// exactly as a settings snapshot restore sanitizes them. The
-/// dialog-only toggles/range/source dimensions are never persisted
-/// (see [`save_named_export_preset`]), so nothing else comes back.
+/// dialog-only loudnorm toggle/range/source dimensions are never
+/// persisted (see [`save_named_export_preset`]), so nothing else
+/// comes back; `burn_in_captions` does come back, as a persisted
+/// settings field (T2569).
 pub fn load_named_export_preset(
     path: &Path,
     name: &str,
@@ -1346,7 +1350,8 @@ pub enum PresetStatusKind {
 }
 
 /// State for the export dialog window: the settings being edited, the
-/// dialog-only caption burn-in and loudness-normalize toggles, the
+/// caption burn-in toggle (persisted via `settings`, T2569) and the
+/// dialog-only loudness-normalize toggle, the
 /// dialog-only export-range fields, the dialog-only HDR colour
 /// choices, caller-supplied source dimensions and named-preset UI
 /// state, plus the progress/result of the last (or in-flight) export.
@@ -1361,22 +1366,20 @@ pub struct ExportDialogState {
     /// is selectable MP4/MKV in the window; [`Self::reset`] keeps it).
     pub settings: ExportSettings,
     /// Caption burn-in toggle edited by the window's "Burn in captions"
-    /// checkbox (default `false`; [`Self::reset`] clears it).
+    /// checkbox (default `false`; [`Self::reset`] clears this dialog
+    /// toggle).
     ///
-    /// Dialog-state only, by design: this is deliberately *not* a field
-    /// of [`ExportSettings`] and is *not* written by
-    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
-    /// so persisted settings/queue snapshots are unchanged. At confirm
-    /// time [`Self::confirm_and_start_export`] gates this toggle on an
-    /// ffmpeg `subtitles`-filter probe (see [`burn_in_probe_ok`]) and
+    /// Persisted via settings (T2569): mirrored into
+    /// [`ExportSettings::burn_in_captions`] in [`Self::ui`] and at
+    /// confirm, and written by [`Self::snapshot_settings_json`] (see
+    /// [`settings_to_json_value`]), so settings/preset/queue
+    /// snapshots carry it and a queued re-export re-attaches burn-in
+    /// from the persisted flag. When on, captions are burned into
+    /// the picture at export (ASS sidecar); this requires the ffmpeg
+    /// `subtitles` filter, probe-gated at confirm via
+    /// [`burn_in_probe_ok`] -- [`Self::confirm_and_start_export`]
     /// aborts with [`BURN_IN_UNAVAILABLE_ERROR`] when the filter is
-    /// unavailable. The burn-in itself is not threaded any further yet:
-    /// this dialog owns no caption cues / ASS sidecar (confirm receives
-    /// none), and [`ExportRunner`] has no burn-in field -- its ctx
-    /// builder passes `burn_in_ass = None` -- so supplying the sidecar
-    /// through the runner (the `with_caption_burn_in` step, T1314)
-    /// remains the follow-up; a passing probe alone does not burn
-    /// captions in.
+    /// unavailable, rather than exporting without burn-in.
     pub burn_in_captions: bool,
     /// Loudness-normalize toggle edited by the window's
     /// "Loudness normalize" checkbox (default `false`;
@@ -1389,15 +1392,19 @@ pub struct ExportDialogState {
     /// [`Self::confirm_and_start_export`] threads this toggle into the
     /// queued runner via [`ExportRunner::with_loudnorm`] (T1455), which
     /// sets the strict-bool `loudnorm` ctx key (T1374) when on.
+    /// (Unlike `burn_in_captions`, T2569, this toggle is not persisted
+    /// via settings.)
     pub loudnorm: bool,
     /// Export-range start in seconds on the timeline (default `None` =
     /// the timeline start; [`Self::reset`] clears it).
     ///
-    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`
-    /// T1322 precedent): this is deliberately *not* a field of
+    /// Dialog-state only, by design (the `loudnorm` T1322 precedent;
+    /// `burn_in_captions` has since been persisted via settings,
+    /// T2569): this is deliberately *not* a field of
     /// [`ExportSettings`] -- an audit of that struct shows exactly
     /// `output_path`, `width`, `height`, `fps`, `video_bitrate_kbps`,
-    /// `audio_bitrate_kbps`, and `format`, with no timeline-range
+    /// `audio_bitrate_kbps`, `format`, `sei_embed`, and
+    /// `burn_in_captions`, with no timeline-range
     /// fields (the `in_sec`/`out_sec` in `export.rs` are per-clip
     /// *source* trims on `ExportClipSpec`, not a timeline range) --
     /// and is *not* written by [`Self::snapshot_settings_json`] (see
@@ -1421,8 +1428,8 @@ pub struct ExportDialogState {
     /// [`HDR_PRIMARIES_OPTIONS`] when set; [`Self::reset`] clears it
     /// back to `None`).
     ///
-    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`/
-    /// range precedent, T1672 for the range): this is deliberately
+    /// Dialog-state only, by design (the `loudnorm`/range precedent,
+    /// T1672 for the range): this is deliberately
     /// *not* a field of [`ExportSettings`] and is *not* written by
     /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
     /// so persisted settings/queue snapshots are unchanged and
@@ -1450,8 +1457,8 @@ pub struct ExportDialogState {
     /// also starts empty, and [`Self::reset`] keeps the stored pairs --
     /// the caller replaces them on the next open).
     ///
-    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`/
-    /// range precedent): this is deliberately *not* a field of
+    /// Dialog-state only, by design (the `loudnorm`/range
+    /// precedent): this is deliberately *not* a field of
     /// [`ExportSettings`] and is *not* written by
     /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
     /// so persisted settings/queue snapshots are unchanged and
@@ -1657,7 +1664,11 @@ impl ExportDialogState {
     /// a failure restores as plain settings, never as a resumed run.
     /// `burn_in_captions` IS included since T2569: it is now an
     /// [`ExportSettings`] field synced from the dialog toggle in
-    /// `ui()`/confirm, so snapshots carry it like `sei_embed`.
+    /// `ui()`/confirm, so snapshots carry it like `sei_embed` --
+    /// queued snapshots therefore carry the burn-in intent (captions
+    /// burned into the picture at export, probe-gated on the ffmpeg
+    /// `subtitles` filter), and a queued re-export re-attaches it
+    /// from the persisted flag.
     /// `loudnorm` is likewise
     /// deliberately *not* included, for the same reason; confirm
     /// instead threads the in-memory toggle into the runner via
@@ -1689,14 +1700,17 @@ impl ExportDialogState {
     /// Restore settings previously produced by
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
-    /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`,
+    /// `self.settings` is replaced (including the persisted
+    /// `settings.burn_in_captions` flag): the dialog
+    /// `burn_in_captions` toggle, `loudnorm`,
     /// `range_in_sec`/`range_out_sec`, the HDR choices
     /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
     /// `source_dimensions`, the named-preset fields
     /// (`preset_names`/`preset_name_draft`/`preset_status`/
     /// `preset_status_kind`/`current_preset_name`), and
     /// `started`/`progress`/`result` are left untouched (restoring
-    /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
+    /// neither starts nor clears an export, nor toggles the dialog
+    /// burn-in/loudnorm toggles,
     /// nor touches the export range, the HDR choices, the source
     /// dimensions, or the named-preset fields), and
     /// on error this state is unchanged, since the value is fully
@@ -1775,9 +1789,8 @@ impl ExportDialogState {
     /// `preset_status` becomes the error truncated via
     /// [`truncate_preset_status`] to [`PRESET_STATUS_MAX_CHARS`]
     /// characters. `settings`, `preset_name_draft`,
-    /// `current_preset_name`, the dialog-only
-    /// toggles/range/source dimensions and the run state are never
-    /// touched.
+    /// `current_preset_name`, the dialog burn-in/loudnorm toggles,
+    /// range/source dimensions and the run state are never touched.
     pub fn refresh_presets_from(&mut self, path: &Path) {
         match list_named_export_presets(path) {
             Ok(names) => {
@@ -1817,9 +1830,10 @@ impl ExportDialogState {
     /// failure arms return `false` and leave `settings` untouched
     /// (and `current_preset_name` unchanged, since the settings it
     /// names are still in place), as do all arms leave
-    /// `preset_names`/`preset_name_draft`, the
-    /// dialog-only toggles/range/source dimensions and the run state
-    /// untouched.
+    /// `preset_names`/`preset_name_draft`, the dialog
+    /// burn-in/loudnorm toggles, range/source dimensions and the run
+    /// state untouched (`settings.burn_in_captions` is replaced with
+    /// `settings`; the dialog burn-in toggle is not synced here).
     pub fn apply_named_preset_from(&mut self, path: &Path, name: &str) -> bool {
         let name = name.trim();
         match load_named_export_preset(path, name) {
@@ -1944,8 +1958,9 @@ impl ExportDialogState {
     /// [`save_queue_snapshot`], for callers using the seam default.
     ///
     /// There is deliberately no stored `queue_path` field to consult:
-    /// [`ExportDialogState`] is exactly the settings, dialog-only
-    /// burn-in/loudnorm toggles, range fields, source dimensions and
+    /// [`ExportDialogState`] is exactly the settings (including the
+    /// persisted `burn_in_captions` flag), the dialog-only loudnorm
+    /// toggle, range fields, source dimensions and
     /// named-preset fields, and run-state fields documented above, the
     /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
@@ -1970,8 +1985,9 @@ impl ExportDialogState {
         self.result = Some(result);
     }
 
-    /// Clear `started`/`progress`/`result`, the dialog-only
-    /// `burn_in_captions`/`loudnorm` toggles, the dialog-only
+    /// Clear `started`/`progress`/`result`, the `burn_in_captions`
+    /// dialog toggle (the flag itself persists via settings, T2569)
+    /// and the dialog-only `loudnorm` toggle, the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
     /// the dialog-only HDR choices (`hdr_color_primaries`/
     /// `hdr_color_transfer`/`hdr_color_space` back to `None`), and
@@ -1980,8 +1996,11 @@ impl ExportDialogState {
     /// empty, `preset_status` back to `None`,
     /// `current_preset_name` back to `None` -- the preset combo
     /// returns to its `"Select preset"` prompt), back to a pristine
-    /// dialog. Settings are kept (the toggles and range are not
-    /// settings, so they are not kept), as are the caller-supplied
+    /// dialog. Settings are kept as-is (including
+    /// `settings.burn_in_captions`; the cleared dialog burn-in
+    /// toggle is re-synced into settings by [`Self::ui`]/confirm,
+    /// and the loudnorm toggle/range are not settings, so they are
+    /// not kept), as are the caller-supplied
     /// `source_dimensions` (external context the caller re-supplies
     /// via [`Self::set_source_dimensions`], not a dialog edit to
     /// undo) and the `preset_names` list (external named-presets-file
@@ -2075,10 +2094,13 @@ impl ExportDialogState {
     /// the next queued job on a background thread with a fresh
     /// [`ExportRunner`] -- its loudnorm threaded from
     /// [`Self::loudnorm`] via [`ExportRunner::with_loudnorm`] -- fed by
-    /// `frame_provider`. Caption burn-in is probe-gated only: confirm
-    /// receives no cues/sidecar and [`ExportRunner`] has no burn-in
-    /// field, so no `captionBurnIn` ctx keys are set yet (see
-    /// [`Self::burn_in_captions`]). Likewise the dialog-only export
+    /// `frame_provider`. Caption burn-in is probe-gated above and
+    /// persisted into `settings.burn_in_captions` before enqueue
+    /// (below), so the queued snapshot carries the intent and the
+    /// queued export burns captions into the picture at export
+    /// (requires the ffmpeg `subtitles` filter; a queued re-export
+    /// re-attaches burn-in from the persisted flag) -- see
+    /// [`Self::burn_in_captions`]. Likewise the dialog-only export
     /// range (`range_in_sec`/`range_out_sec`, see
     /// [`Self::effective_range`]) is *not* threaded: [`ExportSettings`]
     /// has no range fields and the runner/extractor take no range
@@ -2288,7 +2310,7 @@ impl ExportDialogState {
             // the field doc on `burn_in_captions`): a headless/no-click
             // render leaves the choice untouched.
             ui.checkbox(&mut burn_in_captions, "Burn in captions")
-                .on_hover_text("Burns captions into the picture at export (requires ffmpeg subtitles filter)");
+                .on_hover_text("Burns captions into the picture at export (requires ffmpeg subtitles filter, probe-gated)");
             // Loudness-normalize toggle next to burn-in, editing a
             // local copy exactly like the toggles above (see the field
             // doc on `loudnorm`): a headless/no-click render leaves
@@ -2296,10 +2318,11 @@ impl ExportDialogState {
             ui.checkbox(&mut loudnorm, "Loudness normalize");
             // CEA-608 SEI embed toggle next to loudnorm, editing a
             // settings-local copy exactly like the toggles above:
-            // unlike burn-in/loudnorm this is an `ExportSettings`
-            // field, so it persists in settings snapshots/presets
-            // and the app attaches the schedule it gates at export
-            // start. A headless/no-click render leaves it untouched.
+            // unlike loudnorm this is an `ExportSettings` field (as
+            // burn-in now is, T2569), so it persists in settings
+            // snapshots/presets and the app attaches the schedule it
+            // gates at export start. A headless/no-click render
+            // leaves it untouched.
             ui.checkbox(&mut sei_embed, "Embed CEA-608 captions (SEI)")
                 .on_hover_text(
                     "Embeds caption SEI into MP4 at export; requires 29.97/30 fps H.264",
@@ -2313,7 +2336,7 @@ impl ExportDialogState {
         if self.burn_in_captions {
             ui.label(
                 "Burns captions into the picture at export \
-                 (ASS sidecar; requires the ffmpeg subtitles filter)",
+                 (ASS sidecar; requires the ffmpeg subtitles filter, probe-gated)",
             );
         }
         if self.loudnorm {
@@ -3507,8 +3530,9 @@ mod tests {
 
     #[test]
     fn dialog_ui_headless_render_with_resolution_preset_leaves_state_unchanged() {
-        // A preset size selected (720p) plus both dialog-only toggles
-        // on: a no-click headless pass renders the preset row (with
+        // A preset size selected (720p) plus both toggles on
+        // (burn-in persisted via settings, loudnorm dialog-only): a
+        // no-click headless pass renders the preset row (with
         // 720p selected) and the burn-in/loudnorm checkboxes without
         // clicking Export or changing any state.
         let ctx = Context::default();
@@ -3820,7 +3844,8 @@ mod tests {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
-        // Restoring replaces only the settings; run state, the
+        // Restoring replaces only the settings (including
+        // `settings.burn_in_captions`); run state, the dialog
         // burn-in/loudnorm toggles, the range fields, the HDR choices
         // and the source dimensions are untouched.
         let mut restored = ExportDialogState {
@@ -3843,7 +3868,7 @@ mod tests {
         assert!(restored.started, "restore must not clear `started`");
         assert!(
             restored.burn_in_captions,
-            "restore must not touch the dialog-only burn-in toggle"
+            "restore must not touch the dialog burn-in toggle"
         );
         assert!(
             restored.loudnorm,
@@ -3925,8 +3950,9 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset clears the dialog-only burn-in/loudnorm toggles and
-        // the dialog-only range fields...
+        // Reset clears the dialog burn-in/loudnorm toggles (burn-in
+        // also persists via settings, T2569) and the dialog-only
+        // range fields...
         assert!(!state.burn_in_captions);
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
@@ -4394,7 +4420,7 @@ mod tests {
         let mut state = ExportDialogState::default();
         assert_eq!(state.settings.format, ExportFormat::Mp4);
         // ...but once MKV is selected, `reset()` (run state +
-        // dialog-only toggle only, per its contract) does not clobber
+        // dialog toggles only, per its contract) does not clobber
         // it back to MP4.
         state.settings.format = ExportFormat::Mkv;
         state.burn_in_captions = true;
@@ -4405,8 +4431,10 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // The dialog-only burn-in/loudnorm toggles are not settings, so
-        // reset clears them even though the MKV format selection is kept.
+        // Reset clears the dialog burn-in/loudnorm toggles even
+        // though the MKV format selection is kept (loudnorm is
+        // dialog-only; burn-in persists via settings, T2569, and the
+        // dialog toggle is re-synced into settings by ui()/confirm).
         assert!(!state.burn_in_captions);
         assert!(!state.loudnorm);
         assert_eq!(state.settings.format, ExportFormat::Mkv);
@@ -5130,9 +5158,11 @@ mod tests {
         // 0 is a real value (AAC default), not a missing field.
         web_settings.audio_bitrate_kbps = 0;
         let mut web_state = ExportDialogState::new(web_settings.clone());
-        // Dialog-only fields are not persisted (snapshot_settings_json
-        // stores settings only); setting them must not affect the
-        // round-tripped settings.
+        // Dialog-only fields (loudnorm/range/source dimensions) are
+        // not persisted (snapshot_settings_json stores settings
+        // only, including the persisted burn-in settings flag --
+        // here still `false`, T2569); setting the dialog burn-in
+        // toggle alone must not affect the round-tripped settings.
         web_state.burn_in_captions = true;
         web_state.loudnorm = true;
         web_state.range_in_sec = Some(1.0);
@@ -5173,8 +5203,8 @@ mod tests {
         );
 
         // On disk each entry is exactly the nine settings fields of
-        // the snapshot (no dialog-only toggles/range leaked in;
-        // burn-in persists as a settings flag, T2569).
+        // the snapshot (no dialog-only loudnorm toggle/range leaked
+        // in; burn-in persists as a settings flag, T2569).
         let text = std::fs::read_to_string(&path).expect("presets file reads back");
         let value: Value = serde_json::from_str(&text).expect("presets file is JSON");
         let map = value.as_object().expect("presets file is an object");

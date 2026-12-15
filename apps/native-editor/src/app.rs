@@ -1270,6 +1270,63 @@ fn recovered_project_path(autosave_path: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Whether an autosave should be offered for recovery (T2705): thin
+/// app-side projection of the canonical pure core
+/// [`crate::autosave::recovery_decision_from_mtimes`] — prompt iff the
+/// autosave exists and is strictly newer than the project file, or the
+/// project file is missing (the autosave is then the only copy). Ties
+/// favour the project. The welcome banner only ever carries an offer
+/// created under this gate, so app-side discard/restore handling below
+/// inherits the newer-than rule.
+fn recovery_should_prompt(autosave_mtime: Option<u64>, project_mtime: Option<u64>) -> bool {
+    matches!(
+        crate::autosave::recovery_decision_from_mtimes(autosave_mtime, project_mtime),
+        crate::autosave::RecoveryKind::NewerAutosave | crate::autosave::RecoveryKind::NoProject
+    )
+}
+
+/// Discard decision for the welcome recovery banner (T2705): the
+/// banner's Dismiss button only clears the in-memory offer
+/// (`welcome::WelcomeState::dismiss_recovery` never touches the file),
+/// so the app shell detects the click as the transition "offer present
+/// before this frame's welcome render -> no offer after it, and no
+/// Recover accept drained". Only that transition yields the path to
+/// delete; accept (the restore path owns the file), a still-showing
+/// offer, a superseding offer, and no-offer frames never delete.
+/// Callers pass the after-poll/pre-render offer as `before`, so a
+/// per-selection `check_recovery` overwrite earlier in the same frame
+/// is never mistaken for a dismiss.
+fn recovery_discard_path(
+    offer_before_render: Option<&std::path::Path>,
+    offer_after_render: Option<&std::path::Path>,
+    accept_drained: bool,
+) -> Option<PathBuf> {
+    if accept_drained {
+        return None;
+    }
+    match (offer_before_render, offer_after_render) {
+        (Some(before), None) => Some(before.to_path_buf()),
+        _ => None,
+    }
+}
+
+/// One-line status for a recovery offer/restore (T2705):
+/// `"Recovered autosave from {time} ({path})"`, with the autosave mtime
+/// (epoch ms) formatted UTC via [`welcome::format_mtime`]. The welcome
+/// banner text itself is static (welcome.rs), so the app-owned status
+/// line carries the timestamp. `autosave_mtime_ms == 0` (or an
+/// unrepresentable time) omits the date instead of inventing 1970.
+fn recovered_autosave_status(autosave_path: &std::path::Path, autosave_mtime_ms: u64) -> String {
+    match UNIX_EPOCH.checked_add(Duration::from_millis(autosave_mtime_ms)) {
+        Some(time) if autosave_mtime_ms > 0 => format!(
+            "Recovered autosave from {} ({})",
+            welcome::format_mtime(time),
+            autosave_path.display()
+        ),
+        _ => format!("Recovered autosave ({})", autosave_path.display()),
+    }
+}
+
 fn track_type_for_kind(kind: inspector::ClipKind) -> model::TrackType {
     match kind {
         inspector::ClipKind::Video => model::TrackType::Video,
@@ -8584,8 +8641,38 @@ impl NativeEditorApp {
             return;
         }
         let path = sel.path.clone();
-        self.welcome.check_recovery(&path);
-        self.welcome_recovery_checked_for = Some(path);
+        // T2705 anti-clobber: a primed dir-wide offer (newest promptable
+        // autosave, `refresh_recovery`) must not be replaced by this
+        // per-selection check when the auto-selected recent is a
+        // different project — that would silently drop the launch
+        // banner. Keep the existing offer until it is settled
+        // (accept/dismiss in the Welcome arm); refresh / returning to
+        // Welcome re-derives afterwards.
+        if self.welcome.has_recovery_offer() {
+            self.welcome_recovery_checked_for = Some(path);
+        } else {
+            self.welcome.check_recovery(&path);
+            self.welcome_recovery_checked_for = Some(path);
+        }
+        // T2705 timed prompt line: the welcome banner itself is static
+        // text + path, so surface "Recovered autosave from <time> ..."
+        // on the app-owned status line (rendered under the Welcome
+        // panel) while an offer is on screen. Guarded to an empty line
+        // so an open-error status is never clobbered; the discard path
+        // in `update` clears it again when the offer is dismissed.
+        if self.status_line.is_empty() {
+            let prompt_status = match &self.welcome.recovery {
+                welcome::RecoveryPrompt::Offer {
+                    autosave_path,
+                    autosave_mtime,
+                    ..
+                } => Some(recovered_autosave_status(autosave_path, *autosave_mtime)),
+                welcome::RecoveryPrompt::None => None,
+            };
+            if let Some(prompt_status) = prompt_status {
+                self.status_line = prompt_status;
+            }
+        }
     }
 
     /// Normalize a just-recovered project (T1250 §8.3): repoint
@@ -8593,6 +8680,16 @@ impl NativeEditorApp {
     /// open just spawned (which pointed at the autosave file — otherwise
     /// later autosaves would target `*.autosave.autosave.oreel`), and
     /// delete the consumed autosave so it is not re-offered forever.
+    ///
+    /// T2705 dirty semantics: the recovered content is newer than (and
+    /// differs from) the derived project file on disk, but the open's
+    /// `rebuild_from_project` cleared `dirty` — without re-dirtying,
+    /// title/close-guard would report clean and closing would silently
+    /// lose the recovered work now that the autosave file is deleted.
+    /// Routing through [`Self::mark_dirty`] (after the delete, so the
+    /// worker's fresh snapshot re-creates the derived project's
+    /// autosave instead of racing the remove) keeps the worker
+    /// protection for the recovered state too.
     fn normalize_recovered_project(&mut self, autosave_path: &std::path::Path) {
         let derived = recovered_project_path(autosave_path);
         if let Some(p) = &mut self.project {
@@ -8600,6 +8697,7 @@ impl NativeEditorApp {
         }
         self.restart_autosave_worker();
         let _ = std::fs::remove_file(autosave_path);
+        self.mark_dirty();
     }
 
     fn composition_dims(&self) -> (u32, u32) {
@@ -9301,11 +9399,29 @@ impl NativeEditorApp {
         // the Countdown/Recording entry it installs is driven this
         // same frame.
         let mut punch_clicked = false;
+        // T2704: "Refresh devices" click, collected like the punch
+        // click and acted on after the window closes (step 7a), so
+        // the re-enumeration + panel/twin-sync update runs before
+        // the drift reconcile and the step-9 settings save.
+        let mut refresh_clicked = false;
         egui::Window::new(self.i18n.t("Voiceover", &[]))
             .id(egui::Id::new("openeditor.voiceover"))
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(crate::voiceover::default_device_summary());
+                // Beside the default-device summary, directly above
+                // the panel device picker (rendered inside
+                // `render_voiceover_panel`); gated like that picker
+                // while busy. Enumeration only -- no stream opened.
+                ui.horizontal(|ui| {
+                    ui.label(crate::voiceover::default_device_summary());
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Refresh devices"))
+                        .on_hover_text("Re-enumerate input devices (no stream opened)")
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                });
                 // Sampler closure (T1315 §4.3): disjoint-field borrow —
                 // the closure immutably captures `voiceover_backend`
                 // while `&mut voiceover` is borrowed (edition 2021).
@@ -9334,6 +9450,14 @@ impl NativeEditorApp {
         self.voiceover_open = open;
         if punch_clicked {
             self.begin_voiceover_punch_in();
+        }
+        // T2704 step 7a: apply the device refresh before step 8 (a
+        // monitoring device change reopens on the refreshed
+        // selection, T1315 §5) and step 9 (a vanished-device
+        // fallback persists to settings the same frame via the
+        // `prev_prefs` clone-compare below).
+        if refresh_clicked {
+            self.refresh_voiceover_devices();
         }
         // Step 8: drive the backend off panel transitions.
         self.reconcile_voiceover(&prev_state, &prev_prefs);
@@ -9392,6 +9516,119 @@ impl NativeEditorApp {
         self.voiceover.backend_wired = crate::voiceover::backend_wired();
         if let Some(be) = &self.voiceover_backend {
             let _ = self.voiceover.refresh_devices(be);
+        }
+    }
+
+    /// Pure selection outcome of a device-list refresh (T2704): the
+    /// new stored selection for `current` against `new_list`,
+    /// encoded as everywhere else (`Some(name)` = that enumerated
+    /// device, `None` = the system default in `prefs.device_name`
+    /// and settings).
+    ///
+    /// Semantics mirror `crate::voiceover::resolve_device_name`
+    /// translated to selection space: `resolve_device_name` returns
+    /// the device *name to open* (the system default's name for a
+    /// vanished request), while a stored system-default selection
+    /// is `None` -- the start paths pass `prefs.device_name` to the
+    /// backend, which resolves the host default for `None` -- so
+    /// the outcomes are:
+    ///
+    /// - `None`, blank, or the `DEFAULT_DEVICE_NAME` placeholder
+    ///   (the panel's sanitizers' "no request"): `None` -- already
+    ///   the system default, unchanged (never pinned to the
+    ///   default-marked device by name on a mere refresh).
+    /// - An explicit name matching a usable list entry (both
+    ///   trimmed, exact and case-sensitive, like
+    ///   `resolve_device_name`): `Some` of the entry's canonical
+    ///   trimmed name.
+    /// - An explicit name absent from the list (unplugged): `None`
+    ///   -- fall back to the system default, the vanished-device
+    ///   fallback. Holds with or without a default-marked entry
+    ///   and for an empty list (nothing to select; a later start
+    ///   then surfaces `NoDevice` honestly).
+    fn apply_refreshed_devices(
+        current: Option<&str>,
+        new_list: &[crate::voiceover::CaptureDevice],
+    ) -> Option<String> {
+        let wanted = current.map(str::trim).filter(|name| {
+            !name.is_empty() && *name != crate::voiceover::DEFAULT_DEVICE_NAME
+        })?;
+        new_list.iter().find_map(|device| {
+            let name = device.name.trim();
+            if name == wanted {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// "Refresh devices" button handler (T2704): enumerate input
+    /// devices and apply the result to the panel. Enumeration only
+    /// (`enumerate_input_devices` opens no stream on this thread);
+    /// capture start/stop is untouched.
+    fn refresh_voiceover_devices(&mut self) {
+        let enumerated = crate::voiceover::enumerate_input_devices();
+        self.apply_voiceover_device_refresh(enumerated);
+    }
+
+    /// Apply one enumeration result (T2704; split from
+    /// `refresh_voiceover_devices` so the panel update is testable
+    /// headlessly with a fabricated result). Mirrors the
+    /// `VoiceoverPanelState::refresh_devices` arms:
+    ///
+    /// - `Ok(devices)`: the stored list is replaced wholesale and
+    ///   `devices_error` cleared (the panel picker reads them next
+    ///   frame), and the selection is re-resolved via
+    ///   [`Self::apply_refreshed_devices`] on the sanitized
+    ///   `prefs.device_name` -- kept when still enumerated, else
+    ///   fallen back to the system default. `status_line` reports
+    ///   the honest count plus the kept/fell-back outcome. The
+    ///   settings twin-sync is the caller's step 9 in
+    ///   `voiceover_window` (this runs before it, so a fallback
+    ///   persists the same frame).
+    /// - `Err(error)`: the previous list and selection are kept,
+    ///   the failure is recorded in `devices_error` (the panel's
+    ///   red label), and `status_line` + an error toast carry the
+    ///   typed failure. The lifecycle state is untouched -- a
+    ///   failed refresh is not a failed take.
+    fn apply_voiceover_device_refresh(
+        &mut self,
+        enumerated: Result<
+            Vec<crate::voiceover::CaptureDevice>,
+            crate::voiceover::VoiceoverError,
+        >,
+    ) {
+        match enumerated {
+            Ok(devices) => {
+                let count = devices.len();
+                let previous = self.voiceover.prefs.device_name.clone();
+                let selection = Self::apply_refreshed_devices(previous.as_deref(), &devices);
+                let fell_back = previous.is_some() && selection.is_none();
+                self.voiceover.devices = devices;
+                self.voiceover.devices_error = None;
+                self.voiceover
+                    .set_device_name_option(selection.as_deref());
+                self.status_line = if fell_back {
+                    format!(
+                        "Voiceover devices refreshed: {count} device(s) found; '{}' is no longer available, fell back to the system default",
+                        previous
+                            .as_deref()
+                            .unwrap_or(crate::voiceover::DEFAULT_DEVICE_NAME)
+                    )
+                } else if let Some(name) = &selection {
+                    format!("Voiceover devices refreshed: {count} device(s) found; kept '{name}'")
+                } else {
+                    format!("Voiceover devices refreshed: {count} device(s) found")
+                };
+            }
+            Err(error) => {
+                self.voiceover.devices_error = Some(error.clone());
+                self.set_status_error(format!(
+                    "Voiceover device refresh failed ({}): {error}",
+                    error.code()
+                ));
+            }
         }
     }
 
@@ -10475,6 +10712,10 @@ impl NativeEditorApp {
             timeline::TrackHeaderButton::Solo => self.timeline.track_soloed(track_idx),
             timeline::TrackHeaderButton::Lock => self.timeline.track_locked(track_idx),
             timeline::TrackHeaderButton::Eye => self.timeline.track_hidden(track_idx),
+            // T2707: automation expansion is view-local widget
+            // state only (no model field) — handled inside the
+            // widget interaction pass; nothing to sync.
+            timeline::TrackHeaderButton::Automation => return false,
         };
         let mut changed = false;
         let mut model_muted_solo: Option<(bool, bool)> = None;
@@ -10485,6 +10726,9 @@ impl NativeEditorApp {
                     timeline::TrackHeaderButton::Solo => &mut track.solo,
                     timeline::TrackHeaderButton::Lock => &mut track.locked,
                     timeline::TrackHeaderButton::Eye => &mut track.hidden,
+                    // T2707: unreachable (early return above); no
+                    // model automation-expansion field exists.
+                    timeline::TrackHeaderButton::Automation => return false,
                 };
                 if *slot != new_value {
                     *slot = new_value;
@@ -20434,8 +20678,42 @@ impl NativeEditorApp {
                     self.project_lock = pending_guard;
                     self.project_lock_readonly = readonly_holder;
                 }
+                // T2705: a direct open (recent / File / Browse of the
+                // project file) bypasses the Welcome recovery banner;
+                // surface a newer sibling autosave instead of silently
+                // ignoring it. The recovery-open path passes the
+                // autosave itself, whose own sibling
+                // (`*.autosave.autosave.oreel`) normally does not exist,
+                // so no note appears there (and normalize overwrites
+                // this status line on that path anyway).
+                let recovery_note = match crate::autosave::recovery_decision(
+                    &path,
+                    &project_io::autosave_path_for(&path),
+                ) {
+                    crate::autosave::RecoveryDecision::Prompt {
+                        autosave_path,
+                        autosave_mtime,
+                        project_mtime,
+                        ..
+                    } if recovery_should_prompt(
+                        Some(autosave_mtime),
+                        // `project_mtime == 0` is the no-project sentinel
+                        // (autosave is the only copy); it still prompts.
+                        (project_mtime > 0).then_some(project_mtime),
+                    ) =>
+                    {
+                        format!(
+                            " — {} not loaded (recover from Welcome)",
+                            recovered_autosave_status(&autosave_path, autosave_mtime)
+                        )
+                    }
+                    crate::autosave::RecoveryDecision::Prompt { .. }
+                    | crate::autosave::RecoveryDecision::UseProject
+                    | crate::autosave::RecoveryDecision::NoAutosave => String::new(),
+                };
                 self.screen = welcome::AppScreen::Editor;
-                self.status_line = format!("Opened {name} ({}){lock_note}", path.display());
+                self.status_line =
+                    format!("Opened {name} ({}){lock_note}{recovery_note}", path.display());
                 // T2412 (T2366 #7): a successful open makes this
                 // project the most-recent one. `touch_recent_project`
                 // only reorders the in-memory welcome list (and
@@ -24653,8 +24931,11 @@ impl NativeEditorApp {
     /// untouched cleared field from being written back over the
     /// other clips at apply time. Non-numeric identity fields
     /// (name/kind/text/linked/nested) keep the first view's; the
-    /// Transition/Multicam snapshots and the speed ramp are cleared
-    /// (those sections stay unseeded placeholders in multi mode).
+    /// snapshot sections (Transition/Multicam/Crop/Blend/Anchor/
+    /// Warp/Masking/GreenScreen/Loudness) merge via the
+    /// `inspector::merge_*` unanimity helpers (unanimous → kept,
+    /// mixed → cleared/hidden, Masking → unresolved placeholder)
+    /// and only the speed ramp is cleared unconditionally.
     fn merge_inspector_seed_views(
         views: &[inspector::ClipPropsView],
     ) -> inspector::ClipPropsView {
@@ -24705,13 +24986,24 @@ impl NativeEditorApp {
             merged.stabilization.enabled = neutral.stabilization.enabled;
         }
         merged.scale_percent = merged.scale_x_percent;
-        merged.transition = None;
-        merged.transition_cut_index = None;
-        merged.multicam = None;
-        merged.crop = None;
-        merged.blend = None;
-        merged.anchor = None;
-        merged.warp = None;
+        // T2709: snapshot fields merge via unanimity helpers
+        // (unanimous → kept; mixed → cleared/hidden; masking →
+        // unresolved placeholder). Multi-apply still does not
+        // persist these sections (view-only until reseeded).
+        merged.transition = inspector::merge_transition(views);
+        merged.transition_cut_index = if merged.transition.is_some() {
+            inspector::merge_transition_cut_index(views)
+        } else {
+            None
+        };
+        merged.multicam = inspector::merge_multicam_props(views);
+        merged.crop = inspector::merge_crop_props(views);
+        merged.blend = inspector::merge_blend_props(views);
+        merged.anchor = inspector::merge_anchor_props(views);
+        merged.warp = inspector::merge_warp_props(views);
+        merged.masks = inspector::merge_mask_props(views);
+        merged.greenscreen = inspector::merge_greenscreen_props(views);
+        merged.loudness = inspector::merge_loudness_props(views);
         merged.speed_keyframes.clear();
         merged
     }
@@ -25576,6 +25868,7 @@ impl NativeEditorApp {
         };
         let mut clip_changed = false;
         let mut crop_applied = false;
+        let mut warp_applied = false;
         let mut greenscreen_applied = false;
         let mut blend_applied = false;
         {
@@ -25637,6 +25930,21 @@ impl NativeEditorApp {
                     clip.transform.anchor.x = ax;
                     clip.transform.anchor.y = ay;
                     blend_applied = true;
+                }
+            }
+            // T2710: Warp settings write at the same mut-clip
+            // boundary (after `apply_to_model_clip`, like crop;
+            // the merge rewrites only the nested `warp` key,
+            // preserving the legacy subset + `warpAnalysis`).
+            // NOTE: no native preview/export consumer reads warp
+            // settings yet — persistence only, like crop.
+            if let Some(p) = &view.warp {
+                if inspector::warp_props_differ_from_model(p, clip) {
+                    clip.stabilization = Some(inspector::merge_warp_into_stabilization_value(
+                        clip.stabilization.as_ref(),
+                        p,
+                    ));
+                    warp_applied = true;
                 }
             }
         }
@@ -25785,7 +26093,7 @@ impl NativeEditorApp {
         // sync undo + dirty here; when either fired above their
         // autosave snapshots already include the crop write (it ran
         // inside the mut block, before both).
-        if (crop_applied || greenscreen_applied || blend_applied)
+        if (crop_applied || greenscreen_applied || blend_applied || warp_applied)
             && !clip_changed
             && !transition_applied
             && !multicam_applied
@@ -25793,7 +26101,7 @@ impl NativeEditorApp {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -27896,45 +28204,6 @@ impl NativeEditorApp {
                         .clicked()
                     {
                         self.add_track_from_header();
-                    }
-                    // T2640: per-track automation-lane expand toggles
-                    // (`A<n>` chips), the app-side home until the
-                    // widget paints one itself: track headers paint
-                    // INSIDE `timeline.rs` (fixed M/S/Lock/Eye set —
-                    // `TimelineState::automation_expanded` docs: "this
-                    // widget paints no expand toggle of its own"), and
-                    // `timeline.rs` is outside this change's
-                    // confinement, so the toggles live here in the
-                    // timeline toolbar instead, calling
-                    // `toggle_automation_expanded` per model track.
-                    // Gated while any widget drag is in progress
-                    // (clip/transition/fade/automation point, read
-                    // from last frame's state before `timeline_ui`
-                    // consumes this frame's release), so a release
-                    // landing over a chip can never toggle mid-drag.
-                    // No typed project reads 0 tracks (no chips).
-                    let automation_toggle_gated = self.timeline.is_dragging()
-                        || self.timeline.is_dragging_automation_point()
-                        || self.timeline.is_dragging_transition_handle()
-                        || self.timeline.is_dragging_fade_handle();
-                    let automation_track_count = self
-                        .project_file
-                        .as_ref()
-                        .map(|p| p.project.timeline.tracks.len())
-                        .unwrap_or(0);
-                    for track in 0..automation_track_count {
-                        let expanded = self.timeline.automation_expanded_for(track);
-                        if ui
-                            .selectable_label(expanded, format!("A{}", track + 1))
-                            .on_hover_text(format!(
-                                "Show/hide automation lanes on track {}",
-                                track + 1
-                            ))
-                            .clicked()
-                            && !automation_toggle_gated
-                        {
-                            self.timeline.toggle_automation_expanded(track);
-                        }
                     }
                 });
                 // T2318: floor the painted row count at the typed
@@ -30531,6 +30800,11 @@ const SURFACE_HEAL_HOLD_FRAMES: u32 = 12;
 /// Frames to wait for the `Event::Screenshot` reply before a probe
 /// counts as failed (T2660; the reply normally lands next frame).
 const SURFACE_HEAL_PROBE_WAIT_FRAMES: u32 = 12;
+/// Frames a restore is held before its verification probe (T2702):
+/// long enough for the restore `SetWindowPos`/`WM_SIZE` to land (and
+/// the surface to reconfigure to the base extent) without letting an
+/// async restore coalesce net-zero against a following regrow.
+const SURFACE_HEAL_VERIFY_HOLD_FRAMES: u32 = 6;
 /// Max grow/hold/probe cycles per heal sequence (T2660, T2655 F1).
 const SURFACE_HEAL_MAX_CYCLES: u32 = 3;
 /// Hard cap on active (non-deferred) frames per heal sequence
@@ -30548,15 +30822,21 @@ enum SurfaceHealPhase {
     Holding,
     /// Screenshot requested; awaiting `Event::Screenshot`.
     AwaitingProbe,
-    /// Sequence finished (restore sent); a new maximized ->
-    /// restored transition may start a fresh sequence.
+    /// Restore sent; holding (`verify_probe_pending == false`) then
+    /// awaiting the verification screenshot (T2702). The pending flag
+    /// distinguishes the two sub-states: stray probe results while
+    /// holding are ignored, results while pending decide the cycle.
+    VerifyingRestore,
+    /// Sequence finished (restore verified, or a bounded terminal
+    /// restore sent); a new maximized -> restored transition may
+    /// start a fresh sequence.
     Done,
 }
 
 /// T2660 heal-cycle state (counter-based: `update` only advances it
 /// on frames where a send is allowed — not maximized, usable size —
 /// so maximized/minimized frames freeze rather than expire it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct SurfaceHealCycleState {
     phase: SurfaceHealPhase,
     /// Current cycle (1..=[`SURFACE_HEAL_MAX_CYCLES`]); retained in
@@ -30566,6 +30846,19 @@ struct SurfaceHealCycleState {
     probe_wait_frames: u32,
     /// Active frames since the sequence started (hard-cap input).
     total_frames: u32,
+    /// Base size (points) captured at the sequence's first grow
+    /// (T2702); retained through `VerifyingRestore`/`Done` so the
+    /// verify probe's expected extent is the BASE size (not the live
+    /// size, which a lost restore would leave still grown) and a
+    /// verify-fail regrow / terminal re-restore can target it after
+    /// `surface_nudge_base` is cleared on restore. `None` in `Idle`;
+    /// set by `update` on the `Grow` action (the pure step fn never
+    /// observes a live size). Not `Eq`: `egui::Vec2` holds `f32`s.
+    restore_base: Option<egui::Vec2>,
+    /// `VerifyingRestore` sub-state (T2702): a verification
+    /// screenshot is in flight (probe-wait counters advance) vs.
+    /// still holding pre-probe (`hold_frames` advances).
+    verify_probe_pending: bool,
 }
 
 impl SurfaceHealCycleState {
@@ -30576,6 +30869,8 @@ impl SurfaceHealCycleState {
             hold_frames: 0,
             probe_wait_frames: 0,
             total_frames: 0,
+            restore_base: None,
+            verify_probe_pending: false,
         }
     }
 }
@@ -30613,10 +30908,15 @@ enum SurfaceHealCycleAction {
 /// One T2660 closed-loop heal transition (T2655 F1): Grow -> Hold
 /// ([`SURFACE_HEAL_HOLD_FRAMES`]) -> Probe -> Restore if the surface
 /// extent matches the grown window, else Grow again (<=
-/// [`SURFACE_HEAL_MAX_CYCLES`] cycles, then Restore anyway). Pure;
-/// no I/O — `update` performs the returned action the same frame
-/// (it only calls this on sendable frames, so an action is never
-/// owed across a maximized/minimized gap).
+/// [`SURFACE_HEAL_MAX_CYCLES`] cycles, then Restore anyway). T2702: a
+/// restore (verified or restore-anyway) is not terminal — it enters
+/// `VerifyingRestore` (hold [`SURFACE_HEAL_VERIFY_HOLD_FRAMES`] ->
+/// probe against the base extent) and only a verify pass finishes
+/// `Done`; a verify fail/timeout is a failed cycle (regrow next
+/// cycle, or terminal `Done` re-restore when cycles are exhausted).
+/// Pure; no I/O — `update` performs the returned action the same
+/// frame (it only calls this on sendable frames, so an action is
+/// never owed across a maximized/minimized gap).
 fn surface_heal_cycle_step(
     state: SurfaceHealCycleState,
     input: SurfaceHealCycleInput,
@@ -30632,18 +30932,41 @@ fn surface_heal_cycle_step(
                     hold_frames: 0,
                     probe_wait_frames: 0,
                     total_frames: 0,
+                    restore_base: None,
+                    verify_probe_pending: false,
                 },
                 A::Grow,
             ),
-            P::Holding | P::AwaitingProbe => (state, A::None),
+            P::Holding | P::AwaitingProbe | P::VerifyingRestore => (state, A::None),
         },
         SurfaceHealCycleInput::ProbeResult(matched) => {
-            if state.phase != P::AwaitingProbe {
+            // T2702: a result is live only for the grown probe
+            // (`AwaitingProbe`) or a verification probe actually in
+            // flight; while `VerifyingRestore` is still holding (no
+            // probe pending) it is stray and ignored, like the
+            // pre-existing `Holding` guard.
+            let verify_pending =
+                state.phase == P::VerifyingRestore && state.verify_probe_pending;
+            if state.phase != P::AwaitingProbe && !verify_pending {
                 (state, A::None)
-            } else if matched {
+            } else if matched && verify_pending {
                 (
                     SurfaceHealCycleState {
                         phase: P::Done,
+                        verify_probe_pending: false,
+                        ..state
+                    },
+                    A::None,
+                )
+            } else if matched {
+                // Grown extent verified: restore, then verify the
+                // restore landed (T2702) instead of finishing.
+                (
+                    SurfaceHealCycleState {
+                        phase: P::VerifyingRestore,
+                        hold_frames: 0,
+                        probe_wait_frames: 0,
+                        verify_probe_pending: false,
                         ..state
                     },
                     A::Restore,
@@ -30658,7 +30981,11 @@ fn surface_heal_cycle_step(
                 let mut next = state;
                 next.total_frames = next.total_frames.saturating_add(1);
                 if next.total_frames >= SURFACE_HEAL_MAX_TOTAL_FRAMES {
+                    // Hard cap is terminal even though a restore is
+                    // sent unverified (T2702): entering verification
+                    // at the cap would re-trip it next Tick.
                     next.phase = P::Done;
+                    next.verify_probe_pending = false;
                     (next, A::RestoreAfterProbeFailures)
                 } else {
                     next.hold_frames = next.hold_frames.saturating_add(1);
@@ -30676,7 +31003,38 @@ fn surface_heal_cycle_step(
                 next.total_frames = next.total_frames.saturating_add(1);
                 if next.total_frames >= SURFACE_HEAL_MAX_TOTAL_FRAMES {
                     next.phase = P::Done;
+                    next.verify_probe_pending = false;
                     (next, A::RestoreAfterProbeFailures)
+                } else {
+                    next.probe_wait_frames = next.probe_wait_frames.saturating_add(1);
+                    if next.probe_wait_frames >= SURFACE_HEAL_PROBE_WAIT_FRAMES {
+                        surface_heal_cycle_failed(next)
+                    } else {
+                        (next, A::None)
+                    }
+                }
+            }
+            P::VerifyingRestore => {
+                // T2702: same Tick discipline as the grown probe —
+                // `update` only calls this on sendable frames (not
+                // maximized, usable size), so maximized/minimized
+                // frames freeze the counters; `total_frames` keeps
+                // counting toward the same hard cap.
+                let mut next = state;
+                next.total_frames = next.total_frames.saturating_add(1);
+                if next.total_frames >= SURFACE_HEAL_MAX_TOTAL_FRAMES {
+                    next.phase = P::Done;
+                    next.verify_probe_pending = false;
+                    (next, A::RestoreAfterProbeFailures)
+                } else if !next.verify_probe_pending {
+                    next.hold_frames = next.hold_frames.saturating_add(1);
+                    if next.hold_frames >= SURFACE_HEAL_VERIFY_HOLD_FRAMES {
+                        next.verify_probe_pending = true;
+                        next.probe_wait_frames = 0;
+                        (next, A::SendProbe)
+                    } else {
+                        (next, A::None)
+                    }
                 } else {
                     next.probe_wait_frames = next.probe_wait_frames.saturating_add(1);
                     if next.probe_wait_frames >= SURFACE_HEAL_PROBE_WAIT_FRAMES {
@@ -30691,8 +31049,14 @@ fn surface_heal_cycle_step(
 }
 
 /// Failed-probe transition shared by a mismatch reply and a probe
-/// timeout (T2660): regrow into the next cycle while cycles remain,
-/// else finish with a bounded restore-anyway.
+/// timeout (T2660), for both the grown probe and the T2702 restore
+/// verification probe: regrow into the next cycle while cycles
+/// remain, else send a bounded restore-anyway. Exhaustion from the
+/// GROWN probe enters `VerifyingRestore` (the restore-anyway gets
+/// verified like any restore); exhaustion from the VERIFY probe is
+/// terminal `Done` (cycles are spent — no second verification loop).
+/// `restore_base` is preserved on every branch (`..state`) so the
+/// regrow / terminal re-restore still targets the original base.
 fn surface_heal_cycle_failed(
     state: SurfaceHealCycleState,
 ) -> (SurfaceHealCycleState, SurfaceHealCycleAction) {
@@ -30703,14 +31067,27 @@ fn surface_heal_cycle_failed(
                 cycle: state.cycle + 1,
                 hold_frames: 0,
                 probe_wait_frames: 0,
+                verify_probe_pending: false,
                 ..state
             },
             SurfaceHealCycleAction::RegrowAfterProbeFail,
         )
-    } else {
+    } else if state.phase == SurfaceHealPhase::VerifyingRestore {
         (
             SurfaceHealCycleState {
                 phase: SurfaceHealPhase::Done,
+                verify_probe_pending: false,
+                ..state
+            },
+            SurfaceHealCycleAction::RestoreAfterProbeFailures,
+        )
+    } else {
+        (
+            SurfaceHealCycleState {
+                phase: SurfaceHealPhase::VerifyingRestore,
+                hold_frames: 0,
+                probe_wait_frames: 0,
+                verify_probe_pending: false,
                 ..state
             },
             SurfaceHealCycleAction::RestoreAfterProbeFailures,
@@ -30780,7 +31157,11 @@ impl eframe::App for NativeEditorApp {
         // hold 12 frames, screenshot-probe the surface extent, and
         // restore only on a verified match (regrow <= 3 cycles,
         // restore anyway after; failed cycles feed the T2475
-        // escalation budget above) — and a maximized -> restored
+        // escalation budget above). T2702: every restore is then
+        // itself verified — hold 6 frames and screenshot-probe the
+        // BASE extent (`restore_base`); a pass finishes the cycle, a
+        // fail/timeout regrows (<= 3 cycles) or finishes with a
+        // bounded re-restore. And a maximized -> restored
         // transition starts the same cycle instead of its former
         // equal-size shot. Viewport info is
         // refreshed live from the OS window each frame
@@ -30861,9 +31242,20 @@ impl eframe::App for NativeEditorApp {
                     // is the only `Screenshot` requester). The reply's
                     // image size is the surface texture extent
                     // (T2655 §7.1); expected = live (grown) inner size
-                    // * pixels_per_point, rounded.
+                    // * pixels_per_point, rounded. T2702: a verify
+                    // probe (pending only — a stray result while
+                    // still holding is not even collected) reuses the
+                    // same machinery but expects the BASE extent from
+                    // the cycle's `restore_base`, not the live size
+                    // (a lost restore leaves the live inner size
+                    // still grown, which would match the stale grown
+                    // surface and falsely pass).
+                    let verify_pending = self.surface_heal_cycle.phase
+                        == SurfaceHealPhase::VerifyingRestore
+                        && self.surface_heal_cycle.verify_probe_pending;
                     let probe_px = if self.surface_heal_cycle.phase
                         == SurfaceHealPhase::AwaitingProbe
+                        || verify_pending
                     {
                         ctx.input(|input| {
                             input.events.iter().find_map(|event| match event {
@@ -30874,8 +31266,21 @@ impl eframe::App for NativeEditorApp {
                     } else {
                         None
                     };
-                    let probe_matched = probe_px
-                        .map(|px| surface_extent_matches(size, ctx.pixels_per_point(), px));
+                    let probe_expected_pt = if verify_pending {
+                        self.surface_heal_cycle
+                            .restore_base
+                            .or(self.surface_nudge_base)
+                            .unwrap_or(size)
+                    } else {
+                        size
+                    };
+                    let probe_matched = probe_px.map(|px| {
+                        surface_extent_matches(
+                            probe_expected_pt,
+                            ctx.pixels_per_point(),
+                            px,
+                        )
+                    });
                     // Inside the `!now_maximized` guard,
                     // `surface_was_maximized` is exactly the
                     // maximized -> restored transition (T2319): it
@@ -30892,7 +31297,9 @@ impl eframe::App for NativeEditorApp {
                         Some(SurfaceHealCycleInput::Start)
                     } else if matches!(
                         self.surface_heal_cycle.phase,
-                        SurfaceHealPhase::Holding | SurfaceHealPhase::AwaitingProbe
+                        SurfaceHealPhase::Holding
+                            | SurfaceHealPhase::AwaitingProbe
+                            | SurfaceHealPhase::VerifyingRestore
                     ) {
                         Some(SurfaceHealCycleInput::Tick)
                     } else {
@@ -30932,13 +31339,18 @@ impl eframe::App for NativeEditorApp {
                                     prev.cycle,
                                     px[0],
                                     px[1],
-                                    surface_expected_extent_px(size, ctx.pixels_per_point()),
+                                    surface_expected_extent_px(
+                                        probe_expected_pt,
+                                        ctx.pixels_per_point()
+                                    ),
                                     matched,
                                     action
                                 );
                             }
                         } else if input == SurfaceHealCycleInput::Tick
-                            && prev.phase == SurfaceHealPhase::AwaitingProbe
+                            && (prev.phase == SurfaceHealPhase::AwaitingProbe
+                                || (prev.phase == SurfaceHealPhase::VerifyingRestore
+                                    && prev.verify_probe_pending))
                             && matches!(
                                 action,
                                 SurfaceHealCycleAction::RegrowAfterProbeFail
@@ -30949,7 +31361,10 @@ impl eframe::App for NativeEditorApp {
                                 "openeditor-native: surface probe timeout frame={} cycle={} expected={:?} after {} frames action={:?}",
                                 self.surface_frame_count,
                                 prev.cycle,
-                                surface_expected_extent_px(size, ctx.pixels_per_point()),
+                                surface_expected_extent_px(
+                                    probe_expected_pt,
+                                    ctx.pixels_per_point()
+                                ),
                                 SURFACE_HEAL_PROBE_WAIT_FRAMES,
                                 action
                             );
@@ -30960,6 +31375,12 @@ impl eframe::App for NativeEditorApp {
                             | SurfaceHealCycleAction::RegrowAfterProbeFail => {
                                 if action == SurfaceHealCycleAction::Grow {
                                     self.surface_nudge_base = Some(size);
+                                    // T2702: retain the base in the
+                                    // cycle so post-restore verify /
+                                    // regrow still know it after
+                                    // `surface_nudge_base` clears.
+                                    self.surface_heal_cycle.restore_base =
+                                        Some(size);
                                     self.surface_heal_mask |=
                                         SURFACE_HEAL_BIT_GROW_FRAME_30;
                                 } else if let Some(state) = &self.surface_escalation {
@@ -30971,7 +31392,18 @@ impl eframe::App for NativeEditorApp {
                                         std::sync::atomic::Ordering::SeqCst,
                                     );
                                 }
-                                let base = self.surface_nudge_base.unwrap_or(size);
+                                // T2702: a verify-fail regrow arrives
+                                // with `surface_nudge_base` already
+                                // cleared by the restore; fall back to
+                                // the retained cycle base (cumulative
+                                // grow from the ORIGINAL base) and
+                                // re-establish `surface_nudge_base`
+                                // for the next cycle's restore guard.
+                                let base = self
+                                    .surface_nudge_base
+                                    .or(self.surface_heal_cycle.restore_base)
+                                    .unwrap_or(size);
+                                self.surface_nudge_base = Some(base);
                                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                                     surface_cycle_grow_target(base, next.cycle),
                                 ));
@@ -30992,8 +31424,22 @@ impl eframe::App for NativeEditorApp {
                                     }
                                 }
                                 let grow_pt = next.cycle.max(1) as f32;
-                                let target = self
+                                // T2702: capture the base into the
+                                // cycle before clearing
+                                // `surface_nudge_base` — for a
+                                // terminal verify-fail / cap restore
+                                // it is already cleared, so fall back
+                                // to the retained `restore_base` (the
+                                // re-restore then still targets base
+                                // when the window is still grown).
+                                let restore_base = self
                                     .surface_nudge_base
+                                    .or(self.surface_heal_cycle.restore_base);
+                                if next.phase == SurfaceHealPhase::VerifyingRestore {
+                                    self.surface_heal_cycle.restore_base =
+                                        restore_base;
+                                }
+                                let target = restore_base
                                     .map(|base| {
                                         surface_restore_target_for_grow(base, size, grow_pt)
                                     })
@@ -31166,23 +31612,78 @@ impl eframe::App for NativeEditorApp {
                     // composed app-side so the new-project form can
                     // mount in the welcome flow (see
                     // `show_welcome_with_new_project_form`).
+                    // T2705: snapshot the offer (path + mtime) after the
+                    // poll and before the render, so a Dismiss click
+                    // during the render is detectable afterwards as
+                    // present-before -> gone-after (see
+                    // `recovery_discard_path`).
+                    let offer_before_render = match &self.welcome.recovery {
+                        welcome::RecoveryPrompt::Offer {
+                            autosave_path,
+                            autosave_mtime,
+                            ..
+                        } => Some((autosave_path.clone(), *autosave_mtime)),
+                        welcome::RecoveryPrompt::None => None,
+                    };
                     let action = self.show_welcome_with_new_project_form(ctx);
                     // T1250 §8.2: a Recover click returns
                     // `WelcomeAction::None`, so drain-first is exclusive.
                     if let Some(autosave_path) = self.welcome.take_recovery_accept() {
+                        let autosave_mtime = offer_before_render
+                            .as_ref()
+                            .map(|(_, mtime)| *mtime)
+                            .unwrap_or(0);
                         if !self.open_project_path(autosave_path.clone()) {
                             self.screen = welcome::AppScreen::Welcome;
                             self.welcome.refresh();
                             self.welcome_recovery_checked_for = None;
                         } else {
                             self.normalize_recovered_project(&autosave_path);
-                            self.status_line = format!(
-                                "Recovered autosave {}",
-                                autosave_path.display()
-                            );
+                            self.status_line =
+                                recovered_autosave_status(&autosave_path, autosave_mtime);
                         }
                     } else {
                         self.handle_welcome_action(action);
+                        // T2705 discard path: Dismiss only clears the
+                        // in-memory offer (welcome.rs never deletes), so
+                        // a discarded snapshot would be re-offered on
+                        // every launch. Delete it here — only for an
+                        // offer that existed before this render and is
+                        // gone after it with no accept drained; such an
+                        // offer only exists when the snapshot was newer
+                        // than its project (or the project was missing).
+                        // A failed restore never reaches here (accept
+                        // arm above), so its file survives for retry.
+                        let discarded = recovery_discard_path(
+                            offer_before_render
+                                .as_ref()
+                                .map(|(path, _)| path.as_path()),
+                            self.welcome.recovery.autosave_path(),
+                            false,
+                        );
+                        if let Some(discarded) = discarded {
+                            let discarded_mtime = offer_before_render
+                                .as_ref()
+                                .map(|(_, mtime)| *mtime)
+                                .unwrap_or(0);
+                            let prompt_status =
+                                recovered_autosave_status(&discarded, discarded_mtime);
+                            match std::fs::remove_file(&discarded) {
+                                Ok(()) => {
+                                    if self.status_line == prompt_status {
+                                        self.status_line.clear();
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    if self.status_line == prompt_status {
+                                        self.status_line.clear();
+                                    }
+                                }
+                                Err(e) => self.set_status_error(format!(
+                                    "Dismissed autosave could not be deleted: {e}"
+                                )),
+                            }
+                        }
                     }
                 }
                 // T2269: toasts on Welcome, mirroring `editor_ui`
@@ -41144,6 +41645,138 @@ mod tests {
     }
 
     #[test]
+    fn apply_refreshed_devices_selection_table() {
+        // T2704 pure outcome table: `None` selection == system
+        // default; an explicit selection still enumerated is kept
+        // (canonical trimmed); a vanished one falls back to the
+        // system default (`resolve_device_name` semantics in
+        // selection space).
+        let dev = |name: &str, is_default: bool| {
+            crate::voiceover::CaptureDevice::new(name, is_default)
+        };
+        let with_default = vec![dev("Built-in Mic", true), dev("USB Mic", false)];
+        let no_default = vec![dev("USB Mic", false), dev("Webcam Mic", false)];
+        let empty: Vec<crate::voiceover::CaptureDevice> = Vec::new();
+        let cases: Vec<(Option<&str>, &[crate::voiceover::CaptureDevice], Option<&str>)> =
+            vec![
+                (None, &with_default, None),
+                (Some(""), &with_default, None),
+                (Some("   "), &with_default, None),
+                (Some(crate::voiceover::DEFAULT_DEVICE_NAME), &with_default, None),
+                (Some("USB Mic"), &with_default, Some("USB Mic")),
+                (Some("  USB Mic  "), &with_default, Some("USB Mic")),
+                (Some("Built-in Mic"), &with_default, Some("Built-in Mic")),
+                (Some("Gone Mic"), &with_default, None),
+                (Some("Gone Mic"), &no_default, None),
+                (Some("usb mic"), &with_default, None),
+                (Some("USB Mic"), &empty, None),
+                (None, &empty, None),
+                (Some("Gone Mic"), &empty, None),
+            ];
+        for (current, list, expected) in cases {
+            assert_eq!(
+                NativeEditorApp::apply_refreshed_devices(current, list).as_deref(),
+                expected,
+                "current={current:?}"
+            );
+        }
+        // Padded names inside the list are matched trimmed and the
+        // canonical trimmed name is returned (struct literal, since
+        // `CaptureDevice::new` already trims); blank-named entries
+        // are never matched.
+        let padded = vec![
+            crate::voiceover::CaptureDevice {
+                name: "  USB Mic  ".to_string(),
+                is_default: false,
+            },
+            crate::voiceover::CaptureDevice {
+                name: "   ".to_string(),
+                is_default: true,
+            },
+        ];
+        assert_eq!(
+            NativeEditorApp::apply_refreshed_devices(Some("USB Mic"), &padded).as_deref(),
+            Some("USB Mic")
+        );
+        assert_eq!(
+            NativeEditorApp::apply_refreshed_devices(Some("Gone Mic"), &padded),
+            None
+        );
+    }
+
+    #[test]
+    fn voiceover_device_refresh_replaces_list_falls_back_and_keeps_list_on_error() {
+        // T2704 headless smoke over the fabricated-result seam
+        // (the `begin_voiceover_punch_in` direct-call pattern):
+        // Ok replaces the list + clears the error + falls a
+        // vanished selection back to the system default with an
+        // honest count; Err keeps list/selection and records the
+        // failure without touching the lifecycle state.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.voiceover.set_device_name("USB Mic");
+        assert_eq!(app.voiceover.prefs.device_name.as_deref(), Some("USB Mic"));
+        app.voiceover.devices =
+            vec![crate::voiceover::CaptureDevice::new("USB Mic", true)];
+        app.voiceover.devices_error =
+            Some(crate::voiceover::VoiceoverError::CaptureNotWired);
+
+        app.apply_voiceover_device_refresh(Ok(vec![
+            crate::voiceover::CaptureDevice::new("Built-in Mic", true),
+            crate::voiceover::CaptureDevice::new("Webcam Mic", false),
+        ]));
+        assert_eq!(
+            app.voiceover.device_names(),
+            vec!["Built-in Mic".to_string(), "Webcam Mic".to_string()]
+        );
+        assert_eq!(app.voiceover.prefs.device_name, None, "vanished -> system default");
+        assert_eq!(
+            app.voiceover.effective_device_name(),
+            crate::voiceover::DEFAULT_DEVICE_NAME
+        );
+        assert_eq!(app.voiceover.devices_error, None, "Ok clears the recorded error");
+        assert!(
+            app.status_line.contains("2 device(s) found")
+                && app.status_line.contains("'USB Mic' is no longer available")
+                && app.status_line.contains("fell back to the system default"),
+            "{}",
+            app.status_line
+        );
+        assert!(app.voiceover.state.is_idle(), "refresh never fails a take");
+
+        app.apply_voiceover_device_refresh(Err(crate::voiceover::VoiceoverError::Io(
+            "no host".to_string(),
+        )));
+        assert_eq!(app.voiceover.devices.len(), 2, "Err keeps the previous list");
+        assert_eq!(app.voiceover.prefs.device_name, None, "Err keeps the selection");
+        assert_eq!(
+            app.voiceover.devices_error,
+            Some(crate::voiceover::VoiceoverError::Io("no host".to_string()))
+        );
+        assert!(
+            app.status_line.contains("Voiceover device refresh failed (failed): no host"),
+            "{}",
+            app.status_line
+        );
+        assert!(app.voiceover.state.is_idle());
+
+        // A still-enumerated explicit selection is kept, and the
+        // Ok arm clears the recorded error again.
+        app.voiceover.set_device_name("Webcam Mic");
+        app.apply_voiceover_device_refresh(Ok(vec![crate::voiceover::CaptureDevice::new(
+            "Webcam Mic",
+            false,
+        )]));
+        assert_eq!(app.voiceover.prefs.device_name.as_deref(), Some("Webcam Mic"));
+        assert_eq!(app.voiceover.devices_error, None);
+        assert!(
+            app.status_line.contains("1 device(s) found")
+                && app.status_line.contains("kept 'Webcam Mic'"),
+            "{}",
+            app.status_line
+        );
+    }
+
+    #[test]
     fn add_track_from_header_appends_video_track_and_mirrors_headers() {
         // T2278: the "+ Track" header button's click path (direct
         // helper call, the `place_voiceover_take` test pattern).
@@ -50698,6 +51331,121 @@ mod tests {
     }
 
     #[test]
+    fn recovery_should_prompt_table() {
+        // T2705: snapshot exists and is strictly newer -> prompt; older,
+        // equal (ties favour the project), or missing -> no prompt;
+        // autosave present with no project file -> prompt (only copy).
+        let cases: [(Option<u64>, Option<u64>, bool); 6] = [
+            (Some(20), Some(10), true),
+            (Some(10), Some(20), false),
+            (Some(10), Some(10), false),
+            (None, Some(10), false),
+            (Some(10), None, true),
+            (None, None, false),
+        ];
+        for (autosave_mtime, project_mtime, expected) in cases {
+            assert_eq!(
+                recovery_should_prompt(autosave_mtime, project_mtime),
+                expected,
+                "autosave={autosave_mtime:?} project={project_mtime:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_discard_path_only_on_dismiss_transition() {
+        // T2705: delete the snapshot only on the Dismiss transition
+        // (offered before the render, gone after it, no accept drained).
+        let offer = PathBuf::from("dir/movie.autosave.oreel");
+        let other = PathBuf::from("dir/other.autosave.oreel");
+        assert_eq!(
+            recovery_discard_path(Some(&offer), None, false),
+            Some(offer.clone()),
+            "dismiss deletes the snapshot so it is not re-offered"
+        );
+        assert_eq!(
+            recovery_discard_path(Some(&offer), None, true),
+            None,
+            "accept drained: the restore path owns the file"
+        );
+        assert_eq!(
+            recovery_discard_path(Some(&offer), Some(&offer), false),
+            None,
+            "still showing"
+        );
+        assert_eq!(recovery_discard_path(None, None, false), None, "never offered");
+        assert_eq!(
+            recovery_discard_path(Some(&offer), Some(&other), false),
+            None,
+            "superseded by another offer: do not delete the old snapshot"
+        );
+        assert_eq!(
+            recovery_discard_path(None, Some(&offer), false),
+            None,
+            "offer appeared this frame (e.g. poll overwrite), not a dismiss"
+        );
+    }
+
+    #[test]
+    fn recovered_autosave_status_formats_mtime_and_zero_fallback() {
+        let path = PathBuf::from("dir/movie.autosave.oreel");
+        assert_eq!(
+            recovered_autosave_status(&path, 1_704_067_200_000),
+            format!(
+                "Recovered autosave from 2024-01-01 00:00:00 ({})",
+                path.display()
+            )
+        );
+        assert_eq!(
+            recovered_autosave_status(&path, 0),
+            format!("Recovered autosave ({})", path.display()),
+            "zero mtime omits the date instead of claiming 1970"
+        );
+    }
+
+    #[test]
+    fn normalize_recovered_project_marks_dirty_and_consumes_autosave() {
+        // T2705 dirty semantics: recovered content differs from the
+        // derived project file on disk, so it must be dirty (title /
+        // close-guard) even though the preceding load's rebuild left it
+        // clean — and the consumed autosave file is deleted.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2705-recover-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let autosave_path = dir.join("movie.autosave.oreel");
+        std::fs::write(&autosave_path, "{}").expect("seed autosave");
+        // Disabled seed: the respawned worker must never write a real
+        // autosave file during this test (mirrors the T1250 gate test).
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
+        let mut app = NativeEditorApp::blank(test_settings);
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.project = Some(project_io::ProjectModel::from_value(
+            autosave_path.clone(),
+            Value::Null,
+        ));
+        assert!(!app.dirty, "a fresh load is clean before normalize");
+        app.normalize_recovered_project(&autosave_path);
+        assert!(app.dirty, "recovered unsaved work must be dirty");
+        assert!(!autosave_path.exists(), "consumed autosave is deleted");
+        let derived = dir.join("movie.oreel");
+        assert_eq!(
+            app.project.as_ref().map(|p| p.path.clone()),
+            Some(derived.clone())
+        );
+        assert_eq!(app.autosave_path.as_deref(), Some(derived.as_path()));
+        app.shutdown_autosave_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pump_mirror_playing_gates_on_sanitized_rate_one() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.pump_mirror_playing());
@@ -51673,12 +52421,16 @@ mod tests {
     fn surface_heal_cycle_step_table() {
         // T2660: grow -> hold(12) -> probe -> restore / regrow (<=3) /
         // restore-anyway; timeout and hard cap are bounded failures.
+        // T2702: a restore enters VerifyingRestore (hold 6 -> verify
+        // probe) instead of Done; only a verify pass finishes Done.
         use SurfaceHealCycleAction as A;
         use SurfaceHealCycleInput as I;
         use SurfaceHealPhase as P;
         let step = surface_heal_cycle_step;
         let idle = SurfaceHealCycleState::idle();
         assert_eq!(SURFACE_HEAL_HOLD_FRAMES, 12);
+        assert_eq!(SURFACE_HEAL_PROBE_WAIT_FRAMES, 12);
+        assert_eq!(SURFACE_HEAL_VERIFY_HOLD_FRAMES, 6);
         assert_eq!(SURFACE_HEAL_MAX_CYCLES, 3);
         assert_eq!(SURFACE_HEAL_MAX_TOTAL_FRAMES, 120);
 
@@ -51710,11 +52462,40 @@ mod tests {
         assert_eq!(action, A::SendProbe);
         assert_eq!(state.phase, P::AwaitingProbe);
 
-        // Probe pass -> Restore, Done (cycle retained for grow_pt).
-        let (done, action) = step(state, I::ProbeResult(true));
+        // Probe pass -> Restore, then VerifyingRestore (T2702: NOT
+        // Done — the restore itself must be verified; cycle retained
+        // for grow_pt, verify counters reset, no probe pending yet).
+        let (verifying, action) = step(state, I::ProbeResult(true));
         assert_eq!(action, A::Restore);
+        assert_eq!(verifying.phase, P::VerifyingRestore);
+        assert_eq!(verifying.cycle, 1);
+        assert!(!verifying.verify_probe_pending);
+        assert_eq!(verifying.hold_frames, 0);
+        // Stray result while verify-holding (no probe in flight) and
+        // a mid-verify Start are both ignored.
+        let (still, held_action) = step(verifying, I::ProbeResult(true));
+        assert_eq!((still, held_action), (verifying, A::None));
+        let (still, held_action) = step(verifying, I::Start);
+        assert_eq!((still, held_action), (verifying, A::None));
+        // Verify hold: 5 ticks no-op, the 6th requests the probe.
+        let mut vstate = verifying;
+        for _ in 0..(SURFACE_HEAL_VERIFY_HOLD_FRAMES - 1) {
+            let (next, action) = step(vstate, I::Tick);
+            assert_eq!(action, A::None);
+            assert_eq!(next.phase, P::VerifyingRestore);
+            assert!(!next.verify_probe_pending);
+            vstate = next;
+        }
+        let (vstate, action) = step(vstate, I::Tick);
+        assert_eq!(action, A::SendProbe);
+        assert_eq!(vstate.phase, P::VerifyingRestore);
+        assert!(vstate.verify_probe_pending);
+        // Verify pass -> Done, no further send (restore already out).
+        let (done, action) = step(vstate, I::ProbeResult(true));
+        assert_eq!(action, A::None);
         assert_eq!(done.phase, P::Done);
         assert_eq!(done.cycle, 1);
+        assert!(!done.verify_probe_pending);
         // Tick on Done is inert; a fresh Start restarts (maximized ->
         // restored after a completed startup cycle).
         let (still, action) = step(done, I::Tick);
@@ -51723,7 +52504,8 @@ mod tests {
         assert_eq!(action, A::Grow);
         assert_eq!((restarted.phase, restarted.cycle), (P::Holding, 1));
 
-        // Probe fail -> regrow cycles 2, 3 -> restore anyway (Done).
+        // Probe fail -> regrow cycles 2, 3 -> restore anyway, whose
+        // restore is itself verified (T2702: VerifyingRestore, Done).
         let mut state = restarted;
         for expected_cycle in [2_u32, 3_u32] {
             // Hold to probe again.
@@ -51749,9 +52531,13 @@ mod tests {
                 break;
             }
         }
-        let (done, action) = step(state, I::ProbeResult(false));
+        let (verifying, action) = step(state, I::ProbeResult(false));
         assert_eq!(action, A::RestoreAfterProbeFailures);
-        assert_eq!((done.phase, done.cycle), (P::Done, 3));
+        assert_eq!(
+            (verifying.phase, verifying.cycle),
+            (P::VerifyingRestore, 3)
+        );
+        assert!(!verifying.verify_probe_pending);
 
         // Probe timeout: 11 waiting ticks no-op, the 12th fails over
         // into a regrow (cycle 2).
@@ -51774,16 +52560,127 @@ mod tests {
         assert_eq!((state.phase, state.cycle), (P::Holding, 2));
 
         // Hard cap: a Tick at total 119 in Holding restores anyway.
+        // The cap is terminal (T2702): it does NOT enter verification
+        // (the next verify Tick would immediately re-trip the cap).
         let capped = SurfaceHealCycleState {
             phase: P::Holding,
             cycle: 2,
             hold_frames: 0,
             probe_wait_frames: 0,
             total_frames: SURFACE_HEAL_MAX_TOTAL_FRAMES - 1,
+            restore_base: Some(egui::vec2(1440.0, 864.0)),
+            verify_probe_pending: false,
         };
         let (done, action) = step(capped, I::Tick);
         assert_eq!(action, A::RestoreAfterProbeFailures);
         assert_eq!(done.phase, P::Done);
+        assert_eq!(done.restore_base, Some(egui::vec2(1440.0, 864.0)));
+
+        // T2702 verify-fail (mismatch) with cycles remain -> regrow
+        // into cycle 2 (update sends the cumulative grow from the
+        // retained restore_base and counts the failure).
+        let base = egui::vec2(1440.0, 864.0);
+        let mut state = SurfaceHealCycleState {
+            phase: P::AwaitingProbe,
+            cycle: 1,
+            hold_frames: SURFACE_HEAL_HOLD_FRAMES,
+            probe_wait_frames: 0,
+            total_frames: 12,
+            restore_base: Some(base),
+            verify_probe_pending: false,
+        };
+        let (state, action) = step(state, I::ProbeResult(true));
+        assert_eq!(action, A::Restore);
+        assert_eq!(state.phase, P::VerifyingRestore);
+        assert_eq!(state.restore_base, Some(base));
+        assert_eq!(state.total_frames, 12);
+        for _ in 0..SURFACE_HEAL_VERIFY_HOLD_FRAMES {
+            let (next, action) = step(state, I::Tick);
+            state = next;
+            if action == A::SendProbe {
+                break;
+            }
+            assert_eq!(action, A::None, "verify hold");
+        }
+        assert!(state.verify_probe_pending);
+        assert_eq!(state.total_frames, 12 + SURFACE_HEAL_VERIFY_HOLD_FRAMES);
+        let (next, action) = step(state, I::ProbeResult(false));
+        assert_eq!(action, A::RegrowAfterProbeFail);
+        assert_eq!((next.phase, next.cycle), (P::Holding, 2));
+        assert!(!next.verify_probe_pending);
+        assert_eq!(next.restore_base, Some(base));
+
+        // T2702 verify timeout: 11 waiting ticks no-op, the 12th
+        // fails over into a regrow (cycle 2) like a grown timeout.
+        let mut state = SurfaceHealCycleState {
+            phase: P::VerifyingRestore,
+            cycle: 1,
+            hold_frames: SURFACE_HEAL_VERIFY_HOLD_FRAMES,
+            probe_wait_frames: 0,
+            total_frames: 30,
+            restore_base: Some(base),
+            verify_probe_pending: true,
+        };
+        for _ in 0..(SURFACE_HEAL_PROBE_WAIT_FRAMES - 1) {
+            let (next, action) = step(state, I::Tick);
+            assert_eq!(action, A::None);
+            assert_eq!(next.phase, P::VerifyingRestore);
+            state = next;
+        }
+        let (next, action) = step(state, I::Tick);
+        assert_eq!(action, A::RegrowAfterProbeFail);
+        assert_eq!((next.phase, next.cycle), (P::Holding, 2));
+        assert!(!next.verify_probe_pending);
+        assert_eq!(next.restore_base, Some(base));
+
+        // T2702 verify exhausted (cycle 3): mismatch -> terminal
+        // Done + RestoreAfterProbeFailures (update counts the
+        // failure and re-sends the restore targeting restore_base);
+        // no second verification loop.
+        let verifying3 = SurfaceHealCycleState {
+            phase: P::VerifyingRestore,
+            cycle: 3,
+            hold_frames: SURFACE_HEAL_VERIFY_HOLD_FRAMES,
+            probe_wait_frames: 0,
+            total_frames: 90,
+            restore_base: Some(base),
+            verify_probe_pending: true,
+        };
+        let (done, action) = step(verifying3, I::ProbeResult(false));
+        assert_eq!(action, A::RestoreAfterProbeFailures);
+        assert_eq!((done.phase, done.cycle), (P::Done, 3));
+        assert!(!done.verify_probe_pending);
+        assert_eq!(done.restore_base, Some(base));
+        // …and the same exhaustion via verify-probe timeout.
+        let (done, action) = step(
+            SurfaceHealCycleState {
+                probe_wait_frames: SURFACE_HEAL_PROBE_WAIT_FRAMES - 1,
+                ..verifying3
+            },
+            I::Tick,
+        );
+        assert_eq!(action, A::RestoreAfterProbeFailures);
+        assert_eq!(done.phase, P::Done);
+
+        // T2702 hard cap during verification: total keeps counting
+        // through VerifyingRestore; a Tick at total 119 finishes
+        // Done with a bounded re-restore (failure counted by update).
+        let capped_verify = SurfaceHealCycleState {
+            total_frames: SURFACE_HEAL_MAX_TOTAL_FRAMES - 1,
+            ..verifying3
+        };
+        let (done, action) = step(capped_verify, I::Tick);
+        assert_eq!(action, A::RestoreAfterProbeFailures);
+        assert_eq!(done.phase, P::Done);
+        assert!(!done.verify_probe_pending);
+        assert_eq!(done.total_frames, SURFACE_HEAL_MAX_TOTAL_FRAMES);
+
+        // T2702 verify pass on a manually-seeded pending state ->
+        // Done/None with restore_base retained.
+        let (done, action) = step(verifying3, I::ProbeResult(true));
+        assert_eq!(action, A::None);
+        assert_eq!(done.phase, P::Done);
+        assert_eq!(done.restore_base, Some(base));
     }
 
     #[test]

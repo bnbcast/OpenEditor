@@ -28,14 +28,21 @@
 //!   flattened `extra: BTreeMap<String, Value>` (mandated on `Project` and
 //!   `Clip`; applied uniformly here). Deep TS subsystems that are not yet
 //!   ported (stabilisation, VR/OCIO settings, motion and compound
-//!   compositions, template instances, saved styles, ...) are typed as
+//!   compositions, saved styles, ...) are typed as
 //!   `serde_json::Value` so they round-trip verbatim until they earn a
 //!   real struct. Colour grading earned its typed carrier at T2550
 //!   ([`ClipColorGrading`]); only its LUT tables stay `Value` inside it.
 //!   Likewise `Project.linkedCompositions` earned its typed master
-//!   carrier at T2688 ([`LinkedComposition`]); only the nested
-//!   `GraphicTemplate` payload (and `graphicInstances`/
-//!   `compoundClips` themselves) stay verbatim `Value` until ported.
+//!   carrier at T2688 ([`LinkedComposition`]), and at T2715
+//!   `GraphicTemplate` + `GraphicInstance` together earned theirs
+//!   ([`GraphicTemplate`]/[`GraphicInstance`], replacing the former
+//!   verbatim `Value` template payload and `graphicInstances`
+//!   carrier); only the bounded-set exceptions documented on
+//!   [`GraphicLayer`] (svg/image payloads, partial text/shape styles)
+//!   and `compoundClips` stay verbatim `Value`. Likewise
+//!   `Timeline.beatAnalysis` earned its typed carrier at T2716
+//!   ([`BeatAnalysis`]); the beat grid itself stays on
+//!   `Timeline.beatMarkers` ([`TimelineBeatMarker`]).
 //! - Open-ended TS string unions (effect/transition/easing/blend types,
 //!   labels, roles) are `String`; closed two-to-five-member unions that
 //!   select behaviour (`MediaType`, `TrackType`) are enums.
@@ -255,9 +262,11 @@ fn sequences_none_or_empty(sequences: &Option<Vec<Sequence>>) -> bool {
 /// [`deserialize_lenient_sequences`] and the multicam/masks posture
 /// above (per-entry drop instead of load failure). An entry is
 /// malformed here when [`LinkedComposition`] validation fails
-/// (missing/wrong-typed `id`/`name`/`template`/`createdAt`/
-/// `modifiedAt`/`revision` — web writers emit all six, and no web
-/// load repair/normalisation for this field is evidenced); a
+/// (missing/wrong-typed `id`/`name`/`createdAt`/`modifiedAt`/
+/// `revision`, or a `template` failing [`GraphicTemplate`]
+/// validation — web writers emit all six fields and a validated
+/// template, and no web load repair/normalisation for this field is
+/// evidenced); a
 /// present-but-empty (or all-dropped) array yields `Some(vec![])`,
 /// which the field's skip predicate omits on serialize. Duplicate
 /// ids stay verbatim, like duplicate clip/sequence ids elsewhere.
@@ -290,6 +299,91 @@ fn linked_compositions_none_or_empty(
         None => true,
         Some(entries) => entries.is_empty(),
     }
+}
+
+/// Lenient `Project.graphic_instances` deserializer (T2715):
+/// absent is handled by `#[serde(default)]`; `null`/non-array yields
+/// `None`, and malformed entries drop per-entry instead of failing
+/// the whole load. This mirrors
+/// [`deserialize_lenient_linked_compositions`] above. An entry is
+/// malformed here when [`GraphicInstance`] validation fails
+/// (missing/wrong-typed `id`/`name`/`trackId`/`startTime`/`duration`/
+/// `template`/`values`, or a `template` failing [`GraphicTemplate`]
+/// validation — web writers emit all of them: instances are built by
+/// `insertGraphicTemplate` from a validated template,
+/// `graphic-templates/instances.ts:231-239`, and no web load
+/// repair/normalisation for this field is evidenced); a
+/// present-but-empty (or all-dropped) array yields `Some(vec![])`,
+/// which the field's skip predicate omits on serialize. Duplicate
+/// ids stay verbatim, like duplicate clip/sequence ids elsewhere.
+fn deserialize_lenient_graphic_instances<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<GraphicInstance>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => Some(
+            entries
+                .into_iter()
+                .filter_map(|entry| serde_json::from_value::<GraphicInstance>(entry).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// `Project.graphic_instances` skip predicate: absent and empty
+/// both omit the `graphicInstances` key (the linked-compositions
+/// precedent: empty reads as the pre-feature shape and is not
+/// re-invented on save).
+fn graphic_instances_none_or_empty(
+    graphic_instances: &Option<Vec<GraphicInstance>>,
+) -> bool {
+    match graphic_instances {
+        None => true,
+        Some(entries) => entries.is_empty(),
+    }
+}
+
+/// Lenient `GraphicInstance.param_keyframes` deserializer (T2715):
+/// absent is handled by `#[serde(default)]`; `null`/non-object
+/// yields `None`. Inside a kept instance, salvage is per-parameter
+/// and per-keyframe instead of dropping the whole instance: a
+/// parameter whose value is not an array drops, and malformed
+/// keyframes (non-object, or missing/wrong-typed `id`/`time`/
+/// `value`/`easing` — all four are TS-required,
+/// `graphic-templates/types.ts:228-234`) drop at their own level,
+/// mirroring the mask-keyframe salvage in
+/// [`deserialize_lenient_mask_keyframes`]. A parameter with a
+/// present array keeps its id even when every keyframe dropped
+/// (empty list preserved).
+fn deserialize_lenient_graphic_param_keyframes<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, Vec<GraphicParamKeyframe>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Object(map)) => {
+            let mut kept: BTreeMap<String, Vec<GraphicParamKeyframe>> = BTreeMap::new();
+            for (parameter_id, entries) in map {
+                if let Value::Array(entries) = entries {
+                    let keyframes = entries
+                        .into_iter()
+                        .filter_map(|entry| {
+                            serde_json::from_value::<GraphicParamKeyframe>(entry).ok()
+                        })
+                        .collect();
+                    kept.insert(parameter_id, keyframes);
+                }
+            }
+            Some(kept)
+        }
+        _ => None,
+    })
 }
 
 /// Lenient `Project.masks` deserializer (T2599 STOP A): absent is
@@ -432,6 +526,52 @@ where
     let value = Option::<Value>::deserialize(deserializer)?;
     Ok(match value {
         Some(v @ Value::Object(_)) => serde_json::from_value::<ClipColorGrading>(v).ok(),
+        _ => None,
+    })
+}
+
+/// Lenient `BeatAnalysis.source_clip_id` deserializer (T2716): absent/
+/// `null`/non-string values yield `None`, dropping only this field
+/// and keeping the rest of the analysis. `sourceClipId` is the one
+/// optional web field (`TimelineBeatAnalysis.sourceClipId?`,
+/// `types/timeline.ts:176`): web readers only equality-check it to
+/// reuse a prior analysis (`AutoEditPanel.tsx:111-112`), so a missing
+/// or mistyped value merely misses that reuse instead of invalidating
+/// the tempo summary. Mirrors
+/// [`deserialize_lenient_mask_handle`]'s field-level drop.
+fn deserialize_lenient_beat_source_clip_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(source_clip_id)) => Some(source_clip_id),
+        _ => None,
+    })
+}
+
+/// Lenient `Timeline.beat_analysis` deserializer (T2716): absent/
+/// `null`/non-object values yield `None`, and an object that fails
+/// [`BeatAnalysis`] validation (missing/wrong-typed `bpm`/
+/// `confidence`/`analyzedAt`) also yields `None` — the whole summary
+/// drops per-object, mirroring
+/// [`deserialize_lenient_color_grading`] and the per-entry multicam
+/// drop above, instead of failing the whole project load. A
+/// well-formed web summary is preserved typed, with unknown keys in
+/// [`BeatAnalysis::extra`], so it round-trips. (The one field-level
+/// salvage inside a kept summary is `sourceClipId`; see
+/// [`deserialize_lenient_beat_source_clip_id`].)
+fn deserialize_lenient_beat_analysis<'de, D>(
+    deserializer: D,
+) -> Result<Option<BeatAnalysis>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(v @ Value::Object(_)) => serde_json::from_value::<BeatAnalysis>(v).ok(),
         _ => None,
     })
 }
@@ -677,8 +817,25 @@ pub struct Project {
     pub motion_instances: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_shaders: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graphic_instances: Option<Vec<Value>>,
+    // Placed graphic templates (`graphicInstances`,
+    // `types/project.ts` `Project.graphicInstances`; web record in
+    // `graphic-templates/types.ts:253-270` — see
+    // [`GraphicInstance`]): one template placed on the timeline with
+    // its own parameter values, expanded on web into ordinary
+    // text/shape/svg clips. Lenient deserializer (T2715):
+    // `null`/non-array -> `None`, malformed entries drop per-entry,
+    // and empty is omitted on serialize. Option-ness is preserved
+    // from the former `Option<Vec<Value>>` carrier (T2598) so absent
+    // reads exactly as before and every `graphic_instances: None`
+    // literal stays valid; the one byte change is a present-but-empty
+    // (or fully-dropped) array collapsing to the absent key on save
+    // (the linked-compositions precedent below).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_graphic_instances",
+        skip_serializing_if = "graphic_instances_none_or_empty"
+    )]
+    pub graphic_instances: Option<Vec<GraphicInstance>>,
     // Live linked compositions (`linkedCompositions`,
     // `types/project.ts:171`; web master record in
     // `linked-comps/types.ts:16-25` — see [`LinkedComposition`]):
@@ -696,9 +853,9 @@ pub struct Project {
     // graphic-template link, NOT a sequence nest: linked instances
     // expand to ordinary text/shape/svg clips and carry no
     // `compound:` media id (see `Clip::nested_sequence_id`). The
-    // `template` payload inside each entry and `graphic_instances`
-    // above stay verbatim `Value` — GraphicTemplate typing is
-    // STOP-reported at T2688 (see [`LinkedComposition`]).
+    // `template` payload inside each entry is a typed
+    // [`GraphicTemplate`] and `graphic_instances` above are typed
+    // [`GraphicInstance`]s (both T2715; see [`LinkedComposition`]).
     #[serde(
         default,
         deserialize_with = "deserialize_lenient_linked_compositions",
@@ -861,6 +1018,29 @@ impl Project {
     pub fn list_linked_compositions(&self) -> &[LinkedComposition] {
         self.linked_compositions.as_deref().unwrap_or(&[])
     }
+
+    /// Stored graphic instance with `instance_id`, in stored order,
+    /// or `None` when `graphic_instances` is absent/empty or has no
+    /// such id (web `getGraphicInstance`,
+    /// `graphic-templates/instances.ts:52-54`: exact `id` match, no
+    /// trimming). Read-only carrier getter: expansion into ordinary
+    /// text/shape/svg clips (web `expandGraphicInstance`,
+    /// `graphic-templates/expand.ts:558`), instance reconcile and
+    /// linked-master mirroring are app wiring, STOP-report at
+    /// T2715 — not done here. Pure.
+    pub fn get_graphic_instance(&self, instance_id: &str) -> Option<&GraphicInstance> {
+        self.graphic_instances
+            .as_ref()?
+            .iter()
+            .find(|instance| instance.id == instance_id)
+    }
+
+    /// All stored graphic instances in stored order (web
+    /// `listGraphicInstances`, `instances.ts:48-50`): an empty slice
+    /// when `graphic_instances` is absent. Pure.
+    pub fn list_graphic_instances(&self) -> &[GraphicInstance] {
+        self.graphic_instances.as_deref().unwrap_or(&[])
+    }
 }
 
 /// Masks stored for `clip_id` (T2599 STOP A): the free-function
@@ -880,6 +1060,18 @@ pub fn get_linked_composition<'a>(
     composition_id: &str,
 ) -> Option<&'a LinkedComposition> {
     project.get_linked_composition(composition_id)
+}
+
+/// Graphic instance with `instance_id` (T2715): the free-function
+/// spelling of [`Project::get_graphic_instance`], mirroring web
+/// `getGraphicInstance(project, instanceId)`
+/// (`graphic-templates/instances.ts:52-54`) — exact `id` match,
+/// `None` when absent or unknown. Pure.
+pub fn get_graphic_instance<'a>(
+    project: &'a Project,
+    instance_id: &str,
+) -> Option<&'a GraphicInstance> {
+    project.get_graphic_instance(instance_id)
 }
 
 /// Lift legacy `compoundClips` entries into stored sequences
@@ -1216,39 +1408,460 @@ pub struct MaskKeyframe {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// `GRAPHIC_TEMPLATE_SCHEMA_VERSION` from
+/// `graphic-templates/types.ts:18`: the on-wire `GraphicTemplate`
+/// schema version every current web writer emits.
+pub const GRAPHIC_TEMPLATE_SCHEMA_VERSION: i64 = 1;
+
+/// `GraphicTemplate` from `graphic-templates/types.ts:210-225`
+/// (T2715): a self-contained, serializable stack of
+/// [`GraphicLayer`]s on a fixed design frame plus its exposed
+/// [`GraphicParameter`] definitions, carried whole by
+/// [`LinkedComposition::template`] and by every
+/// [`GraphicInstance::template`]. Unknown template keys round-trip
+/// in `extra`.
+///
+/// All TS-required fields are required here (no defaults invented:
+/// every web writer emits all of them — `validateGraphicTemplate`
+/// rebuilds a normalised template carrying every field before
+/// insert, `graphic-templates/validate.ts:557-571`, and built-in /
+/// grouped / MOGRT-imported templates go through the same rebuild).
+/// A malformed layer or parameter therefore fails the whole
+/// template, and the enclosing linked-composition / graphic-instance
+/// entry then drops per-entry at load (see
+/// [`deserialize_lenient_linked_compositions`] /
+/// [`deserialize_lenient_graphic_instances`]); there is no per-layer
+/// salvage, so a partially-corrupt template never renders silently
+/// reshaped. `schema_version` is stored verbatim: the web
+/// newer-than-supported rejection (`validate.ts:523-529`) is
+/// import/validation wiring, NOT ported here — a future-version
+/// template round-trips in this carrier instead of being rejected.
+/// Union spellings (`category`, layer `kind`, parameter `type`,
+/// motion `type`, pin `edge`, keyframe `anchor`/`property`, preset,
+/// easing) are kept as verbatim `String`s (the mask/`Keyframe`
+/// precedent): unknown future spellings round-trip and are
+/// interpreted by whichever consumer eventually expands instances.
+/// Web validation proper (limits, colour/`svgIsSafe` checks,
+/// parameter-to-layer cross-references, `validate.ts` whole) is app
+/// wiring, STOP-report at T2715 — this carrier is serde shape only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicTemplate {
+    /// `GraphicTemplate.schemaVersion`
+    /// ([`GRAPHIC_TEMPLATE_SCHEMA_VERSION`] today).
+    pub schema_version: i64,
+    pub id: String,
+    pub name: String,
+    /// `GraphicTemplateCategory` on web:
+    /// `"lower-third" | "title" | "callout" | "end-card" | "custom"`
+    /// (kept as its TS string spelling — see the struct docs).
+    pub category: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    /// Default clip length in seconds.
+    pub duration: f64,
+    /// Layers bottom to top (index 0 is painted first).
+    pub layers: Vec<GraphicLayer>,
+    pub parameters: Vec<GraphicParameter>,
+    /// Author-pinned protected durations in seconds; absent stays
+    /// absent (web omits them unless authored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outro_duration: Option<f64>,
+    /// Unknown template keys (newer web writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicLayer` from `graphic-templates/types.ts:132-156`
+/// (T2715): one layer of a [`GraphicTemplate`]'s stack. Web does
+/// NOT model this as a discriminated union — it is one struct
+/// carrying `kind` plus one optional payload per kind (`text`/
+/// `shape`/`svg`/`image`) and the shared placement/animation
+/// fields — so this carrier mirrors that struct (a Rust enum would
+/// need custom serde to keep the wire shape and could not represent
+/// a layer carrying a stray payload of another kind). Meta fields
+/// (`id`/`name`/`kind`/`visible`/`x`/`y`/`width`/`height`/
+/// `rotation`/`opacity`) are TS-required and required here: web
+/// writers emit all ten (the `validate.ts:362-373` rebuild, with
+/// its fallbacks for hand-made input). `pin`/`motionIn`/
+/// `motionOut`/`keyframes`/`textAnimation` are the bounded small
+/// shapes below and are typed.
+///
+/// Payload grading (documented halfway, T2715): `text` and `shape`
+/// get typed containers ([`GraphicTextContent`]/
+/// [`GraphicShapeContent`]) but their `style` stays `Value` —
+/// text style is `Partial<TextStyle>` on web (`types.ts:76`), and
+/// the native [`TextStyle`] fills every absent field with a default
+/// (`DEFAULT_TEXT_STYLE`), which would invent keys (and override
+/// the template's own defaults) on a partial style; shape style is
+/// `Partial<ShapeStyle>` (`types.ts:83`) and `ShapeStyle` is not
+/// ported in this module ([`ShapeClip::style`] is `Value` on the
+/// same grounds). `runs` stays `Value` (`TextRun[]` not ported;
+/// [`TextClip`] `runs` precedent). `svg`/`image` payloads stay
+/// verbatim `Value` inside their fields at T2715 (documented
+/// halfway: `GraphicSvgContent`/`GraphicImageContent`,
+/// `types.ts:86-98`, are small but untyped here; a follow-up can
+/// type them without touching the rest of this carrier).
+/// Unknown layer keys round-trip in `extra`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicLayer {
+    pub id: String,
+    pub name: String,
+    /// `GraphicLayerKind` on web: `"text" | "shape" | "svg" |
+    /// "image"` (kept as its TS string spelling — see
+    /// [`GraphicTemplate`] docs).
+    pub kind: String,
+    pub visible: bool,
+    /// Box centre in design pixels.
+    pub x: f64,
+    /// Box centre in design pixels.
+    pub y: f64,
+    /// Box size in design pixels (text uses it for alignment/pinning).
+    pub width: f64,
+    /// Box size in design pixels.
+    pub height: f64,
+    pub rotation: f64,
+    pub opacity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<GraphicLayerPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_in: Option<GraphicMotion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_out: Option<GraphicMotion>,
+    /// Raw keyframes from grouped clips; replaces the motion preset
+    /// on the properties it animates. Absent stays absent (web
+    /// omits the key when empty, `validate.ts:386-387`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframes: Option<Vec<GraphicLayerKeyframe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_animation: Option<GraphicTextAnimation>,
+    /// Text payload (text layers); see the struct docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<GraphicTextContent>,
+    /// Shape payload (shape layers); see the struct docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<GraphicShapeContent>,
+    /// Svg payload (svg layers), verbatim `Value` at T2715 (see the
+    /// struct docs for the halfway grading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<Value>,
+    /// Image payload (image layers), verbatim `Value` at T2715
+    /// (see the struct docs for the halfway grading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Value>,
+    /// Unknown layer keys (newer web writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicTextContent` from `graphic-templates/types.ts:74-79`:
+/// the `text` payload of a text [`GraphicLayer`]. `style` is
+/// `Partial<TextStyle>` on web and stays verbatim `Value` here (see
+/// [`GraphicLayer`] docs); it is `Option` so a hand-made layer
+/// omitting it round-trips absent instead of inventing a style or
+/// dropping the enclosing template (web's normaliser writes `{}`
+/// for undefined, `validate.ts:257`). `runs` is `TextRun[]`,
+/// verbatim `Value` (not ported; absent stays absent). `text` is
+/// TS-required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicTextContent {
+    pub text: String,
+    /// `Partial<TextStyle>` payload, verbatim (see the struct docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Value>,
+    /// `TextRun[]` rich-text runs; not yet ported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Value>,
+    /// Unknown text-payload keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicShapeContent` from `graphic-templates/types.ts:81-84`:
+/// the `shape` payload of a shape [`GraphicLayer`]. `shape_type`
+/// is the `ShapeType` union kept as its verbatim string spelling;
+/// `style` is `Partial<ShapeStyle>`, verbatim `Value` (not ported;
+/// absent stays absent — same leniency as
+/// [`GraphicTextContent::style`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicShapeContent {
+    pub shape_type: String,
+    /// `Partial<ShapeStyle>` payload, verbatim (see the struct docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Value>,
+    /// Unknown shape-payload keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicLayerPin` from `graphic-templates/types.ts:69-72`: the
+/// responsive pin of a [`GraphicLayer`] on each axis (either axis
+/// may be absent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicLayerPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal: Option<GraphicAxisPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<GraphicAxisPin>,
+    /// Unknown pin keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicAxisPin` from `graphic-templates/types.ts:62-67`: a
+/// responsive pin on one axis. `to` is `"frame"` or a layer id
+/// (kept as the verbatim string spelling); `edge` is
+/// `"start" | "end" | "center"` on web.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicAxisPin {
+    pub edge: String,
+    pub to: String,
+    /// Design pixels between the layer edge and the target edge.
+    pub offset: f64,
+    /// Unknown axis-pin keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicMotion` from `graphic-templates/types.ts:45-53`: an
+/// intro (anchored to the clip start) or outro (anchored to the
+/// clip end) move. `type` is the `GraphicMotionType` union kept as
+/// its verbatim string spelling; `distance` is design pixels and
+/// `easing` an `EasingType`, both absent unless authored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicMotion {
+    #[serde(rename = "type")]
+    pub motion_type: String,
+    /// Seconds from the clip start (intro) / before the clip end
+    /// (outro) before the move begins.
+    pub delay: f64,
+    pub duration: f64,
+    /// Slide distance in design pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easing: Option<String>,
+    /// Unknown motion keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicLayerKeyframe` from `graphic-templates/types.ts:114-120`:
+/// a raw keyframe carried over from an ordinary clip. `anchor` is
+/// `"start" | "end"` and `property` a `GraphicKeyframeProperty`
+/// (`"position.x" | "position.y" | "scale.x" | "scale.y" |
+/// "rotation" | "opacity"`); both kept as verbatim strings. All
+/// five fields are TS-required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicLayerKeyframe {
+    pub time: f64,
+    pub anchor: String,
+    pub property: String,
+    pub value: f64,
+    pub easing: String,
+    /// Unknown keyframe keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicTextAnimation` from `graphic-templates/types.ts:123-130`:
+/// a text entrance/exit preset carried over from a text clip.
+/// `preset` is a `TextAnimationPreset` kept as its verbatim string
+/// spelling; `params` is `Partial<TextAnimationParams>`, verbatim
+/// `Value` (not ported; absent stays absent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicTextAnimation {
+    pub preset: String,
+    pub in_duration: f64,
+    pub out_duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stagger: Option<f64>,
+    /// `"character" | "word" | "line"` on web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// `Partial<TextAnimationParams>` payload, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    /// Unknown text-animation keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicParameter` from `graphic-templates/types.ts:197-208`
+/// (T2715): one exposed control of a [`GraphicTemplate`].
+/// `type` is the `GraphicParamType` union kept as its verbatim
+/// string spelling. `default_value` is the `GraphicParamValue`
+/// union (`string | number | boolean | {x, y}` position point,
+/// `types.ts:191-195`) preserved verbatim as `Value` — the union
+/// is deliberately NOT split into a Rust enum here, so any future
+/// member shape round-trips (the `font_weight: Value` precedent).
+/// `min`/`max`/`step`/`options`/`group` are absent unless authored
+/// (web omits them the same way, `validate.ts:500-511`); `targets`
+/// is TS-required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicParameter {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(rename = "type")]
+    pub param_type: String,
+    /// `GraphicParamValue` union (string/number/bool/`{x, y}`),
+    /// preserved verbatim as `Value`.
+    pub default_value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    pub targets: Vec<GraphicParamTarget>,
+    /// Unknown parameter keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicParamTarget` from `graphic-templates/types.ts:186-189`:
+/// one layer property a [`GraphicParameter`] drives. `property`
+/// is a `GraphicParamProperty` kept as its verbatim string
+/// spelling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicParamTarget {
+    pub layer_id: String,
+    pub property: String,
+    /// Unknown target keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicInstance` from `graphic-templates/types.ts:253-270`
+/// (T2715): a [`GraphicTemplate`] placed on the timeline with its
+/// own parameter values, stored project-level on
+/// [`Project::graphic_instances`]. There is no `templateId` field
+/// on the wire: the full template travels embedded in `template`
+/// (kept equal to the master by linked-comps on web). `values` is
+/// the per-instance `GraphicParamValue` map (`types.ts:260`),
+/// preserved verbatim as `Value`s (union shapes round-trip even if
+/// a future member appears). The optional fields
+/// (`linkedCompositionId` — the live linked composition this
+/// instance mirrors; `paramKeyframes` — keyframes of exposed
+/// number/slider parameters by parameter id, salvaged leniently,
+/// see [`deserialize_lenient_graphic_param_keyframes`]; `bake` —
+/// Render-and-Replace state) stay absent when absent. All other
+/// fields are TS-required (web writers emit all of them,
+/// `graphic-templates/instances.ts:231-239`), so an entry missing
+/// or mistyping any of them drops per-entry at load; expansion
+/// into ordinary clips, reconcile and linked mirroring are app
+/// wiring, STOP-report at T2715. Unknown instance keys round-trip
+/// in `extra`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicInstance {
+    pub id: String,
+    pub name: String,
+    pub track_id: String,
+    /// Seconds from the timeline start.
+    pub start_time: f64,
+    pub duration: f64,
+    /// The embedded [`GraphicTemplate`] (full copy, not a reference).
+    pub template: GraphicTemplate,
+    /// Parameter values by parameter id; each value is a
+    /// `GraphicParamValue` union member preserved verbatim.
+    pub values: BTreeMap<String, Value>,
+    /// Live linked composition this instance mirrors
+    /// ([`Project::linked_compositions`]); absent for plain
+    /// instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_composition_id: Option<String>,
+    /// Keyframes of exposed number/slider parameters, by parameter
+    /// id. Malformed entries salvage per-keyframe (see the lenient
+    /// deserializer); absent stays absent.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_graphic_param_keyframes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub param_keyframes: Option<BTreeMap<String, Vec<GraphicParamKeyframe>>>,
+    /// Present while the instance is rendered to a media clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bake: Option<GraphicBake>,
+    /// Unknown instance keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicParamKeyframe` from `graphic-templates/types.ts:228-234`:
+/// one keyframe of an exposed (master) parameter, in seconds from
+/// the instance start. All four fields are TS-required; a
+/// malformed keyframe drops at its own level (see
+/// [`deserialize_lenient_graphic_param_keyframes`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicParamKeyframe {
+    pub id: String,
+    /// Seconds after the instance start.
+    pub time: f64,
+    pub value: f64,
+    pub easing: String,
+    /// Unknown param-keyframe keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `GraphicBake` from `graphic-templates/types.ts:241-250`:
+/// Render-and-Replace state of a linked-composition instance: the
+/// instance is represented on the timeline by one ordinary media
+/// clip (`clip_id`) until "Restore Unrendered" puts the live
+/// layers back. Present on [`GraphicInstance::bake`] only while
+/// baked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicBake {
+    pub media_id: String,
+    pub clip_id: String,
+    /// Track the live layers sat on, so Restore puts them back there.
+    pub original_track_id: String,
+    /// The rendered clip's track was created by Render and Replace.
+    pub created_track: bool,
+    /// `LinkedComposition.revision` that was rendered; a later edit
+    /// makes the render stale.
+    pub revision: i64,
+    /// Unknown bake keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// `LinkedComposition` from `linked-comps/types.ts:16-25`: the
 /// MASTER record of a live linked composition (web Dynamic Link),
 /// stored project-level on [`Project::linked_compositions`]
 /// (`types/project.ts:171`). It is a distinct master record, not a
 /// `{id, templateId, version}` reference: `template` carries the
-/// full master `GraphicTemplate`, and linked `GraphicInstance`s
-/// (web `graphic-templates/types.ts:253-270`, native
-/// `graphic_instances` still untyped) carry an equal copy kept in
-/// step by web `editLinkedComposition` (`linked-comps.ts:295-322`).
-/// Unknown keys (and unknown keys inside the `template` payload)
-/// round-trip — the former in `extra`, the latter inside the
-/// verbatim payload.
-///
-/// `template` stays verbatim `Value` (T2688 STOP-report):
-/// `GraphicTemplate` (`graphic-templates/types.ts:210-225`) is not a
-/// small shape — its `GraphicLayer`s carry partial `TextStyle`/
-/// `ShapeStyle` contents, svg/image payloads, pins, motion and
-/// keyframes, and its `GraphicParameter`s carry union defaults
-/// (`graphic-templates/types.ts:45-208`) — and no native code yet
-/// interacts with the payload (the `graphic_instances` carrier is
-/// still `Option<Vec<Value>>` with no reader of
-/// `linkedCompositionId`). Typing the template here alone would be
-/// a half-model; porting `GraphicTemplate` + `GraphicInstance`
-/// together is the follow-up. Until then the payload round-trips
-/// verbatim, exactly as it did under the former `Vec<Value>`
-/// carrier (T2598).
+/// full master [`GraphicTemplate`] (typed at T2715, together with
+/// [`GraphicInstance`]), and linked `GraphicInstance`s carry an
+/// equal copy kept in step by web `editLinkedComposition`
+/// (`linked-comps.ts:295-322`). Unknown keys (at this level and
+/// inside the template) round-trip in the respective `extra`s.
 ///
 /// All six web fields are required (no defaults invented: every web
 /// writer emits all six — `makeComposition`,
 /// `linked-comps.ts:102-112` sets `revision: 1` and both timestamps
 /// to `Date.now()` — and no web load repair for this field is
-/// evidenced), so an entry missing or mistyping any of them drops
-/// per-entry at load (see
+/// evidenced), so an entry missing or mistyping any of them (or
+/// carrying a malformed `template`) drops per-entry at load (see
 /// [`deserialize_lenient_linked_compositions`]).
 /// `created_at`/`modified_at` are epoch milliseconds; `revision`
 /// starts at `1` and is bumped by every master edit
@@ -1258,10 +1871,8 @@ pub struct MaskKeyframe {
 pub struct LinkedComposition {
     pub id: String,
     pub name: String,
-    /// The master `GraphicTemplate` payload, verbatim `Value`
-    /// (an object on web; see the struct docs for why it is not yet
-    /// a typed struct).
-    pub template: Value,
+    /// The master [`GraphicTemplate`] (full copy, not a reference).
+    pub template: GraphicTemplate,
     /// Epoch milliseconds (`LinkedComposition.createdAt`).
     pub created_at: i64,
     /// Epoch milliseconds (`LinkedComposition.modifiedAt`).
@@ -1370,9 +1981,16 @@ pub struct Timeline {
     pub markers: Vec<Marker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_markers: Option<Vec<TimelineBeatMarker>>,
-    /// `TimelineBeatAnalysis`; not yet ported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beat_analysis: Option<Value>,
+    /// Typed beat-analysis summary (`TimelineBeatAnalysis`; see
+    /// [`BeatAnalysis`], T2716). Lenient deserializer: a malformed
+    /// summary drops to `None` instead of failing the load, and an
+    /// absent/`null` summary stays absent (omitted on serialize).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_beat_analysis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub beat_analysis: Option<BeatAnalysis>,
     /// `"color" | "blur"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_fill_mode: Option<String>,
@@ -1558,6 +2176,79 @@ pub struct TimelineBeatMarker {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+
+/// `TimelineBeatAnalysis` from `types/timeline.ts:173-178`: the
+/// persisted one-summary-per-timeline record of a beat analysis —
+/// how fast (`bpm`), how sure (`confidence`), on which clip
+/// (`sourceClipId`, when known) and when (`analyzedAt`, epoch
+/// milliseconds). The T2716 typed carrier replacing the former
+/// verbatim `Option<Value>` on [`Timeline::beat_analysis`]; unknown
+/// keys round-trip in the flattened `extra`.
+///
+/// This is deliberately NOT the web engine's transient
+/// `BeatAnalysisResult` (`audio/beat-detection-engine.ts:13-19`:
+/// `bpm`/`confidence`/`beats`/`duration`/`downbeats`). Web bridges
+/// split that result at analysis time: the grid persists as
+/// [`TimelineBeatMarker`]s on [`Timeline::beat_markers`]
+/// (`beat-sync-bridge.ts:224-235`, `convertToBeatMarkers`) and only
+/// this summary persists here (`beat-sync-bridge.ts:101-106`,
+/// `149-154`, `197-202`:
+/// `{bpm: result.bpm, confidence: result.confidence, sourceClipId,
+/// analyzedAt: Date.now()}`; the manual-grid writer at `:254-258`
+/// omits `sourceClipId`). So `beats`/`downbeats`/`duration` are not
+/// fields here — if a hand-edited/engine-shaped file nevertheless
+/// carries them, they round-trip verbatim in `extra`, uninterpreted.
+///
+/// Required vs optional follows the web writers: every writer emits
+/// `bpm`, `confidence` and `analyzedAt` (no web load repair or
+/// normalisation for this field is evidenced in
+/// `storage/project-serializer.ts`), so those three are required —
+/// missing or wrong-typed, the whole summary drops to `None` at load
+/// (see [`deserialize_lenient_beat_analysis`]) instead of inventing a
+/// default tempo or confidence. `source_clip_id` alone is optional
+/// (`sourceClipId?`): absent/`null`/non-string drops just that field
+/// (see [`deserialize_lenient_beat_source_clip_id`]). Values are
+/// stored raw: range sanity (positive bpm, confidence `0..=1`)
+/// belongs to the detection/UI layers, as with
+/// [`ClipColorGrading`].
+///
+/// Carrier only (T2716 boundary): nothing here detects beats or
+/// writes this field. Producing a summary — decoding audio, running
+/// detection (`crate::markers::detect_beats` /
+/// `crate::markers::beats_from_times` are the pure cores), setting
+/// `beat_markers` from the grid, and stamping `bpm`/`confidence`/
+/// `source_clip_id`/`analyzed_at` (now) here — is app-worker wiring
+/// (STOP-report at T2716; cf. `markers.rs` module docs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeatAnalysis {
+    /// Tempo in beats per minute (`TimelineBeatAnalysis.bpm`).
+    pub bpm: f64,
+    /// Detection confidence (`TimelineBeatAnalysis.confidence`);
+    /// web manual grids write `1`.
+    pub confidence: f64,
+    /// Clip the analysis ran on (`TimelineBeatAnalysis.sourceClipId`);
+    /// absent on manual grids and when the source is unknown.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_beat_source_clip_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_clip_id: Option<String>,
+    /// When the analysis ran, epoch milliseconds
+    /// (`TimelineBeatAnalysis.analyzedAt`; web writers use
+    /// `Date.now()`).
+    pub analyzed_at: i64,
+    /// Unknown summary keys (newer web writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Alias spelling of [`BeatAnalysis`] under its web type name
+/// (`TimelineBeatAnalysis`, `types/timeline.ts:173-178`), mirroring
+/// [`TimelineBeatMarker`]'s naming. Both names denote the same
+/// carrier.
+pub type TimelineBeatAnalysis = BeatAnalysis;
 
 /// `Track` from `types/timeline.ts`. `type` is a legacy hint retained for
 /// older readers; new code must resolve behaviour from the clips.
@@ -4998,7 +5689,19 @@ mod tests {
               "nestedInstances": [{"id": "nest-1", "compoundClipId": "seq-2"}],
               "linkedCompositions": [{
                 "id": "link-1", "name": "Lower third",
-                "template": {"id": "tpl-1", "futureTemplateKey": 1},
+                "template": {
+                  "schemaVersion": 1, "id": "tpl-1", "name": "Lower third",
+                  "category": "lower-third", "description": "", "tags": [],
+                  "duration": 4,
+                  "layers": [{
+                    "id": "title", "name": "title", "kind": "text",
+                    "visible": true, "x": 960, "y": 540,
+                    "width": 400, "height": 100, "rotation": 0, "opacity": 1,
+                    "text": {"text": "Hello", "style": {"fontFamily": "Inter"}}
+                  }],
+                  "parameters": [],
+                  "futureTemplateKey": 1
+                },
                 "createdAt": 1, "modifiedAt": 2, "revision": 3
               }]
             }"##,
@@ -5032,10 +5735,10 @@ mod tests {
             Some(["seq_main".to_string(), "seq-2".to_string()].as_slice())
         );
         // Verbatim carriers: compound projection and nest instances.
-        // The linked-composition master is typed since T2688 except
-        // its `template` payload, which stays verbatim `Value` (the
-        // minimal `{"id": ..., "futureTemplateKey": ...}` object here
-        // is kept as-is — no GraphicTemplate validation at this layer).
+        // The linked-composition master is typed since T2688 and its
+        // `template` payload is a typed `GraphicTemplate` since
+        // T2715 (the unknown `futureTemplateKey` is kept in the
+        // template's `extra`).
         assert_eq!(project.compound_clips.as_ref().expect("compoundClips").len(), 1);
         assert_eq!(project.nested_instances.as_ref().expect("nestedInstances").len(), 1);
         let linked = project.linked_compositions.as_ref().expect("linkedCompositions");
@@ -5045,8 +5748,11 @@ mod tests {
         assert_eq!(linked[0].created_at, 1);
         assert_eq!(linked[0].modified_at, 2);
         assert_eq!(linked[0].revision, 3);
-        assert_eq!(linked[0].template["id"], serde_json::json!("tpl-1"));
-        assert_eq!(linked[0].template["futureTemplateKey"], serde_json::json!(1));
+        assert_eq!(linked[0].template.id, "tpl-1");
+        assert_eq!(
+            linked[0].template.extra.get("futureTemplateKey"),
+            Some(&serde_json::json!(1))
+        );
 
         // Named fields win over the flattened `extra` (no duplicate
         // keys on re-serialize), and the whole project round-trips.
@@ -5421,8 +6127,30 @@ mod tests {
     // T2688 linked-composition carrier tests. Web shape:
     // `LinkedComposition` (`linked-comps/types.ts:16-25`), stored
     // project-level (`types/project.ts:171`); its `template` is a
-    // full `GraphicTemplate` (`graphic-templates/types.ts:210-225`)
-    // kept verbatim `Value` here (STOP-report in the struct docs).
+    // full `GraphicTemplate` (`graphic-templates/types.ts:210-225`),
+    // typed at T2715 (see [`GraphicTemplate`]).
+
+    /// Minimal well-formed web `GraphicTemplate` (every TS-required
+    /// field, one text layer, no parameters) under `id`, as a
+    /// `Value` for embedding in project JSON fixtures.
+    fn web_fixture_graphic_template(id: &str) -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "id": id,
+            "name": "Lower third",
+            "category": "lower-third",
+            "description": "",
+            "tags": [],
+            "duration": 4,
+            "layers": [{
+                "id": "title", "name": "title", "kind": "text",
+                "visible": true, "x": 960, "y": 540,
+                "width": 400, "height": 100, "rotation": 0, "opacity": 1,
+                "text": {"text": "Hello", "style": {"fontFamily": "Inter"}}
+            }],
+            "parameters": []
+        })
+    }
     fn project_json_with_linked_compositions(linked: Value) -> Value {
         let mut document = serde_json::to_value(test_project()).expect("serialize base");
         document
@@ -5440,8 +6168,7 @@ mod tests {
     /// Web-fixture linked compositions: a full master whose
     /// `template` is a complete web `GraphicTemplate` (shape + text
     /// layers, exposed parameters), plus a second master carrying an
-    /// unknown key and a minimal template object (kept verbatim —
-    /// the payload is not validated at this layer, T2688 STOP).
+    /// unknown key and a minimal (but well-formed) template.
     fn web_fixture_linked_compositions() -> Value {
         serde_json::json!([
             {
@@ -5498,7 +6225,7 @@ mod tests {
             {
                 "id": "lcomp_2",
                 "name": "End card",
-                "template": {"id": "tpl-2"},
+                "template": web_fixture_graphic_template("tpl-2"),
                 "createdAt": 1700000002000,
                 "modifiedAt": 1700000002000,
                 "revision": 1,
@@ -5520,38 +6247,41 @@ mod tests {
         assert_eq!(first.modified_at, 1700000001000);
         assert_eq!(first.revision, 3);
         assert!(first.extra.is_empty());
-        // The GraphicTemplate payload travels verbatim `Value`
-        // (T2688 STOP): every web key survives untouched.
-        assert_eq!(first.template["schemaVersion"], serde_json::json!(1));
-        assert_eq!(first.template["id"], serde_json::json!("linked-template_1"));
-        assert_eq!(first.template["category"], serde_json::json!("lower-third"));
-        assert_eq!(first.template["duration"], serde_json::json!(4));
-        assert_eq!(first.template["layers"].as_array().expect("layers").len(), 2);
-        assert_eq!(first.template["layers"][0]["kind"], serde_json::json!("shape"));
+        // The GraphicTemplate payload is typed since T2715: every
+        // web field lands on its typed carrier (partial styles stay
+        // verbatim `Value` inside the layer payloads), and the
+        // unknown template key survives in `extra`.
+        let template = &first.template;
+        assert_eq!(template.schema_version, GRAPHIC_TEMPLATE_SCHEMA_VERSION);
+        assert_eq!(template.id, "linked-template_1");
+        assert_eq!(template.category, "lower-third");
+        assert_eq!(template.duration, 4.0);
+        assert_eq!(template.layers.len(), 2);
+        assert_eq!(template.layers[0].kind, "shape");
+        let shape = template.layers[0].shape.as_ref().expect("shape payload");
+        assert_eq!(shape.shape_type, "rectangle");
+        let shape_style = shape.style.as_ref().expect("shape style");
+        assert_eq!(shape_style["fill"]["color"], serde_json::json!("#14b8a6"));
+        let text = template.layers[1].text.as_ref().expect("text payload");
+        assert_eq!(text.text, "Hello");
+        let text_style = text.style.as_ref().expect("text style");
+        assert_eq!(text_style["fontWeight"], serde_json::json!(700));
+        assert_eq!(template.parameters.len(), 2);
+        assert_eq!(template.parameters[0].default_value, serde_json::json!("Hello"));
+        assert_eq!(template.parameters[1].param_type, "slider");
+        assert_eq!(template.parameters[1].min, Some(0.0));
+        assert_eq!(template.parameters[1].targets[0].property, "opacity");
         assert_eq!(
-            first.template["layers"][0]["shape"]["style"]["fill"]["color"],
-            serde_json::json!("#14b8a6")
+            template.extra.get("futureTemplateField"),
+            Some(&serde_json::json!({"x": 1}))
         );
-        assert_eq!(first.template["layers"][1]["text"]["text"], serde_json::json!("Hello"));
-        assert_eq!(
-            first.template["layers"][1]["text"]["style"]["fontWeight"],
-            serde_json::json!(700)
-        );
-        assert_eq!(first.template["parameters"].as_array().expect("parameters").len(), 2);
-        assert_eq!(
-            first.template["parameters"][0]["defaultValue"],
-            serde_json::json!("Hello")
-        );
-        assert_eq!(
-            first.template["parameters"][1]["targets"][0]["property"],
-            serde_json::json!("opacity")
-        );
-        assert_eq!(first.template["futureTemplateField"], serde_json::json!({"x": 1}));
 
         let second = &linked[1];
         assert_eq!(second.id, "lcomp_2");
         assert_eq!(second.revision, 1);
-        assert_eq!(second.template, serde_json::json!({"id": "tpl-2"}));
+        assert_eq!(second.template.id, "tpl-2");
+        assert_eq!(second.template.layers.len(), 1);
+        assert!(second.template.parameters.is_empty());
         assert_eq!(
             second.extra.get("futureLinkedField"),
             Some(&serde_json::json!(true))
@@ -5652,7 +6382,7 @@ mod tests {
         let good = |id: &str| {
             serde_json::json!({
                 "id": id, "name": "Lower third",
-                "template": {"id": "tpl-1"},
+                "template": web_fixture_graphic_template("tpl-1"),
                 "createdAt": 10, "modifiedAt": 20, "revision": 2
             })
         };
@@ -5694,6 +6424,725 @@ mod tests {
         let reparsed: Project =
             serde_json::from_str(&json).expect("re-parse serialized project");
         assert_eq!(reparsed, parsed);
+    }
+
+    // T2715 graphic-instance carrier tests. Web shape:
+    // `GraphicInstance` (`graphic-templates/types.ts:253-270`) with
+    // its embedded `GraphicTemplate` (`types.ts:210-225`), stored
+    // project-level (`Project.graphicInstances`).
+    fn project_json_with_graphic_instances(instances: Value) -> Value {
+        let mut document = serde_json::to_value(test_project()).expect("serialize base");
+        document
+            .as_object_mut()
+            .expect("project object")
+            .insert("graphicInstances".to_string(), instances);
+        document
+    }
+
+    fn project_with_graphic_instances(instances: Value) -> Project {
+        serde_json::from_value(project_json_with_graphic_instances(instances))
+            .expect("project with graphicInstances must parse")
+    }
+
+    /// Web-fixture graphic instances: a linked instance whose
+    /// template exercises every layer payload kind, pins, motions,
+    /// layer keyframes, a text animation, all parameter value union
+    /// members and an exposed-parameter keyframe set with malformed
+    /// entries mixed in (lenient salvage), plus a plain minimal
+    /// instance with none of the optional fields.
+    fn web_fixture_graphic_instances() -> Value {
+        serde_json::json!([
+            {
+                "id": "graphic_1",
+                "name": "Lower third",
+                "trackId": "trk-graphics",
+                "startTime": 2,
+                "duration": 4,
+                "template": {
+                    "schemaVersion": 1,
+                    "id": "tpl-lower-third",
+                    "name": "Lower third",
+                    "category": "lower-third",
+                    "description": "Brand lower third",
+                    "tags": ["brand", "title"],
+                    "duration": 5,
+                    "introDuration": 0.5,
+                    "outroDuration": 0.25,
+                    "layers": [
+                        {
+                            "id": "bar", "name": "bar", "kind": "shape",
+                            "visible": true, "x": 960, "y": 700,
+                            "width": 600, "height": 20, "rotation": 0,
+                            "opacity": 1,
+                            "pin": {
+                                "horizontal": {"edge": "start", "to": "frame", "offset": 110},
+                                "vertical": {"edge": "end", "to": "frame", "offset": 40}
+                            },
+                            "motionIn": {"type": "wipe-right", "delay": 0.05, "duration": 0.5, "easing": "easeOutCubic"},
+                            "motionOut": {"type": "fade", "delay": 0.1, "duration": 0.4, "distance": 60},
+                            "keyframes": [{
+                                "time": 0, "anchor": "start", "property": "opacity",
+                                "value": 0, "easing": "linear", "futureKfField": true
+                            }],
+                            "shape": {
+                                "shapeType": "rectangle",
+                                "style": { "fill": { "type": "solid", "color": "#14b8a6", "opacity": 1 } }
+                            }
+                        },
+                        {
+                            "id": "title", "name": "title", "kind": "text",
+                            "visible": true, "x": 800, "y": 540,
+                            "width": 400, "height": 100, "rotation": 0,
+                            "opacity": 1,
+                            "textAnimation": {
+                                "preset": "typewriter", "inDuration": 0.8,
+                                "outDuration": 0.3, "stagger": 0.05,
+                                "unit": "character", "params": {"speed": 2}
+                            },
+                            "text": {
+                                "text": "Hello",
+                                "style": { "fontFamily": "Inter", "fontSize": 80, "fontWeight": 700, "color": "#ffffff", "textAlign": "center" },
+                                "runs": [{ "text": "Hello", "style": { "color": "#ffffff" } }]
+                            }
+                        },
+                        {
+                            "id": "logo", "name": "logo", "kind": "svg",
+                            "visible": true, "x": 200, "y": 120,
+                            "width": 120, "height": 120, "rotation": 0,
+                            "opacity": 1,
+                            "svg": {
+                                "svgContent": "<svg viewBox=\"0 0 10 10\"></svg>",
+                                "viewBoxWidth": 10, "viewBoxHeight": 10,
+                                "tintColor": "#14b8a6"
+                            }
+                        },
+                        {
+                            "id": "photo", "name": "photo", "kind": "image",
+                            "visible": false, "x": 1720, "y": 540,
+                            "width": 300, "height": 200, "rotation": 0,
+                            "opacity": 1,
+                            "image": { "src": "data:image/png;base64,iVBORw0KGgo=", "aspect": 1.5 }
+                        }
+                    ],
+                    "parameters": [
+                        {
+                            "id": "headline", "label": "Headline", "group": "Text",
+                            "type": "text", "defaultValue": "Hello",
+                            "targets": [{ "layerId": "title", "property": "text" }]
+                        },
+                        {
+                            "id": "fontSize", "label": "Size", "type": "slider",
+                            "defaultValue": 80, "min": 12, "max": 200, "step": 1,
+                            "targets": [{ "layerId": "title", "property": "fontSize" }]
+                        },
+                        {
+                            "id": "font", "label": "Font", "type": "font",
+                            "defaultValue": "Inter", "options": ["Inter", "Roboto"],
+                            "targets": [{ "layerId": "title", "property": "fontFamily" }]
+                        },
+                        {
+                            "id": "showBar", "label": "Show bar", "type": "checkbox",
+                            "defaultValue": true,
+                            "targets": [{ "layerId": "bar", "property": "visible" }]
+                        },
+                        {
+                            "id": "accent", "label": "Accent", "type": "color",
+                            "defaultValue": "#14b8a6",
+                            "targets": [{ "layerId": "bar", "property": "fill" }]
+                        },
+                        {
+                            "id": "pos", "label": "Position", "type": "position",
+                            "defaultValue": { "x": 960, "y": 700 },
+                            "targets": [{ "layerId": "bar", "property": "position" }]
+                        }
+                    ],
+                    "futureTemplateField": { "x": 1 }
+                },
+                "values": {
+                    "headline": "Hi there",
+                    "fontSize": 96,
+                    "font": "Roboto",
+                    "showBar": false,
+                    "accent": "#22aa66",
+                    "pos": { "x": 100, "y": 200 }
+                },
+                "linkedCompositionId": "lcomp_1",
+                "paramKeyframes": {
+                    "fontSize": [
+                        { "id": "pk1", "time": 0.5, "value": 120, "easing": "linear", "futurePkField": 1 },
+                        42,
+                        { "id": "pk2" }
+                    ],
+                    "notAnArray": "junk",
+                    "alsoBad": null
+                },
+                "futureInstanceField": true
+            },
+            {
+                "id": "graphic_2",
+                "name": "End card",
+                "trackId": "trk-graphics",
+                "startTime": 10,
+                "duration": 4,
+                "template": web_fixture_graphic_template("tpl-2"),
+                "values": {},
+                "bake": {
+                    "mediaId": "media-baked",
+                    "clipId": "clip-baked",
+                    "originalTrackId": "trk-graphics",
+                    "createdTrack": true,
+                    "revision": 3
+                }
+            }
+        ])
+    }
+
+    #[test]
+    fn project_graphic_instances_web_fixture_round_trips_typed() {
+        let project = project_with_graphic_instances(web_fixture_graphic_instances());
+
+        let instances = project.graphic_instances.as_ref().expect("graphicInstances");
+        assert_eq!(instances.len(), 2);
+        let first = &instances[0];
+        assert_eq!(first.id, "graphic_1");
+        assert_eq!(first.name, "Lower third");
+        assert_eq!(first.track_id, "trk-graphics");
+        assert_eq!(first.start_time, 2.0);
+        assert_eq!(first.duration, 4.0);
+        assert_eq!(first.linked_composition_id.as_deref(), Some("lcomp_1"));
+        assert_eq!(first.bake, None);
+        assert_eq!(
+            first.extra.get("futureInstanceField"),
+            Some(&serde_json::json!(true))
+        );
+        // Parameter values: every `GraphicParamValue` union member
+        // preserved verbatim.
+        assert_eq!(first.values.len(), 6);
+        assert_eq!(first.values["headline"], serde_json::json!("Hi there"));
+        assert_eq!(first.values["fontSize"], serde_json::json!(96));
+        assert_eq!(first.values["showBar"], serde_json::json!(false));
+        assert_eq!(first.values["accent"], serde_json::json!("#22aa66"));
+        assert_eq!(first.values["pos"], serde_json::json!({"x": 100, "y": 200}));
+        // Param keyframes: the well-formed keyframe survives (with
+        // its unknown key in `extra`); the non-object entry, the
+        // partial entry and the non-array/null parameters drop at
+        // their own level instead of taking the instance with them.
+        let param_keyframes = first.param_keyframes.as_ref().expect("paramKeyframes");
+        assert_eq!(
+            param_keyframes.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["fontSize"]
+        );
+        let size_keyframes = &param_keyframes["fontSize"];
+        assert_eq!(size_keyframes.len(), 1);
+        assert_eq!(size_keyframes[0].id, "pk1");
+        assert_eq!(size_keyframes[0].time, 0.5);
+        assert_eq!(size_keyframes[0].value, 120.0);
+        assert_eq!(size_keyframes[0].easing, "linear");
+        assert_eq!(
+            size_keyframes[0].extra.get("futurePkField"),
+            Some(&serde_json::json!(1))
+        );
+
+        let template = &first.template;
+        assert_eq!(template.schema_version, 1);
+        assert_eq!(template.id, "tpl-lower-third");
+        assert_eq!(template.category, "lower-third");
+        assert_eq!(template.tags, vec!["brand".to_string(), "title".to_string()]);
+        assert_eq!(template.intro_duration, Some(0.5));
+        assert_eq!(template.outro_duration, Some(0.25));
+        assert_eq!(
+            template.extra.get("futureTemplateField"),
+            Some(&serde_json::json!({"x": 1}))
+        );
+        assert_eq!(template.layers.len(), 4);
+
+        let bar = &template.layers[0];
+        assert_eq!(bar.kind, "shape");
+        let pin = bar.pin.as_ref().expect("pin");
+        let horizontal = pin.horizontal.as_ref().expect("horizontal pin");
+        assert_eq!(horizontal.edge, "start");
+        assert_eq!(horizontal.to, "frame");
+        assert_eq!(horizontal.offset, 110.0);
+        assert_eq!(pin.vertical.as_ref().expect("vertical pin").to, "frame");
+        let motion_in = bar.motion_in.as_ref().expect("motionIn");
+        assert_eq!(motion_in.motion_type, "wipe-right");
+        assert_eq!(motion_in.delay, 0.05);
+        assert_eq!(motion_in.easing.as_deref(), Some("easeOutCubic"));
+        assert_eq!(motion_in.distance, None);
+        let motion_out = bar.motion_out.as_ref().expect("motionOut");
+        assert_eq!(motion_out.distance, Some(60.0));
+        let keyframes = bar.keyframes.as_ref().expect("keyframes");
+        assert_eq!(keyframes.len(), 1);
+        assert_eq!(keyframes[0].anchor, "start");
+        assert_eq!(keyframes[0].property, "opacity");
+        assert_eq!(
+            keyframes[0].extra.get("futureKfField"),
+            Some(&serde_json::json!(true))
+        );
+        let shape = bar.shape.as_ref().expect("shape payload");
+        assert_eq!(shape.shape_type, "rectangle");
+        assert_eq!(
+            shape.style.as_ref().expect("shape style")["fill"]["color"],
+            serde_json::json!("#14b8a6")
+        );
+
+        let title = &template.layers[1];
+        assert_eq!(title.kind, "text");
+        let animation = title.text_animation.as_ref().expect("textAnimation");
+        assert_eq!(animation.preset, "typewriter");
+        assert_eq!(animation.in_duration, 0.8);
+        assert_eq!(animation.unit.as_deref(), Some("character"));
+        assert_eq!(
+            animation.params.as_ref().expect("params"),
+            &serde_json::json!({"speed": 2})
+        );
+        let text = title.text.as_ref().expect("text payload");
+        assert_eq!(text.text, "Hello");
+        assert_eq!(
+            text.style.as_ref().expect("text style")["fontWeight"],
+            serde_json::json!(700)
+        );
+        // `runs` is the verbatim `Value` carrier (not ported).
+        assert_eq!(
+            text.runs.as_ref().expect("runs")[0]["text"],
+            serde_json::json!("Hello")
+        );
+
+        // svg/image payloads stay verbatim `Value` (documented
+        // halfway on `GraphicLayer`).
+        let logo = &template.layers[2];
+        assert_eq!(logo.kind, "svg");
+        assert_eq!(
+            logo.svg.as_ref().expect("svg payload")["viewBoxWidth"],
+            serde_json::json!(10)
+        );
+        let photo = &template.layers[3];
+        assert_eq!(photo.kind, "image");
+        assert!(!photo.visible);
+        assert_eq!(
+            photo.image.as_ref().expect("image payload")["aspect"],
+            serde_json::json!(1.5)
+        );
+
+        // Parameters: optionals present only where authored.
+        assert_eq!(template.parameters.len(), 6);
+        let headline = &template.parameters[0];
+        assert_eq!(headline.param_type, "text");
+        assert_eq!(headline.group.as_deref(), Some("Text"));
+        assert_eq!(headline.min, None);
+        assert_eq!(headline.default_value, serde_json::json!("Hello"));
+        let font_size = &template.parameters[1];
+        assert_eq!(font_size.param_type, "slider");
+        assert_eq!(font_size.min, Some(12.0));
+        assert_eq!(font_size.max, Some(200.0));
+        assert_eq!(font_size.step, Some(1.0));
+        assert_eq!(font_size.default_value, serde_json::json!(80));
+        assert_eq!(
+            template.parameters[2].options,
+            Some(vec!["Inter".to_string(), "Roboto".to_string()])
+        );
+        assert_eq!(
+            template.parameters[3].default_value,
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            template.parameters[5].default_value,
+            serde_json::json!({"x": 960, "y": 700})
+        );
+        assert_eq!(template.parameters[5].targets[0].property, "position");
+
+        // Second instance: baked, not linked, no param keyframes.
+        let second = &instances[1];
+        assert_eq!(second.id, "graphic_2");
+        assert_eq!(second.template.id, "tpl-2");
+        assert!(second.values.is_empty());
+        assert_eq!(second.linked_composition_id, None);
+        assert_eq!(second.param_keyframes, None);
+        let bake = second.bake.as_ref().expect("bake");
+        assert_eq!(bake.media_id, "media-baked");
+        assert_eq!(bake.clip_id, "clip-baked");
+        assert_eq!(bake.original_track_id, "trk-graphics");
+        assert!(bake.created_track);
+        assert_eq!(bake.revision, 3);
+
+        // Helpers: method and free-function spellings agree (web
+        // `getGraphicInstance`/`listGraphicInstances`).
+        assert_eq!(
+            project.get_graphic_instance("graphic_1").map(|i| i.name.as_str()),
+            Some("Lower third")
+        );
+        assert_eq!(
+            get_graphic_instance(&project, "graphic_2").map(|i| i.id.as_str()),
+            Some("graphic_2")
+        );
+        assert_eq!(project.get_graphic_instance("missing"), None);
+        assert_eq!(get_graphic_instance(&project, "missing"), None);
+        assert_eq!(project.list_graphic_instances().len(), 2);
+        assert_eq!(project.list_graphic_instances()[1].id, "graphic_2");
+
+        // Named fields win over the flattened `extra` (no duplicate
+        // key on re-serialize), absent optionals are not invented,
+        // and the whole project round-trips.
+        assert!(!project.extra.contains_key("graphicInstances"));
+        let json = serde_json::to_string(&project).expect("serialize project");
+        assert_eq!(
+            json.matches("\"graphicInstances\"").count(),
+            1,
+            "graphicInstances must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        assert_eq!(value["graphicInstances"][0]["linkedCompositionId"], serde_json::json!("lcomp_1"));
+        assert_eq!(value["graphicInstances"][0]["values"]["headline"], serde_json::json!("Hi there"));
+        let second_out = value["graphicInstances"][1].as_object().expect("second instance");
+        for key in ["linkedCompositionId", "paramKeyframes"] {
+            assert!(!second_out.contains_key(key), "absent {key} must be omitted: {value}");
+        }
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_graphic_instances_absent_and_lenient_bad_shapes() {
+        // Pre-graphic projects (`test_project()` has no key): the
+        // field reads absent (`None`, as under the former
+        // `Vec<Value>` carrier) and re-serialize omits the key, so
+        // existing fixture bytes are unchanged.
+        let project = test_project();
+        assert_eq!(project.graphic_instances, None);
+        assert!(project.list_graphic_instances().is_empty());
+        assert_eq!(project.get_graphic_instance("graphic_1"), None);
+        assert_eq!(get_graphic_instance(&project, "graphic_1"), None);
+        let value = serde_json::to_value(&project).expect("serialize project");
+        assert!(
+            value
+                .as_object()
+                .expect("project object")
+                .get("graphicInstances")
+                .is_none(),
+            "absent graphicInstances must be omitted: {value}"
+        );
+
+        // Lenient load (T2715), mirroring the linked-compositions
+        // posture: null / non-array / empty / malformed-only all
+        // read as no instances, never fail the load, never land in
+        // `extra`, and never re-invent the key.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{ "bogus": true }]),
+        ] {
+            let parsed = project_with_graphic_instances(bad.clone());
+            assert!(
+                parsed.list_graphic_instances().is_empty(),
+                "bad value {bad} must read empty"
+            );
+            assert!(!parsed.extra.contains_key("graphicInstances"), "bad value {bad}");
+            let out = serde_json::to_value(&parsed).expect("serialize parsed");
+            assert!(
+                out.as_object()
+                    .expect("project object")
+                    .get("graphicInstances")
+                    .is_none(),
+                "bad value {bad} must not re-invent the key: {out}"
+            );
+        }
+
+        // Mixed array: entries failing `GraphicInstance`
+        // validation drop per-entry (non-object, missing/wrong-typed
+        // `id`/`name`/`trackId`/`startTime`/`duration`, missing or
+        // malformed `template`, missing/null `values`); the two
+        // well-formed entries keep their place and order.
+        let good = |id: &str| {
+            serde_json::json!({
+                "id": id, "name": "Lower third", "trackId": "trk-graphics",
+                "startTime": 2, "duration": 4,
+                "template": web_fixture_graphic_template("tpl-1"),
+                "values": {"headline": "Hello"}
+            })
+        };
+        let mut no_layers = web_fixture_graphic_template("tpl-1");
+        no_layers
+            .as_object_mut()
+            .expect("template object")
+            .remove("layers");
+        let parsed = project_with_graphic_instances(serde_json::json!([
+            good("graphic-1"),
+            42,
+            serde_json::json!({"name": "No id", "trackId": "t", "startTime": 0,
+                                "duration": 1, "template": web_fixture_graphic_template("tpl-1"),
+                                "values": {}}),
+            serde_json::json!({"id": 7, "name": "Bad id", "trackId": "t", "startTime": 0,
+                                "duration": 1, "template": web_fixture_graphic_template("tpl-1"),
+                                "values": {}}),
+            serde_json::json!({"id": "graphic-no-track", "name": "No track",
+                                "startTime": 0, "duration": 1,
+                                "template": web_fixture_graphic_template("tpl-1"), "values": {}}),
+            serde_json::json!({"id": "graphic-bad-start", "name": "Bad start", "trackId": "t",
+                                "startTime": "soon", "duration": 1,
+                                "template": web_fixture_graphic_template("tpl-1"), "values": {}}),
+            serde_json::json!({"id": "graphic-no-template", "name": "No template", "trackId": "t",
+                                "startTime": 0, "duration": 1, "values": {}}),
+            serde_json::json!({"id": "graphic-bad-template", "name": "Bad template", "trackId": "t",
+                                "startTime": 0, "duration": 1, "template": {}, "values": {}}),
+            serde_json::json!({"id": "graphic-no-layers", "name": "No layers", "trackId": "t",
+                                "startTime": 0, "duration": 1, "template": no_layers, "values": {}}),
+            serde_json::json!({"id": "graphic-no-values", "name": "No values", "trackId": "t",
+                                "startTime": 0, "duration": 1,
+                                "template": web_fixture_graphic_template("tpl-1")}),
+            serde_json::json!({"id": "graphic-null-values", "name": "Null values", "trackId": "t",
+                                "startTime": 0, "duration": 1,
+                                "template": web_fixture_graphic_template("tpl-1"), "values": null}),
+            good("graphic-2"),
+        ]));
+        let kept = parsed.graphic_instances.as_ref().expect("kept entries present");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].id, "graphic-1");
+        assert_eq!(kept[0].values["headline"], serde_json::json!("Hello"));
+        assert_eq!(kept[1].id, "graphic-2");
+        assert_eq!(
+            parsed.get_graphic_instance("graphic-2").map(|i| i.id.as_str()),
+            Some("graphic-2")
+        );
+        assert_eq!(parsed.get_graphic_instance("graphic-no-template"), None);
+
+        // Dropped entries stay dropped on re-serialize/re-parse.
+        let json = serde_json::to_string(&parsed).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn w8_fixture_graphic_instance_parses_typed_and_round_trips() {
+        // Real compat fixture (schema 1.2.0 with one built-in
+        // lower-third instance). Parsed through the typed carrier
+        // slice only, so this test pins the carrier against the web
+        // writer's exact bytes without depending on the rest of the
+        // project shape.
+        let document: Value = serde_json::from_str(include_str!(
+            "../../../apps/web/src/test/fixtures/compat/w8.openreel.json"
+        ))
+        .expect("w8 fixture must parse as Value");
+        let raw = &document["project"]["graphicInstances"];
+        let instances: Vec<GraphicInstance> =
+            serde_json::from_value(raw.clone()).expect("w8 graphicInstances must parse typed");
+        assert_eq!(instances.len(), 1);
+        let instance = &instances[0];
+        assert_eq!(instance.id, "graphic_4e9f37bc-386f-41a8-9d9d-c2f4d9af618e");
+        assert_eq!(instance.name, "Classic Bar");
+        assert_eq!(instance.start_time, 1.0);
+        assert_eq!(instance.duration, 4.0);
+        assert_eq!(instance.linked_composition_id, None);
+        assert_eq!(instance.param_keyframes, None);
+        assert_eq!(instance.bake, None);
+        assert_eq!(instance.values["name"], serde_json::json!("Compat Name"));
+        assert_eq!(instance.values["showTitle"], serde_json::json!(true));
+        assert_eq!(instance.values["accent"], serde_json::json!("#22aa66"));
+
+        let template = &instance.template;
+        assert_eq!(template.schema_version, 1);
+        assert_eq!(template.id, "builtin-lt-classic-bar");
+        assert_eq!(template.category, "lower-third");
+        assert_eq!(template.layers.len(), 4);
+        assert_eq!(template.layers[0].kind, "shape");
+        assert_eq!(template.layers[2].kind, "text");
+        let pin = template.layers[0].pin.as_ref().expect("plate pin");
+        assert_eq!(pin.horizontal.as_ref().expect("pin").to, "frame");
+        assert_eq!(pin.horizontal.as_ref().expect("pin").offset, 110.0);
+        assert_eq!(
+            template.layers[0].motion_in.as_ref().expect("motionIn").motion_type,
+            "wipe-right"
+        );
+        assert_eq!(template.parameters.len(), 8);
+        assert_eq!(template.parameters[0].default_value, serde_json::json!("ALEX MORGAN"));
+        assert_eq!(template.parameters[2].default_value, serde_json::json!(true));
+
+        // Embedded in a project, the typed instance round-trips.
+        let project = project_with_graphic_instances(raw.clone());
+        assert_eq!(project.list_graphic_instances(), instances.as_slice());
+        let json = serde_json::to_string(&project).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    // T2716 `TimelineBeatAnalysis` carrier tests. Web shape:
+    // `TimelineBeatAnalysis` (`types/timeline.ts:173-178`), written
+    // by `beat-sync-bridge.ts:101-106` (analysed audio:
+    // `{bpm, confidence, sourceClipId, analyzedAt: Date.now()}`) and
+    // `:254-258` (manual grid: no `sourceClipId`). The engine's
+    // transient `BeatAnalysisResult` grid (`beats`/`downbeats`,
+    // `beat-detection-engine.ts:13-19`) persists separately as
+    // `TimelineBeatMarker`s, not in this summary.
+    fn timeline_json_with_beat_analysis(beat_analysis: Value) -> Value {
+        let mut document =
+            serde_json::to_value(test_timeline(Vec::new())).expect("serialize base timeline");
+        document
+            .as_object_mut()
+            .expect("timeline object")
+            .insert("beatAnalysis".to_string(), beat_analysis);
+        document
+    }
+
+    fn timeline_with_beat_analysis(beat_analysis: Value) -> Timeline {
+        serde_json::from_value(timeline_json_with_beat_analysis(beat_analysis))
+            .expect("timeline with beatAnalysis must parse")
+    }
+
+    #[test]
+    fn timeline_beat_analysis_web_fixture_round_trips_typed() {
+        // The analysed-audio writer shape (`beat-sync-bridge.ts:
+        // 101-106`) plus an unknown key that must round-trip in
+        // `extra`.
+        let timeline = timeline_with_beat_analysis(serde_json::json!({
+            "bpm": 128, "confidence": 0.87, "sourceClipId": "audio-1",
+            "analyzedAt": 1700000000000, "futureBeatField": true
+        }));
+        let analysis = timeline.beat_analysis.as_ref().expect("beatAnalysis");
+        assert_eq!(analysis.bpm, 128.0);
+        assert_eq!(analysis.confidence, 0.87);
+        assert_eq!(analysis.source_clip_id.as_deref(), Some("audio-1"));
+        assert_eq!(analysis.analyzed_at, 1700000000000);
+        assert_eq!(
+            analysis.extra.get("futureBeatField"),
+            Some(&serde_json::json!(true))
+        );
+        // The web-type alias names the same carrier.
+        let alias: TimelineBeatAnalysis = analysis.clone();
+        assert_eq!(alias.bpm, 128.0);
+        assert!(!timeline.extra.contains_key("beatAnalysis"));
+
+        // Named fields win over the flattened `extra` (no duplicate
+        // key on re-serialize), and the whole timeline round-trips.
+        let json = serde_json::to_string(&timeline).expect("serialize timeline");
+        assert_eq!(
+            json.matches("\"beatAnalysis\"").count(),
+            1,
+            "beatAnalysis must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        assert_eq!(value["beatAnalysis"]["bpm"].as_f64(), Some(128.0));
+        assert_eq!(value["beatAnalysis"]["confidence"].as_f64(), Some(0.87));
+        assert_eq!(
+            value["beatAnalysis"]["sourceClipId"],
+            serde_json::json!("audio-1")
+        );
+        assert_eq!(
+            value["beatAnalysis"]["analyzedAt"],
+            serde_json::json!(1700000000000)
+        );
+        assert_eq!(value["beatAnalysis"]["futureBeatField"], serde_json::json!(true));
+        let reparsed: Timeline = serde_json::from_str(&json).expect("re-parse timeline");
+        assert_eq!(reparsed, timeline);
+    }
+
+    #[test]
+    fn timeline_beat_analysis_manual_shape_and_absent_omitted() {
+        // Manual-grid writer shape (`beat-sync-bridge.ts:254-258`):
+        // `confidence: 1`, no `sourceClipId`.
+        let timeline = timeline_with_beat_analysis(serde_json::json!({
+            "bpm": 120, "confidence": 1, "analyzedAt": 123
+        }));
+        let analysis = timeline.beat_analysis.as_ref().expect("beatAnalysis");
+        assert_eq!(analysis.bpm, 120.0);
+        assert_eq!(analysis.confidence, 1.0);
+        assert_eq!(analysis.source_clip_id, None);
+        assert_eq!(analysis.analyzed_at, 123);
+        assert!(analysis.extra.is_empty());
+        let value = serde_json::to_value(&timeline).expect("serialize timeline");
+        let ba = value["beatAnalysis"]
+            .as_object()
+            .expect("beatAnalysis object");
+        assert_eq!(ba.len(), 3, "manual summary grew keys: {ba:?}");
+        assert!(ba.get("sourceClipId").is_none());
+
+        // Absent key: `None`, and serialize omits the key entirely
+        // (existing fixtures without an analysis are byte-unchanged).
+        let timeline = test_timeline(Vec::new());
+        assert_eq!(timeline.beat_analysis, None);
+        let value = serde_json::to_value(&timeline).expect("serialize timeline");
+        assert!(
+            value
+                .as_object()
+                .expect("timeline object")
+                .get("beatAnalysis")
+                .is_none(),
+            "absent beatAnalysis must be omitted: {value}"
+        );
+    }
+
+    #[test]
+    fn timeline_beat_analysis_lenient_bad_shapes_drop_not_fail() {
+        // Malformed summaries drop to `None` per-object (the multicam
+        // lenient posture): the load never fails, nothing lands in
+        // `Timeline.extra`, and serialize never re-invents the key.
+        // The required web fields are `bpm`/`confidence`/`analyzedAt`
+        // (every web writer emits all three), so missing or
+        // wrong-typed ones drop the whole summary.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!([1, 2]),
+            serde_json::json!({}),
+            serde_json::json!({"confidence": 0.5, "analyzedAt": 1}),
+            serde_json::json!({"bpm": "fast", "confidence": 0.5, "analyzedAt": 1}),
+            serde_json::json!({"bpm": 120, "analyzedAt": 1}),
+            serde_json::json!({"bpm": 120, "confidence": "high", "analyzedAt": 1}),
+            serde_json::json!({"bpm": 120, "confidence": 0.5}),
+            serde_json::json!({"bpm": 120, "confidence": 0.5, "analyzedAt": "now"}),
+        ] {
+            let timeline = timeline_with_beat_analysis(bad.clone());
+            assert_eq!(timeline.beat_analysis, None, "bad beatAnalysis {bad} must drop");
+            assert!(!timeline.extra.contains_key("beatAnalysis"), "bad value {bad}");
+            let value = serde_json::to_value(&timeline).expect("serialize timeline");
+            assert!(
+                value
+                    .as_object()
+                    .expect("timeline object")
+                    .get("beatAnalysis")
+                    .is_none(),
+                "dropped beatAnalysis {bad} must not re-invent the key: {value}"
+            );
+        }
+
+        // Field-level drop: `sourceClipId` is the one optional web
+        // field, so a wrong-typed (or explicit-null) value drops only
+        // that field — the tempo summary survives, the dropped value
+        // does not land in `extra`, and serialize omits the key.
+        for bad_source in [serde_json::json!(42), serde_json::json!(null)] {
+            let timeline = timeline_with_beat_analysis(serde_json::json!({
+                "bpm": 120, "confidence": 0.9, "sourceClipId": bad_source,
+                "analyzedAt": 1700000000000
+            }));
+            let analysis = timeline
+                .beat_analysis
+                .as_ref()
+                .expect("analysis must survive a bad sourceClipId");
+            assert_eq!(analysis.bpm, 120.0);
+            assert_eq!(analysis.confidence, 0.9);
+            assert_eq!(analysis.source_clip_id, None);
+            assert_eq!(analysis.analyzed_at, 1700000000000);
+            assert!(
+                analysis.extra.is_empty(),
+                "dropped sourceClipId must not land in extra: {:?}",
+                analysis.extra
+            );
+            let value = serde_json::to_value(&timeline).expect("serialize timeline");
+            assert!(
+                value["beatAnalysis"]
+                    .as_object()
+                    .expect("beatAnalysis object")
+                    .get("sourceClipId")
+                    .is_none(),
+                "dropped sourceClipId must not re-invent the key: {value}"
+            );
+        }
     }
 
     // T2599 STOP A mask carrier tests. Web shape: `Mask`

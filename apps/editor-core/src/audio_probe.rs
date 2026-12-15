@@ -6,7 +6,8 @@
 //!
 //! Pure text functions, plus the loudnorm spawn runners
 //! ([`measure_loudnorm`] / [`apply_loudnorm`] /
-//! [`apply_loudnorm_to_wav`]) at the end of the builder section: the
+//! [`apply_loudnorm_to_wav`], and their target-aware
+//! `_with_target` counterparts) at the end of the builder section: the
 //! runners are the only process-spawn code here. Callers resolve the
 //! ffmpeg program for them with [`resolve_ffmpeg_program`] (which
 //! searches `PATH` itself) instead of passing a bare `"ffmpeg"`.
@@ -251,6 +252,77 @@ pub struct LoudnormStats {
     pub target_offset: f64,
 }
 
+/// Legacy integrated-loudness target (LUFS) of the apply pass: the
+/// `I` the hardcoded filter always used before the target-aware
+/// (`_with_target`) variants landed. The legacy-signature wrappers
+/// delegate with this value (and [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`]),
+/// so their argv is byte-identical to the pre-parametrization output.
+/// Note this is deliberately *not* the native inspector's `-14`
+/// streaming default: swapping a caller to a targeted variant is
+/// what threads the inspector target through.
+pub const DEFAULT_LOUDNORM_TARGET_LUFS: f64 = -16.0;
+
+/// Legacy true-peak ceiling (dBTP) of the apply pass: the `TP` the
+/// hardcoded filter always used. See [`DEFAULT_LOUDNORM_TARGET_LUFS`]
+/// for the wrapper-preservation contract (and why it is not the
+/// inspector/normalize `-1.0` ceiling).
+pub const DEFAULT_LOUDNORM_TRUE_PEAK_DBTP: f64 = -1.5;
+
+/// Fixed loudness-range target (LU) written as `LRA=11` by every
+/// apply filter. Parametrizing the range is out of scope: only the
+/// integrated target (`I`) and true-peak ceiling (`TP`) vary.
+pub const LOUDNORM_TARGET_LRA: f64 = 11.0;
+
+/// Minimum accepted integrated-loudness target (LUFS) for the
+/// targeted apply variants, mirroring the web/native inspector
+/// custom-target bounds (`-40` LUFS).
+pub const MIN_LOUDNORM_TARGET_LUFS: f64 = -40.0;
+
+/// Maximum accepted integrated-loudness target (LUFS) for the
+/// targeted apply variants, mirroring the web/native inspector
+/// custom-target bounds (`-5` LUFS).
+pub const MAX_LOUDNORM_TARGET_LUFS: f64 = -5.0;
+
+/// Minimum accepted true-peak ceiling (dBTP) for the targeted apply
+/// variants: a ceiling below `-3` dBTP cannot be selected here (it
+/// would only be reached by saturating to this floor).
+pub const MIN_LOUDNORM_TRUE_PEAK_DBTP: f64 = -3.0;
+
+/// Maximum accepted true-peak ceiling (dBTP) for the targeted apply
+/// variants: `0` dBTP (no headroom below full scale).
+pub const MAX_LOUDNORM_TRUE_PEAK_DBTP: f64 = 0.0;
+
+/// Sanitize an integrated-loudness target for a targeted apply
+/// variant: a finite value saturates into `-40..=-5` LUFS
+/// (between [`MIN_LOUDNORM_TARGET_LUFS`] and
+/// [`MAX_LOUDNORM_TARGET_LUFS`], the inspector's custom-target
+/// bounds); a non-finite value
+/// (`NaN` / `±∞`) falls back to the legacy apply default
+/// [`DEFAULT_LOUDNORM_TARGET_LUFS`] (`-16`), *not* the inspector's
+/// `-14` — the fallback preserves old behavior for garbage input
+/// instead of silently changing the delivered loudness.
+pub fn sanitize_loudnorm_target_lufs(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_LOUDNORM_TARGET_LUFS, MAX_LOUDNORM_TARGET_LUFS)
+    } else {
+        DEFAULT_LOUDNORM_TARGET_LUFS
+    }
+}
+
+/// Sanitize a true-peak ceiling for a targeted apply variant: a
+/// finite value saturates into `-3..=0` dBTP (between
+/// [`MIN_LOUDNORM_TRUE_PEAK_DBTP`] and
+/// [`MAX_LOUDNORM_TRUE_PEAK_DBTP`]); a non-finite value
+/// (`NaN` / `±∞`) falls back to the legacy apply
+/// default [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`] (`-1.5`).
+pub fn sanitize_loudnorm_true_peak(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_LOUDNORM_TRUE_PEAK_DBTP, MAX_LOUDNORM_TRUE_PEAK_DBTP)
+    } else {
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP
+    }
+}
+
 /// ffmpeg argument fragment that makes `loudnorm` print its measurement
 /// summary as a JSON block on stderr:
 /// `["-af", "loudnorm=print_format=json"]`.
@@ -370,6 +442,16 @@ pub(crate) fn fmt_f64(value: f64) -> String {
 /// local files, so the whitelist is narrowed to `file`). The `-af`
 /// fragment is [`loudnorm_args`] verbatim, and `-f null -` decodes to the
 /// null muxer at stdout purely so ffmpeg runs the filter to completion.
+///
+/// There is deliberately **no target parameter** on the measure pass
+/// (and none on [`measure_loudnorm`] / its timed variants): the
+/// returned [`LoudnormStats`] `input_*` fields describe the *input*
+/// (`input_i` is its integrated loudness, `input_tp` its true peak,
+/// `input_lra` its loudness range, `input_thresh` its gate threshold),
+/// so they are independent of whatever loudness a caller later wants
+/// to normalize *to* and one measurement can be replayed against any
+/// apply target via the `_with_target` builders/runners without
+/// re-measuring. The target is chosen only at apply time.
 pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
     let mut args: Vec<String> = [
         "-hide_banner",
@@ -386,28 +468,39 @@ pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
     args
 }
 
-/// Shared `loudnorm` filter string for a measured second pass, used by
-/// both [`build_loudnorm_apply_args`] and [`build_loudnorm_apply_wav_args`]
-/// so the field mapping lives in exactly one place:
+/// Target-aware shared `loudnorm` filter string for a measured second
+/// pass, used by both [`build_loudnorm_apply_args_with_target`] and
+/// [`build_loudnorm_apply_wav_args_with_target`] so the field mapping
+/// lives in exactly one place:
 ///
-/// `loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
+/// `loudnorm=I=<target>:TP=<true_peak>:LRA=11:measured_I=<input_i>
 /// :measured_TP=<input_tp>:measured_LRA=<input_lra>
 /// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true`
 ///
-/// The targets are ffmpeg's own loudnorm defaults written out explicitly
-/// (`I=-16` LUFS integrated loudness, `TP=-1.5` dBTP true peak, `LRA=11`
-/// LU loudness range) so the pass does not silently depend on a future
-/// ffmpeg changing its defaults. The `measured_*` fields and `offset`
-/// replay the first pass's summary -- mapped field-for-field from
-/// [`LoudnormStats`] (`input_i` -> `measured_I`, `input_tp` ->
+/// `target_lufs` / `true_peak` are sanitized first
+/// ([`sanitize_loudnorm_target_lufs`] / [`sanitize_loudnorm_true_peak`]:
+/// finite values saturate into `-40..=-5` LUFS / `-3..=0` dBTP,
+/// non-finite values fall back to the legacy defaults `-16` / `-1.5`),
+/// so no caller-supplied spelling (`NaN`, a hot `+3` ceiling, a
+/// `-100` LUFS target) can reach the filter string. `LRA` stays fixed
+/// at 11 LU ([`LOUDNORM_TARGET_LRA`]). The `measured_*` fields and
+/// `offset` replay the first pass's summary -- mapped field-for-field
+/// from [`LoudnormStats`] (`input_i` -> `measured_I`, `input_tp` ->
 /// `measured_TP`, `input_lra` -> `measured_LRA`, `input_thresh` ->
 /// `measured_thresh`, `target_offset` -> `offset`) -- and `linear=true`
 /// requests linear normalization (offset-only gain) where the measured
 /// values make it possible instead of dynamic compression. Every number
 /// is rendered by [`fmt_f64`] (`{:.4}` with trailing zeros trimmed).
-pub(crate) fn loudnorm_apply_filter(measured: &LoudnormStats) -> String {
+pub(crate) fn loudnorm_apply_filter_with_target(
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
+) -> String {
     format!(
-        "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        "loudnorm=I={}:TP={}:LRA={}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        fmt_f64(sanitize_loudnorm_target_lufs(target_lufs)),
+        fmt_f64(sanitize_loudnorm_true_peak(true_peak)),
+        fmt_f64(LOUDNORM_TARGET_LRA),
         fmt_f64(measured.input_i),
         fmt_f64(measured.input_tp),
         fmt_f64(measured.input_lra),
@@ -416,9 +509,26 @@ pub(crate) fn loudnorm_apply_filter(measured: &LoudnormStats) -> String {
     )
 }
 
-/// Second pass of the two-pass loudnorm flow: apply the normalization
-/// measured by a first pass ([`build_loudnorm_measure_args`] +
-/// [`parse_loudnorm_json`]) to `input`, writing `output`;
+/// Legacy-defaults shared `loudnorm` filter string: delegates to
+/// [`loudnorm_apply_filter_with_target`] with
+/// [`DEFAULT_LOUDNORM_TARGET_LUFS`] / [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`]
+/// (`I=-16`, `TP=-1.5`), byte-identical to the pre-parametrization
+/// hardcoded string. Kept so existing callers (including
+/// `crate::export_args`' measured mode, which has no target input of
+/// its own) keep their exact argv until/unless they explicitly swap
+/// to the targeted variant.
+pub(crate) fn loudnorm_apply_filter(measured: &LoudnormStats) -> String {
+    loudnorm_apply_filter_with_target(
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Second pass of the two-pass loudnorm flow at the legacy defaults:
+/// apply the normalization measured by a first pass
+/// ([`build_loudnorm_measure_args`] + [`parse_loudnorm_json`]) to
+/// `input`, writing `output`, with `I=-16` / `TP=-1.5`.
 ///
 /// `ffmpeg -hide_banner -protocol_whitelist file -i <input>
 /// -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
@@ -426,18 +536,53 @@ pub(crate) fn loudnorm_apply_filter(measured: &LoudnormStats) -> String {
 /// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
 /// <output>`
 ///
-/// The `-af` value is [`loudnorm_apply_filter`] verbatim (shared with
-/// [`build_loudnorm_apply_wav_args`]). As in
-/// [`build_loudnorm_measure_args`], `-protocol_whitelist file`
-/// immediately precedes the single `-i` (T858 pattern for a local-file
-/// input); `output` is a plain trailing path with no output mux/format
-/// flags, so the caller picks the container by extension.
+/// This is a thin wrapper over
+/// [`build_loudnorm_apply_args_with_target`] with
+/// [`DEFAULT_LOUDNORM_TARGET_LUFS`] / [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`],
+/// byte-identical to the pre-parametrization argv; callers that carry
+/// a user target should use the targeted builder instead.
 pub fn build_loudnorm_apply_args(
     input: &str,
     output: &str,
     measured: &LoudnormStats,
 ) -> Vec<String> {
-    let filter = loudnorm_apply_filter(measured);
+    build_loudnorm_apply_args_with_target(
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Target-aware second pass of the two-pass loudnorm flow: as
+/// [`build_loudnorm_apply_args`] but with the sanitized caller target
+/// (`target_lufs` LUFS / `true_peak` dBTP, see
+/// [`sanitize_loudnorm_target_lufs`] / [`sanitize_loudnorm_true_peak`])
+/// written as the filter's `I=` / `TP=`:
+///
+/// `ffmpeg -hide_banner -protocol_whitelist file -i <input>
+/// -af loudnorm=I=<target>:TP=<true_peak>:LRA=11:measured_I=<input_i>
+/// :measured_TP=<input_tp>:measured_LRA=<input_lra>
+/// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
+/// <output>`
+///
+/// The `-af` value is [`loudnorm_apply_filter_with_target`] verbatim
+/// (shared with [`build_loudnorm_apply_wav_args_with_target`]). As in
+/// [`build_loudnorm_measure_args`], `-protocol_whitelist file`
+/// immediately precedes the single `-i` (T858 pattern for a local-file
+/// input); `output` is a plain trailing path with no output mux/format
+/// flags, so the caller picks the container by extension. Passing the
+/// defaults (`-16` / `-1.5`) reproduces [`build_loudnorm_apply_args`]
+/// exactly.
+pub fn build_loudnorm_apply_args_with_target(
+    input: &str,
+    output: &str,
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
+) -> Vec<String> {
+    let filter = loudnorm_apply_filter_with_target(measured, target_lufs, true_peak);
     vec![
         "-hide_banner".to_string(),
         "-protocol_whitelist".to_string(),
@@ -450,10 +595,11 @@ pub fn build_loudnorm_apply_args(
     ]
 }
 
-/// WAV-output variant of the second loudnorm pass: apply the
-/// normalization measured by a first pass
+/// WAV-output variant of the second loudnorm pass at the legacy
+/// defaults: apply the normalization measured by a first pass
 /// ([`build_loudnorm_measure_args`] + [`parse_loudnorm_json`]) to
-/// `input`, writing a pinned-format WAV to `output`;
+/// `input`, writing a pinned-format WAV to `output`, with `I=-16` /
+/// `TP=-1.5`.
 ///
 /// `ffmpeg -hide_banner -y -protocol_whitelist file -i <input>
 /// -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<input_i>
@@ -461,22 +607,56 @@ pub fn build_loudnorm_apply_args(
 /// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
 /// ,aresample=48000 -c:a pcm_s16le -f wav <output>`
 ///
-/// Differences from [`build_loudnorm_apply_args`] (which is left
-/// untouched): `-y` sits immediately after `-hide_banner`, before the
-/// `-protocol_whitelist file` / `-i` pair, so a pre-existing `output`
-/// (the runner's scratch `loudnorm.wav`) is overwritten without a
-/// prompt instead of failing on EOF with stdin nulled; the `-af` value
-/// is [`loudnorm_apply_filter`] with `,aresample=48000` appended --
-/// `loudnorm` analyses and outputs at 192 kHz unless resampled, and
-/// pinning 48 kHz keeps the WAV at mixdown size/rate for the downstream
-/// encode; and `-c:a pcm_s16le -f wav` pin the codec and container
-/// regardless of the output path's extension.
+/// Thin wrapper over [`build_loudnorm_apply_wav_args_with_target`]
+/// with the legacy defaults, byte-identical to the
+/// pre-parametrization argv.
 pub fn build_loudnorm_apply_wav_args(
     input: &str,
     output: &str,
     measured: &LoudnormStats,
 ) -> Vec<String> {
-    let filter = format!("{},aresample=48000", loudnorm_apply_filter(measured));
+    build_loudnorm_apply_wav_args_with_target(
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Target-aware WAV-output variant of the second loudnorm pass: as
+/// [`build_loudnorm_apply_wav_args`] but with the sanitized caller
+/// target (`target_lufs` / `true_peak`) as the filter's `I=` / `TP=`:
+///
+/// `ffmpeg -hide_banner -y -protocol_whitelist file -i <input>
+/// -af loudnorm=I=<target>:TP=<true_peak>:LRA=11:measured_I=<input_i>
+/// :measured_TP=<input_tp>:measured_LRA=<input_lra>
+/// :measured_thresh=<input_thresh>:offset=<target_offset>:linear=true
+/// ,aresample=48000 -c:a pcm_s16le -f wav <output>`
+///
+/// Differences from [`build_loudnorm_apply_args_with_target`]: `-y`
+/// sits immediately after `-hide_banner`, before the
+/// `-protocol_whitelist file` / `-i` pair, so a pre-existing `output`
+/// (the runner's scratch `loudnorm.wav`) is overwritten without a
+/// prompt instead of failing on EOF with stdin nulled; the `-af` value
+/// is [`loudnorm_apply_filter_with_target`] with `,aresample=48000`
+/// appended -- `loudnorm` analyses and outputs at 192 kHz unless
+/// resampled, and pinning 48 kHz keeps the WAV at mixdown size/rate
+/// for the downstream encode; and `-c:a pcm_s16le -f wav` pin the
+/// codec and container regardless of the output path's extension.
+/// Passing the defaults (`-16` / `-1.5`) reproduces
+/// [`build_loudnorm_apply_wav_args`] exactly.
+pub fn build_loudnorm_apply_wav_args_with_target(
+    input: &str,
+    output: &str,
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
+) -> Vec<String> {
+    let filter = format!(
+        "{},aresample=48000",
+        loudnorm_apply_filter_with_target(measured, target_lufs, true_peak)
+    );
     vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -690,7 +870,10 @@ pub fn resolve_ffmpeg_program(explicit: Option<&Path>) -> Result<PathBuf, String
 }
 
 /// First loudnorm pass, run as a subprocess: measure `input` with
-/// `ffmpeg` and return the parsed [`LoudnormStats`].
+/// `ffmpeg` and return the parsed [`LoudnormStats`]. The returned
+/// `input_*` fields describe the input only and are independent of
+/// any apply target (see [`build_loudnorm_measure_args`]), so this
+/// runner intentionally takes no target parameter.
 ///
 /// The argv comes verbatim from [`build_loudnorm_measure_args`] (its
 /// exact shape is pinned by the builder tests): the owned `Vec<String>`
@@ -749,36 +932,65 @@ pub fn measure_loudnorm(ffmpeg: &Path, input: &Path) -> Result<LoudnormStats, St
     })
 }
 
-/// Second loudnorm pass, run as a subprocess: apply the normalization
-/// `measured` by a first pass ([`measure_loudnorm`]) to `input`,
-/// writing `output`.
-///
-/// The argv comes verbatim from [`build_loudnorm_apply_args`] (its
-/// exact shape is pinned by the builder tests), converted from
-/// `Vec<String>` to `OsString` / `OsStr` arguments as in
-/// [`measure_loudnorm`], including the same deterministic
-/// `ffmpeg.exists()` pre-check (`Err("ffmpeg not found: {path}")`)
-/// and non-UTF-8 `input` / `output` rejection before spawning. As
-/// with [`measure_loudnorm`], callers should resolve the program
-/// first with [`resolve_ffmpeg_program`] rather than passing a
-/// bare `"ffmpeg"` found only via `PATH`. The child is spawned
-/// with stdin and stdout nulled (so an overwrite
-/// prompt from ffmpeg gets EOF instead of hanging on a terminal) and
-/// stderr piped, then waited on via `wait_with_output`; a spawn
-/// failure maps to `Err("failed to run ffmpeg at ...")`, a wait
-/// failure to `Err("failed to wait for ffmpeg at ...")`, and a
-/// nonzero exit to an error carrying the last 500 bytes of stderr via
-/// [`crate::ffmpeg::stderr_tail`]. A zero exit is only `Ok(())` when
-/// `output` now exists as a non-empty file: a missing, empty, or
-/// non-file output is an `Err` naming the path. No path through this
-/// function panics.
-/// Unbounded; prefer the timed variant [`apply_loudnorm_with_timeout`]
-/// (RUNNER-TIMEOUT-POLICY T1612 §8 P0-1).
+/// Second loudnorm pass at the legacy defaults (`I=-16` / `TP=-1.5`):
+/// thin wrapper over [`apply_loudnorm_with_target`] with
+/// [`DEFAULT_LOUDNORM_TARGET_LUFS`] / [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`],
+/// preserving the pre-parametrization argv and error shapes exactly.
+/// Callers carrying a user loudness target should use
+/// [`apply_loudnorm_with_target`] (or its timed counterpart
+/// [`apply_loudnorm_with_target_and_timeout_and_cancel`]) instead.
 pub fn apply_loudnorm(
     ffmpeg: &Path,
     input: &Path,
     output: &Path,
     measured: &LoudnormStats,
+) -> Result<(), String> {
+    apply_loudnorm_with_target(
+        ffmpeg,
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Target-aware second loudnorm pass, run as a subprocess: apply the
+/// normalization `measured` by a first pass ([`measure_loudnorm`]) to
+/// `input`, writing `output`, at the sanitized caller target
+/// (`target_lufs` LUFS / `true_peak` dBTP; see
+/// [`sanitize_loudnorm_target_lufs`] / [`sanitize_loudnorm_true_peak`]).
+///
+/// The argv comes verbatim from
+/// [`build_loudnorm_apply_args_with_target`] (its exact shape is
+/// pinned by the builder tests), converted from `Vec<String>` to
+/// `OsString` / `OsStr` arguments as in [`measure_loudnorm`],
+/// including the same deterministic `ffmpeg.exists()` pre-check
+/// (`Err("ffmpeg not found: {path}")`) and non-UTF-8 `input` /
+/// `output` rejection before spawning. As with [`measure_loudnorm`],
+/// callers should resolve the program first with
+/// [`resolve_ffmpeg_program`] rather than passing a bare `"ffmpeg"`
+/// found only via `PATH`. The child is spawned with stdin and stdout
+/// nulled (so an overwrite prompt from ffmpeg gets EOF instead of
+/// hanging on a terminal) and stderr piped, then waited on via
+/// `wait_with_output`; a spawn failure maps to
+/// `Err("failed to run ffmpeg at ...")`, a wait failure to
+/// `Err("failed to wait for ffmpeg at ...")`, and a nonzero exit to
+/// an error carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`]. A zero exit is only `Ok(())` when
+/// `output` now exists as a non-empty file: a missing, empty, or
+/// non-file output is an `Err` naming the path. No path through this
+/// function panics.
+/// Unbounded; prefer the timed targeted variant
+/// [`apply_loudnorm_with_target_and_timeout_and_cancel`]
+/// (RUNNER-TIMEOUT-POLICY T1612 §8 P0-1).
+pub fn apply_loudnorm_with_target(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
 ) -> Result<(), String> {
     if !ffmpeg.exists() {
         return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
@@ -789,7 +1001,13 @@ pub fn apply_loudnorm(
     let output_str = output
         .to_str()
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
-    let args = build_loudnorm_apply_args(input_str, output_str, measured);
+    let args = build_loudnorm_apply_args_with_target(
+        input_str,
+        output_str,
+        measured,
+        target_lufs,
+        true_peak,
+    );
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     let child = Command::new(ffmpeg)
         .args(os_args.iter().map(|a| a.as_os_str()))
@@ -830,13 +1048,36 @@ pub fn apply_loudnorm(
     }
 }
 
-/// WAV variant of [`apply_loudnorm`]: apply the normalization
-/// `measured` by a first pass ([`measure_loudnorm`]) to `input`,
-/// writing the pinned `pcm_s16le` / 48 kHz WAV `output` (see
-/// [`build_loudnorm_apply_wav_args`]).
+/// WAV variant of [`apply_loudnorm`] at the legacy defaults
+/// (`I=-16` / `TP=-1.5`): thin wrapper over
+/// [`apply_loudnorm_to_wav_with_target`] with
+/// [`DEFAULT_LOUDNORM_TARGET_LUFS`] / [`DEFAULT_LOUDNORM_TRUE_PEAK_DBTP`],
+/// preserving the pre-parametrization argv and error shapes exactly.
+pub fn apply_loudnorm_to_wav(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+) -> Result<(), String> {
+    apply_loudnorm_to_wav_with_target(
+        ffmpeg,
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+    )
+}
+
+/// Target-aware WAV variant of [`apply_loudnorm_with_target`]: apply
+/// the normalization `measured` by a first pass ([`measure_loudnorm`])
+/// to `input`, writing the pinned `pcm_s16le` / 48 kHz WAV `output`
+/// (see [`build_loudnorm_apply_wav_args_with_target`]) at the
+/// sanitized caller target (`target_lufs` / `true_peak`).
 ///
-/// Mirrors [`apply_loudnorm`] exactly apart from the argv (which comes
-/// verbatim from [`build_loudnorm_apply_wav_args`], including its `-y`
+/// Mirrors [`apply_loudnorm_with_target`] exactly apart from the argv
+/// (which comes verbatim from
+/// [`build_loudnorm_apply_wav_args_with_target`], including its `-y`
 /// so a pre-existing scratch output is overwritten): the same
 /// deterministic `ffmpeg.exists()` pre-check
 /// (`Err("ffmpeg not found: {path}")`) and non-UTF-8 `input` / `output`
@@ -853,14 +1094,16 @@ pub fn apply_loudnorm(
 /// `output` now exists as a non-empty file: a missing, empty, or
 /// non-file output is an `Err` naming the path. No path through this
 /// function panics.
-/// Unbounded; prefer the timed variant
-/// [`apply_loudnorm_to_wav_with_timeout`] (RUNNER-TIMEOUT-POLICY T1612
-/// §8 P0-1).
-pub fn apply_loudnorm_to_wav(
+/// Unbounded; prefer the timed targeted variant
+/// [`apply_loudnorm_to_wav_with_target_and_timeout_and_cancel`]
+/// (RUNNER-TIMEOUT-POLICY T1612 §8 P0-1).
+pub fn apply_loudnorm_to_wav_with_target(
     ffmpeg: &Path,
     input: &Path,
     output: &Path,
     measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
 ) -> Result<(), String> {
     if !ffmpeg.exists() {
         return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
@@ -871,7 +1114,13 @@ pub fn apply_loudnorm_to_wav(
     let output_str = output
         .to_str()
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
-    let args = build_loudnorm_apply_wav_args(input_str, output_str, measured);
+    let args = build_loudnorm_apply_wav_args_with_target(
+        input_str,
+        output_str,
+        measured,
+        target_lufs,
+        true_peak,
+    );
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     let child = Command::new(ffmpeg)
         .args(os_args.iter().map(|a| a.as_os_str()))
@@ -1143,20 +1392,50 @@ pub fn measure_loudnorm_timed(
     measure_loudnorm_with_timeout(ffmpeg, input, timeout)
 }
 
-/// Timed, cancellable counterpart of [`apply_loudnorm`] (§8 P0-1):
-/// identical validation order (exists, then UTF-8 input/output) and,
-/// after the child exits, identical nonzero-exit error shapes and
-/// non-empty-output requirement, but stderr is captured to its
-/// trailing 64 KiB tail (which feeds the 500-byte error string) and
-/// the child is killed at
-/// `timeout` before any output check. A timeout yields
-/// `Err("ffmpeg loudnorm apply timed out after {timeout:?}: {input}")`
-/// (§6); a set `cancel` yields `Err("export cancelled")` (§6/§7).
+/// Timed, cancellable counterpart of [`apply_loudnorm`] at the
+/// legacy defaults (`I=-16` / `TP=-1.5`): thin wrapper over
+/// [`apply_loudnorm_with_target_and_timeout_and_cancel`] with the
+/// defaults, preserving argv, validation order, timeout/cancel
+/// precedence, and error shapes exactly.
 pub fn apply_loudnorm_with_timeout_and_cancel(
     ffmpeg: &Path,
     input: &Path,
     output: &Path,
     measured: &LoudnormStats,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    apply_loudnorm_with_target_and_timeout_and_cancel(
+        ffmpeg,
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+        timeout,
+        cancel,
+    )
+}
+
+/// Target-aware timed, cancellable counterpart of
+/// [`apply_loudnorm_with_target`] (§8 P0-1): identical validation
+/// order (exists, then UTF-8 input/output) and, after the child
+/// exits, identical nonzero-exit error shapes and
+/// non-empty-output requirement, but stderr is captured to its
+/// trailing 64 KiB tail (which feeds the 500-byte error string) and
+/// the child is killed at `timeout` before any output check. The
+/// argv carries the sanitized caller target (`target_lufs` /
+/// `true_peak`) via [`build_loudnorm_apply_args_with_target`]. A
+/// timeout yields
+/// `Err("ffmpeg loudnorm apply timed out after {timeout:?}: {input}")`
+/// (§6); a set `cancel` yields `Err("export cancelled")` (§6/§7).
+pub fn apply_loudnorm_with_target_and_timeout_and_cancel(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
@@ -1169,7 +1448,13 @@ pub fn apply_loudnorm_with_timeout_and_cancel(
     let output_str = output
         .to_str()
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
-    let args = build_loudnorm_apply_args(input_str, output_str, measured);
+    let args = build_loudnorm_apply_args_with_target(
+        input_str,
+        output_str,
+        measured,
+        target_lufs,
+        true_peak,
+    );
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     let opts = loudnorm_timed_opts(timeout, cancel, crate::ffmpeg::CaptureSink::Capture);
     let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
@@ -1237,16 +1522,45 @@ pub fn apply_loudnorm_timed(
     apply_loudnorm_with_timeout(ffmpeg, input, output, measured, timeout)
 }
 
-/// Timed, cancellable counterpart of [`apply_loudnorm_to_wav`]
-/// (§8 P0-1): as [`apply_loudnorm_with_timeout_and_cancel`] but over
-/// the WAV argv, with the §6 timeout string
-/// `Err("ffmpeg loudnorm apply to WAV timed out after {timeout:?}: {input}")`
-/// and the untimed runner's `apply to WAV` failure shapes unchanged.
+/// Timed, cancellable counterpart of [`apply_loudnorm_to_wav`] at
+/// the legacy defaults (`I=-16` / `TP=-1.5`): thin wrapper over
+/// [`apply_loudnorm_to_wav_with_target_and_timeout_and_cancel`] with
+/// the defaults, preserving argv, validation order, timeout/cancel
+/// precedence, and error shapes exactly.
 pub fn apply_loudnorm_to_wav_with_timeout_and_cancel(
     ffmpeg: &Path,
     input: &Path,
     output: &Path,
     measured: &LoudnormStats,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
+        ffmpeg,
+        input,
+        output,
+        measured,
+        DEFAULT_LOUDNORM_TARGET_LUFS,
+        DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+        timeout,
+        cancel,
+    )
+}
+
+/// Target-aware timed, cancellable counterpart of
+/// [`apply_loudnorm_to_wav_with_target`] (§8 P0-1): as
+/// [`apply_loudnorm_with_target_and_timeout_and_cancel`] but over
+/// the WAV argv (with the sanitized caller target), with the §6
+/// timeout string
+/// `Err("ffmpeg loudnorm apply to WAV timed out after {timeout:?}: {input}")`
+/// and the untimed runner's `apply to WAV` failure shapes unchanged.
+pub fn apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+    target_lufs: f64,
+    true_peak: f64,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
@@ -1259,7 +1573,13 @@ pub fn apply_loudnorm_to_wav_with_timeout_and_cancel(
     let output_str = output
         .to_str()
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
-    let args = build_loudnorm_apply_wav_args(input_str, output_str, measured);
+    let args = build_loudnorm_apply_wav_args_with_target(
+        input_str,
+        output_str,
+        measured,
+        target_lufs,
+        true_peak,
+    );
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     let opts = loudnorm_timed_opts(timeout, cancel, crate::ffmpeg::CaptureSink::Capture);
     let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
@@ -1923,6 +2243,176 @@ trailing progress line without braces\n";
         );
     }
 
+    #[test]
+    fn sanitize_loudnorm_targets_clamp_finite_and_fallback_non_finite() {
+        // Defaults are the OLD hardcoded apply targets, not the
+        // inspector's `-14` / normalize `-1.0`.
+        assert_eq!(DEFAULT_LOUDNORM_TARGET_LUFS, -16.0);
+        assert_eq!(DEFAULT_LOUDNORM_TRUE_PEAK_DBTP, -1.5);
+
+        // Target LUFS: finite saturates into -40..=-5 (the inspector
+        // custom-target bounds); interior values pass through.
+        for (value, expected) in [
+            (-14.0, -14.0),
+            (-16.0, -16.0),
+            (-23.0, -23.0),
+            (-40.0, -40.0),
+            (-5.0, -5.0),
+            (-100.0, MIN_LOUDNORM_TARGET_LUFS),
+            (0.0, MAX_LOUDNORM_TARGET_LUFS),
+            (42.0, MAX_LOUDNORM_TARGET_LUFS),
+        ] {
+            assert_eq!(
+                sanitize_loudnorm_target_lufs(value),
+                expected,
+                "target_lufs={value}"
+            );
+        }
+        // Non-finite target falls back to the legacy -16.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sanitize_loudnorm_target_lufs(bad), -16.0, "target={bad}");
+        }
+
+        // True peak: finite saturates into -3..=0 dBTP.
+        for (value, expected) in [
+            (-1.5, -1.5),
+            (-1.0, -1.0),
+            (-3.0, -3.0),
+            (0.0, 0.0),
+            (-99.0, MIN_LOUDNORM_TRUE_PEAK_DBTP),
+            (3.0, MAX_LOUDNORM_TRUE_PEAK_DBTP),
+        ] {
+            assert_eq!(
+                sanitize_loudnorm_true_peak(value),
+                expected,
+                "true_peak={value}"
+            );
+        }
+        // Non-finite true peak falls back to the legacy -1.5.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sanitize_loudnorm_true_peak(bad), -1.5, "true_peak={bad}");
+        }
+    }
+
+    #[test]
+    fn loudnorm_apply_filter_with_target_golden_custom_target() {
+        // T2717 golden: the native inspector's streaming target -14
+        // (with its -1.0 dBTP normalize ceiling as TP) renders as
+        // `I=-14:TP=-1`, LRA stays fixed, measured_* / offset replay
+        // the sample stats field-for-field.
+        assert_eq!(
+            loudnorm_apply_filter_with_target(&sample_stats(), -14.0, -1.0),
+            "loudnorm=I=-14:TP=-1:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+             measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true"
+        );
+        // Fractional targets render through the same fmt_f64 trim.
+        assert_eq!(
+            loudnorm_apply_filter_with_target(&sample_stats(), -18.5, -2.25),
+            "loudnorm=I=-18.5:TP=-2.25:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+             measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true"
+        );
+    }
+
+    #[test]
+    fn loudnorm_apply_filter_with_target_sanitizes_into_string() {
+        // Garbage never reaches the filter string: out-of-range
+        // finite values saturate, non-finite fall back to legacy.
+        let cases: [(f64, f64, &str); 3] = [
+            (f64::NAN, f64::INFINITY, "loudnorm=I=-16:TP=-1.5:LRA=11:"),
+            (-100.0, -99.0, "loudnorm=I=-40:TP=-3:LRA=11:"),
+            (0.0, 3.0, "loudnorm=I=-5:TP=0:LRA=11:"),
+        ];
+        for (target, tp, prefix) in cases {
+            let filter = loudnorm_apply_filter_with_target(&sample_stats(), target, tp);
+            assert!(
+                filter.starts_with(prefix),
+                "target={target} tp={tp} filter={filter} must start {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn targeted_builders_golden_custom_target() {
+        // WAV builder, exact argv at -14 / -1.0: only I=/TP= differ
+        // from the legacy golden; `-y`, resample, and the PCM/WAV
+        // pin are unchanged.
+        let args = build_loudnorm_apply_wav_args_with_target(
+            "mixdown.wav",
+            "loudnorm.wav",
+            &sample_stats(),
+            -14.0,
+            -1.0,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner".to_string(),
+                "-y".to_string(),
+                "-protocol_whitelist".to_string(),
+                "file".to_string(),
+                "-i".to_string(),
+                "mixdown.wav".to_string(),
+                "-af".to_string(),
+                "loudnorm=I=-14:TP=-1:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+                 measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true,\
+                 aresample=48000"
+                    .to_string(),
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+                "-f".to_string(),
+                "wav".to_string(),
+                "loudnorm.wav".to_string(),
+            ]
+        );
+
+        // Non-WAV builder shares the same targeted filter core.
+        let args = build_loudnorm_apply_args_with_target(
+            "input.wav",
+            "output.wav",
+            &sample_stats(),
+            -14.0,
+            -1.0,
+        );
+        let af_pos = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(
+            args[af_pos + 1],
+            "loudnorm=I=-14:TP=-1:LRA=11:measured_I=-23.5:measured_TP=-3.25:\
+             measured_LRA=7.5:measured_thresh=-33.75:offset=0.25:linear=true"
+        );
+    }
+
+    #[test]
+    fn legacy_wrappers_preserve_default_targets_byte_for_byte() {
+        // The old signatures delegate with (-16, -1.5): builders and
+        // filter must be identical to the targeted variants at the
+        // defaults (the pre-existing goldens above pin the literal
+        // legacy strings those wrappers produce).
+        let stats = sample_stats();
+        assert_eq!(
+            loudnorm_apply_filter(&stats),
+            loudnorm_apply_filter_with_target(
+                &stats,
+                DEFAULT_LOUDNORM_TARGET_LUFS,
+                DEFAULT_LOUDNORM_TRUE_PEAK_DBTP,
+            )
+        );
+        assert_eq!(
+            loudnorm_apply_filter(&stats),
+            loudnorm_apply_filter_with_target(&stats, -16.0, -1.5)
+        );
+        assert!(
+            loudnorm_apply_filter(&stats).starts_with("loudnorm=I=-16:TP=-1.5:LRA=11:")
+        );
+        assert_eq!(
+            build_loudnorm_apply_args("in.wav", "out.wav", &stats),
+            build_loudnorm_apply_args_with_target("in.wav", "out.wav", &stats, -16.0, -1.5)
+        );
+        assert_eq!(
+            build_loudnorm_apply_wav_args("in.wav", "out.wav", &stats),
+            build_loudnorm_apply_wav_args_with_target("in.wav", "out.wav", &stats, -16.0, -1.5)
+        );
+    }
+
     // Runner tests cover only deterministic offline error paths: the
     // argv each runner spawns with is pinned by the builder tests
     // above (`build_loudnorm_measure_args_exact_argv` /
@@ -1973,6 +2463,57 @@ trailing progress line without braces\n";
             err.contains("definitely-missing-ffmpeg-t1230"),
             "error was: {err}"
         );
+    }
+
+    #[test]
+    fn targeted_runners_missing_ffmpeg_is_not_found_error() {
+        // Targeted variants share the legacy runners' deterministic
+        // exists-check (before any spawn / sanitize-visible work):
+        // a missing binary fails identically, custom target or not.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t2717");
+        for err in [
+            apply_loudnorm_to_wav_with_target(
+                missing,
+                std::path::Path::new("mixdown.wav"),
+                std::path::Path::new("loudnorm.wav"),
+                &sample_stats(),
+                -14.0,
+                -1.0,
+            )
+            .expect_err("missing ffmpeg must fail (untimed targeted)"),
+            apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
+                missing,
+                std::path::Path::new("mixdown.wav"),
+                std::path::Path::new("loudnorm.wav"),
+                &sample_stats(),
+                -14.0,
+                -1.0,
+                Duration::ZERO,
+                None,
+            )
+            .expect_err("missing ffmpeg must fail before zero timeout (timed targeted)"),
+        ] {
+            assert!(err.contains("not found"), "error was: {err}");
+            assert!(
+                err.contains("definitely-missing-ffmpeg-t2717"),
+                "error was: {err}"
+            );
+        }
+        // A set cancel also loses to the exists-check on the timed
+        // targeted runner, exactly as on the legacy timed runner.
+        let cancelled = AtomicBool::new(true);
+        let err = apply_loudnorm_to_wav_with_target_and_timeout_and_cancel(
+            missing,
+            std::path::Path::new("mixdown.wav"),
+            std::path::Path::new("loudnorm.wav"),
+            &sample_stats(),
+            -14.0,
+            -1.0,
+            Duration::from_secs(5),
+            Some(&cancelled),
+        )
+        .expect_err("missing ffmpeg must fail before cancel check");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
     }
 
     #[test]

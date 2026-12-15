@@ -69,6 +69,15 @@
 //! `index` carries the generated sequence identity instead. See
 //! [`add_beat_at`], [`remove_beat_at`], [`sort_beats`], [`beats_are_sorted`],
 //! [`beats_from_times`], and [`render_beat_markers_section`].
+//!
+//! Automatic detection (pure core only): [`detect_beats`] ports the web
+//! `BeatDetectionEngine` algorithm (RMS-energy onset envelope, adaptive
+//! threshold peak picking, interval-histogram tempo voting, phase-aligned
+//! beat grid — see the detection section below for exact cites and the
+//! deliberate silence/tone deviations). It operates on already-decoded
+//! mono `f32` samples; decoding a file and writing
+//! `Timeline.beat_markers` / `Timeline.beat_analysis` is the app worker's
+//! job and is *not* done in this module.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1144,6 +1153,569 @@ pub fn beats_from_times(times: &[f64]) -> Vec<BeatMarker> {
             )
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Beat detection: pure-core port of the web `BeatDetectionEngine`
+// ---------------------------------------------------------------------------
+//
+// Web sources read for this port (no autocorrelation and no spectral flux
+// anywhere in the web engine — contrary to the brief's first guess):
+//
+// - `packages/core/src/audio/beat-detection-engine.ts`
+//   `DEFAULT_BEAT_DETECTION_CONFIG` (minBpm 60, maxBpm 200, sensitivity
+//   0.5, windowSize 2048, hopSize 512); `detectOnsets` (RMS energies ->
+//   smoothing -> per-frame adaptive threshold -> peak rules + 100 ms
+//   minimum spacing; onset time = frame start `i * hopSize / sampleRate`);
+//   `calculateAdaptiveThreshold` (window ±50 frames, median/mean blend);
+//   `calculateBpm` (onset-interval histogram voting at 1 bpm resolution
+//   with double-tempo weight 0.5 and half-tempo weight 0.3, confidence
+//   from expected-vs-actual beat counts); `generateBeats` (phase from the
+//   first onset, grid step `60 / bpm`, snap to the nearest onset within
+//   `0.3 * beatInterval`, strength 1 snapped / 0.5 grid-only);
+//   `detectDownbeats` (every 4th beat from the first strong beat).
+// - `packages/core/src/wasm/beat-detection/assembly/index.ts` (and its JS
+//   fallback twin in `.../wasm/beat-detection/index.ts`):
+//   `computeRMSEnergies` = sqrt(mean of squares over the window) with
+//   `numFrames = floor((samples - window) / hop)` (no `+1` frame);
+//   `smoothArray` 5-tap mean with edge clamping (still divided by 5);
+//   `calculateMedian` / `calculateMean` over the threshold window.
+// - `apps/web/src/bridges/beat-sync-bridge.ts` `convertToBeatMarkers`:
+//   the final persisted flag is
+//   `downbeatSet.has(beat.time) || beat.index % 4 === 0` — i.e. the raw
+//   `detectDownbeats` phase *unioned* with the plain index-%4 grid rule.
+//
+// Deliberate native deviations (each pinned by a test):
+//
+// - Silence / steady tone / too few onsets yield *no* beats
+//   (`detect_beats` -> `None`, `estimate_tempo_bpm` -> `None`,
+//   `beats_from_tempo` with no onsets -> empty). The web engine instead
+//   falls back to `{ bpm: 120, confidence: 0 }` and `generateBeats` then
+//   fabricates a full-strength-0.5 grid even for silence; the native
+//   contract (silence -> empty, steady tone -> no beats) forbids that.
+// - [`detect_beats`] time-scales the web window/hop *durations*
+//   (2048/512 samples at the 44.1 kHz reference rate) to the caller's
+//   sample rate. The web sample counts are only meaningful near their
+//   AudioBuffer rate: at the app's 8 kHz mono decode, a 2048-sample
+//   window / 512-sample hop (256 ms / 64 ms) smears clicks so completely
+//   that the (otherwise exact) web peak rules find no onsets at all.
+//   [`onset_strength`] itself keeps the web counts' ratio: the caller
+//   picks `hop` (in samples) and the window is `4 * hop` (2048/512).
+// - Non-finite samples contribute 0 to the RMS sums (web propagates
+//   them); arithmetic otherwise mirrors the web in `f64` over the same
+//   `f32` envelope values.
+
+/// Web engine tempo range lower bound (`minBpm` in
+/// `beat-detection-engine.ts` `DEFAULT_BEAT_DETECTION_CONFIG`): 60 bpm.
+pub const BEAT_MIN_BPM: f64 = 60.0;
+
+/// Web engine tempo range upper bound (`maxBpm`): 200 bpm.
+pub const BEAT_MAX_BPM: f64 = 200.0;
+
+/// Web engine default onset sensitivity (`sensitivity`): 0.5.
+pub const BEAT_DEFAULT_SENSITIVITY: f64 = 0.5;
+
+/// Web engine default analysis window in samples (`windowSize`): 2048,
+/// at the reference rate below.
+pub const BEAT_DEFAULT_WINDOW_SIZE: usize = 2048;
+
+/// Web engine default hop in samples (`hopSize`): 512, at the reference
+/// rate below. The window/hop ratio is 4 (see [`onset_strength`]).
+pub const BEAT_DEFAULT_HOP_SIZE: usize = 512;
+
+/// Sample rate the web window/hop counts are calibrated for (the typical
+/// web `AudioBuffer` rate the counts were tuned at). [`detect_beats`]
+/// preserves the window/hop *durations* implied by these counts.
+pub const BEAT_REFERENCE_SAMPLE_RATE: f64 = 44100.0;
+
+/// Web `smoothArray` window in frames (the engine smooths with 5).
+pub const BEAT_SMOOTH_WINDOW: usize = 5;
+
+/// Minimum spacing between detected onsets, in seconds (web: 100 ms, to
+/// avoid echoes/reverb registering as separate onsets).
+pub const BEAT_MIN_ONSET_SPACING_SEC: f64 = 0.1;
+
+/// Strength of a grid beat snapped to a nearby onset (web
+/// `generateBeats`: `strength = nearestOnset !== null ? 1 : 0.5`).
+pub const BEAT_ONSET_STRENGTH: f64 = 1.0;
+
+/// Strength of a grid beat with no onset within the snap tolerance
+/// (web `generateBeats`: 0.5).
+pub const BEAT_GRID_STRENGTH: f64 = 0.5;
+
+/// One tempo estimate: the winning histogram tempo and the web
+/// confidence (`1 - |expected - actual| / expected`, clamped to
+/// `[0, 1]`, where expected = `duration * bpm / 60` and actual is the
+/// onset count). This is the `(bpm, confidence)` half of the web
+/// `calculateBpm` result, carried for the app worker to persist into
+/// `Timeline.beat_analysis` (whose typed carrier does not exist yet —
+/// the model field is still `Option<Value>`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempoEstimate {
+    pub bpm: f64,
+    pub confidence: f64,
+}
+
+/// Full result of [`detect_beats`], mirroring the web
+/// `BeatAnalysisResult` (`bpm`/`confidence`/`beats`/`duration`/
+/// `downbeats`): `beats` are the persisted-form [`BeatMarker`]s with
+/// the bridge downbeat rule already merged into `is_downbeat`, and
+/// `downbeat_times` are the times of the beats so flagged (the union
+/// of the web `detectDownbeats` phase and `index % 4 == 0` — see the
+/// section docs). `duration_sec` is the decoded sample duration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeatDetectionResult {
+    pub bpm: f64,
+    pub confidence: f64,
+    pub beats: Vec<BeatMarker>,
+    pub duration_sec: f64,
+    pub downbeat_times: Vec<f64>,
+}
+
+/// RMS energies of `samples` exactly as the web WASM/JS
+/// `computeRMSEnergies`: frame `f` covers
+/// `samples[f * hop .. f * hop + window]`, energy =
+/// `sqrt(sum(s^2) / window)`, and the frame count is
+/// `floor((len - window) / hop)` — note *no* `+1`, so the final partial
+/// frame (starting at `len - window`) is dropped, matching the web.
+/// Empty when `window`/`hop` is 0 or `samples` is shorter than `window`
+/// (the web would throw constructing a negative-length array; the
+/// native core returns no frames). Non-finite samples count as 0.
+/// Sums accumulate in `f64` (the web accumulates in `f32`; the values
+/// agree to `f32` rounding of the result).
+fn rms_energies(samples: &[f32], window: usize, hop: usize) -> Vec<f32> {
+    if window == 0 || hop == 0 || samples.len() < window {
+        return Vec::new();
+    }
+    let num_frames = (samples.len() - window) / hop;
+    let mut energies = Vec::with_capacity(num_frames);
+    for frame in 0..num_frames {
+        let start = frame * hop;
+        let mut sum = 0.0_f64;
+        for &sample in &samples[start..start + window] {
+            if sample.is_finite() {
+                let value = f64::from(sample);
+                sum += value * value;
+            }
+        }
+        energies.push((sum / window as f64).sqrt() as f32);
+    }
+    energies
+}
+
+/// The web `smoothArray`: a moving average of `window` taps (5), with
+/// out-of-range indices clamped to the nearest edge value and the sum
+/// still divided by the full `window` (edges are biased toward the
+/// edge value, not renormalized).
+fn smooth_envelope(energies: &[f32], window: usize) -> Vec<f32> {
+    if energies.is_empty() || window == 0 {
+        return Vec::new();
+    }
+    let half = window >> 1;
+    let len = energies.len();
+    let mut smoothed = Vec::with_capacity(len);
+    for i in 0..len {
+        let start = i as i64 - half as i64;
+        let end = i as i64 + half as i64;
+        let mut total = 0.0_f64;
+        for j in start..=end {
+            let idx = j.clamp(0, len as i64 - 1) as usize;
+            total += f64::from(energies[idx]);
+        }
+        smoothed.push((total / window as f64) as f32);
+    }
+    smoothed
+}
+
+/// Median of one threshold window (web `calculateMedian`): odd lengths
+/// take the middle value, even lengths average the two middle values.
+fn median_of(values: &[f32]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mid = sorted.len() >> 1;
+    if sorted.len() % 2 == 1 {
+        f64::from(sorted[mid])
+    } else {
+        (f64::from(sorted[mid - 1]) + f64::from(sorted[mid])) * 0.5
+    }
+}
+
+/// Per-frame adaptive thresholds exactly as the web
+/// `calculateAdaptiveThreshold`: for frame `i` the context is
+/// `energies[max(0, i - 50) .. min(len, i + 50)]` (JS `slice(start, end)`
+/// semantics — `end` exclusive, so an interior window holds 99 values),
+/// `threshold = median + (mean - median) * (1 - sensitivity)`, finally
+/// scaled by `(1.5 - sensitivity * 0.5)`.
+fn adaptive_thresholds(energies: &[f32], sensitivity: f64) -> Vec<f64> {
+    const MEDIAN_WINDOW: usize = 50;
+    let mut thresholds = Vec::with_capacity(energies.len());
+    for i in 0..energies.len() {
+        let start = i.saturating_sub(MEDIAN_WINDOW);
+        let end = (i + MEDIAN_WINDOW).min(energies.len());
+        let context = &energies[start..end];
+        let median = median_of(context);
+        let mean = if context.is_empty() {
+            0.0
+        } else {
+            context.iter().map(|&v| f64::from(v)).sum::<f64>() / context.len() as f64
+        };
+        let threshold = median + (mean - median) * (1.0 - sensitivity);
+        thresholds.push(threshold * (1.5 - sensitivity * 0.5));
+    }
+    thresholds
+}
+
+/// Web onset peak-picking over an onset-strength envelope (the second
+/// half of `detectOnsets`): a frame is an onset when it is a local
+/// maximum (`> prev` and `>= next`), exceeds its adaptive threshold,
+/// rises over the previous frame by more than `0.3 * threshold`, and is
+/// at least `floor(fps * 0.1)` frames after the previous onset
+/// (`lastOnsetFrame` starts at -10, as in the web). Onset times are
+/// frame starts: `index / fps`.
+fn onset_times_from_envelope(envelope: &[f32], fps: f64) -> Vec<f64> {
+    if !fps.is_finite() || fps <= 0.0 || envelope.len() < 3 {
+        return Vec::new();
+    }
+    let thresholds = adaptive_thresholds(envelope, BEAT_DEFAULT_SENSITIVITY);
+    let min_frames_between = (fps * BEAT_MIN_ONSET_SPACING_SEC).floor() as i64;
+    let mut onsets = Vec::new();
+    let mut last_onset_frame: i64 = -10;
+    for i in 1..envelope.len() - 1 {
+        let current = f64::from(envelope[i]);
+        let prev = f64::from(envelope[i - 1]);
+        let next = f64::from(envelope[i + 1]);
+        let local_threshold = thresholds[i];
+        let is_local_max = current > prev && current >= next;
+        let is_above_threshold = current > local_threshold;
+        let has_rise = current - prev > local_threshold * 0.3;
+        let not_too_close = i as i64 - last_onset_frame >= min_frames_between;
+        if is_local_max && is_above_threshold && has_rise && not_too_close {
+            onsets.push(i as f64 / fps);
+            last_onset_frame = i as i64;
+        }
+    }
+    onsets
+}
+
+/// Onset-strength envelope of mono `samples`: the web RMS energies
+/// (`computeRMSEnergies`) smoothed with the web 5-tap `smoothArray`, at
+/// one value per hop. This is the envelope the web feeds to its peak
+/// picker — *not* a spectral-flux difference (the web's rise rule
+/// `current - prev > 0.3 * threshold` supplies the flux-like gating at
+/// peak-picking time).
+///
+/// `hop` is in *samples*; the analysis window is `4 * hop` (the web
+/// 2048/512 ratio), so at 44.1 kHz the web defaults are reproduced by
+/// `hop = 512`, while e.g. an 8 kHz stream wants `hop ≈ 93` for the
+/// same ~11.6 ms hop time. Frame `i` starts at sample `i * hop`
+/// (time `i * hop / sample_rate`); the frame count is
+/// `floor((len - window) / hop)` (see `rms_energies`). Returns empty
+/// for `sample_rate == 0`, `hop == 0`, or audio shorter than one
+/// window. Non-finite samples count as 0. Pure.
+pub fn onset_strength(samples: &[f32], sample_rate: u32, hop: usize) -> Vec<f32> {
+    if sample_rate == 0 || hop == 0 {
+        return Vec::new();
+    }
+    let window = hop.saturating_mul(4);
+    let energies = rms_energies(samples, window, hop);
+    smooth_envelope(&energies, BEAT_SMOOTH_WINDOW)
+}
+
+/// Detected onset times (seconds, ascending) in mono `samples`: the
+/// web `detectOnsets` pipeline — [`onset_strength`] envelope plus the
+/// adaptive-threshold peak rules (see `onset_times_from_envelope`).
+/// `hop` is in samples (window `4 * hop`, as in [`onset_strength`]);
+/// onset times are frame starts `i * hop / sample_rate`. Empty for
+/// invalid parameters and for silence / steady tones (no frame passes
+/// the local-maximum + rise rules). Pure.
+pub fn detect_onset_times(samples: &[f32], sample_rate: u32, hop: usize) -> Vec<f64> {
+    if sample_rate == 0 || hop == 0 {
+        return Vec::new();
+    }
+    let envelope = onset_strength(samples, sample_rate, hop);
+    let fps = f64::from(sample_rate) / hop as f64;
+    onset_times_from_envelope(&envelope, fps)
+}
+
+/// One histogram vote (web `calculateBpm`): round to the nearest integer
+/// bpm (1 bpm resolution) and accumulate `weight` when it falls inside
+/// the web `[60, 200]` range. Candidates keep first-insertion order so
+/// the strict-`>` winner scan breaks ties exactly like the web `Map`.
+fn add_bpm_candidate(candidates: &mut Vec<(i64, f64)>, bpm: f64, weight: f64) {
+    let rounded = bpm.round();
+    if !(BEAT_MIN_BPM..=BEAT_MAX_BPM).contains(&rounded) {
+        return;
+    }
+    let rounded = rounded as i64;
+    match candidates.iter_mut().find(|(best, _)| *best == rounded) {
+        Some(entry) => entry.1 += weight,
+        None => candidates.push((rounded, weight)),
+    }
+}
+
+/// Web `calculateBpm` core over onset *times*: consecutive intervals
+/// inside `[60 / maxBpm, 60 / minBpm]` (0.3–1.0 s) vote for
+/// `round(60 / interval)` (weight 1), `round(120 / interval)` (0.5) and
+/// `round(30 / interval)` (0.3); the highest score wins (earliest
+/// inserted on ties). Confidence is the web expected-vs-actual ratio.
+///
+/// Native gate (deliberate deviation, see the section docs): fewer
+/// than 4 onsets, or fewer than 3 in-range intervals, yields `None`
+/// instead of the web's fabricated `{ bpm: 120, confidence: 0 }`.
+fn tempo_from_onset_times(onsets: &[f64], duration_sec: f64) -> Option<TempoEstimate> {
+    if onsets.len() < 4 || !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return None;
+    }
+    let min_interval = 60.0 / BEAT_MAX_BPM;
+    let max_interval = 60.0 / BEAT_MIN_BPM;
+    let valid_intervals: Vec<f64> = onsets
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|interval| *interval >= min_interval && *interval <= max_interval)
+        .collect();
+    if valid_intervals.len() < 3 {
+        return None;
+    }
+    let mut candidates: Vec<(i64, f64)> = Vec::new();
+    for interval in &valid_intervals {
+        add_bpm_candidate(&mut candidates, 60.0 / interval, 1.0);
+        add_bpm_candidate(&mut candidates, 120.0 / interval, 0.5);
+        add_bpm_candidate(&mut candidates, 30.0 / interval, 0.3);
+    }
+    let mut best_bpm = 120_i64;
+    let mut best_score = 0.0_f64;
+    for &(bpm, score) in &candidates {
+        if score > best_score {
+            best_score = score;
+            best_bpm = bpm;
+        }
+    }
+    let bpm = best_bpm as f64;
+    let expected_beats = duration_sec * bpm / 60.0;
+    let confidence = if expected_beats > 0.0 {
+        (1.0 - (expected_beats - onsets.len() as f64).abs() / expected_beats)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(TempoEstimate { bpm, confidence })
+}
+
+/// Tempo estimate from an onset-strength envelope: peak-pick the
+/// envelope with the web rules (see `onset_times_from_envelope`, at
+/// `fps` frames per second = `sample_rate / hop`), then run the web
+/// interval-histogram vote ([`tempo_from_onset_times`], with the
+/// envelope duration `len / fps` standing in for the audio duration).
+///
+/// Note this is the web's *interval voting*, not an autocorrelation of
+/// the envelope: the envelope only supplies onset times. Returns
+/// `None` for an invalid `fps` and whenever the web gates trip
+/// (silence, steady tone, < 4 onsets, < 3 in-range intervals) — never
+/// the web's fallback 120 bpm. Pure.
+pub fn estimate_tempo(onset_env: &[f32], fps: f64) -> Option<TempoEstimate> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    let onsets = onset_times_from_envelope(onset_env, fps);
+    let duration_sec = onset_env.len() as f64 / fps;
+    tempo_from_onset_times(&onsets, duration_sec)
+}
+
+/// BPM-only form of [`estimate_tempo`]: `Some(bpm)` in the web range
+/// `[60, 200]` at 1 bpm resolution, or `None` when no tempo can be
+/// estimated (see [`estimate_tempo`] for the gates). Pure.
+pub fn estimate_tempo_bpm(onset_env: &[f32], fps: f64) -> Option<f64> {
+    estimate_tempo(onset_env, fps).map(|estimate| estimate.bpm)
+}
+
+/// Nearest onset to `time` strictly within `tolerance` (web
+/// `findNearestOnset`: the running minimum starts at the tolerance and
+/// only a strictly smaller distance replaces it, so a distance exactly
+/// equal to the tolerance does *not* snap).
+fn nearest_onset(time: f64, onsets: &[f64], tolerance: f64) -> Option<f64> {
+    let mut nearest = None;
+    let mut min_dist = tolerance;
+    for &onset in onsets {
+        let dist = (onset - time).abs();
+        if dist < min_dist {
+            min_dist = dist;
+            nearest = Some(onset);
+        }
+    }
+    nearest
+}
+
+/// Beat grid for a known `bpm` over `[0, duration_sec)`, phase-aligned
+/// and snapped to `onsets` exactly as the web `generateBeats` +
+/// `detectDownbeats` + bridge `convertToBeatMarkers`:
+///
+/// - Phase: `first = onsets[0]`, shifted by whole beat intervals to
+///   `first - round(first / interval) * interval`, then raised by
+///   whole intervals while negative — the grid is congruent to the
+///   first onset modulo the interval. The grid then steps by
+///   `60 / bpm` (accumulated by repeated addition, as in the web)
+///   while `< duration_sec`.
+/// - Each grid point snaps to the nearest onset strictly within
+///   `0.3 * interval` (its time *and* strength
+///   [`BEAT_ONSET_STRENGTH`] = 1.0), else it keeps the grid time with
+///   strength [`BEAT_GRID_STRENGTH`] = 0.5. `index` counts 0, 1, 2, …
+/// - Downbeats: the web `detectDownbeats` phase (every 4th beat from
+///   the first strong (`strength > 0.7`) beat, or from beat 0 when
+///   there is none / fewer than 4 beats) unioned with the bridge rule
+///   `index % 4 == 0` gives `is_downbeat`.
+///
+/// `onsets` are validated (`valid_time_sec`), dropped when past
+/// `duration_sec`, and sorted (duplicates are harmless to the snap
+/// scan). Returns an
+/// empty vec when `bpm` is outside the web engine range `[60, 200]`
+/// (the only range [`estimate_tempo`] can produce; manual arbitrary
+/// grids remain [`beats_from_times`]' job), when `duration_sec` is not
+/// positive/finite, or when no valid onset is given — a native gate
+/// deviating from the web, which would fabricate a grid from nothing
+/// (silence must yield no beats). Pure.
+pub fn beats_from_tempo(bpm: f64, duration_sec: f64, onsets: &[f64]) -> Vec<BeatMarker> {
+    if !bpm.is_finite()
+        || !(BEAT_MIN_BPM..=BEAT_MAX_BPM).contains(&bpm)
+        || !duration_sec.is_finite()
+        || duration_sec <= 0.0
+    {
+        return Vec::new();
+    }
+    let mut valid_onsets: Vec<f64> = onsets
+        .iter()
+        .filter_map(|&time_sec| valid_time_sec(time_sec))
+        .filter(|&time_sec| time_sec <= duration_sec)
+        .collect();
+    if valid_onsets.is_empty() {
+        return Vec::new();
+    }
+    valid_onsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+
+    let beat_interval = 60.0 / bpm;
+    if !beat_interval.is_finite() || beat_interval <= 0.0 {
+        return Vec::new();
+    }
+    // Web phase alignment from the first onset.
+    let first_onset = valid_onsets[0];
+    let offset_beats = (first_onset / beat_interval).round();
+    let mut time = first_onset - offset_beats * beat_interval;
+    if !time.is_finite() {
+        return Vec::new();
+    }
+    while time < 0.0 {
+        time += beat_interval;
+    }
+
+    // (time, strength, index) grid with onset snapping.
+    let mut generated: Vec<(f64, f64, i64)> = Vec::new();
+    let mut beat_index: i64 = 0;
+    while time < duration_sec {
+        let nearest = nearest_onset(time, &valid_onsets, beat_interval * 0.3);
+        let (beat_time, strength) = match nearest {
+            Some(onset) => (onset, BEAT_ONSET_STRENGTH),
+            None => (time, BEAT_GRID_STRENGTH),
+        };
+        generated.push((beat_time, strength, beat_index));
+        beat_index += 1;
+        time += beat_interval;
+    }
+
+    // Web detectDownbeats: phase anchored at the first strong beat.
+    let raw_downbeat_times: Vec<f64> = if generated.len() < 4 {
+        generated
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| position % 4 == 0)
+            .map(|(_, beat)| beat.0)
+            .collect()
+    } else {
+        let first_strong_time = generated
+            .iter()
+            .find(|beat| beat.1 > 0.7)
+            .map(|beat| beat.0);
+        let first_index = match first_strong_time {
+            Some(strong_time) => generated
+                .iter()
+                .position(|beat| beat.0 == strong_time)
+                .unwrap_or(0),
+            None => 0,
+        };
+        (first_index..generated.len())
+            .step_by(4)
+            .map(|position| generated[position].0)
+            .collect()
+    };
+
+    // Bridge merge: raw downbeat phase union `index % 4 == 0`.
+    generated
+        .iter()
+        .map(|&(beat_time, strength, index)| {
+            let is_downbeat = raw_downbeat_times.contains(&beat_time) || index % 4 == 0;
+            beat_marker_with(beat_time, strength, index, is_downbeat)
+        })
+        .collect()
+}
+
+/// Hop (samples) preserving the web hop *duration* (512 samples at
+/// [`BEAT_REFERENCE_SAMPLE_RATE`]) at `sample_rate`, at least 1.
+fn default_beat_hop(sample_rate: u32) -> usize {
+    let hop = (f64::from(sample_rate) * BEAT_DEFAULT_HOP_SIZE as f64
+        / BEAT_REFERENCE_SAMPLE_RATE)
+        .round();
+    if hop < 1.0 {
+        1
+    } else {
+        hop as usize
+    }
+}
+
+/// Detect beats in already-decoded mono `samples` at `sample_rate`:
+/// the full web `analyzeAudioBuffer` pipeline (`onset_strength` ->
+/// peak picking -> interval-histogram tempo -> `beats_from_tempo`),
+/// with the window/hop durations time-scaled from the web reference
+/// rate (see the section docs) and the web confidence computed over
+/// the true sample duration.
+///
+/// Returns `None` — *no beats at all*, never a fabricated grid — for
+/// an invalid sample rate, empty/short audio, silence, a steady tone,
+/// or any signal whose onsets trip the web gates (< 4 onsets or < 3
+/// in-range intervals). `Some` carries the tempo, confidence, the
+/// beat grid with merged downbeat flags, and the flagged downbeat
+/// times. Pure; decoding files and persisting the result into
+/// `Timeline.beat_markers` / `Timeline.beat_analysis` is the app
+/// worker's job (see the module docs).
+pub fn detect_beats(samples: &[f32], sample_rate: u32) -> Option<BeatDetectionResult> {
+    if sample_rate == 0 || samples.is_empty() {
+        return None;
+    }
+    let duration_sec = samples.len() as f64 / f64::from(sample_rate);
+    let hop = default_beat_hop(sample_rate);
+    let envelope = onset_strength(samples, sample_rate, hop);
+    if envelope.is_empty() {
+        return None;
+    }
+    let fps = f64::from(sample_rate) / hop as f64;
+    let onsets = onset_times_from_envelope(&envelope, fps);
+    let tempo = tempo_from_onset_times(&onsets, duration_sec)?;
+    let beats = beats_from_tempo(tempo.bpm, duration_sec, &onsets);
+    if beats.is_empty() {
+        return None;
+    }
+    let downbeat_times = beats
+        .iter()
+        .filter(|beat| beat.is_downbeat)
+        .map(|beat| beat.time)
+        .collect();
+    Some(BeatDetectionResult {
+        bpm: tempo.bpm,
+        confidence: tempo.confidence,
+        beats,
+        duration_sec,
+        downbeat_times,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3108,6 +3680,280 @@ mod tests {
         let mut with_nan = vec![beat(f64::NAN, 1.0, 0, false), beat(0.0, 1.0, 1, false)];
         sort_beats(&mut with_nan);
         assert!(!beats_are_sorted(&with_nan));
+    }
+
+    // -- beat detection (pure-core port of web BeatDetectionEngine) -----
+    //
+    // The synthetic click track used below: 40 ms rectangular 1 kHz sine
+    // bursts (amplitude 0.9) starting at 0.25 s and repeating every
+    // `60 / bpm` seconds. 40 ms is chosen deliberately: with the web
+    // 2048-sample (~46 ms) window at 44.1 kHz — equivalently the
+    // time-scaled window `detect_beats` uses at 8 kHz — a burst that
+    // nearly fills the window peaks within one hop of its start (the
+    // web onset time is the frame *start*), while the 5–20 ms bursts
+    // also simulated during development biased 2 hops early. The
+    // assertions keep the brief's tolerance: ±1 bpm, beat times ±1 hop.
+
+    /// `sample_rate` for the detection tests: the app worker's decode
+    /// rate (8 kHz mono), and the rate behind the STOP-report.
+    const CLICK_TRACK_SAMPLE_RATE: u32 = 8000;
+
+    /// Hop `detect_beats` derives at 8 kHz (512 samples at 44.1 kHz,
+    /// time-scaled): round(8000 * 512 / 44100) = 93 samples.
+    const CLICK_TRACK_HOP: usize = 93;
+
+    fn click_track(sample_rate: u32, bpm: f64, duration_sec: f64) -> Vec<f32> {
+        let total = (sample_rate as f64 * duration_sec).round() as usize;
+        let mut samples = vec![0.0_f32; total];
+        let burst_len = (f64::from(sample_rate) * 0.040).round() as usize;
+        let interval = 60.0 / bpm;
+        let mut beat_number = 0_usize;
+        loop {
+            let time_sec = 0.25 + beat_number as f64 * interval;
+            if time_sec >= duration_sec {
+                break;
+            }
+            let start = (time_sec * f64::from(sample_rate)).round() as usize;
+            for offset in 0..burst_len {
+                if start + offset < total {
+                    let phase = 2.0
+                        * std::f64::consts::PI
+                        * 1000.0
+                        * offset as f64
+                        / f64::from(sample_rate);
+                    samples[start + offset] = 0.9 * phase.sin() as f32;
+                }
+            }
+            beat_number += 1;
+        }
+        samples
+    }
+
+    fn hop_sec(sample_rate: u32, hop: usize) -> f64 {
+        hop as f64 / f64::from(sample_rate)
+    }
+
+    #[test]
+    fn onset_strength_silence_is_zero_envelope_with_web_frame_count() {
+        // Web frame count floor((len - window) / hop) with window = 4*hop:
+        // floor((8000 - 372) / 93) = 82 (no `+1` frame, unlike a usual
+        // STFT framing). Silence stays exactly zero after smoothing.
+        let samples = vec![0.0_f32; 8000];
+        let envelope = onset_strength(&samples, CLICK_TRACK_SAMPLE_RATE, CLICK_TRACK_HOP);
+        assert_eq!(envelope.len(), 82);
+        assert!(envelope.iter().all(|&value| value == 0.0));
+
+        // Invalid parameters and too-short audio yield no envelope.
+        assert!(onset_strength(&samples, 0, CLICK_TRACK_HOP).is_empty());
+        assert!(onset_strength(&samples, CLICK_TRACK_SAMPLE_RATE, 0).is_empty());
+        assert!(onset_strength(&[0.5, -0.5], CLICK_TRACK_SAMPLE_RATE, 93).is_empty());
+    }
+
+    #[test]
+    fn detect_beats_click_track_recovers_bpm_within_1_and_times_within_hop() {
+        let sample_rate = CLICK_TRACK_SAMPLE_RATE;
+        let samples = click_track(sample_rate, 120.0, 8.0);
+        let tolerance_sec = hop_sec(sample_rate, CLICK_TRACK_HOP);
+
+        // The layered pipeline agrees with the top level.
+        let envelope = onset_strength(&samples, sample_rate, CLICK_TRACK_HOP);
+        assert!(!envelope.is_empty());
+        assert!(
+            envelope.iter().copied().fold(0.0_f32, f32::max) > 0.25,
+            "click bursts must register in the RMS envelope"
+        );
+        let onsets = detect_onset_times(&samples, sample_rate, CLICK_TRACK_HOP);
+        assert!(onsets.len() >= 15, "16 clicks placed, got {onsets:?}");
+        for (index, &onset) in onsets.iter().enumerate() {
+            let expected = 0.25 + index as f64 * 0.5;
+            assert!(
+                (onset - expected).abs() <= tolerance_sec,
+                "onset {index} at {onset} vs click at {expected}"
+            );
+        }
+        let fps = f64::from(sample_rate) / CLICK_TRACK_HOP as f64;
+        let bpm = estimate_tempo_bpm(&envelope, fps).expect("120 bpm clicks estimate");
+        assert!((bpm - 120.0).abs() <= 1.0, "bpm {bpm} not within ±1 of 120");
+
+        // Top level: same tempo, and every click has a beat within ±hop.
+        let result = detect_beats(&samples, sample_rate).expect("click track detects");
+        assert!((result.bpm - 120.0).abs() <= 1.0, "bpm {}", result.bpm);
+        assert!(result.confidence > 0.5, "confidence {}", result.confidence);
+        assert!((result.duration_sec - 8.0).abs() < 1e-9);
+        assert!(result.beats.len() >= 15, "beats: {:?}", result.beats);
+        for (index, beat) in result.beats.iter().enumerate() {
+            assert_eq!(beat.index, index as i64, "sequential 0-based indices");
+            assert!(
+                beat.strength == BEAT_ONSET_STRENGTH
+                    || beat.strength == BEAT_GRID_STRENGTH,
+                "web strengths only: {beat:?}"
+            );
+        }
+        for click in 0..16 {
+            let expected = 0.25 + click as f64 * 0.5;
+            assert!(
+                result
+                    .beats
+                    .iter()
+                    .any(|beat| (beat.time - expected).abs() <= tolerance_sec),
+                "no beat within ±hop of click at {expected}"
+            );
+        }
+        assert!(result.beats[0].is_downbeat, "index 0 is always a downbeat");
+        assert_eq!(
+            result.downbeat_times,
+            result
+                .beats
+                .iter()
+                .filter(|beat| beat.is_downbeat)
+                .map(|beat| beat.time)
+                .collect::<Vec<f64>>()
+        );
+
+        // A second tempo (100 bpm = 0.6 s grid) recovers within ±1 bpm too.
+        let samples_100 = click_track(sample_rate, 100.0, 10.0);
+        let result_100 = detect_beats(&samples_100, sample_rate).expect("100 bpm detects");
+        assert!(
+            (result_100.bpm - 100.0).abs() <= 1.0,
+            "bpm {} not within ±1 of 100",
+            result_100.bpm
+        );
+    }
+
+    #[test]
+    fn detect_beats_silence_and_steady_tone_yield_no_beats() {
+        // Silence: zero envelope, no onsets, no tempo, no beats. (The web
+        // engine would fabricate a 120 bpm grid here — the native gate.)
+        let silence = vec![0.0_f32; 4 * CLICK_TRACK_SAMPLE_RATE as usize];
+        assert!(detect_onset_times(&silence, CLICK_TRACK_SAMPLE_RATE, CLICK_TRACK_HOP).is_empty());
+        let silence_env = onset_strength(&silence, CLICK_TRACK_SAMPLE_RATE, CLICK_TRACK_HOP);
+        assert_eq!(estimate_tempo_bpm(&silence_env, 8000.0 / 93.0), None);
+        assert!(detect_beats(&silence, CLICK_TRACK_SAMPLE_RATE).is_none());
+
+        // Steady 440 Hz tone: constant RMS -> no local-maximum rise -> no
+        // onsets -> no beats (the web peak rules, no special-casing).
+        let tone: Vec<f32> = (0..4 * CLICK_TRACK_SAMPLE_RATE as usize)
+            .map(|i| {
+                (0.5
+                    * (2.0 * std::f64::consts::PI * 440.0 * i as f64
+                        / f64::from(CLICK_TRACK_SAMPLE_RATE))
+                        .sin()) as f32
+            })
+            .collect();
+        assert!(detect_onset_times(&tone, CLICK_TRACK_SAMPLE_RATE, CLICK_TRACK_HOP).is_empty());
+        assert!(detect_beats(&tone, CLICK_TRACK_SAMPLE_RATE).is_none());
+
+        // Degenerate inputs never fabricate beats either.
+        assert!(detect_beats(&[], CLICK_TRACK_SAMPLE_RATE).is_none());
+        assert!(detect_beats(&silence, 0).is_none());
+        assert!(detect_beats(&[0.5; 100], CLICK_TRACK_SAMPLE_RATE).is_none());
+    }
+
+    #[test]
+    fn tempo_gates_reject_too_few_onsets_and_out_of_range_intervals() {
+        // Web calculateBpm gates, native None instead of (120, 0):
+        // fewer than 4 onsets...
+        assert_eq!(tempo_from_onset_times(&[0.0, 0.5, 1.0], 8.0), None);
+        // ...4 onsets whose 2 s intervals are all above the 60 bpm
+        // ceiling interval (1.0 s): zero valid intervals (< 3)...
+        assert_eq!(tempo_from_onset_times(&[0.0, 2.0, 4.0, 6.0], 8.0), None);
+        // ...and a non-positive duration.
+        assert_eq!(tempo_from_onset_times(&[0.0, 0.5, 1.0, 1.5], 0.0), None);
+
+        // A clean 120 bpm onset train at its true duration scores the
+        // web confidence 1 - |expected - actual| / expected = 1.
+        let onsets: Vec<f64> = (0..16).map(|i| i as f64 * 0.5).collect();
+        let estimate = tempo_from_onset_times(&onsets, 8.0).expect("clean train estimates");
+        assert_eq!(estimate.bpm, 120.0);
+        assert!((estimate.confidence - 1.0).abs() < 1e-9);
+
+        // estimate_tempo rejects an unusable fps outright.
+        assert_eq!(estimate_tempo(&[0.0, 1.0, 0.0], 0.0), None);
+        assert_eq!(estimate_tempo(&[0.0, 1.0, 0.0], f64::NAN), None);
+        assert_eq!(estimate_tempo_bpm(&[0.0, 1.0, 0.0], -60.0), None);
+    }
+
+    #[test]
+    fn beats_from_tempo_phase_aligns_snaps_and_applies_web_downbeat_rule() {
+        // Phase + snap: first onset 0.25 s at 120 bpm (interval 0.5 s)
+        // puts the grid at 0.25, 0.75, 1.25, 1.75; the three onsets snap
+        // (strength 1), the last grid point has no onset (strength 0.5).
+        let beats = beats_from_tempo(120.0, 2.0, &[0.25, 0.75, 1.25]);
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.25, 0.75, 1.25, 1.75]);
+        let strengths: Vec<f64> = beats.iter().map(|b| b.strength).collect();
+        assert_eq!(strengths, vec![1.0, 1.0, 1.0, 0.5]);
+        let indices: Vec<i64> = beats.iter().map(|b| b.index).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+
+        // Web downbeat rule, both stages: onsets start at 1.1 s, so the
+        // phase grid is 0.1, 0.6, 1.1, ...; beats 0-1 are grid-only
+        // (strength 0.5) and beat 2 is the first strong beat.
+        // detectDownbeats anchors at index 2 -> raw phase {2, 6}; the
+        // bridge unions `index % 4 == 0` -> {0, 4}; final flags are
+        // therefore indices 0, 2, 4, 6 — every second beat.
+        let onsets: Vec<f64> = (0..6).map(|i| 1.1 + i as f64 * 0.5).collect();
+        let beats = beats_from_tempo(120.0, 4.0, &onsets);
+        assert_eq!(beats.len(), 8);
+        let strengths: Vec<f64> = beats.iter().map(|b| b.strength).collect();
+        assert_eq!(strengths, vec![0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let downbeats: Vec<bool> = beats.iter().map(|b| b.is_downbeat).collect();
+        assert_eq!(
+            downbeats,
+            vec![true, false, true, false, true, false, true, false],
+            "raw phase {{2, 6}} union index%4 {{0, 4}}"
+        );
+        for (position, beat) in beats.iter().enumerate() {
+            let expected = 0.1 + position as f64 * 0.5;
+            assert!(
+                (beat.time - expected).abs() < 1e-9,
+                "beat {position} at {} vs grid {expected}",
+                beat.time
+            );
+        }
+
+        // Snap tolerance is strict (web `dist < tolerance`): at 60 bpm
+        // the tolerance is 0.3 * 1.0 s; onsets exactly 0.3 s from the
+        // grid do not snap...
+        let beats = beats_from_tempo(60.0, 2.5, &[0.0, 1.3, 2.3]);
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.0, 1.0, 2.0]);
+        let strengths: Vec<f64> = beats.iter().map(|b| b.strength).collect();
+        assert_eq!(strengths, vec![1.0, 0.5, 0.5]);
+        // ...while 0.25 s away they snap onto the onset times.
+        let beats = beats_from_tempo(60.0, 2.5, &[0.0, 1.25, 2.25]);
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.0, 1.25, 2.25]);
+        assert!(beats.iter().all(|b| b.strength == BEAT_ONSET_STRENGTH));
+    }
+
+    #[test]
+    fn beats_from_tempo_gates_empty_onsets_and_invalid_inputs() {
+        // Native silence gate: no onsets -> no beats (the web
+        // generateBeats would still emit a full 0.5-strength grid).
+        assert!(beats_from_tempo(120.0, 4.0, &[]).is_empty());
+        assert!(beats_from_tempo(120.0, 4.0, &[f64::NAN, -1.0]).is_empty());
+        // bpm must be inside the web engine range; duration positive.
+        for bad_bpm in [0.0, -120.0, 59.0, 201.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                beats_from_tempo(bad_bpm, 4.0, &[0.0, 0.5]).is_empty(),
+                "bpm {bad_bpm}"
+            );
+        }
+        for bad_duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                beats_from_tempo(120.0, bad_duration, &[0.0, 0.5]).is_empty(),
+                "duration {bad_duration}"
+            );
+        }
+        // Range endpoints are accepted.
+        assert!(!beats_from_tempo(60.0, 2.0, &[0.0]).is_empty());
+        assert!(!beats_from_tempo(200.0, 2.0, &[0.0]).is_empty());
+        // Unsorted / invalid onsets are sanitized + sorted; the grid
+        // still phase-aligns to the earliest valid onset.
+        let beats = beats_from_tempo(120.0, 2.0, &[1.25, f64::NAN, 0.25, 0.75, -3.0]);
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.25, 0.75, 1.25, 1.75]);
     }
 
     #[test]

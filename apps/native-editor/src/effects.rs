@@ -44,6 +44,38 @@
 //! [`EffectState`] has no raw/custom filter-string field, so there is
 //! deliberately no passthrough helper for one.
 //!
+//! Chroma-key dedupe (T2720, Option B — deliberately chroma-less):
+//! [`EffectState`] has no chroma-key field and this module never
+//! teaches itself the `"chromaKey"` model kind, because chroma key
+//! already has exactly two renderers and a third here would
+//! double-render: (1) export — `export.rs`'s extractor resolves
+//! each clip's effective key onto `ExportClipSpec::chroma_key`
+//! (first `"chromaKey"` effect synthesised from its web params,
+//! else the typed `Clip.chroma_key`; a disabled effect shadows
+//! typed settings to `None` — effect-over-typed precedence, the
+//! same rule `inspector.rs`'s green-screen seeding uses) and its
+//! per-input chains splice the `colorkey=` segment after crop and
+//! before `scale=`; (2) preview — `preview.rs`'s
+//! `PreviewPane::chroma_key` field, spliced at the same
+//! crop→chroma→scale point in the grab/pump chains. The global
+//! effects chain built here is the wrong place for a key by
+//! construction: export appends it after the `scale=` segment on
+//! the whole-export chain (the app threads every clip's seeded
+//! state into one slice), so a `colorkey=` segment here would key
+//! at the wrong resolution, apply across clips it does not belong
+//! to, and run a second time after the per-clip/spec segment.
+//! Hence [`effect_state_from_model`] returns `None` for
+//! `"chromaKey"` (an explicit arm, not a fallthrough accident), no
+//! builder in this file ever emits `colorkey=`/`despill=`, and
+//! [`model_effects_from_state`] never writes a `"chromaKey"`
+//! effect — editing chroma belongs to the inspector green-screen
+//! section (typed field), and the web-params spelling stays an
+//! export-extractor synthesis input only. If a future integrator
+//! wants panel-owned chroma state, it must first remove/gate the
+//! export extractor synthesis and the preview pane field (the
+//! dedupe rule is single-renderer-per-surface, typed/effect
+//! resolved once at seed time), not merely add a field here.
+//!
 //! Preview cache keying (T1109 Phase 1): [`effects_fingerprint`]
 //! (alias [`effects_chain_fingerprint`]) is a deterministic FNV-1a
 //! hash of the canonical [`ffmpeg_filter_chain`] string, and
@@ -676,7 +708,9 @@ fn format_ffmpeg_number(value: f32) -> String {
 /// parameters are omitted, mirroring ffmpeg's own defaults) and/or a
 /// `gblur=sigma=<blur_px>` segment when `blur_px > 0`, joined with `,`
 /// so the result can sit inside a `-vf` chain. No `hue=` segment is
-/// ever emitted — there is no hue field (see the module docs).
+/// ever emitted — there is no hue field (see the module docs) — and
+/// likewise no chroma-key segment: there is no chroma field, by the
+/// T2720 dedupe rule (see the module docs).
 pub fn build_eq_filter(state: &EffectState) -> Option<String> {
     if !state.enabled {
         return None;
@@ -736,6 +770,13 @@ pub fn build_eq_filter(state: &EffectState) -> Option<String> {
 /// unsupported and never emitted), and the result is `None` when
 /// nothing remains, including for an empty slice. Pure: the slice
 /// is never mutated.
+///
+/// Chroma key is excluded by construction (T2720 Option B, see the
+/// module docs): no state carries it, so this chain never emits
+/// `colorkey=`/`despill=` — the per-clip spec segment (export)
+/// and the preview pane field are the sole renderers, and
+/// emitting here would double-render after the `scale=` segment
+/// this chain is appended behind.
 ///
 /// Export-only v1: no preview-time application exists (see the
 /// module docs), and no export argv builder accepts the chain yet —
@@ -1132,6 +1173,15 @@ fn model_param_number(effect: &crate::model::Effect, key: &str, fallback: f64) -
 /// saturation effect even though it carries a `saturation` param);
 /// [`EffectState`] has no fields for them (see the module docs).
 ///
+/// One deliberate exclusion (T2720 Option B): `"chromaKey"` also
+/// returns `None` here even though it is a real web kind with
+/// params this module could parse — chroma rendering is owned by
+/// the export extractor's per-clip spec segment and the preview
+/// pane's chroma field (see the module docs), and reading it
+/// into [`EffectState`] would put a second, wrongly-placed key
+/// into the global chain. The explicit match arm below pins that
+/// instead of relying on the fallthrough.
+///
 /// Param keys and saved-project (runtime) units — the units the web
 /// inspector writes into `Clip.effects` and the CPU/ffmpeg path reads
 /// back (core `effect-parameter-units.ts`: saved projects use
@@ -1187,6 +1237,11 @@ pub fn effect_state_from_model(effect: &crate::model::Effect) -> Option<EffectSt
             let amount = model_param_number(effect, "amount", 1.0).clamp(0.0, 1.0);
             state.saturation = (-100.0 * amount) as f32;
         }
+        // T2720 Option B (module docs): chroma key is deliberately
+        // not seeded here — export's per-clip spec segment and
+        // preview's pane field are its sole renderers, so the
+        // global chain can never double-render a key.
+        "chromaKey" => return None,
         _ => return None,
     }
     state.sanitize();
@@ -1219,7 +1274,11 @@ pub fn effect_states_from_model(effects: &[crate::model::Effect]) -> Vec<EffectS
 /// `id` equals the trimmed `clip_id` (case-sensitive, like other id
 /// lookups), delegates to [`effect_states_from_model`] on that
 /// clip's `effects` only (`audio_effects` are ignored -- they are
-/// not the visual adjustments this panel edits), and folds the
+/// not the visual adjustments this panel edits; chroma is likewise
+/// unread -- T2720: a clip whose only key data is a `"chromaKey"`
+/// effect and/or typed `clip.chroma_key` seeds `None` here, that
+/// seeding/precedence being owned by `inspector.rs` green-screen
+/// props and `export.rs` extractor synthesis), and folds the
 /// resulting single-field states back into one combined state --
 /// the inverse of the explosion [`model_effects_from_state`]
 /// documents, so a clip saved as separate brightness / contrast /
@@ -1359,6 +1418,13 @@ fn fresh_model_effect(
 ///   field to name), so its `enabled` flag is not represented; this
 ///   matches [`ffmpeg_filter_chain`], where neutral states contribute
 ///   nothing either.
+///
+/// No `"chromaKey"` effect is ever emitted (T2720): the state
+/// carries no chroma, so a stored chromaKey entry is dropped by
+/// this conversion (and by the app's wholesale write-back once a
+/// known field changes — the documented unrepresentable-kinds
+/// loss); chroma persists only via the typed field / inspector
+/// apply seam.
 ///
 /// Round trip: model -> state -> model preserves kind and params for
 /// every known kind at full strength (with the saturation `-100` <->
@@ -2235,6 +2301,10 @@ pub fn animation_filter_chain(
 /// edits for per-clip write-back back through
 /// [`model_effects_from_state`] (see `write_back_effects_if_changed`
 /// in `app.rs`), so no `bool`-changed signature is needed here.
+/// There is deliberately no chroma-key subsection (T2720 Option B,
+/// see the module docs): the inspector green-screen section owns
+/// that editing surface, and a second editor here would need its
+/// own seed/write-back lane against the single-renderer rule.
 pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
     state.sanitize();
 
@@ -4058,6 +4128,8 @@ mod tests {
             "grain",
             "film-grain",
             "sharpen",
+            // T2720: deliberate exclusion, not an unknown kind.
+            "chromaKey",
             "eq",
             "temperature",
             "",
@@ -4989,5 +5061,189 @@ mod tests {
                 "{query:?} must not match"
             );
         }
+    }
+
+    // --- chroma-key dedupe (T2720, Option B) -------------------------------
+
+    fn chroma_key_fx(enabled: bool) -> crate::model::Effect {
+        model_fx(
+            "chromaKey",
+            vec![
+                (
+                    "keyColor",
+                    serde_json::json!({"r": 0.1, "g": 0.9, "b": 0.2}),
+                ),
+                ("tolerance", serde_json::json!(0.3)),
+                ("edgeSoftness", serde_json::json!(0.1)),
+                ("spillSuppression", serde_json::json!(0.4)),
+            ],
+            enabled,
+        )
+    }
+
+    fn typed_chroma_settings(enabled: bool) -> crate::model::ChromaKeySettings {
+        crate::model::ChromaKeySettings {
+            enabled,
+            key_color: crate::model::Rgb {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                extra: std::collections::BTreeMap::new(),
+            },
+            tolerance: 0.3,
+            edge_softness: 0.1,
+            spill_suppression: 0.0,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn chroma_key_kind_is_none_and_global_chain_never_emits_a_key() {
+        // T2720 Option B: "chromaKey" is a real web kind with
+        // parseable params, but this module deliberately does not
+        // seed it (module docs) — export's per-clip spec segment
+        // and preview's pane field are the sole renderers, so the
+        // global chain (appended after `scale=`, across clips)
+        // must never carry a key. Enabled state is irrelevant.
+        for enabled in [true, false] {
+            assert_eq!(
+                effect_state_from_model(&chroma_key_fx(enabled)),
+                None,
+                "enabled={enabled}"
+            );
+        }
+        // Mixed slice: only the brightness state survives, and the
+        // chain is exactly its eq segment — no key tokens.
+        let effects = vec![
+            chroma_key_fx(true),
+            model_fx("brightness", vec![("value", serde_json::json!(20))], true),
+        ];
+        let states = effect_states_from_model(&effects);
+        assert_eq!(states, vec![state(20.0, 0.0, 0.0, 0.0)]);
+        let chain = ffmpeg_filter_chain(&states).expect("brightness segment");
+        assert_eq!(chain, "eq=brightness=0.2");
+        for token in ["colorkey=", "despill=", "chromakey"] {
+            assert!(!chain.contains(token), "{token} in {chain}");
+        }
+        // A chroma-only slice contributes nothing, is invisible to
+        // the chain predicates, and fingerprints like no effects.
+        let chroma_only = effect_states_from_model(&[chroma_key_fx(true)]);
+        assert!(chroma_only.is_empty());
+        assert_eq!(ffmpeg_filter_chain(&chroma_only), None);
+        assert_eq!(effects_fingerprint(&chroma_only), effects_fingerprint(&[]));
+        assert!(!has_visible_effects(&chroma_only));
+        assert!(!effect_chain_is_active_for(&chroma_only));
+    }
+
+    #[test]
+    fn for_clip_chroma_precedence_is_not_seeded_into_effect_state() {
+        // T2720: effect-over-typed precedence for the key itself
+        // (first "chromaKey" effect wins, a disabled effect
+        // shadows typed settings) is resolved by inspector
+        // green-screen seeding and export extractor synthesis,
+        // NOT here. This panel seed therefore reads neither
+        // spelling: chroma-only clips (effect-only, typed-only)
+        // seed `None`, and a mixed clip seeds only its eq/blur
+        // fields regardless of the key's enabled state.
+        let mut typed_only = clip_with_effects("clip-typed", vec![]);
+        typed_only.chroma_key = Some(typed_chroma_settings(true));
+        let mut both = clip_with_effects(
+            "clip-both",
+            vec![
+                chroma_key_fx(true),
+                model_fx("brightness", vec![("value", serde_json::json!(10))], true),
+            ],
+        );
+        both.chroma_key = Some(typed_chroma_settings(true));
+        let disabled_key = clip_with_effects(
+            "clip-disabled-key",
+            vec![
+                chroma_key_fx(false),
+                model_fx("blur", vec![("radius", serde_json::json!(2))], true),
+            ],
+        );
+        let file = project_with_tracks(vec![track_with_clips(
+            "track-1",
+            vec![
+                clip_with_effects("clip-effect-only", vec![chroma_key_fx(true)]),
+                typed_only,
+                both,
+                disabled_key,
+            ],
+        )]);
+        assert_eq!(effect_state_for_clip(&file, "clip-effect-only"), None);
+        assert_eq!(effect_state_for_clip(&file, "clip-typed"), None);
+        assert_eq!(
+            effect_state_for_clip(&file, "clip-both"),
+            Some(state(10.0, 0.0, 0.0, 0.0))
+        );
+        assert_eq!(
+            effect_state_for_clip(&file, "clip-disabled-key"),
+            Some(state(0.0, 0.0, 0.0, 2.0))
+        );
+    }
+
+    #[test]
+    fn model_effects_from_state_never_emits_chroma_key() {
+        // T2720: write-back through this conversion can never
+        // (re)create a "chromaKey" effect — the state carries no
+        // chroma, so a stored chromaKey entry is dropped on this
+        // hop (documented unrepresentable-kinds loss; chroma
+        // persists via the typed field / inspector apply seam).
+        let effects = model_effects_from_state(&[state(20.0, 10.0, -30.0, 3.0)]);
+        assert_eq!(effects.len(), 4);
+        assert!(
+            effects.iter().all(|e| e.effect_type != "chromaKey"),
+            "{effects:?}"
+        );
+        // And a round trip starting from a stored chromaKey entry
+        // comes back chroma-less, with the sibling field intact.
+        let originals = vec![
+            chroma_key_fx(true),
+            model_fx("contrast", vec![("value", serde_json::json!(1.25))], true),
+        ];
+        let seeded = effect_states_from_model(&originals);
+        let back = model_effects_from_state(&seeded);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].effect_type, "contrast");
+    }
+
+    #[test]
+    fn render_effects_panel_smoke_headless_no_chroma_sanitizes() {
+        // Headless egui harness (the `timeline_ops`/`color`
+        // render-smoke pattern): the panel renders without input
+        // or panic, carries no chroma subsection (T2720 Option B —
+        // the inspector green-screen section owns that surface),
+        // an in-range state is unchanged by a no-input render, and
+        // a dirty state comes back sanitized.
+        let ctx = egui::Context::default();
+        let mut clean = state(10.0, 20.0, -30.0, 4.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_effects_panel(ui, &mut clean);
+            });
+        });
+        assert_eq!(clean, state(10.0, 20.0, -30.0, 4.0));
+
+        let mut dirty = state(999.0, -999.0, f32::NAN, 999.0);
+        dirty.enabled = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_effects_panel(ui, &mut dirty);
+            });
+        });
+        assert_eq!(dirty.brightness, MAX_ADJUSTMENT);
+        assert_eq!(dirty.contrast, MIN_ADJUSTMENT);
+        assert_eq!(dirty.saturation, 0.0, "non-finite saturates to neutral");
+        assert_eq!(dirty.blur_px, MAX_BLUR_PX);
+        assert!(!dirty.enabled, "render never flips the master switch");
+
+        let mut default = EffectState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_effects_panel(ui, &mut default);
+            });
+        });
+        assert_eq!(default, EffectState::default());
     }
 }
