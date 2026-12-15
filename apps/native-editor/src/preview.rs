@@ -78,6 +78,26 @@
 //! carries no `ColorGradeState` of its own (the app's T2577
 //! WB->grade->LUT post-retain block owns the scalar grade), so the
 //! pane paths run the stage with an identity grade: sectors only.
+//! The pane likewise consumes a stored warp-stabilization analysis
+//! ([`PreviewPane::warp_analysis`] / [`PreviewPane::set_warp_analysis`],
+//! T2752) — also CPU work, like the matte and the sector stage: there
+//! is no per-frame ffmpeg argv for it, so grabbed RGBA is warped on
+//! the grab worker thread after the grab (after matte and sectors)
+//! and pumped frames are warped in `poll_pump` from their CPU `rgba`
+//! buffer, with the pure plan subset in [`warp_preview_transform`]
+//! (cumulative motion, `smoothMotion` Gaussian / `noMotion` midrange
+//! target, translation+rotation+scale affine — no crop-budget solve,
+//! no perspective, no rolling-shutter rows, no synthesized edges;
+//! see that function's subset boundary) applied by
+//! [`apply_affine_warp_rgba`]. Pumped frames wider than
+//! [`WARP_PUMP_MAX_WIDTH`] are delivered unwarped (grabbed stills
+//! stay exact at any size), and an active pane crop also leaves
+//! frames unwarped (the grab chain has already discarded the
+//! full-frame pixels the warp sampler needs — see
+//! [`WarpAnalysisData`]'s pane docs). The app feed that parses a
+//! clip's stored `warpAnalysis` into a [`WarpAnalysisData`] beside
+//! `set_masks` is a documented follow-up in `app.rs` (see
+//! [`PreviewPane::set_warp_analysis`]).
 //! [`crop_uv_rect`] remains
 //! the pure UV mapping for uncropped full-frame textures (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
@@ -2058,6 +2078,890 @@ pub(crate) fn apply_preview_hsl_stage_bounded(
 }
 
 // ---------------------------------------------------------------------------
+// Warp-stabilization preview apply (T2752)
+//
+// CPU stage mirroring the matte (T2621) and the sector stage
+// (T2725): the web warp plan (audit T2743 §1, `plan.ts`) is a
+// per-frame/per-row family of homographies, and there is no ffmpeg
+// argv for it in the grab/pump chains (a per-frame matrix cannot be
+// a static pump string), so grabbed and pumped RGBA is warped on
+// CPU — on the grab worker thread for stills, in `poll_pump` for
+// live frames. This ports only the plan's single-affine subset
+// (audit §4 Slice B): cumulative motion -> `smoothMotion` Gaussian
+// or `noMotion` midrange target -> centre-row delta -> one affine
+// (`strength = 1`, `zoom = 1`, no crop solve — see
+// [`warp_preview_transform`] for the exact subset boundary),
+// rasterised by [`apply_affine_warp_rgba`] with an inverse map and
+// bilinear sampling (the web CPU reference rasterizer's sampling,
+// audit §1.4). Pixels landing outside the source are transparent
+// black (`[0, 0, 0, 0]`), as on web canvas.
+//
+// Order hazard (audit §3, masks): visibility masks are
+// source-space. The grab/pump order here is matte -> sectors ->
+// warp: the matte is rasterised and multiplied into the
+// source-space pixels first, and the warp then resamples that
+// already-matted result, so the cut-out travels with the picture
+// through the same resample that moves the pixels. (The audit
+// sketched the web order — warp, then forward-mapped mask paths
+// (`mask-space.ts`) rasterised on the warped frame — or a
+// STOP-reject when source-space masks are present; the resample
+// order above needs no path forward-map because the matte is
+// carried as alpha in the pixels being resampled. The one
+// divergence is cosmetic: web rasterises a crisp/feathered matte
+// after warping, here the matte edge is resampled once by the
+// warp.) Sectors are position-independent colour work, so running
+// them before the (last) warp changes nothing but which side of
+// the bilinear blend a sector boundary falls on.
+// ---------------------------------------------------------------------------
+
+/// One analysed frame's measured camera motion (T2752): the web
+/// stride-8 tuple (`FRAME_STRIDE = 8`, `types.ts:56-79`) —
+/// `(dx, dy, rotation, logScale, perspectiveX, perspectiveY,
+/// shearX, shearY)`, motion from the previous analysed frame to
+/// this one in analysis pixels/radians/log-scale (frame 0 is all
+/// zeros in a well-formed analysis). Pure data alias; the plan
+/// subset cumulates only the first four components.
+pub type WarpMotionSample = (f64, f64, f64, f64, f64, f64, f64, f64);
+
+/// Forward 2D affine (T2752): shown = `a*x + b*y + tx`,
+/// `c*x + d*y + ty` for a source point `(x, y)`, in pixels of the
+/// picture it is applied to. The web plan's centre-row matrix
+/// (`rowMatrix` with perspective `0` and zoom `1`, audit §1.3)
+/// written out: rotating/scaling about the centre and translating
+/// by the correction delta. Keep local/simple — no dependency on
+/// `tracking.rs` homography types (read-only reference only; the
+/// 3x3/perspective machinery is the part this subset drops).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarpAffine2d {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub tx: f64,
+    pub ty: f64,
+}
+
+impl WarpAffine2d {
+    /// The identity affine: every pixel maps onto itself.
+    pub fn identity() -> Self {
+        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    }
+
+    /// Exact identity (field-for-field; `-0.0` fields compare equal
+    /// to `0.0`, which is fine — they map identically).
+    pub fn is_identity(&self) -> bool {
+        *self == Self::identity()
+    }
+
+    /// Whether every field is finite.
+    pub fn is_finite(&self) -> bool {
+        [self.a, self.b, self.c, self.d, self.tx, self.ty]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
+    /// Forward-map one source point `(x, y)` to its shown position.
+    pub fn apply_forward(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x + self.b * y + self.tx, self.c * x + self.d * y + self.ty)
+    }
+
+    /// Determinant `a*d - b*c` (signed area scale of the map).
+    pub fn determinant(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    /// The inverse affine (shown -> source), or `None` when the map
+    /// is singular/non-finite. The singularity threshold mirrors
+    /// web `invert3` (`plan.ts:228-237`, `|det| < 1e-14`), applied
+    /// to the 2x2 determinant.
+    pub fn inverse(&self) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
+        let det = self.determinant();
+        if !det.is_finite() || det.abs() < 1e-14 {
+            return None;
+        }
+        let k = 1.0 / det;
+        Some(Self {
+            a: self.d * k,
+            b: -self.b * k,
+            c: -self.c * k,
+            d: self.a * k,
+            tx: (self.b * self.ty - self.d * self.tx) * k,
+            ty: (self.c * self.tx - self.a * self.ty) * k,
+        })
+    }
+}
+
+/// Warp Result choice for the preview subset (T2752): web
+/// `WarpResult` (`types.ts:8`). Mirrored locally (not the
+/// inspector's `WarpResultKind`) so the pane seam stays decoupled
+/// from the inspector carrier the app feed must extend — see
+/// [`PreviewPane::set_warp_analysis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpPreviewResult {
+    /// `"smoothMotion"` — Smooth Motion (web default).
+    SmoothMotion,
+    /// `"noMotion"` — No Motion.
+    NoMotion,
+}
+
+impl Default for WarpPreviewResult {
+    fn default() -> Self {
+        Self::SmoothMotion
+    }
+}
+
+impl WarpPreviewResult {
+    /// The stored web spelling (`WarpSettings.result`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::SmoothMotion => "smoothMotion",
+            Self::NoMotion => "noMotion",
+        }
+    }
+
+    /// Read a stored web spelling; unknown spellings are `None`
+    /// (callers fall back to the web default, as
+    /// `normalizeWarpSettings` does).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "smoothMotion" => Some(Self::SmoothMotion),
+            "noMotion" => Some(Self::NoMotion),
+            _ => None,
+        }
+    }
+}
+
+/// Warp Method choice for the preview subset (T2752): web
+/// `WarpMethod` (`types.ts:9`) — which cumulative components the
+/// correction applies. [`WarpPreviewMethod::Position`] keeps only
+/// dx/dy; [`WarpPreviewMethod::PositionScaleRotation`] adds
+/// rotation + logScale. [`WarpPreviewMethod::Perspective`] needs
+/// the per-row homography mesh and is outside the single-affine
+/// subset ([`warp_preview_transform`] returns `None` for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpPreviewMethod {
+    /// `"position"` — Position.
+    Position,
+    /// `"positionScaleRotation"` — Position, Scale, Rotation
+    /// (web default).
+    PositionScaleRotation,
+    /// `"perspective"` — Perspective (subset boundary: `None`).
+    Perspective,
+}
+
+impl Default for WarpPreviewMethod {
+    fn default() -> Self {
+        Self::PositionScaleRotation
+    }
+}
+
+impl WarpPreviewMethod {
+    /// The stored web spelling (`WarpSettings.method`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Position => "position",
+            Self::PositionScaleRotation => "positionScaleRotation",
+            Self::Perspective => "perspective",
+        }
+    }
+
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "position" => Some(Self::Position),
+            "positionScaleRotation" => Some(Self::PositionScaleRotation),
+            "perspective" => Some(Self::Perspective),
+            _ => None,
+        }
+    }
+}
+
+/// Warp Framing choice for the preview subset (T2752): web
+/// `WarpFraming` (`types.ts:10`). The subset implements no
+/// crop-budget solve (audit §1.2 step 5): the crop framings are
+/// accepted but draw exactly like `stabilizeOnly`
+/// (`strength = 1`, `zoom = 1`, `cropFraction = 1` — uncovered
+/// borders transparent instead of cropped/zoomed).
+/// [`WarpPreviewFraming::SynthesizeEdges`] needs neighbouring
+/// frames and is outside the subset (`None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpPreviewFraming {
+    /// `"stabilizeOnly"` — Stabilize Only.
+    StabilizeOnly,
+    /// `"stabilizeCrop"` — Stabilize, Crop (subset: no crop solve).
+    StabilizeCrop,
+    /// `"stabilizeCropAutoScale"` — Stabilize, Crop, Auto-scale
+    /// (web default; subset: no crop solve).
+    StabilizeCropAutoScale,
+    /// `"synthesizeEdges"` — Synthesize Edges (subset boundary:
+    /// `None`).
+    SynthesizeEdges,
+}
+
+impl Default for WarpPreviewFraming {
+    fn default() -> Self {
+        Self::StabilizeCropAutoScale
+    }
+}
+
+impl WarpPreviewFraming {
+    /// The stored web spelling (`WarpSettings.framing`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::StabilizeOnly => "stabilizeOnly",
+            Self::StabilizeCrop => "stabilizeCrop",
+            Self::StabilizeCropAutoScale => "stabilizeCropAutoScale",
+            Self::SynthesizeEdges => "synthesizeEdges",
+        }
+    }
+
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "stabilizeOnly" => Some(Self::StabilizeOnly),
+            "stabilizeCrop" => Some(Self::StabilizeCrop),
+            "stabilizeCropAutoScale" => Some(Self::StabilizeCropAutoScale),
+            "synthesizeEdges" => Some(Self::SynthesizeEdges),
+            _ => None,
+        }
+    }
+}
+
+/// Rolling-shutter ripple mode for the preview subset (T2752):
+/// web `RollingShutterMode` (`types.ts:11`). Anything but
+/// [`WarpPreviewRollingShutter::Off`] needs per-row matrices
+/// (the shear-estimated readout, audit §1.2 step 4) and is
+/// outside the single-affine subset (`None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpPreviewRollingShutter {
+    /// `"off"` — Off (web default).
+    Off,
+    /// `"automatic"` — Automatic Reduction (subset boundary).
+    Automatic,
+    /// `"enhanced"` — Enhanced Reduction (subset boundary).
+    Enhanced,
+}
+
+impl Default for WarpPreviewRollingShutter {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl WarpPreviewRollingShutter {
+    /// The stored web spelling (`WarpSettings.rollingShutter`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Automatic => "automatic",
+            Self::Enhanced => "enhanced",
+        }
+    }
+
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "automatic" => Some(Self::Automatic),
+            "enhanced" => Some(Self::Enhanced),
+            _ => None,
+        }
+    }
+}
+
+/// Sanitise a warp smoothness percent (T2752): finite input clamps
+/// to `0..=100` (`-0.0` normalises to `0.0`); non-finite falls back
+/// to the web default `50` (web `clampPercent` with the
+/// `DEFAULT_WARP_SETTINGS` fallback, `types.ts:81-83,47-54`). Pure.
+fn warp_smoothness_percent(value: f64) -> f64 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 100.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        50.0
+    }
+}
+
+/// The warp settings the preview plan subset reads (T2752): the
+/// web `WarpSettings` fields that decide the single-affine plan —
+/// `result` + `smoothness` (the target path) and the
+/// subset-boundary enums (`method`/`framing`/`rollingShutter`).
+/// `cropLessSmoothMore` is deliberately absent: with no crop
+/// solve it would change nothing (see [`WarpPreviewFraming`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarpPreviewSettings {
+    /// Result mode (Smooth Motion Gaussian vs No Motion midrange).
+    pub result: WarpPreviewResult,
+    /// Smoothness percent `0..=100` (Smooth Motion only, as web).
+    pub smoothness: f64,
+    /// Method (which components are corrected).
+    pub method: WarpPreviewMethod,
+    /// Framing (see the enum docs for the no-crop-solve subset).
+    pub framing: WarpPreviewFraming,
+    /// Rolling-shutter mode (`Off` only inside the subset).
+    pub rolling_shutter: WarpPreviewRollingShutter,
+}
+
+impl Default for WarpPreviewSettings {
+    /// The web defaults (`DEFAULT_WARP_SETTINGS`, `types.ts:47-54`).
+    fn default() -> Self {
+        Self {
+            result: WarpPreviewResult::default(),
+            smoothness: 50.0,
+            method: WarpPreviewMethod::default(),
+            framing: WarpPreviewFraming::default(),
+            rolling_shutter: WarpPreviewRollingShutter::default(),
+        }
+    }
+}
+
+impl WarpPreviewSettings {
+    /// Whether these settings lie inside the single-affine preview
+    /// subset (T2752; audit §4 Slice B): method is `position` or
+    /// `positionScaleRotation` (not `perspective`), rolling
+    /// shutter is `off` (not the shear-readout modes), framing is
+    /// not `synthesizeEdges` (which needs neighbouring frames).
+    /// Crop framings pass but draw as `stabilizeOnly` (no crop
+    /// solve in the subset — see [`WarpPreviewFraming`]). Pure.
+    pub fn is_subset_supported(&self) -> bool {
+        self.method != WarpPreviewMethod::Perspective
+            && self.rolling_shutter == WarpPreviewRollingShutter::Off
+            && self.framing != WarpPreviewFraming::SynthesizeEdges
+    }
+}
+
+/// Stored warp analysis fed to the preview pane (T2752): the
+/// setting-independent half of the web Warp Stabilizer
+/// (`WarpAnalysis`, `types.ts:66-79`) parsed once at the app
+/// boundary from the clip's `stabilization.warpAnalysis` (the
+/// inspector view carries only counts — see the STOP-report in
+/// [`PreviewPane::set_warp_analysis`]). `motion` holds one
+/// [`WarpMotionSample`] per analysed frame;
+/// `motion.len() == frame_count` is part of validity (see
+/// [`effective_warp_analysis`]). `start_time`/`width`/`height`
+/// (source time of analysed frame 0, and the analysis picture the
+/// pixel values are in) and `settings` ride along because the
+/// plan needs them (`frameAt` and the analysis->source pixel
+/// rescale, audit §1.2/§1.3); `confidence` is not carried (the
+/// web plan never reads it). Caller-owned like the pane's other
+/// feeds: `load_source`/`clear_source` do not reset it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarpAnalysisData {
+    /// Stride-8 motion tuples, one per analysed frame.
+    pub motion: Vec<WarpMotionSample>,
+    /// Analysed frames per second of source time.
+    pub fps: f64,
+    /// Stored analysed frame count (`motion.len()` when valid).
+    pub frame_count: usize,
+    /// Source time of analysed frame 0 (seconds) — the same clock
+    /// the pane's grab/pump frame times are in (see
+    /// [`PreviewPane::set_warp_analysis`]).
+    pub start_time: f64,
+    /// Analysis picture width (px the dx/dy values are in).
+    pub width: f64,
+    /// Analysis picture height.
+    pub height: f64,
+    /// The settings subset the plan reads.
+    pub settings: WarpPreviewSettings,
+}
+
+impl WarpAnalysisData {
+    /// Build from parsed parts; `frame_count` is taken from
+    /// `motion.len()`. No validity claim — [`effective_warp_analysis`]
+    /// (applied by [`PreviewPane::set_warp_analysis`]) is the gate.
+    pub fn new(
+        motion: Vec<WarpMotionSample>,
+        fps: f64,
+        start_time: f64,
+        width: f64,
+        height: f64,
+        settings: WarpPreviewSettings,
+    ) -> Self {
+        let frame_count = motion.len();
+        Self { motion, fps, frame_count, start_time, width, height, settings }
+    }
+
+    /// The single-affine plan transform for this analysis at
+    /// `frame_time` (source/clip-media seconds, the clock
+    /// `start_time` is in) on a `source_width`x`source_height`
+    /// picture: [`warp_preview_transform`] over this data's fields.
+    /// `None` when the data is inconsistent (`motion.len() !=
+    /// frame_count`) or the plan subset declines (see that
+    /// function). Does not re-validate finiteness beyond the plan
+    /// fn's own checks.
+    pub fn transform_at(
+        &self,
+        source_width: u32,
+        source_height: u32,
+        frame_time: f64,
+    ) -> Option<WarpAffine2d> {
+        if self.motion.len() != self.frame_count {
+            return None;
+        }
+        warp_preview_transform(
+            &self.motion,
+            &self.settings,
+            self.fps,
+            self.start_time,
+            self.width,
+            self.height,
+            source_width,
+            source_height,
+            frame_time,
+        )
+    }
+}
+
+/// The effective pane warp analysis (T2752): `analysis` sanitised,
+/// or `None` when there is nothing to warp with — absent, settings
+/// outside the plan subset (see
+/// [`WarpPreviewSettings::is_subset_supported`]), or malformed
+/// (mirroring web `isWarpAnalysis`, `types.ts:104-119`, and the
+/// audit §4.6 rule that a malformed stored analysis is "no
+/// analysis", never a partial warp): non-finite/non-positive
+/// `fps` (the subset also caps it at `1000`, the module's sane
+/// band — an unbounded fps would make the Gaussian kernel
+/// radius unbounded), non-finite `start_time`, non-positive or
+/// non-finite analysis size, `frame_count < 1`,
+/// `motion.len() != frame_count`, or any non-finite motion
+/// component. On success `-0.0` components/scalars normalise to
+/// `0.0` and smoothness goes through
+/// [`warp_smoothness_percent`], so spellings that sanitize alike
+/// compare (and fingerprint) alike. `None` therefore means the
+/// exact unwarped baseline, mirroring [`effective_hsl_sectors`] /
+/// [`effective_chroma_key`]. Pure.
+/// Borrowed validity gate behind [`effective_warp_analysis`] /
+/// [`warp_analysis_fingerprint_local`] (T2752): the subset +
+/// shape/finiteness rules documented there, checked in place so
+/// the per-pumped-frame fingerprint never clones the motion vec.
+/// Pure.
+fn warp_analysis_is_valid(analysis: &WarpAnalysisData) -> bool {
+    analysis.settings.is_subset_supported()
+        && analysis.fps.is_finite()
+        && analysis.fps > 0.0
+        && analysis.fps <= 1000.0
+        && analysis.start_time.is_finite()
+        && analysis.width.is_finite()
+        && analysis.width > 0.0
+        && analysis.height.is_finite()
+        && analysis.height > 0.0
+        && analysis.frame_count >= 1
+        && analysis.motion.len() == analysis.frame_count
+        && analysis.motion.iter().all(|m| {
+            [m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7]
+                .iter()
+                .all(|v| v.is_finite())
+        })
+}
+
+pub(crate) fn effective_warp_analysis(
+    analysis: Option<WarpAnalysisData>,
+) -> Option<WarpAnalysisData> {
+    let mut clean = analysis?;
+    if !warp_analysis_is_valid(&clean) {
+        return None;
+    }
+    let zero = |value: f64| if value == 0.0 { 0.0 } else { value };
+    clean.start_time = zero(clean.start_time);
+    for sample in &mut clean.motion {
+        if ![sample.0, sample.1, sample.2, sample.3, sample.4, sample.5, sample.6, sample.7]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            sample.0 = zero(sample.0);
+            sample.1 = zero(sample.1);
+            sample.2 = zero(sample.2);
+            sample.3 = zero(sample.3);
+            sample.4 = zero(sample.4);
+            sample.5 = zero(sample.5);
+            sample.6 = zero(sample.6);
+            sample.7 = zero(sample.7);
+        } else {
+            return None;
+        }
+    }
+    clean.settings.smoothness = warp_smoothness_percent(clean.settings.smoothness);
+    Some(clean)
+}
+
+/// Local fingerprint of the effective warp analysis (T2752):
+/// FNV-1a 64-bit over the sanitised analysis (fps/start/size bits,
+/// frame count, settings spellings + sanitised smoothness, and
+/// every motion component's bits), or `0` when
+/// [`effective_warp_analysis`] yields nothing (absent, malformed,
+/// or subset-unsupported) — exactly the cases that leave the frame
+/// untouched. Deliberately local like
+/// [`hsl_sectors_fingerprint_local`]: two spellings that sanitise
+/// to the same analysis (clamped smoothness, `-0.0` motion) share
+/// a fingerprint. Cost is O(motion) per call with no allocation —
+/// the app feeder re-mirroring the analysis every frame pays one
+/// pass over the tuples per frame, like the masks fingerprint.
+/// Pure.
+pub(crate) fn warp_analysis_fingerprint_local(analysis: Option<&WarpAnalysisData>) -> u64 {
+    let Some(analysis) = analysis else {
+        return 0;
+    };
+    if !warp_analysis_is_valid(analysis) {
+        return 0;
+    }
+    // Hash the sanitised spellings without cloning the motion vec:
+    // `-0.0` reads as `0.0` and smoothness is clamped, exactly as
+    // [`effective_warp_analysis`] stores them.
+    let zero = |value: f64| if value == 0.0 { 0.0 } else { value };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&analysis.fps.to_bits().to_le_bytes());
+    mix(&zero(analysis.start_time).to_bits().to_le_bytes());
+    mix(&analysis.width.to_bits().to_le_bytes());
+    mix(&analysis.height.to_bits().to_le_bytes());
+    mix(&(analysis.frame_count as u64).to_le_bytes());
+    mix(analysis.settings.result.web_str().as_bytes());
+    mix(&warp_smoothness_percent(analysis.settings.smoothness).to_bits().to_le_bytes());
+    mix(analysis.settings.method.web_str().as_bytes());
+    mix(analysis.settings.framing.web_str().as_bytes());
+    mix(analysis.settings.rolling_shutter.web_str().as_bytes());
+    for sample in &analysis.motion {
+        for value in [sample.0, sample.1, sample.2, sample.3, sample.4, sample.5, sample.6, sample.7] {
+            mix(&zero(value).to_bits().to_le_bytes());
+        }
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Linear interpolation of cumulative component `c` (0..4 = dx,
+/// dy, rotation, logScale) of `raw` at fractional frame `f`:
+/// web `interpolate` (`plan.ts:95-102`), clamped at both ends.
+/// Pure.
+fn warp_interp_raw(raw: &[[f64; 4]], f: f64, component: usize) -> f64 {
+    let n = raw.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if f <= 0.0 {
+        return raw[0][component];
+    }
+    if f >= (n - 1) as f64 {
+        return raw[n - 1][component];
+    }
+    let i = f.floor() as usize;
+    let t = f - i as f64;
+    raw[i][component] * (1.0 - t) + raw[i + 1][component] * t
+}
+
+/// Gaussian-smoothed value of cumulative component `c` at integer
+/// frame `index` (T2752): web `smoothPathGaussian` (`plan.ts:64-93`)
+/// evaluated at one index — same kernel
+/// (`exp(-k^2 / (2 sigma^2))`, radius `max(1, ceil(3 sigma))`) and
+/// the same odd-reflection edge extension (`2*end - mirrored`), so
+/// a constant-velocity path is reproduced where the kernel fits
+/// inside the path (web's reflection cap bends very short paths at
+/// the ends — preserved verbatim) and the ends do not pull inward.
+/// Evaluating at the (one or two) indices the
+/// caller interpolates between is the whole smoothing cost; the
+/// full smoothed path is never materialised. Pure.
+fn warp_gaussian_value_at(raw: &[[f64; 4]], index: usize, component: usize, sigma: f64) -> f64 {
+    let n = raw.len();
+    if n < 2 || sigma <= 0.05 {
+        return raw[index][component];
+    }
+    let radius = ((sigma * 3.0).ceil() as i64).max(1);
+    let mut kernel: Vec<f64> = Vec::with_capacity((radius * 2 + 1) as usize);
+    let mut total = 0.0;
+    for k in -radius..=radius {
+        let kf = k as f64;
+        let w = (-(kf * kf) / (2.0 * sigma * sigma)).exp();
+        kernel.push(w);
+        total += w;
+    }
+    let at = |idx: i64| -> f64 {
+        if idx < 0 {
+            let mirror = (-idx).min((n - 1) as i64) as usize;
+            2.0 * raw[0][component] - raw[mirror][component]
+        } else if idx > (n - 1) as i64 {
+            let mirror = (2 * (n - 1) as i64 - idx).max(0) as usize;
+            2.0 * raw[n - 1][component] - raw[mirror][component]
+        } else {
+            raw[idx as usize][component]
+        }
+    };
+    let mut sum = 0.0;
+    for (offset, &weight) in kernel.iter().enumerate() {
+        sum += at(index as i64 + offset as i64 - radius) * weight;
+    }
+    sum / total
+}
+
+/// The preview warp plan transform (T2752): the single-affine
+/// subset of the web plan (audit §1.2-§1.3) for one frame.
+///
+/// Inputs are the analysis motion tuples (one [`WarpMotionSample`]
+/// per analysed frame), the settings subset, the analysis timing
+/// (`fps`, `start_time` = source time of analysed frame 0) and
+/// picture size (`analysis_width`/`analysis_height`, the pixels
+/// the motion values are in), the shown picture size
+/// (`source_width`x`source_height` — the grabbed/pumped frame the
+/// affine will be applied to), and `frame_time` in the same clock
+/// as `start_time` (source/clip-media seconds).
+///
+/// Math, mirroring `plan.ts`: cumulate components 0..4 into the
+/// raw path (frame 0 stays zero, as web seeds it — tuple 0's
+/// values are not added); the target path is the `noMotion`
+/// midrange `(lo+hi)/2` per active component, or the
+/// `smoothMotion` Gaussian smoothing with
+/// `sigma = max(0.5, smoothness/100 * 30 * (fps/30))` frames
+/// (odd-reflection edges); `delta = target - raw` at the
+/// fractional analysed frame
+/// `f = clamp((frame_time - start_time) * fps, 0, n-1)`
+/// (`frameAt`, `plan.ts:188-192`), times `strength = 1` (no crop
+/// solve in the subset); the forward affine is `rowMatrix` with
+/// perspective 0 and zoom 1: rotation/scale
+/// `exp(delta.logScale) * R(delta.rotation)` about the centre
+/// `(source_width/2, source_height/2)`, plus the translation
+/// delta rescaled from analysis pixels
+/// (`delta.dx * source_width/analysis_width`, likewise y).
+/// Active components follow the web method mask: dx/dy always;
+/// rotation/logScale only for `positionScaleRotation`.
+///
+/// Subset boundary — `None` (the caller leaves the frame
+/// unwarped; never a silent substitution):
+/// - settings outside the subset: `method == perspective`
+///   (needs the homography mesh), `rollingShutter != off` (needs
+///   per-row readout matrices from the shear components —
+///   indices 6/7 are otherwise ignored exactly as web ignores
+///   them when readout is off, and perspective components 4/5
+///   are ignored exactly as web's active mask ignores them for
+///   the two supported methods), or
+///   `framing == synthesizeEdges` (needs neighbouring frames).
+///   Crop framings are *accepted* but draw as `stabilizeOnly`
+///   (zoom 1, no crop solve — see [`WarpPreviewFraming`]).
+/// - `frame_time` more than 1.5 analysed frames outside the
+///   analysed range (`frameAt` null): unwarped, as web — never
+///   clamped-into-coverage. Within 1.5 frames the index clamps
+///   to the end frames, again as web.
+/// - malformed inputs: empty motion, any non-finite component,
+///   `fps` non-finite/outside `(0, 1000]`, non-finite times,
+///   non-positive analysis size, zero source dims, or a
+///   non-finite resulting affine (e.g. `exp(logScale)` overflow).
+///
+/// Pure: reads its inputs only, allocates the cumulative path.
+pub fn warp_preview_transform(
+    analysis_motion: &[WarpMotionSample],
+    settings: &WarpPreviewSettings,
+    fps: f64,
+    start_time: f64,
+    analysis_width: f64,
+    analysis_height: f64,
+    source_width: u32,
+    source_height: u32,
+    frame_time: f64,
+) -> Option<WarpAffine2d> {
+    if analysis_motion.is_empty() || source_width == 0 || source_height == 0 {
+        return None;
+    }
+    if !fps.is_finite()
+        || fps <= 0.0
+        || fps > 1000.0
+        || !start_time.is_finite()
+        || !frame_time.is_finite()
+        || !analysis_width.is_finite()
+        || analysis_width <= 0.0
+        || !analysis_height.is_finite()
+        || analysis_height <= 0.0
+    {
+        return None;
+    }
+    if !settings.is_subset_supported() {
+        return None;
+    }
+    if analysis_motion
+        .iter()
+        .any(|m| ![m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7].iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    let n = analysis_motion.len();
+    let f_raw = (frame_time - start_time) * fps;
+    if !f_raw.is_finite() || f_raw < -1.5 || f_raw > (n - 1) as f64 + 1.5 {
+        return None;
+    }
+    let f = f_raw.clamp(0.0, (n - 1) as f64);
+
+    // Raw cumulative path, components 0..4 (dx, dy, rotation,
+    // logScale). Frame 0 stays zero (web seeds it that way and
+    // cumulates from tuple 1); components 4..8 never accumulate.
+    let mut raw: Vec<[f64; 4]> = Vec::with_capacity(n);
+    raw.push([0.0; 4]);
+    for i in 1..n {
+        let prev = raw[i - 1];
+        let m = &analysis_motion[i];
+        raw.push([prev[0] + m.0, prev[1] + m.1, prev[2] + m.2, prev[3] + m.3]);
+    }
+
+    let rot_scale_active = settings.method == WarpPreviewMethod::PositionScaleRotation;
+    let active = [true, true, rot_scale_active, rot_scale_active];
+    let smoothness = warp_smoothness_percent(settings.smoothness);
+    let sigma = (smoothness / 100.0 * 30.0 * (fps / 30.0)).max(0.5);
+    let lo_index = f.floor() as usize;
+    let mut delta = [0.0f64; 4];
+    for component in 0..4 {
+        if !active[component] {
+            continue;
+        }
+        let target = match settings.result {
+            WarpPreviewResult::NoMotion => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for point in &raw {
+                    lo = lo.min(point[component]);
+                    hi = hi.max(point[component]);
+                }
+                (lo + hi) / 2.0
+            }
+            WarpPreviewResult::SmoothMotion => {
+                let at_lo = warp_gaussian_value_at(&raw, lo_index, component, sigma);
+                if lo_index + 1 < n && f > lo_index as f64 {
+                    let at_hi = warp_gaussian_value_at(&raw, lo_index + 1, component, sigma);
+                    let t = f - lo_index as f64;
+                    at_lo * (1.0 - t) + at_hi * t
+                } else {
+                    at_lo
+                }
+            }
+        };
+        delta[component] = target - warp_interp_raw(&raw, f, component);
+    }
+
+    let sx = source_width as f64 / analysis_width;
+    let sy = source_height as f64 / analysis_height;
+    let cx = source_width as f64 / 2.0;
+    let cy = source_height as f64 / 2.0;
+    let scale = delta[3].exp();
+    let cos = scale * delta[2].cos();
+    let sin = scale * delta[2].sin();
+    // Back * RotScale * ToCentre (zoom 1, perspective 0), expanded:
+    // tx = cx + dx*sx - (cos*cx - sin*cy), ty likewise.
+    let affine = WarpAffine2d {
+        a: cos,
+        b: -sin,
+        c: sin,
+        d: cos,
+        tx: cx + delta[0] * sx - (cos * cx - sin * cy),
+        ty: cy + delta[1] * sy - (sin * cx + cos * cy),
+    };
+    if affine.is_finite() {
+        Some(affine)
+    } else {
+        None
+    }
+}
+
+/// Apply a forward affine warp to an 8-bit RGBA frame in place
+/// (T2752): every destination pixel inverse-maps through
+/// `affine` and bilinear-samples the source snapshot at the
+/// continuous source position (pixel `(0, 0)` sits at `(0, 0)`,
+/// matching the plan's `W/2` centre convention). Bilinear taps
+/// outside the source contribute transparent black (`[0,0,0,0]`),
+/// so uncovered borders are transparent — over the pane
+/// background in preview, and documented divergence from web
+/// canvas only in that partially-covered edge pixels blend
+/// toward transparent black rather than being discarded whole.
+///
+/// Contract mirrors [`apply_preview_hsl_stage`]: returns `false`
+/// — without mutating any byte — when `width`/`height` is `0`,
+/// the byte count overflows, `rgba.len()` is not exactly
+/// `width * height * 4`, or `affine` is non-finite/singular (see
+/// [`WarpAffine2d::inverse`]); returns `true` on success. An
+/// exact identity affine is the fast path: `true` with the buffer
+/// byte-for-byte untouched (no snapshot taken). Otherwise the
+/// source is snapshotted first (one full-frame clone per apply —
+/// the per-applied-frame cost the pump width bound in
+/// [`WARP_PUMP_MAX_WIDTH`] exists to cap at display rate; grabbed
+/// stills pay it once). Pure.
+pub fn apply_affine_warp_rgba(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    affine: &WarpAffine2d,
+) -> bool {
+    let Some(expected) = expected_rgba_bytes(width, height) else {
+        return false;
+    };
+    if rgba.len() != expected {
+        return false;
+    }
+    if affine.is_identity() {
+        return true;
+    }
+    let Some(inv) = affine.inverse() else {
+        return false;
+    };
+    let src = rgba.to_vec();
+    let mut out = vec![0u8; expected];
+    let src_w = width as i64;
+    let src_h = height as i64;
+    for y in 0..height {
+        for x in 0..width {
+            let sx = inv.a * x as f64 + inv.b * y as f64 + inv.tx;
+            let sy = inv.c * x as f64 + inv.d * y as f64 + inv.ty;
+            if !sx.is_finite() || !sy.is_finite() {
+                continue;
+            }
+            let x0 = sx.floor();
+            let y0 = sy.floor();
+            let fx = sx - x0;
+            let fy = sy - y0;
+            let xi = x0 as i64;
+            let yi = y0 as i64;
+            let taps = [
+                (xi, yi, (1.0 - fx) * (1.0 - fy)),
+                (xi + 1, yi, fx * (1.0 - fy)),
+                (xi, yi + 1, (1.0 - fx) * fy),
+                (xi + 1, yi + 1, fx * fy),
+            ];
+            let dst = (y as usize * width as usize + x as usize) * 4;
+            for channel in 0..4 {
+                let mut acc = 0.0f64;
+                for &(tap_x, tap_y, weight) in &taps {
+                    if weight == 0.0 || tap_x < 0 || tap_y < 0 || tap_x >= src_w || tap_y >= src_h {
+                        continue;
+                    }
+                    let src_index = (tap_y as usize * width as usize + tap_x as usize) * 4 + channel;
+                    acc += src[src_index] as f64 * weight;
+                }
+                out[dst + channel] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    rgba.copy_from_slice(&out);
+    true
+}
+
+/// Width above which the *pump-path* warp is skipped (T2752):
+/// pumped frames wider than this many pixels are delivered
+/// unwarped (the delivered-fingerprint stamp reports `0`, so a
+/// following pause re-grabs an exactly warped still — see
+/// `PreviewPane::apply_pane_warp_at`). The warp is a full-frame
+/// snapshot + per-pixel inverse-map/bilinear resample at display
+/// rate with no cheaper approximation in the subset (unlike the
+/// sector stage's LUT), so the honest pump bound is a skip, not
+/// a degrade; `1920` keeps 1080p playback warped while bounding
+/// the per-frame clone+resample. Grabbed stills are one-off work
+/// and always warp exactly, at any width.
+pub(crate) const WARP_PUMP_MAX_WIDTH: u32 = 1920;
+
+// ---------------------------------------------------------------------------
 // Crop source-pixel geometry (T1693; MIGRATION 3.3.3 partial)
 //
 // The canonical crop type is [`crate::crop::CropRect`] (per-edge insets,
@@ -3556,7 +4460,8 @@ struct FrameMessage {
 /// Dedupe key for "the frame at the current playhead was already
 /// requested": `(path, frame_index, width, height,
 /// effects_fingerprint, crop_fingerprint, chroma_fingerprint,
-/// masks_fingerprint, hsl_sectors_fingerprint)`.
+/// masks_fingerprint, hsl_sectors_fingerprint,
+/// warp_analysis_fingerprint)`.
 /// Keying on the frame index (not rounded
 /// milliseconds) keeps dedupe correct above 1000 fps, where two
 /// distinct frames can share a millisecond; the effects fingerprint
@@ -3574,8 +4479,12 @@ struct FrameMessage {
 /// [`hsl_sectors_fingerprint_local`], T2725) does the same across
 /// sector grades — the sectors are also applied post-grab on CPU,
 /// so a sector change must re-grab (paused) rather than dedupe
-/// against the ungraded still.
-type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64, u64, u64);
+/// against the ungraded still. The warp-analysis fingerprint (see
+/// [`warp_analysis_fingerprint_local`], T2752) does the same across
+/// warp analyses — the warp is applied post-grab on CPU, so an
+/// analysis change must re-grab (paused) rather than dedupe against
+/// the unwarped still.
+type RequestKey = (PathBuf, i64, u32, u32, u64, u64, u64, u64, u64, u64);
 
 /// Local fingerprint of the visible effects chain for `effects`
 /// (T1223): FNV-1a (64-bit) over the bytes of
@@ -3673,6 +4582,7 @@ fn request_key(
     chroma_fingerprint: u64,
     masks_fingerprint: u64,
     hsl_sectors_fingerprint: u64,
+    warp_analysis_fingerprint: u64,
 ) -> RequestKey {
     (
         source.path.clone(),
@@ -3684,6 +4594,7 @@ fn request_key(
         chroma_fingerprint,
         masks_fingerprint,
         hsl_sectors_fingerprint,
+        warp_analysis_fingerprint,
     )
 }
 
@@ -3820,6 +4731,34 @@ pub struct PreviewPane {
     /// composition over a retained, already-sector-graded frame
     /// is the app's own stage, T2577).
     pub hsl_sectors: Option<crate::color::HslSectors>,
+    /// Warp-stabilization analysis consumed by the preview warp
+    /// stage (T2752; see [`effective_warp_analysis`] /
+    /// [`warp_preview_transform`]): grabbed stills are warped with
+    /// the exact single-affine plan on the grab worker thread
+    /// (spawn-time snapshot, after matte and sectors, before
+    /// conversion), and pumped frames are warped in `poll_pump`
+    /// from their CPU `rgba` at each frame's timeline pts (exact
+    /// at/under [`WARP_PUMP_MAX_WIDTH`]; wider pumped frames are
+    /// delivered unwarped — see [`apply_affine_warp_rgba`]'s pump
+    /// bound docs). `None` (the default), a malformed analysis, or
+    /// subset-unsupported settings (`perspective`, rolling shutter
+    /// on, `synthesizeEdges`) are the unwarped baseline —
+    /// byte-identical frames. An active pane [`crop`](Self::crop)
+    /// also delivers unwarped frames on both paths (the crop is
+    /// applied in ffmpeg before the warp could sample the
+    /// full-frame source — audit §3). Set it via
+    /// [`Self::set_warp_analysis`] (a direct write bypasses
+    /// sanitising/invalidation, but every consumer re-sanitises on
+    /// read). Changing the effective analysis forces a re-grab
+    /// (see [`Self::set_warp_analysis`]); no pump restart is needed
+    /// — the warp is CPU post-processing in `poll_pump`, not part
+    /// of the pump's vf chain, and the next pumped frame is warped
+    /// under the new analysis. Caller-owned like `crop`:
+    /// `load_source`/`clear_source` do not reset it.
+    /// Caller-supplied frames ([`Self::set_program_frame_rgba`])
+    /// are NOT warped — the stage applies to the grab/pump decode
+    /// paths only.
+    pub warp_analysis: Option<WarpAnalysisData>,
     /// Display zoom percent for the painted program texture (T2301):
     /// [`PREVIEW_ZOOM_DEFAULT_PERCENT`] (100.0, the default) fits the
     /// frame to the picture area exactly as before zoom existed;
@@ -3961,6 +4900,14 @@ pub struct PreviewPane {
     /// pacing state on every pump stop/restart (see
     /// `clear_pump_pacing_state`).
     last_pumped_hsl_sectors_fingerprint: Option<u64>,
+    /// Warp-analysis fingerprint the last delivered pumped frame
+    /// was warped with (T2752): recorded by `poll_pump` on every
+    /// applied frame so the pause-branch tracker alignment can
+    /// stamp the *delivered* fingerprint, not the current analysis
+    /// (see [`Self::align_grab_trackers_to_current`]). `None` until
+    /// a pumped frame is delivered; cleared with the pacing state
+    /// on every pump stop/restart (see `clear_pump_pacing_state`).
+    last_pumped_warp_fingerprint: Option<u64>,
     rx: Option<Receiver<FrameMessage>>,
     in_flight: bool,
     pending_seq: Option<u64>,
@@ -4030,6 +4977,7 @@ impl Default for PreviewPane {
             chroma_key: None,
             masks: Vec::new(),
             hsl_sectors: None,
+            warp_analysis: None,
             // Manual (not derived) so the zoom default is fit (100.0),
             // not f32's 0.0 (T2301); every other field takes its
             // derived-default value.
@@ -4053,6 +5001,7 @@ impl Default for PreviewPane {
             last_pump_retain: None,
             last_pumped_masks_fingerprint: None,
             last_pumped_hsl_sectors_fingerprint: None,
+            last_pumped_warp_fingerprint: None,
             rx: None,
             in_flight: false,
             pending_seq: None,
@@ -4551,6 +5500,118 @@ impl PreviewPane {
         fingerprint
     }
 
+    /// Set the warp-stabilization analysis consumed by the preview
+    /// warp stage (T2752; see the
+    /// [`warp_analysis`](PreviewPane::warp_analysis) field). The
+    /// analysis is sanitised ([`effective_warp_analysis`]); absent,
+    /// malformed, or subset-unsupported settings (perspective
+    /// method, rolling shutter on, `synthesizeEdges`) normalise to
+    /// `None` (the unwarped, byte-identical baseline — a STOP-reject
+    /// at this seam, never a silent approximation). When the
+    /// effective analysis actually changes
+    /// ([`warp_analysis_fingerprint_local`] differs) it invalidates
+    /// the current grab (clears `last_attempted_key` /
+    /// `last_grabbed_frame`, the same mechanism
+    /// [`Self::set_hsl_sectors`] uses) so the next
+    /// [`Self::request_frame_if_needed`] re-grabs even at the same
+    /// paused frame index, now warped; re-setting an equivalently
+    /// sanitising analysis (e.g. an embedder mirroring the selected
+    /// clip's analysis every frame) invalidates nothing. The warp
+    /// fingerprint is also folded into every [`RequestKey`], so a
+    /// stale key can never dedupe a grab for the new analysis. No
+    /// pump restart is needed or done: the warp is CPU
+    /// post-processing in `poll_pump`, not part of the pump's vf
+    /// chain, so a running pump keeps decoding and its next applied
+    /// frame is warped under the new analysis (the on-screen texture
+    /// keeps the old warp until then; tracker alignment stamps the
+    /// *delivered* fingerprint — see
+    /// [`Self::align_grab_trackers_to_current`]). An in-flight grab
+    /// is not cancelled: it may land one stale-warp frame, which the
+    /// cleared trackers then supersede with a fresh grab (the
+    /// [`Self::set_hsl_sectors`] caveat).
+    ///
+    /// App feeding is a follow-up in `app.rs` (not done here; the
+    /// T2752 STOP-report): mirror the current clip's stored warp
+    /// analysis beside `set_masks`/`set_hsl_sectors` in
+    /// `central_preview_ui`, parsing `clip.stabilization`'s
+    /// `warpAnalysis` object once (the inspector view carries only
+    /// counts — `WarpAnalysisProps` drops the motion array) into a
+    /// [`WarpAnalysisData`] (stride-8 tuples chunked from the flat
+    /// `motion` array, plus `fps`/`startTime`/`width`/`height` and
+    /// the `warp` settings mapped onto [`WarpPreviewSettings`]),
+    /// and feed `None` unless the clip's stabilization is `enabled`
+    /// with a valid analysis (web `clipHasWarp`). `start_time` must
+    /// be in the clock the pane playhead runs in (grab time is
+    /// `transport.playhead_sec`; pumped frame times are pump-origin
+    /// + pts on that same clock): a stored web `startTime` is
+    /// source time of analysed frame 0, so a feeder whose playhead
+    /// clock is already media time passes it verbatim, and any
+    /// feeder with a different clock offset adapts `start_time`
+    /// rather than the tuples.
+    pub fn set_warp_analysis(&mut self, analysis: Option<WarpAnalysisData>) {
+        let next = effective_warp_analysis(analysis);
+        let changed = warp_analysis_fingerprint_local(self.warp_analysis.as_ref())
+            != warp_analysis_fingerprint_local(next.as_ref());
+        self.warp_analysis = next;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
+    }
+
+    /// The effective pane warp analysis (T2752): the
+    /// [`warp_analysis`](PreviewPane::warp_analysis) field sanitised
+    /// (see [`effective_warp_analysis`]), so a direct field write of
+    /// garbage still warps sanely. `None` applies no warp.
+    fn grab_warp_analysis(&self) -> Option<WarpAnalysisData> {
+        effective_warp_analysis(self.warp_analysis.clone())
+    }
+
+    /// Warp stage for one pumped frame (T2752): plan
+    /// ([`WarpAnalysisData::transform_at`]) and apply
+    /// ([`apply_affine_warp_rgba`]) the pane's effective warp
+    /// analysis over `rgba` at `time_sec` (the frame's timeline
+    /// pts, the same clock `poll_pump` mattes at), returning the
+    /// warp fingerprint the frame was warped under (`0` when no
+    /// warp applies and the frame is left untouched — including
+    /// the over-[`WARP_PUMP_MAX_WIDTH`] pump skip, which reports
+    /// `0` so tracker alignment cannot stamp an unwarped pumped
+    /// frame as warped; a following pause then re-grabs an exactly
+    /// warped still). Runs after the matte and the sector stage
+    /// (see the section docs for the order rationale). An active
+    /// pane crop skips the warp on purpose (audit §3: the crop
+    /// discarded the full-frame source pixels) but still reports
+    /// the fingerprint, because the grab path skips identically
+    /// and the stamp stays honest. A frame time outside the
+    /// analysis coverage plans to `None` and is delivered
+    /// unwarped under the same fingerprint, exactly as the grab
+    /// path plans it. Per-applied-frame CPU cost, bounded by the
+    /// width skip above; the plan itself is O(analysed frames) per
+    /// call (the pure fn recomputes the cumulative path — no cache
+    /// in v1, like the matte rasterize).
+    fn apply_pane_warp_at(&self, rgba: &mut [u8], width: u32, height: u32, time_sec: f64) -> u64 {
+        let fingerprint = warp_analysis_fingerprint_local(self.warp_analysis.as_ref());
+        if fingerprint == 0 {
+            return 0;
+        }
+        if width > WARP_PUMP_MAX_WIDTH {
+            return 0;
+        }
+        if self.grab_crop().is_some() {
+            return fingerprint;
+        }
+        // Borrowed, not snapshot-cloned: this is the per-pumped-frame
+        // hot path, the fingerprint above already validated the
+        // analysis, and `transform_at` re-validates via the plan fn.
+        let Some(analysis) = self.warp_analysis.as_ref() else {
+            return 0;
+        };
+        if let Some(affine) = analysis.transform_at(width, height, time_sec) {
+            apply_affine_warp_rgba(rgba, width, height, &affine);
+        }
+        fingerprint
+    }
+
     /// Matting for one pumped frame (T2621): rasterise the pane's
     /// visibility masks (remapped for the pane crop — see
     /// [`remap_masks_for_crop`]) onto `width`x`height` at
@@ -4904,6 +5965,8 @@ impl PreviewPane {
         self.last_pumped_masks_fingerprint = None;
         // Likewise the T2725 delivered-sectors fingerprint.
         self.last_pumped_hsl_sectors_fingerprint = None;
+        // Likewise the T2752 delivered-warp fingerprint.
+        self.last_pumped_warp_fingerprint = None;
     }
 
     /// Stop (kill ffmpeg + join its threads) and drop the pump, if any.
@@ -4982,11 +6045,27 @@ impl PreviewPane {
     /// sectors instead of deduping against the stale-graded
     /// texture. (The sector stage is CPU work in `poll_pump`
     /// like the matte, so the vf check cannot see it either.)
+    ///
+    /// Warp honesty (T2752): the same separate-delivered rule for
+    /// the stamp's warp-analysis fingerprint —
+    /// `delivered_warp_fingerprint` (captured by `poll_pump` at
+    /// delivery, or recorded in
+    /// [`Self::last_pumped_warp_fingerprint`] for the pause branch),
+    /// falling back to the current analysis only when no delivery
+    /// was recorded (`None`). If the analysis changed after that
+    /// delivery — or the pumped frame was delivered unwarped by
+    /// the [`WARP_PUMP_MAX_WIDTH`] skip, which reports `0` — the
+    /// stamped key differs from the wanted key, so the next grab
+    /// re-grabs warped under the new analysis instead of deduping
+    /// against the stale/unwarped texture. (The warp is CPU work
+    /// in `poll_pump` like the matte, so the vf check cannot see
+    /// it either.)
     fn align_grab_trackers_to_current(
         &mut self,
         pumped_vf_fingerprint: u64,
         delivered_masks_fingerprint: Option<u64>,
         delivered_hsl_sectors_fingerprint: Option<u64>,
+        delivered_warp_fingerprint: Option<u64>,
     ) {
         let grab_crop = self.grab_crop();
         let grab_chroma = self.grab_chroma_key();
@@ -5022,6 +6101,9 @@ impl PreviewPane {
                             .unwrap_or_else(|| masks_fingerprint_local(&self.masks)),
                         delivered_hsl_sectors_fingerprint.unwrap_or_else(|| {
                             hsl_sectors_fingerprint_local(self.grab_hsl_sectors().as_ref())
+                        }),
+                        delivered_warp_fingerprint.unwrap_or_else(|| {
+                            warp_analysis_fingerprint_local(self.warp_analysis.as_ref())
                         }),
                     ));
                 }
@@ -5645,6 +6727,9 @@ impl PreviewPane {
                 // Fresh stream, fresh delivered-sectors fingerprint
                 // (T2725).
                 self.last_pumped_hsl_sectors_fingerprint = None;
+                // Fresh stream, fresh delivered-warp fingerprint
+                // (T2752).
+                self.last_pumped_warp_fingerprint = None;
                 self.pump_suppress_until_sec = None;
                 true
             }
@@ -5804,6 +6889,17 @@ impl PreviewPane {
             // [`apply_preview_hsl_stage_bounded`]).
             let hsl_sectors_fingerprint_used =
                 self.apply_pane_hsl_sectors_bounded(&mut frame.rgba, width, height);
+            // Warp stabilization (T2752): pumped frames are warped
+            // here from their CPU `rgba`, after the matte and the
+            // sector grade (matte first in source space, warp last
+            // as the output-space resample — see the warp section
+            // docs) and before conversion, retain, and upload
+            // alike, exactly as grabbed stills are warped on the
+            // grab worker. No analysis -> fingerprint 0, untouched.
+            // Above [`WARP_PUMP_MAX_WIDTH`] the warp is skipped
+            // (fingerprint 0, so the pause still re-grabs warped).
+            let warp_fingerprint_used =
+                self.apply_pane_warp_at(&mut frame.rgba, width, height, frame_time_sec);
             match rgba_to_color_image(&frame.rgba, width, height) {
                 Ok(image) => {
                     delivered = self.upload_color_image(ctx, image);
@@ -5835,10 +6931,14 @@ impl PreviewPane {
                 // Record the sector grade this frame was delivered
                 // with (T2725) before aligning, likewise.
                 self.last_pumped_hsl_sectors_fingerprint = Some(hsl_sectors_fingerprint_used);
+                // Record the warp this frame was delivered with
+                // (T2752) before aligning, likewise.
+                self.last_pumped_warp_fingerprint = Some(warp_fingerprint_used);
                 self.align_grab_trackers_to_current(
                     pump_vf_fingerprint,
                     Some(masks_fingerprint_used),
                     Some(hsl_sectors_fingerprint_used),
+                    Some(warp_fingerprint_used),
                 );
             }
         }
@@ -5941,12 +7041,15 @@ impl PreviewPane {
                 // Likewise the delivered sector grade (T2725).
                 let delivered_hsl_sectors_fingerprint =
                     self.last_pumped_hsl_sectors_fingerprint;
+                // Likewise the delivered warp (T2752).
+                let delivered_warp_fingerprint = self.last_pumped_warp_fingerprint;
                 self.stop_pump();
                 if !seek_detected {
                     self.align_grab_trackers_to_current(
                         pumped_vf_fingerprint,
                         delivered_masks_fingerprint,
                         delivered_hsl_sectors_fingerprint,
+                        delivered_warp_fingerprint,
                     );
                 }
             }
@@ -6179,6 +7282,7 @@ impl PreviewPane {
             chroma_fingerprint_local(self.grab_chroma_key().as_ref()),
             masks_fingerprint_local(&self.masks),
             hsl_sectors_fingerprint_local(self.grab_hsl_sectors().as_ref()),
+            warp_analysis_fingerprint_local(self.warp_analysis.as_ref()),
         );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -6301,6 +7405,24 @@ impl PreviewPane {
         // so this is sectors-only — see [`apply_preview_hsl_stage`]
         // for the scalar-zeroing contract a graded caller gets.
         let grab_hsl_sectors = self.grab_hsl_sectors();
+        // T2752: the pane warp analysis is consumed here too —
+        // also CPU work post-grab on the worker thread (no per-frame
+        // ffmpeg argv), mirroring the sectors spawn-time snapshot
+        // above: clone the effective analysis for the worker, which
+        // plans ([`WarpAnalysisData::transform_at`] at this grab's
+        // `time_sec`, on the grabbed dims) and applies the warp
+        // after the matte and the sector grade, before conversion —
+        // so the texture `poll` uploads and the RGBA it retains are
+        // the same warped pixels, under the analysis at spawn time
+        // even if it changes while the grab is in flight (the
+        // cleared trackers then supersede with a fresh grab). No
+        // effective analysis (fingerprint 0) snapshots nothing and
+        // the worker takes the exact baseline path. An active crop
+        // (`grab_crop` present) skips the warp even with an
+        // analysis: the grabbed pixels are already the cropped
+        // plane and the full-frame source the sampler needs was
+        // discarded by the crop filter (audit §3 STOP-reject).
+        let grab_warp_analysis = self.grab_warp_analysis();
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
@@ -6373,6 +7495,32 @@ impl PreviewPane {
                             &crate::color::ColorGradeState::default(),
                             Some(sectors),
                         );
+                    }
+                    // Warp stabilization (T2752): warp the raw RGBA
+                    // after the matte (source-space, applied above)
+                    // and the sector grade, and before conversion,
+                    // so the `ColorImage` and the retained buffer
+                    // `poll` keeps are the same warped pixels.
+                    // `None` (no effective analysis) or an active
+                    // crop skips this entirely — byte-identical
+                    // baseline. Exact plan+apply at any width:
+                    // stills are one-off work, never the pump width
+                    // skip. A grab time outside the analysis
+                    // coverage plans to `None` and stays unwarped,
+                    // as web.
+                    if let Some(warp) = grab_warp_analysis.as_ref() {
+                        if grab_crop.is_none() {
+                            if let Some(affine) =
+                                warp.transform_at(grab_width, grab_height, time_sec)
+                            {
+                                apply_affine_warp_rgba(
+                                    &mut rgba,
+                                    grab_width,
+                                    grab_height,
+                                    &affine,
+                                );
+                            }
+                        }
                     }
                     (rgba_to_color_image(&rgba, grab_width, grab_height), Some(rgba))
                 });
@@ -8817,8 +9965,8 @@ mod tests {
             enabled: true,
         }];
         let fp = effects_fingerprint_local(&visible);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
-        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp, 0, 0, 0, 0, 0);
         assert_ne!(plain, effected, "same frame, different chain: different key");
         assert_eq!(plain.4, 0);
         assert_eq!(effected.4, fp);
@@ -9481,6 +10629,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_crop(Some(crop));
         assert_eq!(pane.crop, Some(crop.sanitized()));
@@ -9496,6 +10645,7 @@ mod tests {
             30.0,
             0,
             crop_fingerprint_local(Some(&crop)),
+            0,
             0,
             0,
             0,
@@ -9556,8 +10706,8 @@ mod tests {
         };
         assert_eq!(crop_fingerprint_local(Some(&raw)), crop_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
-        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let cropped = request_key(&source, 0.0, 30.0, 0, crop_fp, 0, 0, 0, 0);
         assert_ne!(plain, cropped, "same frame, different crop: different key");
         assert_eq!(plain.5, 0);
         assert_eq!(cropped.5, crop_fp);
@@ -9716,6 +10866,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         ));
         pane.set_chroma_key(Some(green.clone()));
         assert_eq!(pane.chroma_key, Some(green.clone()));
@@ -9732,6 +10883,7 @@ mod tests {
             0,
             0,
             green_fp,
+            0,
             0,
             0,
         ));
@@ -9779,8 +10931,8 @@ mod tests {
         let clamped = test_chroma(true, -1.0, 2.0, 0.0, 0.3, 0.1, 0.0);
         assert_eq!(chroma_fingerprint_local(Some(&clamped)), chroma_fp);
 
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
-        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp, 0, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let keyed = request_key(&source, 0.0, 30.0, 0, 0, chroma_fp, 0, 0, 0);
         assert_ne!(plain, keyed, "same frame, different chroma: different key");
         assert_eq!(plain.6, 0);
         assert_eq!(keyed.6, chroma_fp);
@@ -10102,8 +11254,8 @@ mod tests {
 
         // RequestKey carries the masks fingerprint in slot 7.
         let source = PreviewSource::new("clip.mov", 640, 360);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
-        let matted = request_key(&source, 0.0, 30.0, 0, 0, 0, masks_fp, 0);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let matted = request_key(&source, 0.0, 30.0, 0, 0, 0, masks_fp, 0, 0);
         assert_ne!(plain, matted, "same frame, different matte: different key");
         assert_eq!(plain.7, 0);
         assert_eq!(matted.7, masks_fp);
@@ -10234,8 +11386,8 @@ mod tests {
 
         // RequestKey carries the sectors fingerprint in slot 8.
         let source = PreviewSource::new("clip.mov", 640, 360);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
-        let graded = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, sectors_fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let graded = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, sectors_fp, 0);
         assert_ne!(plain, graded, "same frame, different sectors: different key");
         assert_eq!(plain.8, 0);
         assert_eq!(graded.8, sectors_fp);
@@ -10374,6 +11526,483 @@ mod tests {
         assert_ne!(fp, 0);
         assert_eq!(&rgba[0..4], &[0, 255, 0, 255]);
         assert_eq!(&rgba[4..8], &[0, 255, 0, 200]);
+    }
+
+    // --- warp-stabilization preview apply (T2752) --------------------------
+
+    fn test_warp_zero_motion(n: usize) -> Vec<WarpMotionSample> {
+        vec![(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0); n]
+    }
+
+    /// Constant-velocity stream: frame 0 zero (web seeding), then
+    /// `dx = 2` per analysed frame. Raw x path over 5 frames is
+    /// `[0, 2, 4, 6, 8]`.
+    fn test_warp_constant_dx_motion() -> Vec<WarpMotionSample> {
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 2.0;
+        }
+        motion
+    }
+
+    fn test_warp_analysis(
+        motion: Vec<WarpMotionSample>,
+        settings: WarpPreviewSettings,
+    ) -> WarpAnalysisData {
+        WarpAnalysisData::new(motion, 30.0, 0.0, 100.0, 100.0, settings)
+    }
+
+    fn assert_warp_affine_approx(actual: &WarpAffine2d, expected: &WarpAffine2d, eps: f64) {
+        for (name, got, want) in [
+            ("a", actual.a, expected.a),
+            ("b", actual.b, expected.b),
+            ("c", actual.c, expected.c),
+            ("d", actual.d, expected.d),
+            ("tx", actual.tx, expected.tx),
+            ("ty", actual.ty, expected.ty),
+        ] {
+            assert!(
+                (got - want).abs() < eps,
+                "{name}: got {got}, want {want} (affine {actual:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn warp_preview_transform_static_motion_is_identity_for_both_results() {
+        let motion = test_warp_zero_motion(5);
+        for result in [WarpPreviewResult::SmoothMotion, WarpPreviewResult::NoMotion] {
+            let settings = WarpPreviewSettings { result, ..Default::default() };
+            let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 2.0 / 30.0)
+                .expect("static motion plans an identity");
+            assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+        }
+        // A single analysed frame is static by definition.
+        let settings = WarpPreviewSettings::default();
+        let affine = warp_preview_transform(&test_warp_zero_motion(1), &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 0.0)
+            .expect("one frame plans");
+        assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+    }
+
+    #[test]
+    fn warp_preview_transform_constant_dx_no_motion_is_translation_and_smooth_tracks_ramp() {
+        let motion = test_warp_constant_dx_motion();
+        let no_motion = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            ..Default::default()
+        };
+        // noMotion target = midrange (0+8)/2 = 4 (analysis px = source
+        // px here). At the last frame delta = 4 - 8 = -4; at frame 0
+        // delta = 4 - 0 = +4. Pure translations.
+        let last = warp_preview_transform(&motion, &no_motion, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("last frame plans");
+        assert_warp_affine_approx(
+            &last,
+            &WarpAffine2d { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: -4.0, ty: 0.0 },
+            1e-9,
+        );
+        let first = warp_preview_transform(&motion, &no_motion, 30.0, 0.0, 100.0, 100.0, 100, 100, 0.0)
+            .expect("first frame plans");
+        assert_warp_affine_approx(
+            &first,
+            &WarpAffine2d { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 4.0, ty: 0.0 },
+            1e-9,
+        );
+        // dx is rescaled from analysis pixels to shown pixels: a
+        // 50px-wide analysis shown at 100px doubles the translation.
+        let scaled = warp_preview_transform(&motion, &no_motion, 30.0, 0.0, 50.0, 50.0, 100, 100, 4.0 / 30.0)
+            .expect("scaled frame plans");
+        assert!((scaled.tx - (-8.0)).abs() < 1e-9, "tx scaled x2: {scaled:?}");
+        // smoothMotion on a constant-velocity ramp: where the
+        // kernel fits inside the path, the Gaussian target
+        // (odd-reflection edges) reproduces the linear raw path,
+        // so the delta is ~0 — identity, not a translation. (On the
+        // short 5-frame stream above the radius-45 kernel reaches
+        // past both ends and web's reflection cap bends the ends:
+        // delta at the last frame is -2.756674, centre exactly 0 —
+        // pinned below so the edge rule cannot drift silently.)
+        let smooth = WarpPreviewSettings::default();
+        let short_last = warp_preview_transform(&motion, &smooth, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("short smooth frame plans");
+        assert!(
+            (short_last.tx - (-2.756_674)).abs() < 1e-4,
+            "short-path reflection-cap delta pinned: {short_last:?}"
+        );
+        let mut long_motion = test_warp_zero_motion(200);
+        for sample in long_motion.iter_mut().skip(1) {
+            sample.0 = 2.0;
+        }
+        for f in [0.0, 100.0, 199.0] {
+            let affine = warp_preview_transform(&long_motion, &smooth, 30.0, 0.0, 100.0, 100.0, 100, 100, f / 30.0)
+                .expect("smooth frame plans");
+            assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-6);
+        }
+    }
+
+    #[test]
+    fn warp_preview_transform_smooth_step_delta_is_translation() {
+        // One dx impulse at frame 1, then still: raw x is a step
+        // [0, 10, 10, 10, 10]. At smoothness 0 (sigma = 0.5) the
+        // Gaussian target at frame 1 is ~8.93 (kernel weights
+        // 1 / e^-2 / e^-8 with odd reflection at the left edge), so
+        // delta ~ -1.07: a pure translation.
+        let mut motion = test_warp_zero_motion(5);
+        motion[1].0 = 10.0;
+        let settings = WarpPreviewSettings { smoothness: 0.0, ..Default::default() };
+        let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 1.0 / 30.0)
+            .expect("step frame plans");
+        assert!((affine.a - 1.0).abs() < 1e-9 && affine.b.abs() < 1e-9, "{affine:?}");
+        assert!(
+            affine.tx > -1.2 && affine.tx < -0.9,
+            "smoothed step delta tx ~ -1.07, got {}",
+            affine.tx
+        );
+        assert!(affine.ty.abs() < 1e-9, "{affine:?}");
+    }
+
+    #[test]
+    fn warp_preview_transform_rotation_golden_and_position_method_ignores_it() {
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.2 = 0.1;
+        }
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            ..Default::default()
+        };
+        // Raw rotation [0, .1, .2, .3, .4], noMotion target .2; at the
+        // last frame delta rotation = -.2 about the (50, 50) centre.
+        let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("rotation frame plans");
+        assert_warp_affine_approx(
+            &affine,
+            &WarpAffine2d {
+                a: 0.980_066_578,
+                b: 0.198_669_331,
+                c: -0.198_669_331,
+                d: 0.980_066_578,
+                tx: -8.936_795_5,
+                ty: 10.930_137_6,
+            },
+            1e-4,
+        );
+        // Method `position` inactivates rotation/logScale (web mask):
+        // the same stream plans the identity.
+        let position = WarpPreviewSettings { method: WarpPreviewMethod::Position, ..settings };
+        let affine = warp_preview_transform(&motion, &position, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("position frame plans");
+        assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+    }
+
+    #[test]
+    fn warp_preview_transform_subset_boundary_none_cases() {
+        let motion = test_warp_constant_dx_motion();
+        let base = WarpPreviewSettings::default();
+        let plan = |settings: &WarpPreviewSettings, motion: &[WarpMotionSample]| {
+            warp_preview_transform(motion, settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 2.0 / 30.0)
+        };
+        // Settings-driven boundary: perspective method, rolling
+        // shutter readout (shear rows), synthesize-edges framing.
+        for settings in [
+            WarpPreviewSettings { method: WarpPreviewMethod::Perspective, ..base },
+            WarpPreviewSettings { rolling_shutter: WarpPreviewRollingShutter::Automatic, ..base },
+            WarpPreviewSettings { rolling_shutter: WarpPreviewRollingShutter::Enhanced, ..base },
+            WarpPreviewSettings { framing: WarpPreviewFraming::SynthesizeEdges, ..base },
+        ] {
+            assert_eq!(plan(&settings, &motion), None, "{settings:?} is outside the subset");
+        }
+        // Crop framings pass the gate but draw as stabilizeOnly (no
+        // crop solve in the subset): a transform still plans.
+        for framing in [
+            WarpPreviewFraming::StabilizeOnly,
+            WarpPreviewFraming::StabilizeCrop,
+            WarpPreviewFraming::StabilizeCropAutoScale,
+        ] {
+            let settings = WarpPreviewSettings { framing, ..base };
+            assert!(plan(&settings, &motion).is_some(), "{framing:?} plans (no crop solve)");
+        }
+        // Coverage: more than 1.5 analysed frames outside -> None,
+        // within 1.5 frames -> clamped to the end frames (web frameAt).
+        assert_eq!(
+            warp_preview_transform(&motion, &base, 30.0, 0.0, 100.0, 100.0, 100, 100, 6.0 / 30.0),
+            None,
+            "f=6 is >1.5 frames past the last (f=4)"
+        );
+        assert_eq!(
+            warp_preview_transform(&motion, &base, 30.0, 0.0, 100.0, 100.0, 100, 100, -2.0 / 30.0),
+            None,
+            "f=-2 is >1.5 frames before the first"
+        );
+        assert!(
+            warp_preview_transform(&test_warp_zero_motion(5), &base, 30.0, 0.0, 100.0, 100.0, 100, 100, -1.0 / 30.0).is_some(),
+            "f=-1 clamps to frame 0"
+        );
+        assert!(
+            warp_preview_transform(&test_warp_zero_motion(5), &base, 30.0, 0.0, 100.0, 100.0, 100, 100, 5.0 / 30.0).is_some(),
+            "f=5 (n-1+1) clamps to the last frame"
+        );
+        // Malformed inputs.
+        assert_eq!(plan(&base, &[]), None, "empty motion");
+        let mut nan_motion = test_warp_constant_dx_motion();
+        nan_motion[2].4 = f64::NAN; // perspective component: still malformed
+        assert_eq!(plan(&base, &nan_motion), None, "non-finite component");
+        for fps in [0.0, -30.0, f64::NAN, f64::INFINITY, 1001.0] {
+            assert_eq!(
+                warp_preview_transform(&motion, &base, fps, 0.0, 100.0, 100.0, 100, 100, 0.0),
+                None,
+                "fps {fps}"
+            );
+        }
+        assert_eq!(
+            warp_preview_transform(&motion, &base, 30.0, 0.0, 100.0, 100.0, 0, 100, 0.0),
+            None,
+            "zero source width"
+        );
+        assert_eq!(
+            warp_preview_transform(&motion, &base, 30.0, 0.0, 0.0, 100.0, 100, 100, 0.0),
+            None,
+            "zero analysis width"
+        );
+        assert_eq!(
+            warp_preview_transform(&motion, &base, 30.0, f64::NAN, 100.0, 100.0, 100, 100, 0.0),
+            None,
+            "non-finite start_time"
+        );
+        // Inconsistent carrier: frame_count must match the tuples.
+        let mut inconsistent = test_warp_analysis(motion.clone(), base);
+        inconsistent.frame_count += 1;
+        assert_eq!(inconsistent.transform_at(100, 100, 0.0), None);
+    }
+
+    #[test]
+    fn warp_analysis_fingerprint_and_effective_sanitising() {
+        let analysis = test_warp_analysis(test_warp_constant_dx_motion(), WarpPreviewSettings::default());
+        let fp = warp_analysis_fingerprint_local(Some(&analysis));
+        assert_ne!(fp, 0, "valid analysis fingerprints nonzero");
+        assert_eq!(warp_analysis_fingerprint_local(None), 0);
+        assert_eq!(effective_warp_analysis(Some(analysis.clone())), Some(analysis.clone()));
+
+        // Malformed: frame_count disagrees with the tuples.
+        let mut bad = analysis.clone();
+        bad.frame_count = 99;
+        assert_eq!(effective_warp_analysis(Some(bad.clone())), None);
+        assert_eq!(warp_analysis_fingerprint_local(Some(&bad)), 0);
+        // Subset-unsupported settings sanitise away entirely.
+        let mut persp = analysis.clone();
+        persp.settings.method = WarpPreviewMethod::Perspective;
+        assert_eq!(effective_warp_analysis(Some(persp.clone())), None);
+        assert_eq!(warp_analysis_fingerprint_local(Some(&persp)), 0);
+        // Non-finite motion component.
+        let mut nan_motion = test_warp_constant_dx_motion();
+        nan_motion[1].6 = f64::INFINITY; // shear component
+        let nan_data = test_warp_analysis(nan_motion, WarpPreviewSettings::default());
+        assert_eq!(effective_warp_analysis(Some(nan_data)), None);
+
+        // Sanitised equivalences share the fingerprint: clamped
+        // smoothness spellings, NaN smoothness (web fallback 50),
+        // and -0.0 motion components.
+        let mut clamped = analysis.clone();
+        clamped.settings.smoothness = 150.0;
+        let mut at_cap = analysis.clone();
+        at_cap.settings.smoothness = 100.0;
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&clamped)),
+            warp_analysis_fingerprint_local(Some(&at_cap))
+        );
+        let mut nan_smooth = analysis.clone();
+        nan_smooth.settings.smoothness = f64::NAN;
+        let mut default_smooth = analysis.clone();
+        default_smooth.settings.smoothness = 50.0;
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&nan_smooth)),
+            warp_analysis_fingerprint_local(Some(&default_smooth))
+        );
+        let mut neg_zero = analysis.clone();
+        neg_zero.motion[0].0 = -0.0;
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&neg_zero)),
+            warp_analysis_fingerprint_local(Some(&analysis))
+        );
+        // A different motion stream fingerprints differently.
+        let mut moved = analysis.clone();
+        moved.motion[3].0 = 3.0;
+        assert_ne!(warp_analysis_fingerprint_local(Some(&moved)), fp);
+    }
+
+    #[test]
+    fn apply_affine_warp_rgba_identity_is_byte_identical_and_bad_inputs_untouched() {
+        let original: Vec<u8> = (0u8..24).collect();
+        let mut frame = original.clone();
+        assert!(apply_affine_warp_rgba(&mut frame, 3, 2, &WarpAffine2d::identity()));
+        assert_eq!(frame, original, "identity warp is byte-identical");
+
+        let shift = WarpAffine2d { tx: 1.0, ..WarpAffine2d::identity() };
+        let mut short = vec![9u8; 4];
+        assert!(!apply_affine_warp_rgba(&mut short, 2, 1, &shift), "short buffer rejected");
+        assert_eq!(short, vec![9u8; 4], "rejected warp mutates nothing");
+        let mut frame = original.clone();
+        assert!(!apply_affine_warp_rgba(&mut frame, 0, 2, &shift), "zero width rejected");
+        assert_eq!(frame, original);
+        let singular = WarpAffine2d { a: 0.0, b: 0.0, c: 0.0, d: 0.0, tx: 0.0, ty: 0.0 };
+        assert!(!apply_affine_warp_rgba(&mut frame, 3, 2, &singular), "singular rejected");
+        assert_eq!(frame, original);
+        let nan_affine = WarpAffine2d { tx: f64::NAN, ..WarpAffine2d::identity() };
+        assert!(!apply_affine_warp_rgba(&mut frame, 3, 2, &nan_affine), "non-finite rejected");
+        assert_eq!(frame, original);
+        // The plan's identity (static motion) also applies byte-identically.
+        let planned = test_warp_analysis(test_warp_zero_motion(3), WarpPreviewSettings::default())
+            .transform_at(3, 2, 1.0 / 30.0)
+            .expect("static plans");
+        assert!(apply_affine_warp_rgba(&mut frame, 3, 2, &planned));
+        assert_eq!(frame, original);
+    }
+
+    #[test]
+    fn apply_affine_warp_rgba_translation_shifts_and_clears_to_transparent() {
+        let px = |r: u8| [r, 0, 0, 255];
+        let src: Vec<u8> = [px(10), px(20), px(30), px(40)].concat();
+        // Forward +1x: shown pixel x samples source x-1; x=0 uncovers.
+        let mut frame = src.clone();
+        let right = WarpAffine2d { tx: 1.0, ..WarpAffine2d::identity() };
+        assert!(apply_affine_warp_rgba(&mut frame, 4, 1, &right));
+        let expected: Vec<u8> = [[0, 0, 0, 0], px(10), px(20), px(30)].concat();
+        assert_eq!(frame, expected, "shift right by one, left edge transparent");
+        // Forward -1x: samples source x+1; the right edge uncovers.
+        let mut frame = src.clone();
+        let left = WarpAffine2d { tx: -1.0, ..WarpAffine2d::identity() };
+        assert!(apply_affine_warp_rgba(&mut frame, 4, 1, &left));
+        let expected: Vec<u8> = [px(20), px(30), px(40), [0, 0, 0, 0]].concat();
+        assert_eq!(frame, expected, "shift left by one, right edge transparent");
+        // Fractional translation bilinear-blends (halfway between px10/px20).
+        let mut frame = src.clone();
+        let half = WarpAffine2d { tx: 0.5, ..WarpAffine2d::identity() };
+        assert!(apply_affine_warp_rgba(&mut frame, 4, 1, &half));
+        assert_eq!(&frame[4..8], &px(15)[..], "dst x=1 blends src 0/1 fifty-fifty");
+        // dst x=0 samples src x=-0.5: only the src-0 tap (weight 1/2)
+        // lands; the outside tap contributes transparent black, so
+        // the pixel is the src-0 colour/alpha halved.
+        assert_eq!(&frame[0..4], &[5, 0, 0, 128], "dst x=0 half-covered edge pixel");
+    }
+
+    #[test]
+    fn apply_affine_warp_rgba_quarter_turn_rotation_fixture() {
+        // 90-degree rotation about the 2x2 centre (pixel coords):
+        // forward (x, y) -> (y, 1 - x). Source [[A, B], [C, D]]
+        // shows as [[B, D], [A, C]].
+        let px = |r: u8| [r, 0, 0, 255];
+        let src: Vec<u8> = [px(10), px(20), px(30), px(40)].concat();
+        let affine = WarpAffine2d { a: 0.0, b: 1.0, c: -1.0, d: 0.0, tx: 0.0, ty: 1.0 };
+        let mut frame = src.clone();
+        assert!(apply_affine_warp_rgba(&mut frame, 2, 2, &affine));
+        let expected: Vec<u8> = [px(20), px(40), px(10), px(30)].concat();
+        assert_eq!(frame, expected, "quarter turn rearranges the fixture exactly");
+    }
+
+    #[test]
+    fn pane_set_warp_analysis_invalidates_on_effective_change_and_fingerprints_key() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.warp_analysis, None, "warp analysis defaults to None");
+        let analysis = test_warp_analysis(test_warp_constant_dx_motion(), WarpPreviewSettings::default());
+        let warp_fp = warp_analysis_fingerprint_local(Some(&analysis));
+        assert_ne!(warp_fp, 0);
+
+        pane.last_grabbed_frame = Some(7);
+        pane.set_warp_analysis(Some(analysis.clone()));
+        assert_eq!(pane.warp_analysis, Some(analysis.clone()), "analysis stored sanitised");
+        assert_eq!(pane.last_grabbed_frame(), None, "warp change invalidates");
+        assert!(pane.last_attempted_key.is_none());
+
+        // Re-mirroring the same analysis every frame invalidates nothing.
+        pane.last_grabbed_frame = Some(7);
+        pane.set_warp_analysis(Some(analysis.clone()));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "same analysis keeps trackers");
+
+        // Clearing to None is a change; None -> None is not.
+        pane.set_warp_analysis(None);
+        assert_eq!(pane.warp_analysis, None);
+        assert_eq!(pane.last_grabbed_frame(), None, "analysis -> None invalidates");
+        pane.last_grabbed_frame = Some(7);
+        pane.set_warp_analysis(None);
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "None -> None keeps");
+
+        // Malformed / subset-unsupported analyses normalise to None:
+        // no invalidation from the empty baseline.
+        let mut bad = analysis.clone();
+        bad.frame_count = 99;
+        pane.set_warp_analysis(Some(bad));
+        assert_eq!(pane.warp_analysis, None, "malformed normalises to None");
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "malformed -> None keeps (fp 0)");
+        let mut persp = analysis.clone();
+        persp.settings.method = WarpPreviewMethod::Perspective;
+        pane.set_warp_analysis(Some(persp));
+        assert_eq!(pane.warp_analysis, None, "perspective normalises to None (subset boundary)");
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "unsupported -> None keeps (fp 0)");
+
+        // RequestKey carries the warp fingerprint in slot 9.
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
+        let warped = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, warp_fp);
+        assert_ne!(plain, warped, "same frame, different warp: different key");
+        assert_eq!(plain.9, 0);
+        assert_eq!(warped.9, warp_fp);
+    }
+
+    #[test]
+    fn pane_apply_pane_warp_at_translates_skips_wide_and_cropped() {
+        // 8x1 analysis/source, noMotion constant-dx stream: at the
+        // last analysed frame the forward translation is tx = -4.
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            method: WarpPreviewMethod::Position,
+            framing: WarpPreviewFraming::StabilizeOnly,
+            ..Default::default()
+        };
+        let analysis = WarpAnalysisData::new(
+            test_warp_constant_dx_motion(),
+            30.0,
+            0.0,
+            8.0,
+            1.0,
+            settings,
+        );
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 8, 1));
+        let mut rgba: Vec<u8> = (0..8u32).flat_map(|i| [(i as u8 + 1) * 10, 0, 0, 255]).collect();
+        let original = rgba.clone();
+        assert_eq!(pane.apply_pane_warp_at(&mut rgba, 8, 1, 4.0 / 30.0), 0, "no analysis: untouched");
+        assert_eq!(rgba, original);
+
+        pane.set_warp_analysis(Some(analysis));
+        let fp = pane.apply_pane_warp_at(&mut rgba, 8, 1, 4.0 / 30.0);
+        assert_ne!(fp, 0);
+        let mut expected: Vec<u8> = Vec::new();
+        for i in 4..8u32 {
+            expected.extend([(i as u8 + 1) * 10, 0, 0, 255]);
+        }
+        expected.extend([0u8; 16]);
+        assert_eq!(rgba, expected, "tx=-4: left half shows source right half, right edge transparent");
+
+        // Outside analysis coverage: delivered unwarped (web frameAt),
+        // still reporting the analysis fingerprint.
+        let mut rgba = original.clone();
+        assert_ne!(pane.apply_pane_warp_at(&mut rgba, 8, 1, 100.0), 0);
+        assert_eq!(rgba, original, "out of coverage stays unwarped");
+
+        // Pump bound: wider than WARP_PUMP_MAX_WIDTH is skipped whole
+        // and reports 0 (so pause alignment re-grabs an exact still).
+        assert_eq!(WARP_PUMP_MAX_WIDTH, 1920);
+        let mut wide: Vec<u8> = vec![255, 0, 0, 255].repeat(1921);
+        let wide_original = wide.clone();
+        assert_eq!(pane.apply_pane_warp_at(&mut wide, 1921, 1, 4.0 / 30.0), 0, "over pump bound: skipped");
+        assert_eq!(wide, wide_original);
+
+        // Active pane crop: warp skipped (full-frame source discarded),
+        // fingerprint still reported (grab path skips identically).
+        pane.set_crop(Some(CropRect::new(0.1, 0.0, 0.1, 0.0)));
+        let mut rgba = original.clone();
+        assert_ne!(pane.apply_pane_warp_at(&mut rgba, 8, 1, 4.0 / 30.0), 0);
+        assert_eq!(rgba, original, "cropped plane stays unwarped");
     }
 
     #[test]
@@ -10820,8 +12449,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0, 0, 0);
-        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0, 0, 0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0, 0, 0, 0, 0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0, 0, 0, 0, 0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);
@@ -12482,7 +14111,7 @@ mod tests {
         // dedupe does not immediately re-grab this frame.
         pane.last_grabbed_frame = Some(7);
         pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99, 99, 99, 99, 99));
-        pane.align_grab_trackers_to_current(fp, None, None);
+        pane.align_grab_trackers_to_current(fp, None, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.0, PathBuf::from("clip.mov"));
@@ -12494,13 +14123,13 @@ mod tests {
         // the effected still grab can still fire at this frame.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key.clone());
-        pane.align_grab_trackers_to_current(0, None, None);
+        pane.align_grab_trackers_to_current(0, None, None, None);
         assert_eq!(pane.last_grabbed_frame(), None, "mismatch clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "mismatch clears attempted key");
 
         // No effects anywhere: baseline stamp with fingerprint 0.
         pane.set_effects(Vec::new());
-        pane.align_grab_trackers_to_current(0, None, None);
+        pane.align_grab_trackers_to_current(0, None, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         assert_eq!(pane.last_attempted_key.as_ref().map(|k| k.4), Some(0));
     }
@@ -12527,7 +14156,7 @@ mod tests {
         // fingerprints, so the grab dedupe does not re-grab (the
         // cropped texture is already the frame at this playhead).
         pane.last_grabbed_frame = Some(7);
-        pane.align_grab_trackers_to_current(wanted_fp, None, None);
+        pane.align_grab_trackers_to_current(wanted_fp, None, None, None);
         assert_eq!(pane.last_grabbed_frame(), Some(30));
         let key = pane.last_attempted_key.clone().expect("stamped key");
         assert_eq!(key.4, 0, "no effects chain");
@@ -12537,7 +14166,7 @@ mod tests {
         // cropped pane: cleared, so the cropped still grab fires.
         pane.last_grabbed_frame = Some(30);
         pane.last_attempted_key = Some(key);
-        pane.align_grab_trackers_to_current(0, None, None);
+        pane.align_grab_trackers_to_current(0, None, None, None);
         assert_eq!(pane.last_grabbed_frame(), None, "uncropped pump clears grabbed tracker");
         assert!(pane.last_attempted_key.is_none(), "uncropped pump clears attempted key");
     }
@@ -13842,6 +15471,7 @@ mod tests {
             &PreviewSource::new("clip.mov", 640, 360),
             0.0,
             30.0,
+            0,
             0,
             0,
             0,
