@@ -5242,6 +5242,7 @@ pub(crate) fn beat_sync_snapshot_with_timings(
 /// `Err` string for the first failing track or
 /// `crate::markers::format_beat_sync_preview` over all tracks'
 /// timings. Pure.
+#[allow(dead_code)] // test seam (apply path uses beat_sync_snapshot_with_timings)
 pub(crate) fn beat_sync_preview_snapshot(
     timeline: &model::Timeline,
     media_items: &[model::MediaItem],
@@ -5330,6 +5331,7 @@ pub(crate) fn beat_sync_apply_timings_to_timeline(
 /// model inside this render). Selection is pruned to the currently
 /// eligible tracks on entry; a mode change re-derives eligibility
 /// in the snapshot immediately and in the checkbox rows next frame.
+#[allow(clippy::too_many_arguments)]
 fn render_beat_sync_section(
     ui: &mut egui::Ui,
     config: &mut crate::markers::BeatSyncConfig,

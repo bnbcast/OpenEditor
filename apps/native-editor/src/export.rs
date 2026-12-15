@@ -474,22 +474,22 @@
 //! above verbatim, so they crop-solve (budget
 //! `1.05 + 0.45*cropLessSmoothMore/100`; full strength when
 //! the closed-form required zoom fits, else strength traded
-//! for coverage) rather than rendering as `stabilizeOnly` --
-//! the solved zoom is intrinsic to each baked segment's
-//! affine scale, with its centre displacement zoom-magnified
-//! exactly as web `rowMatrix`. Remaining divergences from
-//! the web plan (documented, matching the preview subset it
-//! samples): the solve is per-segment (each piece's midpoint
-//! delta only), not web's plan-global constant
-//! `(strength, zoom, cropFraction)` for the whole clip, so
-//! zoom/strength can drift segment-to-segment where web's
-//! are constant ("never pulses"); `stabilizeCrop`'s web
-//! `cropFraction` clear outside the centred crop rect is
-//! zoom-approximated (the solved zoom is applied for both
-//! crop framings, with no crop-rect/clear channel, as
-//! preview); borders are black (opaque on overlay specs, the
-//! T2677 precedent), and ffmpeg integer rounding shifts by
-//! <= 1 px.
+//!  for coverage) rather than rendering as `stabilizeOnly` --
+//!  the solved zoom is intrinsic to each baked segment's
+//!  affine scale, with its centre displacement zoom-magnified
+//!  exactly as web `rowMatrix`. Remaining divergences from
+//!  the web plan (documented, matching the preview subset it
+//!  samples): the solve is per-segment (each piece's midpoint
+//!  delta only), not web's plan-global constant
+//!  `(strength, zoom, cropFraction)` for the whole clip, so
+//!  zoom/strength can drift segment-to-segment where web's
+//!  are constant ("never pulses"); `stabilizeCrop`'s web
+//!  `cropFraction` clear outside the centred crop rect is
+//!  zoom-approximated (the solved zoom is applied for both
+//!  crop framings, with no crop-rect/clear channel, as
+//!  preview); borders are black (opaque on overlay specs, the
+//!  T2677 precedent), and ffmpeg integer rounding shifts by
+//!  <= 1 px.
 //!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
