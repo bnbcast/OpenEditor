@@ -3938,7 +3938,7 @@ mod tests {
         assert!(g.color_wheels.is_none() && g.curves.is_none() && g.hsl.is_none());
         let value = serde_json::to_value(&clip).expect("serialize clip");
         let cg = value["colorGrading"].as_object().expect("grading object");
-        assert_eq!(cg.len(), 1, "partial grading grew keys: {cg}");
+        assert_eq!(cg.len(), 1, "partial grading grew keys: {cg:?}");
         assert_eq!(cg["temperature"].as_f64(), Some(10.0));
 
         // Empty object is a present-but-neutral grade.
