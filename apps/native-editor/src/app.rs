@@ -5137,14 +5137,15 @@ struct PlanarTrackingOutcome {
 /// In-flight planar-tracking snapshot (T2673): everything the poll
 /// needs to gate the worker result — the `token` the result must
 /// match (cancel/rebuild bump it), the spawn-time clip identity,
-/// the anchor quad actually used (analysis pixels), and the cancel
-/// flag the worker's frame source polls.
+/// and the cancel flag the worker's frame source polls. (The
+/// anchor quad actually used rides in the worker's job snapshot,
+/// not here; the pre-spawn override stash is
+/// `NativeEditorApp::planar_anchor_override`.)
 #[derive(Debug, Clone, PartialEq)]
 struct PlanarTrackingPending {
     token: u64,
     clip_index: usize,
     model_clip_id: Option<String>,
-    anchor_corners: crate::tracking::Quad,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -23054,7 +23055,6 @@ impl NativeEditorApp {
                 return false;
             }
         };
-        let anchor_corners = job.anchor_corners;
         let model_clip_id = Some(model_clip.id.clone());
         let token = next_motion_tracking_token(self.planar_track_token);
         self.planar_track_token = token;
@@ -23077,7 +23077,6 @@ impl NativeEditorApp {
                     token,
                     clip_index: idx,
                     model_clip_id: Some(model_clip.id),
-                    anchor_corners,
                     cancel,
                 });
                 self.status_line = "Tracking planar surface…".to_string();
@@ -23099,7 +23098,7 @@ impl NativeEditorApp {
     /// pending snapshot AND the selection still resolves to the
     /// very clip tracked — stale arrivals drop with the
     /// changed-while-tracking status. Success stores via
-    /// [`Self::store_planar_analysis_and_apply_mask`] (analysis +
+    /// `store_planar_analysis_and_apply_mask` (analysis +
     /// mask-mode application + project mask, then dirty + store
     /// sync); the status reports tracked/total frames, mean
     /// confidence, and lost count from the analysis data itself.
@@ -32910,12 +32909,6 @@ mod tests {
             token,
             clip_index: 0,
             model_clip_id: Some("clip-insp".to_string()),
-            anchor_corners: [
-                point(50.0, 25.0),
-                point(150.0, 25.0),
-                point(150.0, 75.0),
-                point(50.0, 75.0),
-            ],
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
