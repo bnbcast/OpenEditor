@@ -41,8 +41,8 @@
 //!   bool, mirroring the voiceover window); confirming enqueues on
 //!   the shared `export_queue::ExportQueue` and starts its real
 //!   ffmpeg runner on a background thread. With a typed project the
-//!   native-direct path renders the cuts-only timeline (video concat
-//!   + audio mixdown); without one the legacy path feeds the runner
+//!   native-direct path renders the cuts-only timeline (video concat +
+//!   audio mixdown); without one the legacy path feeds the runner
 //!   by per-frame synchronous preview grabs of the selected (else
 //!   first visual) clip's source — single-clip only (see
 //!   `start_export`). Queue persistence (T1765): the queue snapshot
@@ -6198,6 +6198,10 @@ pub struct NativeEditorApp {
     /// was sent (T2443), for the frame-31 restore; `None` in `blank`
     /// and once the restore has gone out.
     surface_nudge_base: Option<egui::Vec2>,
+    /// T2660 closed-loop heal cycle (T2655 F1): grow -> hold -> probe
+    /// -> restore-or-regrow state (see `surface_heal_cycle_step`);
+    /// idle in `blank`.
+    surface_heal_cycle: SurfaceHealCycleState,
     /// Maximized state seen on the previous frame (T2319), for
     /// detecting a maximized -> restored transition; `false` in
     /// `blank`.
@@ -6766,6 +6770,7 @@ impl NativeEditorApp {
             surface_heal_mask: 0,
             surface_frame_count: 0,
             surface_nudge_base: None,
+            surface_heal_cycle: SurfaceHealCycleState::idle(),
             surface_was_maximized: false,
             surface_escalation: None,
             surface_escalate_armed: false,
@@ -27928,11 +27933,13 @@ fn surface_heal_bit(shot: SurfaceHealShot) -> u8 {
 /// Whether a scheduled wgpu-surface heal shot is owed this frame
 /// (T2443, `ci-logs/ui-audit-window-surface.md` §4 option A; extends
 /// T2319/T2420): equal-size `InnerSize` at frames 1 and 5, then a
-/// real +1 pt height grow at frame 30 with its restore at frame 31
-/// (`frame` is the 1-based `update()` count). A shot is owed at the
-/// first frame >= its scheduled frame whose bit is unset, so shots
-/// deferred while maximized/minimized catch up one per frame;
-/// priority is Restore > Grow > EqualFrame5 > EqualFrame1.
+/// real +1 pt height grow at frame 30 starting the T2660 closed-loop
+/// cycle (grow -> hold -> screenshot-probe -> restore; see
+/// `surface_heal_cycle_step`) (`frame` is the 1-based `update()`
+/// count). A shot is owed at the first frame >= its scheduled frame
+/// whose bit is unset, so shots deferred while maximized/minimized
+/// catch up one per frame; priority is Grow > EqualFrame5 >
+/// EqualFrame1.
 ///
 /// Why plus-one at frame 30 (live evidence @75e72e4e: contents present
 /// via the T2435 recreate handler, but windowed launches still show a
@@ -27967,22 +27974,25 @@ fn surface_heal_bit(shot: SurfaceHealShot) -> u8 {
 /// bounded recreate handler as backstop makes the risk bounded.
 /// Tradeoff: the window may sit 1 pt taller for one frame at frame
 /// 30 (invisible in practice); only the height axis is nudged, and
-/// the frame-31 restore never yanks a user resize (see
+/// the restore never yanks a user resize (see
 /// `surface_restore_target`).
+///
+/// T2660 (T2655 F1): this fn now schedules only the equal-size shots
+/// and the cycle's first grow (`GrowOnePt` at frame >= 30 means "start
+/// the closed-loop cycle", see `surface_heal_cycle_step`); the restore
+/// is issued by the cycle machine once the screenshot probe verifies
+/// the grown extent (or after bounded retries), sending the restore
+/// bit there. `SurfaceHealShot::Restore` remains only as the bit
+/// mapping for that send.
 ///
 /// Pure decision only: `update` additionally defers the actual send
 /// while maximized or when the live inner size is
 /// unknown/degenerate (neither consumes a bit, so the shot stays owed
 /// and catches up per the `>=` rule above), and a maximized ->
-/// restored transition sends its own equal-size shot without
-/// consuming any scheduled bit. Pure; no I/O.
+/// restored transition starts the same cycle instead of its former
+/// equal-size shot. Pure; no I/O.
 fn surface_heal_due(frame: u64, sent_mask: u8) -> Option<SurfaceHealShot> {
-    if frame >= 31
-        && sent_mask & SURFACE_HEAL_BIT_GROW_FRAME_30 != 0
-        && sent_mask & SURFACE_HEAL_BIT_RESTORE_FRAME_31 == 0
-    {
-        Some(SurfaceHealShot::Restore)
-    } else if frame >= 30 && sent_mask & SURFACE_HEAL_BIT_GROW_FRAME_30 == 0 {
+    if frame >= 30 && sent_mask & SURFACE_HEAL_BIT_GROW_FRAME_30 == 0 {
         Some(SurfaceHealShot::GrowOnePt)
     } else if frame >= 5 && sent_mask & SURFACE_HEAL_BIT_EQUAL_FRAME_5 == 0 {
         Some(SurfaceHealShot::EqualFrame5)
@@ -28066,12 +28076,34 @@ fn surface_grow_target(current: egui::Vec2) -> egui::Vec2 {
 /// `current` ≈ `base` and the same size goes out either way). Pure;
 /// no I/O.
 fn surface_restore_target(base: egui::Vec2, current: egui::Vec2) -> egui::Vec2 {
-    let expected = surface_grow_target(base);
+    surface_restore_target_for_grow(base, current, 1.0)
+}
+
+/// [`surface_restore_target`] for a T2660 cycle grow of `grow_pt`
+/// points (cycle *n* grows by *n* pt, cumulative): restore `base`
+/// when `current` is still ≈ `base` + `grow_pt` of height (within
+/// 1 pt per axis), else leave `current` alone. Pure; no I/O.
+fn surface_restore_target_for_grow(
+    base: egui::Vec2,
+    current: egui::Vec2,
+    grow_pt: f32,
+) -> egui::Vec2 {
+    let expected = egui::Vec2::new(base.x, base.y + grow_pt);
     if (current.x - expected.x).abs() <= 1.0 && (current.y - expected.y).abs() <= 1.0 {
         base
     } else {
         current
     }
+}
+
+/// Target size of T2660 heal-cycle *n*'s grow shot (points): `base`
+/// (captured before the cycle's first grow) with the height grown by
+/// *n* pt. Cumulative so every regrow is a real change from the
+/// previous grown size — an equal-size re-send could coalesce into
+/// no `WM_SIZE` at all (T2655 §3.1b), which is what the hold + probe
+/// exist to avoid. Cycle 1 ≡ [`surface_grow_target`]. Pure; no I/O.
+fn surface_cycle_grow_target(base: egui::Vec2, cycle: u32) -> egui::Vec2 {
+    egui::Vec2::new(base.x, base.y + cycle.max(1) as f32)
 }
 
 /// Whether a live inner size (points) can be nudged (T2319): finite
@@ -28081,6 +28113,245 @@ fn surface_restore_target(base: egui::Vec2, current: egui::Vec2) -> egui::Vec2 {
 /// Pure; no I/O.
 fn surface_size_usable(size: egui::Vec2) -> bool {
     size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0
+}
+
+/// Frames a heal grow is held before the screenshot probe (T2660,
+/// T2655 F1: hold >= 10 frames so an async `SetWindowPos` grow cannot
+/// coalesce net-zero with its restore).
+const SURFACE_HEAL_HOLD_FRAMES: u32 = 12;
+/// Frames to wait for the `Event::Screenshot` reply before a probe
+/// counts as failed (T2660; the reply normally lands next frame).
+const SURFACE_HEAL_PROBE_WAIT_FRAMES: u32 = 12;
+/// Max grow/hold/probe cycles per heal sequence (T2660, T2655 F1).
+const SURFACE_HEAL_MAX_CYCLES: u32 = 3;
+/// Hard cap on active (non-deferred) frames per heal sequence
+/// (T2660): measured from the sequence's start so a late
+/// maximized -> restored cycle is bounded the same way; the cycle
+/// cap alone bounds a sequence to 3 * (12 + 12) = 72 tick frames.
+const SURFACE_HEAL_MAX_TOTAL_FRAMES: u32 = 120;
+
+/// Phase of the T2660 closed-loop surface heal (T2655 F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceHealPhase {
+    /// No sequence running (startup cycle not yet due).
+    Idle,
+    /// Grow sent; counting the hold before probing.
+    Holding,
+    /// Screenshot requested; awaiting `Event::Screenshot`.
+    AwaitingProbe,
+    /// Sequence finished (restore sent); a new maximized ->
+    /// restored transition may start a fresh sequence.
+    Done,
+}
+
+/// T2660 heal-cycle state (counter-based: `update` only advances it
+/// on frames where a send is allowed — not maximized, usable size —
+/// so maximized/minimized frames freeze rather than expire it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceHealCycleState {
+    phase: SurfaceHealPhase,
+    /// Current cycle (1..=[`SURFACE_HEAL_MAX_CYCLES`]); retained in
+    /// `Done` so the caller knows the grow that must be restored.
+    cycle: u32,
+    hold_frames: u32,
+    probe_wait_frames: u32,
+    /// Active frames since the sequence started (hard-cap input).
+    total_frames: u32,
+}
+
+impl SurfaceHealCycleState {
+    const fn idle() -> Self {
+        Self {
+            phase: SurfaceHealPhase::Idle,
+            cycle: 0,
+            hold_frames: 0,
+            probe_wait_frames: 0,
+            total_frames: 0,
+        }
+    }
+}
+
+/// One input to [`surface_heal_cycle_step`] (T2660). `update` feeds
+/// `Start` from the frame-30 schedule / a maximized -> restored
+/// transition, `ProbeResult` from a consumed `Event::Screenshot`,
+/// and `Tick` for every other sendable frame while a sequence runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceHealCycleInput {
+    Start,
+    Tick,
+    ProbeResult(bool),
+}
+
+/// Action `update` must perform this frame for a heal-cycle step
+/// (T2660). `RegrowAfterProbeFail` / `RestoreAfterProbeFailures`
+/// mark a failed cycle (probe mismatch or timeout): `update`
+/// counts each into the shared escalation budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceHealCycleAction {
+    None,
+    /// First grow of a sequence (cycle 1).
+    Grow,
+    /// Grow again after a failed probe (next cycle, +1 pt more).
+    RegrowAfterProbeFail,
+    /// Hold complete: send `ViewportCommand::Screenshot`.
+    SendProbe,
+    /// Probe verified the extent: restore the base size.
+    Restore,
+    /// Cycles exhausted / hard cap: restore anyway, bounded.
+    RestoreAfterProbeFailures,
+}
+
+/// One T2660 closed-loop heal transition (T2655 F1): Grow -> Hold
+/// ([`SURFACE_HEAL_HOLD_FRAMES`]) -> Probe -> Restore if the surface
+/// extent matches the grown window, else Grow again (<=
+/// [`SURFACE_HEAL_MAX_CYCLES`] cycles, then Restore anyway). Pure;
+/// no I/O — `update` performs the returned action the same frame
+/// (it only calls this on sendable frames, so an action is never
+/// owed across a maximized/minimized gap).
+fn surface_heal_cycle_step(
+    state: SurfaceHealCycleState,
+    input: SurfaceHealCycleInput,
+) -> (SurfaceHealCycleState, SurfaceHealCycleAction) {
+    use SurfaceHealCycleAction as A;
+    use SurfaceHealPhase as P;
+    match input {
+        SurfaceHealCycleInput::Start => match state.phase {
+            P::Idle | P::Done => (
+                SurfaceHealCycleState {
+                    phase: P::Holding,
+                    cycle: 1,
+                    hold_frames: 0,
+                    probe_wait_frames: 0,
+                    total_frames: 0,
+                },
+                A::Grow,
+            ),
+            P::Holding | P::AwaitingProbe => (state, A::None),
+        },
+        SurfaceHealCycleInput::ProbeResult(matched) => {
+            if state.phase != P::AwaitingProbe {
+                (state, A::None)
+            } else if matched {
+                (
+                    SurfaceHealCycleState {
+                        phase: P::Done,
+                        ..state
+                    },
+                    A::Restore,
+                )
+            } else {
+                surface_heal_cycle_failed(state)
+            }
+        }
+        SurfaceHealCycleInput::Tick => match state.phase {
+            P::Idle | P::Done => (state, A::None),
+            P::Holding => {
+                let mut next = state;
+                next.total_frames = next.total_frames.saturating_add(1);
+                if next.total_frames >= SURFACE_HEAL_MAX_TOTAL_FRAMES {
+                    next.phase = P::Done;
+                    (next, A::RestoreAfterProbeFailures)
+                } else {
+                    next.hold_frames = next.hold_frames.saturating_add(1);
+                    if next.hold_frames >= SURFACE_HEAL_HOLD_FRAMES {
+                        next.phase = P::AwaitingProbe;
+                        next.probe_wait_frames = 0;
+                        (next, A::SendProbe)
+                    } else {
+                        (next, A::None)
+                    }
+                }
+            }
+            P::AwaitingProbe => {
+                let mut next = state;
+                next.total_frames = next.total_frames.saturating_add(1);
+                if next.total_frames >= SURFACE_HEAL_MAX_TOTAL_FRAMES {
+                    next.phase = P::Done;
+                    (next, A::RestoreAfterProbeFailures)
+                } else {
+                    next.probe_wait_frames = next.probe_wait_frames.saturating_add(1);
+                    if next.probe_wait_frames >= SURFACE_HEAL_PROBE_WAIT_FRAMES {
+                        surface_heal_cycle_failed(next)
+                    } else {
+                        (next, A::None)
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Failed-probe transition shared by a mismatch reply and a probe
+/// timeout (T2660): regrow into the next cycle while cycles remain,
+/// else finish with a bounded restore-anyway.
+fn surface_heal_cycle_failed(
+    state: SurfaceHealCycleState,
+) -> (SurfaceHealCycleState, SurfaceHealCycleAction) {
+    if state.cycle < SURFACE_HEAL_MAX_CYCLES {
+        (
+            SurfaceHealCycleState {
+                phase: SurfaceHealPhase::Holding,
+                cycle: state.cycle + 1,
+                hold_frames: 0,
+                probe_wait_frames: 0,
+                ..state
+            },
+            SurfaceHealCycleAction::RegrowAfterProbeFail,
+        )
+    } else {
+        (
+            SurfaceHealCycleState {
+                phase: SurfaceHealPhase::Done,
+                ..state
+            },
+            SurfaceHealCycleAction::RestoreAfterProbeFailures,
+        )
+    }
+}
+
+/// Expected surface extent in physical pixels for a live viewport
+/// size (points) at `ppp` pixels-per-point (T2660): per-axis
+/// `(pt * ppp)` rounded. `None` for an unusable size or ppp. Pure;
+/// no I/O.
+fn surface_expected_extent_px(viewport_pt: egui::Vec2, ppp: f32) -> Option<[u32; 2]> {
+    if !surface_size_usable(viewport_pt) || !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
+    let width = (viewport_pt.x * ppp).round();
+    let height = (viewport_pt.y * ppp).round();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+        || width > f32::from(u32::MAX)
+        || height > f32::from(u32::MAX)
+    {
+        return None;
+    }
+    Some([width as u32, height as u32])
+}
+
+/// Whether a screenshot probe's image size (physical px) matches the
+/// live viewport extent (T2660, T2655 §7.1): `image_px` equals
+/// `(viewport_pt_size * ppp)` rounded per axis, within 1 px per axis
+/// (the points -> physical conversion truncates on its way to
+/// `SetWindowPos`, so an exact extent can land 1 px under the
+/// rounded expectation). Degenerate inputs never match. Pure; no
+/// I/O.
+fn surface_extent_matches(
+    viewport_pt_size: egui::Vec2,
+    ppp: f32,
+    image_px: [usize; 2],
+) -> bool {
+    if image_px[0] == 0 || image_px[1] == 0 {
+        return false;
+    }
+    let Some(expected) = surface_expected_extent_px(viewport_pt_size, ppp) else {
+        return false;
+    };
+    let width_ok = (image_px[0] as i64 - i64::from(expected[0])).abs() <= 1;
+    let height_ok = (image_px[1] as i64 - i64::from(expected[1])).abs() <= 1;
+    width_ok && height_ok
 }
 
 impl eframe::App for NativeEditorApp {
@@ -28093,18 +28364,25 @@ impl eframe::App for NativeEditorApp {
         // window + monitor clamp) leaves the surface permanently
         // short (white strips). Force the event path via scheduled
         // `InnerSize` shots (`surface_heal_due`): equal-size at
-        // frames 1/5, a delayed +1 pt grow/restore at frames 30/31
-        // (a real size change, so Windows emits `WM_SIZE` even when
-        // it coalesces identical rects), plus an equal-size shot on
-        // a maximized -> restored transition. Viewport info is
+        // frames 1/5, then a delayed +1 pt grow at frame 30 (a real
+        // size change, so Windows emits `WM_SIZE` even when it
+        // coalesces identical rects). T2660/T2655 F1: that grow now
+        // opens a closed-loop cycle (`surface_heal_cycle_step`) —
+        // hold 12 frames, screenshot-probe the surface extent, and
+        // restore only on a verified match (regrow <= 3 cycles,
+        // restore anyway after; failed cycles feed the T2475
+        // escalation budget above) — and a maximized -> restored
+        // transition starts the same cycle instead of its former
+        // equal-size shot. Viewport info is
         // refreshed live from the OS window each frame
         // (`egui_winit::update_viewport_info` reads `inner_size()` /
         // `is_maximized()`), so `inner_rect` / `maximized` here are
         // the window's actual current state. Sends are deferred
         // (without consuming a shot bit) while maximized — a size
         // request must not fight the maximized state — or with no
-        // usable live size; the transition shot likewise consumes
-        // no scheduled bit.
+        // usable live size (the cycle counters likewise only advance
+        // on sendable frames); a transition-started cycle sets the
+        // grow bit on its first grow like the scheduled one.
         {
             self.surface_frame_count = self.surface_frame_count.saturating_add(1);
             // T2475: startup wgpu -> glow escalation. If this
@@ -28124,10 +28402,16 @@ impl eframe::App for NativeEditorApp {
             // vetoed with `CancelClose` by `handle_close_request`.
             // Glow/preview instances are unarmed/unlinked and never
             // reach this (`should_escalate_surface`).
+            // T2660: failed closed-loop heal cycles count into the
+            // same budget — the gate sees acquire recreations plus
+            // probe failures (3 failed cycles alone trip it).
             let escalate_recreations = self
                 .surface_escalation
                 .as_ref()
-                .map(|state| state.recreations.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|state| {
+                    state.recreations.load(std::sync::atomic::Ordering::SeqCst)
+                        + state.probe_failures.load(std::sync::atomic::Ordering::SeqCst)
+                })
                 .filter(|&recreations| {
                     should_escalate_surface(
                         recreations,
@@ -28162,24 +28446,162 @@ impl eframe::App for NativeEditorApp {
             });
             if !now_maximized {
                 if let Some(size) = current_size.filter(|s| surface_size_usable(*s)) {
+                    // T2660 closed-loop heal (T2655 F1): collect a
+                    // pending screenshot-probe reply (read-only events
+                    // scan, the `poll_help_open_key` pattern; this app
+                    // is the only `Screenshot` requester). The reply's
+                    // image size is the surface texture extent
+                    // (T2655 §7.1); expected = live (grown) inner size
+                    // * pixels_per_point, rounded.
+                    let probe_px = if self.surface_heal_cycle.phase
+                        == SurfaceHealPhase::AwaitingProbe
+                    {
+                        ctx.input(|input| {
+                            input.events.iter().find_map(|event| match event {
+                                egui::Event::Screenshot { image, .. } => Some(image.size),
+                                _ => None,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let probe_matched = probe_px
+                        .map(|px| surface_extent_matches(size, ctx.pixels_per_point(), px));
                     // Inside the `!now_maximized` guard,
                     // `surface_was_maximized` is exactly the
-                    // maximized -> restored transition (T2319).
-                    if self.surface_was_maximized {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                            surface_nudge_target(size),
-                        ));
-                    } else if let Some(shot) =
-                        surface_heal_due(self.surface_frame_count, self.surface_heal_mask)
-                    {
+                    // maximized -> restored transition (T2319): it
+                    // starts a fresh cycle instead of the former
+                    // equal-size shot (the step ignores `Start` while
+                    // a cycle is already active).
+                    // A pending probe reply is consumed before a
+                    // transition `Start`: on the restore frame it
+                    // would otherwise be dropped (only this frame's
+                    // input carries it) and falsely time out.
+                    let mut cycle_input = if let Some(matched) = probe_matched {
+                        Some(SurfaceHealCycleInput::ProbeResult(matched))
+                    } else if self.surface_was_maximized {
+                        Some(SurfaceHealCycleInput::Start)
+                    } else if matches!(
+                        self.surface_heal_cycle.phase,
+                        SurfaceHealPhase::Holding | SurfaceHealPhase::AwaitingProbe
+                    ) {
+                        Some(SurfaceHealCycleInput::Tick)
+                    } else {
+                        None
+                    };
+                    // Scheduled shots are only consulted while no
+                    // cycle input fired this frame; the cycle's first
+                    // grow (`GrowOnePt`) folds into a `Start`, the
+                    // equal-size shots keep their direct send below.
+                    let mut scheduled_shot: Option<SurfaceHealShot> = None;
+                    if cycle_input.is_none() {
+                        if let Some(shot) = surface_heal_due(
+                            self.surface_frame_count,
+                            self.surface_heal_mask,
+                        ) {
+                            match shot {
+                                SurfaceHealShot::GrowOnePt => {
+                                    cycle_input = Some(SurfaceHealCycleInput::Start);
+                                }
+                                SurfaceHealShot::EqualFrame1
+                                | SurfaceHealShot::EqualFrame5
+                                | SurfaceHealShot::Restore => {
+                                    scheduled_shot = Some(shot);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(input) = cycle_input {
+                        let prev = self.surface_heal_cycle;
+                        let (next, action) = surface_heal_cycle_step(prev, input);
+                        self.surface_heal_cycle = next;
+                        if let SurfaceHealCycleInput::ProbeResult(matched) = input {
+                            if let Some(px) = probe_px {
+                                eprintln!(
+                                    "openeditor-native: surface probe frame={} cycle={} image={}x{} expected={:?} match={} action={:?}",
+                                    self.surface_frame_count,
+                                    prev.cycle,
+                                    px[0],
+                                    px[1],
+                                    surface_expected_extent_px(size, ctx.pixels_per_point()),
+                                    matched,
+                                    action
+                                );
+                            }
+                        } else if input == SurfaceHealCycleInput::Tick
+                            && prev.phase == SurfaceHealPhase::AwaitingProbe
+                            && matches!(
+                                action,
+                                SurfaceHealCycleAction::RegrowAfterProbeFail
+                                    | SurfaceHealCycleAction::RestoreAfterProbeFailures
+                            )
+                        {
+                            eprintln!(
+                                "openeditor-native: surface probe timeout frame={} cycle={} expected={:?} after {} frames action={:?}",
+                                self.surface_frame_count,
+                                prev.cycle,
+                                surface_expected_extent_px(size, ctx.pixels_per_point()),
+                                SURFACE_HEAL_PROBE_WAIT_FRAMES,
+                                action
+                            );
+                        }
+                        match action {
+                            SurfaceHealCycleAction::None => {}
+                            SurfaceHealCycleAction::Grow
+                            | SurfaceHealCycleAction::RegrowAfterProbeFail => {
+                                if action == SurfaceHealCycleAction::Grow {
+                                    self.surface_nudge_base = Some(size);
+                                    self.surface_heal_mask |=
+                                        SURFACE_HEAL_BIT_GROW_FRAME_30;
+                                } else if let Some(state) = &self.surface_escalation {
+                                    // T2660: a failed cycle feeds the
+                                    // shared escalation budget (gate
+                                    // above sums both counters).
+                                    state.probe_failures.fetch_add(
+                                        1,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                }
+                                let base = self.surface_nudge_base.unwrap_or(size);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                    surface_cycle_grow_target(base, next.cycle),
+                                ));
+                            }
+                            SurfaceHealCycleAction::SendProbe => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                            }
+                            SurfaceHealCycleAction::Restore
+                            | SurfaceHealCycleAction::RestoreAfterProbeFailures => {
+                                if action
+                                    == SurfaceHealCycleAction::RestoreAfterProbeFailures
+                                {
+                                    if let Some(state) = &self.surface_escalation {
+                                        state.probe_failures.fetch_add(
+                                            1,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                    }
+                                }
+                                let grow_pt = next.cycle.max(1) as f32;
+                                let target = self
+                                    .surface_nudge_base
+                                    .map(|base| {
+                                        surface_restore_target_for_grow(base, size, grow_pt)
+                                    })
+                                    .unwrap_or(size);
+                                self.surface_nudge_base = None;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                    target,
+                                ));
+                                self.surface_heal_mask |= SURFACE_HEAL_BIT_RESTORE_FRAME_31;
+                            }
+                        }
+                    } else if let Some(shot) = scheduled_shot {
                         let target = match shot {
                             SurfaceHealShot::EqualFrame1 | SurfaceHealShot::EqualFrame5 => {
                                 surface_nudge_target(size)
                             }
-                            SurfaceHealShot::GrowOnePt => {
-                                self.surface_nudge_base = Some(size);
-                                surface_grow_target(size)
-                            }
+                            SurfaceHealShot::GrowOnePt => surface_grow_target(size),
                             SurfaceHealShot::Restore => {
                                 let target = self
                                     .surface_nudge_base
@@ -28419,6 +28841,12 @@ const MAX_SURFACE_ESCALATION_FRAME: u64 = 120;
 #[derive(Debug, Default)]
 struct SurfaceEscalationState {
     recreations: std::sync::atomic::AtomicUsize,
+    /// T2660 closed-loop heal probe failures (T2655 F1): incremented
+    /// once per failed/timed-out heal cycle by `update`; summed with
+    /// `recreations` at the `should_escalate_surface` gate so failed
+    /// cycles feed the same per-attempt escalation budget (the gate's
+    /// armed/startup-window checks stay the authority).
+    probe_failures: std::sync::atomic::AtomicUsize,
     escalated: std::sync::atomic::AtomicBool,
 }
 
@@ -47356,11 +47784,13 @@ mod tests {
 
     #[test]
     fn surface_heal_due_table() {
-        // T2443: (frame, sent_mask, expected) — equal-size at 1/5, the
-        // delayed +1 pt grow at 30 and its restore at 31; a shot is
-        // owed at the first frame >= its schedule with its bit unset
-        // (`update` defers sends while maximized/minimized without
-        // consuming bits), priority Restore > Grow > Equal5 > Equal1.
+        // T2443/T2660: (frame, sent_mask, expected) — equal-size at
+        // 1/5, the delayed +1 pt grow at 30 (now "start the closed-
+        // loop cycle"; the restore bit is set by the cycle machine on
+        // probe-verified/capped restore, never scheduled here); a shot
+        // is owed at the first frame >= its schedule with its bit
+        // unset (`update` defers sends while maximized/minimized
+        // without consuming bits), priority Grow > Equal5 > Equal1.
         use SurfaceHealShot as S;
         let e1 = SURFACE_HEAL_BIT_EQUAL_FRAME_1;
         let e5 = SURFACE_HEAL_BIT_EQUAL_FRAME_5;
@@ -47380,10 +47810,10 @@ mod tests {
             (30, e1 | e5, Some(S::GrowOnePt)),
             (30, 0, Some(S::GrowOnePt)), // Grow outranks pending equals
             (31, e1 | e5, Some(S::GrowOnePt)), // grow not sent yet
-            (31, e1 | e5 | grow, Some(S::Restore)),
+            (31, e1 | e5 | grow, None), // T2660: restore is cycle-owned
             (32, e1 | e5 | grow | restore, None),
             (1000, 0, Some(S::GrowOnePt)), // long maximize/minimize: catch-up
-            (1000, grow, Some(S::Restore)),
+            (1000, grow, Some(S::EqualFrame5)), // grow sent; equals catch up
             (1000, e1 | grow | restore, Some(S::EqualFrame5)),
         ];
         for (frame, mask, expected) in cases {
@@ -47472,7 +47902,247 @@ mod tests {
         assert_eq!(app.surface_heal_mask, 0);
         assert_eq!(app.surface_frame_count, 0);
         assert_eq!(app.surface_nudge_base, None);
+        assert_eq!(app.surface_heal_cycle, SurfaceHealCycleState::idle());
         assert!(!app.surface_was_maximized);
+    }
+
+    #[test]
+    fn surface_extent_matches_table() {
+        // T2660 (T2655 §7.1): expected px = round(pt * ppp) per axis,
+        // match within 1 px per axis (points -> physical truncation).
+        // ((pt_w, pt_h), ppp, image_px, expected)
+        let cases: [((f32, f32), f32, [usize; 2], bool); 16] = [
+            // Host case: 1440x864 pt @125% -> 1800x1080 px.
+            ((1440.0, 864.0), 1.25, [1800, 1080], true),
+            ((1440.0, 864.0), 1.25, [1799, 1080], true), // -1 truncation
+            ((1440.0, 864.0), 1.25, [1800, 1079], true),
+            ((1440.0, 864.0), 1.25, [1798, 1080], false), // -2: stale
+            ((1440.0, 864.0), 1.25, [1800, 1078], false),
+            ((1440.0, 864.0), 1.25, [1655, 786], false), // lattice stale
+            ((1440.0, 864.0), 1.25, [1440, 864], false), // logical-as-physical
+            // Grown window probed mid-cycle: 865 pt * 1.25 = 1081.25 -> 1081.
+            ((1440.0, 865.0), 1.25, [1800, 1081], true),
+            ((1440.0, 865.0), 1.25, [1800, 1079], false),
+            // 100% DPI.
+            ((1920.0, 1080.0), 1.0, [1920, 1080], true),
+            ((1920.0, 1080.0), 1.0, [1919, 1080], true),
+            // Fractional rounding: 1440.4 -> 1440, 864.6 -> 865 @1.0.
+            ((1440.4, 864.6), 1.0, [1440, 865], true),
+            ((1440.4, 864.6), 1.0, [1439, 866], true),
+            ((1440.4, 864.6), 1.0, [1438, 865], false),
+            // 1152.5*1.25=1440.625 -> 1441; 691.25*1.25=864.0625 -> 864.
+            ((1152.5, 691.25), 1.25, [1441, 864], true),
+            ((1152.5, 691.25), 1.25, [1443, 864], false),
+        ];
+        for ((w, h), ppp, image_px, expected) in cases {
+            assert_eq!(
+                surface_extent_matches(egui::vec2(w, h), ppp, image_px),
+                expected,
+                "pt=({w},{h}) ppp={ppp} image={image_px:?}"
+            );
+        }
+        // Degenerate inputs never match.
+        assert!(!surface_extent_matches(egui::vec2(1440.0, 864.0), 0.0, [1800, 1080]));
+        assert!(!surface_extent_matches(
+            egui::vec2(1440.0, 864.0),
+            f32::NAN,
+            [1800, 1080]
+        ));
+        assert!(!surface_extent_matches(
+            egui::vec2(1440.0, 864.0),
+            -1.25,
+            [1800, 1080]
+        ));
+        assert!(!surface_extent_matches(egui::vec2(0.0, 864.0), 1.25, [1800, 1080]));
+        assert!(!surface_extent_matches(
+            egui::vec2(f32::NAN, 864.0),
+            1.25,
+            [1800, 1080]
+        ));
+        assert!(!surface_extent_matches(egui::vec2(1440.0, 864.0), 1.25, [0, 1080]));
+        assert!(!surface_extent_matches(egui::vec2(1440.0, 864.0), 1.25, [1800, 0]));
+        // The expected-extent helper behind the match (log line source).
+        assert_eq!(
+            surface_expected_extent_px(egui::vec2(1440.0, 864.0), 1.25),
+            Some([1800, 1080])
+        );
+        assert_eq!(surface_expected_extent_px(egui::vec2(1440.0, 864.0), 0.0), None);
+    }
+
+    #[test]
+    fn surface_heal_cycle_step_table() {
+        // T2660: grow -> hold(12) -> probe -> restore / regrow (<=3) /
+        // restore-anyway; timeout and hard cap are bounded failures.
+        use SurfaceHealCycleAction as A;
+        use SurfaceHealCycleInput as I;
+        use SurfaceHealPhase as P;
+        let step = surface_heal_cycle_step;
+        let idle = SurfaceHealCycleState::idle();
+        assert_eq!(SURFACE_HEAL_HOLD_FRAMES, 12);
+        assert_eq!(SURFACE_HEAL_MAX_CYCLES, 3);
+        assert_eq!(SURFACE_HEAL_MAX_TOTAL_FRAMES, 120);
+
+        // Idle ignores Tick / stray probe results; Start grows cycle 1.
+        let (state, action) = step(idle, I::Tick);
+        assert_eq!((state, action), (idle, A::None));
+        let (state, action) = step(idle, I::ProbeResult(true));
+        assert_eq!((state, action), (idle, A::None));
+        let (state, action) = step(idle, I::Start);
+        assert_eq!(action, A::Grow);
+        assert_eq!(state.phase, P::Holding);
+        assert_eq!(state.cycle, 1);
+        // Start while active is ignored (transition mid-cycle).
+        let (held, held_action) = step(state, I::Start);
+        assert_eq!((held, held_action), (state, A::None));
+        // Stray probe result while holding is ignored.
+        let (held, held_action) = step(state, I::ProbeResult(true));
+        assert_eq!((held, held_action), (state, A::None));
+
+        // Hold: 11 ticks no-op, the 12th requests the probe.
+        let mut state = state;
+        for _ in 0..(SURFACE_HEAL_HOLD_FRAMES - 1) {
+            let (next, action) = step(state, I::Tick);
+            assert_eq!(action, A::None);
+            assert_eq!(next.phase, P::Holding);
+            state = next;
+        }
+        let (state, action) = step(state, I::Tick);
+        assert_eq!(action, A::SendProbe);
+        assert_eq!(state.phase, P::AwaitingProbe);
+
+        // Probe pass -> Restore, Done (cycle retained for grow_pt).
+        let (done, action) = step(state, I::ProbeResult(true));
+        assert_eq!(action, A::Restore);
+        assert_eq!(done.phase, P::Done);
+        assert_eq!(done.cycle, 1);
+        // Tick on Done is inert; a fresh Start restarts (maximized ->
+        // restored after a completed startup cycle).
+        let (still, action) = step(done, I::Tick);
+        assert_eq!((still, action), (done, A::None));
+        let (restarted, action) = step(done, I::Start);
+        assert_eq!(action, A::Grow);
+        assert_eq!((restarted.phase, restarted.cycle), (P::Holding, 1));
+
+        // Probe fail -> regrow cycles 2, 3 -> restore anyway (Done).
+        let mut state = restarted;
+        for expected_cycle in [2_u32, 3_u32] {
+            // Hold to probe again.
+            for _ in 0..SURFACE_HEAL_HOLD_FRAMES {
+                let (next, action) = step(state, I::Tick);
+                state = next;
+                if action == A::SendProbe {
+                    break;
+                }
+                assert_eq!(action, A::None, "cycle {expected_cycle} hold");
+            }
+            assert_eq!(state.phase, P::AwaitingProbe);
+            let (next, action) = step(state, I::ProbeResult(false));
+            assert_eq!(action, A::RegrowAfterProbeFail);
+            assert_eq!((next.phase, next.cycle), (P::Holding, expected_cycle));
+            state = next;
+        }
+        // state is now Holding cycle 3; hold + fail the last probe.
+        for _ in 0..SURFACE_HEAL_HOLD_FRAMES {
+            let (next, action) = step(state, I::Tick);
+            state = next;
+            if action == A::SendProbe {
+                break;
+            }
+        }
+        let (done, action) = step(state, I::ProbeResult(false));
+        assert_eq!(action, A::RestoreAfterProbeFailures);
+        assert_eq!((done.phase, done.cycle), (P::Done, 3));
+
+        // Probe timeout: 11 waiting ticks no-op, the 12th fails over
+        // into a regrow (cycle 2).
+        let (holding, _) = step(idle, I::Start);
+        let mut state = holding;
+        for _ in 0..SURFACE_HEAL_HOLD_FRAMES {
+            let (next, action) = step(state, I::Tick);
+            state = next;
+            if action == A::SendProbe {
+                break;
+            }
+        }
+        for _ in 0..(SURFACE_HEAL_PROBE_WAIT_FRAMES - 1) {
+            let (next, action) = step(state, I::Tick);
+            assert_eq!(action, A::None);
+            state = next;
+        }
+        let (state, action) = step(state, I::Tick);
+        assert_eq!(action, A::RegrowAfterProbeFail);
+        assert_eq!((state.phase, state.cycle), (P::Holding, 2));
+
+        // Hard cap: a Tick at total 119 in Holding restores anyway.
+        let capped = SurfaceHealCycleState {
+            phase: P::Holding,
+            cycle: 2,
+            hold_frames: 0,
+            probe_wait_frames: 0,
+            total_frames: SURFACE_HEAL_MAX_TOTAL_FRAMES - 1,
+        };
+        let (done, action) = step(capped, I::Tick);
+        assert_eq!(action, A::RestoreAfterProbeFailures);
+        assert_eq!(done.phase, P::Done);
+    }
+
+    #[test]
+    fn surface_cycle_grow_and_restore_targets() {
+        // T2660: cycle n grows base by n pt (cumulative, so every
+        // regrow is a real WM_SIZE); restore checks that grow.
+        let base = egui::vec2(1440.0, 864.0);
+        assert_eq!(surface_cycle_grow_target(base, 0), egui::vec2(1440.0, 865.0));
+        assert_eq!(surface_cycle_grow_target(base, 1), egui::vec2(1440.0, 865.0));
+        assert_eq!(surface_cycle_grow_target(base, 2), egui::vec2(1440.0, 866.0));
+        assert_eq!(surface_cycle_grow_target(base, 3), egui::vec2(1440.0, 867.0));
+        assert_eq!(
+            surface_cycle_grow_target(base, 1),
+            surface_grow_target(base)
+        );
+        // Cycle-2 restore: untouched grown window restores base…
+        assert_eq!(
+            surface_restore_target_for_grow(base, egui::vec2(1440.0, 866.0), 2.0),
+            base
+        );
+        // …within-1pt wobble (previous cycle's size) also restores…
+        assert_eq!(
+            surface_restore_target_for_grow(base, egui::vec2(1440.0, 865.0), 2.0),
+            base
+        );
+        // …but a user resize is never yanked back.
+        assert_eq!(
+            surface_restore_target_for_grow(base, egui::vec2(1440.0, 870.0), 2.0),
+            egui::vec2(1440.0, 870.0)
+        );
+        assert_eq!(
+            surface_restore_target_for_grow(base, egui::vec2(800.0, 600.0), 3.0),
+            egui::vec2(800.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn surface_probe_failures_feed_escalation_budget() {
+        // T2660: probe failures share the T2475 budget — `update`
+        // sums both counters into the unchanged gate.
+        let state = Arc::new(SurfaceEscalationState::default());
+        let failures = |s: &SurfaceEscalationState| {
+            s.recreations.load(std::sync::atomic::Ordering::SeqCst)
+                + s.probe_failures.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert!(!should_escalate_surface(failures(&state), 60, true, false));
+        for _ in 0..MAX_SURFACE_RECREATIONS {
+            state
+                .probe_failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        assert!(
+            should_escalate_surface(failures(&state), 60, true, false),
+            "3 failed cycles alone must trip the startup gate"
+        );
+        assert!(
+            !should_escalate_surface(failures(&state), 60, false, false),
+            "unarmed (glow/preview) never escalates"
+        );
     }
 
     // -- multi-sequence switching (T2603) --------------------------------

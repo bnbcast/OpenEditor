@@ -3594,6 +3594,15 @@ fn mask_snapshot_at(mask: &model::ProjectMask, time_sec: f64) -> model::ProjectM
     snapshot
 }
 
+/// Result of [`segment_keyframed_mask_specs`]: the segmented specs,
+/// the clip id parallel to each spec, and the xfade join parallel
+/// to each spec (see that function's docs for the exact rules).
+type KeyframedMaskSegmentation = (
+    Vec<ExportClipSpec>,
+    Vec<String>,
+    Vec<Option<XfadeJoin>>,
+);
+
 /// Segment the extractor's final specs at keyframed-mask keyframe
 /// times (T2650): every spec carrying at least one keyframed mask
 /// is split at the union of its masks' interior keyframe times
@@ -3605,8 +3614,8 @@ fn mask_snapshot_at(mask: &model::ProjectMask, time_sec: f64) -> model::ProjectM
 ///
 /// Domain (see the module docs): keyframe `time` is absolute
 /// timeline seconds in the timeline owning the clip. A spec's
-/// timeline span is `[range_offset_sec + timeline_start,
-/// + (out_sec - in_sec) / speed]` -- `range_offset_sec` is the
+/// timeline span is `[range_offset_sec + timeline_start +
+/// (out_sec - in_sec) / speed]` -- `range_offset_sec` is the
 /// export range start (`0` un-ranged), added back because the
 /// ranged pass rebased `timeline_start`; the span already encodes
 /// the clip's speed segmentation and in/out mapping, so a
@@ -3652,7 +3661,7 @@ fn segment_keyframed_mask_specs(
     spec_clip_ids: &[String],
     joins: Vec<Option<XfadeJoin>>,
     range_offset_sec: f64,
-) -> Result<(Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>>), String> {
+) -> Result<KeyframedMaskSegmentation, String> {
     let range_offset = if range_offset_sec.is_finite() && range_offset_sec > 0.0 {
         range_offset_sec
     } else {
