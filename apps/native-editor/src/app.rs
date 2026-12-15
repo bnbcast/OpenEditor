@@ -5145,22 +5145,23 @@ pub(crate) fn beat_sync_timeline_beats(
     Ok(targets)
 }
 
-/// Beat-sync preview snapshot (T2801): `(key, text)` where `key` is
-/// the stale-guard fingerprint — sanitized config, timeline-beat
-/// fingerprint (or the beats error), and the selected eligible
-/// tracks' planner inputs — and `text` is the planner `Err` string
-/// for the first failing track or
-/// `crate::markers::format_beat_sync_preview` over all tracks'
-/// timings. The planner runs once per track (cut-to-beats restarts
-/// at beat 0 per track — the planner docs' deviation note); tracks
-/// are visited in timeline order and only when eligible (see
-/// [`beat_sync_eligible_track_indices`]) and selected. Pure.
-pub(crate) fn beat_sync_preview_snapshot(
+/// Beat-sync preview snapshot with structured timings (T2809):
+/// `(key, result)` where `key` is the stale-guard fingerprint —
+/// sanitized config, timeline-beat fingerprint (or the beats
+/// error), and the selected eligible tracks' planner inputs — and
+/// `result` is the beats error, the planner `Err` for the first
+/// failing track, or every track's [`crate::markers::SyncedTiming`]s
+/// concatenated in track order. The planner runs once per track
+/// (cut-to-beats restarts at beat 0 per track — the planner docs'
+/// deviation note); tracks are visited in timeline order and only
+/// when eligible (see [`beat_sync_eligible_track_indices`]) and
+/// selected. Pure; writes nothing.
+pub(crate) fn beat_sync_snapshot_with_timings(
     timeline: &model::Timeline,
     media_items: &[model::MediaItem],
     config: &crate::markers::BeatSyncConfig,
     selected_track_ids: &[String],
-) -> (String, String) {
+) -> (String, Result<Vec<crate::markers::SyncedTiming>, String>) {
     let config = config.sanitize();
     let source_clip_id = timeline
         .beat_analysis
@@ -5212,8 +5213,8 @@ pub(crate) fn beat_sync_preview_snapshot(
         }
     }
 
-    let text = match &beats {
-        Err(error) => error.clone(),
+    let result = match &beats {
+        Err(error) => Err(error.clone()),
         Ok(times) => {
             let mut timings = Vec::new();
             let mut failure: Option<String> = None;
@@ -5227,12 +5228,91 @@ pub(crate) fn beat_sync_preview_snapshot(
                 }
             }
             match failure {
-                Some(error) => error,
-                None => crate::markers::format_beat_sync_preview(&timings),
+                Some(error) => Err(error),
+                None => Ok(timings),
             }
         }
     };
+    (key, result)
+}
+
+/// Beat-sync preview snapshot (T2801): `(key, text)` where `key` is
+/// the stale-guard fingerprint (see
+/// [`beat_sync_snapshot_with_timings`]) and `text` is the planner
+/// `Err` string for the first failing track or
+/// `crate::markers::format_beat_sync_preview` over all tracks'
+/// timings. Pure.
+pub(crate) fn beat_sync_preview_snapshot(
+    timeline: &model::Timeline,
+    media_items: &[model::MediaItem],
+    config: &crate::markers::BeatSyncConfig,
+    selected_track_ids: &[String],
+) -> (String, String) {
+    let (key, result) =
+        beat_sync_snapshot_with_timings(timeline, media_items, config, selected_track_ids);
+    let text = match result {
+        Ok(timings) => crate::markers::format_beat_sync_preview(&timings),
+        Err(error) => error,
+    };
     (key, text)
+}
+
+/// Whether an Apply click is meaningful (T2809): the recomputed
+/// snapshot is an `Ok` carrying at least one timing (an `Err` names
+/// the refusal the panel already shows, and an empty plan has
+/// nothing to write). Pure.
+fn beat_sync_apply_enabled(
+    timings: &Result<Vec<crate::markers::SyncedTiming>, String>,
+) -> bool {
+    matches!(timings, Ok(timings) if !timings.is_empty())
+}
+
+/// Write planned beat-sync timings onto the typed tracks (T2809):
+/// every timing id is validated against the typed tracks BEFORE
+/// anything mutates (an unknown id refuses with the id named and
+/// the timeline untouched), then each named clip's `start_time`
+/// takes the planned start and — unless `preserve_duration` — its
+/// `duration` takes the planned duration and `out_point` is
+/// re-derived as `in_point + new_duration` (1x-speed clips only
+/// reach the planner: speed-retimed/reversed/frozen/grouped/
+/// transitioned clips are whole-plan refusals, so in-point +
+/// duration at 1x is the web `trimClip(inPoint, inPoint +
+/// newDuration)` write). In preserve-duration mode duration and
+/// out-point are left exactly as stored. Pure in place.
+pub(crate) fn beat_sync_apply_timings_to_timeline(
+    timeline: &mut model::Timeline,
+    timings: &[crate::markers::SyncedTiming],
+    preserve_duration: bool,
+) -> Result<(), String> {
+    for timing in timings {
+        let exists = timeline
+            .tracks
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| clip.id == timing.clip_id));
+        if !exists {
+            return Err(format!(
+                "beat sync refused: clip {} not found in the timeline; nothing was applied",
+                timing.clip_id
+            ));
+        }
+    }
+    for timing in timings {
+        for track in &mut timeline.tracks {
+            if let Some(clip) = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == timing.clip_id)
+            {
+                clip.start_time = timing.new_start;
+                if !preserve_duration {
+                    clip.duration = timing.new_duration;
+                    clip.out_point = clip.in_point + timing.new_duration;
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Beat-sync preview section of the markers window (T2801; the web
@@ -5243,10 +5323,11 @@ pub(crate) fn beat_sync_preview_snapshot(
 /// caller's config/selection directly. After the controls, when
 /// beats are present, the preview snapshot is refreshed against
 /// `preview_key` (see [`beat_sync_preview_snapshot`]) and shown
-/// below them; the Apply button renders disabled with its hover
-/// naming the blocker (the apply/undo companion has not landed —
-/// preview only on this slice, so nothing latches and nothing
-/// writes to the model). Selection is pruned to the currently
+/// below them. The Apply button is enabled only when that fresh
+/// snapshot carries timings (see [`beat_sync_apply_enabled`]); a
+/// click sets `apply_requested` and the caller runs the latched
+/// apply after the window render (T2809 — nothing writes to the
+/// model inside this render). Selection is pruned to the currently
 /// eligible tracks on entry; a mode change re-derives eligibility
 /// in the snapshot immediately and in the checkbox rows next frame.
 fn render_beat_sync_section(
@@ -5255,6 +5336,7 @@ fn render_beat_sync_section(
     selected_track_ids: &mut Vec<String>,
     preview: &mut String,
     preview_key: &mut String,
+    apply_requested: &mut bool,
     timeline: &model::Timeline,
     media_items: &[model::MediaItem],
 ) {
@@ -5368,9 +5450,15 @@ fn render_beat_sync_section(
         .step_by(0.01)
         .show_value(false),
     );
+    let mut apply_enabled = false;
     if has_beats {
-        let (key, text) =
-            beat_sync_preview_snapshot(timeline, media_items, config, selected_track_ids);
+        let (key, result) =
+            beat_sync_snapshot_with_timings(timeline, media_items, config, selected_track_ids);
+        apply_enabled = beat_sync_apply_enabled(&result);
+        let text = match result {
+            Ok(timings) => crate::markers::format_beat_sync_preview(&timings),
+            Err(error) => error,
+        };
         if key != *preview_key {
             *preview_key = key;
             *preview = text;
@@ -5382,8 +5470,16 @@ fn render_beat_sync_section(
             ui.label(preview.as_str());
         }
     }
-    ui.add_enabled(false, egui::Button::new("Apply beat sync"))
-        .on_hover_text("Apply lands with undo-coherence fix");
+    let apply_response = ui
+        .add_enabled(apply_enabled, egui::Button::new("Apply beat sync"))
+        .on_hover_text(if apply_enabled {
+            "Apply the previewed beat-synced timings"
+        } else {
+            "Preview a beat-synced plan above to apply it"
+        });
+    if apply_response.clicked() {
+        *apply_requested = true;
+    }
 }
 
 /// One beat-detection job, run entirely off the UI thread
@@ -8809,14 +8905,14 @@ pub struct NativeEditorApp {
     /// `markers_window` snapshot-compares the panel vec against this
     /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
     markers_last_snapshot: Vec<crate::markers::MarkerView>,
-    /// Beat-sync preview state (T2801): the markers-window beat-sync
-    /// section's config (web `BeatSyncConfig` mirror, ephemeral),
-    /// its selected track ids (multi-select, pruned to eligible
-    /// tracks while the section renders), and the last preview
-    /// snapshot with the fingerprint it was computed under (the
-    /// stale guard: the stored snapshot is replaced only when the
-    /// key changes). Preview only — no apply state until the
-    /// undo companion lands.
+    /// Beat-sync preview state (T2801/T2809): the markers-window
+    /// beat-sync section's config (web `BeatSyncConfig` mirror,
+    /// ephemeral), its selected track ids (multi-select, pruned
+    /// to eligible tracks while the section renders), and the
+    /// last preview snapshot with the fingerprint it was computed
+    /// under (the stale guard: the stored snapshot is replaced
+    /// only when the key changes, and Apply refuses when a fresh
+    /// recompute no longer matches the stored key).
     beat_sync_config: crate::markers::BeatSyncConfig,
     beat_sync_selected_track_ids: Vec<String>,
     beat_sync_preview: String,
@@ -13903,6 +13999,109 @@ impl NativeEditorApp {
         applied
     }
 
+    /// Apply the beat-synced timings previewed in the markers window
+    /// (T2809; web `applySync`, `audio-text-sync-bridge.ts:248-302`):
+    /// the planner is recomputed from the current typed inputs
+    /// (see [`beat_sync_snapshot_with_timings`]) and the fresh
+    /// preview key must still equal the stored
+    /// `beat_sync_preview_key` — a mismatch refuses with the
+    /// preview-stale status and writes nothing, a planner `Err`
+    /// surfaces verbatim, and an empty plan refuses with no
+    /// writes. Ids are pre-validated by
+    /// [`beat_sync_apply_timings_to_timeline`] before any clip
+    /// mutates; the typed write sets start (and, outside
+    /// preserve-duration mode, duration + the re-derived
+    /// out-point), the mirror follows through the `clip_media`
+    /// id mapping, and ONE `undo::SnapshotCommand` over
+    /// `undo_clips` ("Sync video cuts to beats", the web history
+    /// group label) covers the whole sync undo via `do_undo`. The
+    /// follow-through order is `sync_undo_clips_from_timeline`,
+    /// then `sync_active_sequence_to_store`, then `mark_dirty`
+    /// (the captions/automation write-back order). The status
+    /// names the honest clip count and the sanitized mode (web
+    /// spelling). Returns `true` iff the sync applied. The
+    /// out-point is written explicitly here for in-memory
+    /// coherence; `sync_typed_from_mirror` re-deriving it on the
+    /// save path (T2806) keeps undo restores coherent too.
+    fn apply_beat_sync(&mut self) -> bool {
+        let config = self.beat_sync_config.sanitize();
+        let preserve_duration =
+            config.sync_mode == crate::markers::BeatSyncMode::PreserveDuration;
+        let mode_spelling = config.sync_mode.web_spelling();
+        let snapshot = match &self.project_file {
+            Some(f) => Some(beat_sync_snapshot_with_timings(
+                &f.project.timeline,
+                &f.project.media_library.items,
+                &config,
+                &self.beat_sync_selected_track_ids,
+            )),
+            None => None,
+        };
+        let Some((fresh_key, timings_result)) = snapshot else {
+            self.set_status_error(
+                "Beat sync cannot be applied: no typed project open".to_string(),
+            );
+            return false;
+        };
+        if fresh_key != self.beat_sync_preview_key {
+            self.set_status_error(
+                "Beat sync preview stale, refresh the preview before applying.".to_string(),
+            );
+            return false;
+        }
+        let timings = match timings_result {
+            Ok(timings) => timings,
+            Err(error) => {
+                self.set_status_error(error);
+                return false;
+            }
+        };
+        if timings.is_empty() {
+            self.set_status_error("No clips to sync".to_string());
+            return false;
+        }
+        let before = self.timeline_clips.clone();
+        let typed_result = {
+            let Some(f) = self.project_file.as_mut() else {
+                return false;
+            };
+            beat_sync_apply_timings_to_timeline(
+                &mut f.project.timeline,
+                &timings,
+                preserve_duration,
+            )
+        };
+        if let Err(error) = typed_result {
+            self.set_status_error(error);
+            return false;
+        }
+        for timing in &timings {
+            for (index, meta) in self.clip_media.iter().enumerate() {
+                if meta.model_clip_id.as_deref() != Some(timing.clip_id.as_str()) {
+                    continue;
+                }
+                if let Some(mirror) = self.timeline_clips.get_mut(index) {
+                    mirror.start_sec = timing.new_start as f32;
+                    if !preserve_duration {
+                        mirror.duration_sec = timing.new_duration as f32;
+                    }
+                }
+            }
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Sync video cuts to beats",
+            &before,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        self.status_line =
+            format!("Synced {} clips to beats ({mode_spelling})", timings.len());
+        true
+    }
+
     /// Feed the timeline widget this frame's automation lanes from
     /// the typed model (T2640): `timeline::TimelineState::
     /// feed_automation_lanes_from_model` over the active project's
@@ -14189,13 +14388,14 @@ impl NativeEditorApp {
     /// stored `beat_analysis` summary shows beside it as a weak
     /// label. Landing results are written by `poll_beat_detection`.
     ///
-    /// T2801: below the detect row (typed projects only), the
-    /// beat-sync preview section (`render_beat_sync_section`):
-    /// track multi-select + mode/stride/subdivision/offset controls
+    /// T2801/T2809: below the detect row (typed projects only), the
+    /// beat-sync section (`render_beat_sync_section`): track
+    /// multi-select + mode/stride/subdivision/offset controls
     /// feeding `beat_sync_preview_snapshot` per frame while beats
-    /// are stored. Preview only on this slice — the Apply button
-    /// renders disabled (hover names the undo-coherence blocker);
-    /// nothing here writes the typed model or dirties the project.
+    /// are stored. The Apply button (enabled only on a non-empty
+    /// `Ok` snapshot) latches a flag the post-render tail consumes
+    /// via `apply_beat_sync` (stale-key guard, typed+mirror write,
+    /// one undo snapshot), so nothing writes mid-render.
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -14212,6 +14412,10 @@ impl NativeEditorApp {
         // T2732: latched by the beat section's "Detect beats"
         // button below, consumed after the window render.
         let mut beat_detect_requested = false;
+        // T2809: latched by the beat-sync section's Apply button
+        // below, consumed after the window render (the
+        // `beat_detect_requested` pattern).
+        let mut beat_sync_apply_requested = false;
         let beat_in_flight = self.beat_detection_rx.is_some();
         egui::Window::new(self.i18n.t("Markers", &[]))
             .id(egui::Id::new("openeditor.markers"))
@@ -14283,9 +14487,10 @@ impl NativeEditorApp {
                                 analysis.bpm, analysis.confidence
                             ));
                         }
-                        // T2801: beat-sync preview section (preview
-                        // only — apply is disabled until the
-                        // out-point undo companion lands; see
+                        // T2801/T2809: beat-sync section; the
+                        // Apply click only latches
+                        // `beat_sync_apply_requested`, consumed
+                        // after the window render (see
                         // `render_beat_sync_section`).
                         render_beat_sync_section(
                             ui,
@@ -14293,6 +14498,7 @@ impl NativeEditorApp {
                             &mut self.beat_sync_selected_track_ids,
                             &mut self.beat_sync_preview,
                             &mut self.beat_sync_preview_key,
+                            &mut beat_sync_apply_requested,
                             &f.project.timeline,
                             &f.project.media_library.items,
                         );
@@ -14327,6 +14533,15 @@ impl NativeEditorApp {
         // T1248 §2.3 snapshot write-back (factored, T2625): undo
         // snapshot + model apply + sequence flush + dirty.
         self.write_back_markers_if_changed();
+        // T2809: the beat-sync section's Apply click lands here
+        // (post-render, after the markers write-back above) so the
+        // apply resolves the typed model without borrowing it
+        // inside the window closure; the stale-key guard inside
+        // `apply_beat_sync` refuses a preview the render above did
+        // not just refresh.
+        if beat_sync_apply_requested {
+            self.apply_beat_sync();
+        }
         // T2732: the beat section's "Detect beats" click lands
         // here (post-render, like the write-back above) so the
         // spawn resolves the clip selected when the frame ended.
@@ -56328,6 +56543,362 @@ mod tests {
         assert_eq!(after.project.timeline.tracks[0].clips[1].duration, 4.0);
     }
 
+    /// T2809 fixture: the T2801 preview scenario (video clips v1/v2
+    /// at 0/4s, 4s each, distinct in-points; music clip at 1s with
+    /// in/out 2/12 so timeline beats are `[1, 2, 4, 6, 8, 10]`)
+    /// rebuilt through `rebuild_from_project` so the typed tracks,
+    /// the mirror and `clip_media` are aligned, with the stored
+    /// preview snapshot seeded exactly as the render seeds it
+    /// (cut-to-beats, 2 beats per clip, track-v selected).
+    fn beat_sync_apply_fixture_app() -> NativeEditorApp {
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let mut v1 = model_clip_for_pool(
+            "v1".to_string(),
+            "m-video".to_string(),
+            "track-v".to_string(),
+            "V1".to_string(),
+            0.0,
+            4.0,
+        );
+        v1.in_point = 0.5;
+        v1.out_point = 4.5;
+        let mut v2 = model_clip_for_pool(
+            "v2".to_string(),
+            "m-video".to_string(),
+            "track-v".to_string(),
+            "V2".to_string(),
+            4.0,
+            4.0,
+        );
+        v2.in_point = 1.25;
+        v2.out_point = 5.25;
+        let mut video_track =
+            empty_track("track-v".to_string(), model::TrackType::Video, "Video".to_string());
+        video_track.clips = vec![v1, v2];
+        let mut music_track =
+            empty_track("track-m".to_string(), model::TrackType::Audio, "Music".to_string());
+        let mut music = model_clip_for_pool(
+            "music-1".to_string(),
+            "m-music".to_string(),
+            "track-m".to_string(),
+            "Music".to_string(),
+            1.0,
+            10.0,
+        );
+        music.in_point = 2.0;
+        music.out_point = 12.0;
+        music_track.clips = vec![music];
+        file.project.timeline.tracks = vec![video_track, music_track];
+        file.project.timeline.beat_markers = Some(crate::markers::beats_from_times(&[
+            1.0, 2.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0,
+        ]));
+        file.project.timeline.beat_analysis = Some(model::BeatAnalysis {
+            bpm: 120.0,
+            confidence: 0.9,
+            source_clip_id: Some("music-1".to_string()),
+            analyzed_at: 7,
+            extra: Default::default(),
+        });
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app.beat_sync_selected_track_ids = vec!["track-v".to_string()];
+        app.beat_sync_config = crate::markers::BeatSyncConfig {
+            beats_per_clip: 2,
+            ..crate::markers::BeatSyncConfig::default()
+        };
+        beat_sync_reseed_preview(&mut app);
+        app
+    }
+
+    /// Seed the stored preview snapshot exactly as
+    /// `render_beat_sync_section` would for the app's current
+    /// config/selection (T2809 tests).
+    fn beat_sync_reseed_preview(app: &mut NativeEditorApp) {
+        let (key, text) = {
+            let f = app.project_file.as_ref().expect("typed project");
+            beat_sync_preview_snapshot(
+                &f.project.timeline,
+                &f.project.media_library.items,
+                &app.beat_sync_config,
+                &app.beat_sync_selected_track_ids,
+            )
+        };
+        app.beat_sync_preview_key = key;
+        app.beat_sync_preview = text;
+    }
+
+    #[test]
+    fn beat_sync_apply_enabled_requires_ok_non_empty_plan() {
+        // T2809 button gate: only an `Ok` plan with timings enables
+        // Apply (an `Err` is shown as the preview text, an empty
+        // plan has nothing to write).
+        let timing = crate::markers::SyncedTiming {
+            clip_id: "v1".to_string(),
+            new_start: 1.0,
+            new_duration: 3.0,
+        };
+        assert!(beat_sync_apply_enabled(&Ok(vec![timing])));
+        assert!(!beat_sync_apply_enabled(
+            &Ok(Vec::<crate::markers::SyncedTiming>::new())
+        ));
+        assert!(!beat_sync_apply_enabled(&Err("nope".to_string())));
+    }
+
+    #[test]
+    fn beat_sync_apply_writes_typed_and_mirror_with_one_undo_step() {
+        // T2809 happy path (cut-to-beats, 2 beats/clip over
+        // timeline beats [1, 2, 4, 6, 8, 10]): v1 -> 1s/3s,
+        // v2 -> 4s/4s, out-points re-derived in-point + duration,
+        // mirror follows, ONE undo step, and undo + the T2806
+        // save-path sync repairs the out-point.
+        let mut app = beat_sync_apply_fixture_app();
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+        let before_mirror = app.timeline_clips.clone();
+        assert!(app.apply_beat_sync());
+        assert!(app.dirty);
+        assert_eq!(
+            app.status_line, "Synced 2 clips to beats (cut-to-beats)",
+            "honest count + mode"
+        );
+        {
+            let timeline = &app
+                .project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline;
+            let v1 = &timeline.tracks[0].clips[0];
+            assert_eq!(
+                (v1.start_time, v1.duration, v1.in_point, v1.out_point),
+                (1.0, 3.0, 0.5, 3.5)
+            );
+            let v2 = &timeline.tracks[0].clips[1];
+            assert_eq!(
+                (v2.start_time, v2.duration, v2.in_point, v2.out_point),
+                (4.0, 4.0, 1.25, 5.25)
+            );
+            let music = &timeline.tracks[1].clips[0];
+            assert_eq!(
+                (music.start_time, music.duration, music.in_point, music.out_point),
+                (1.0, 10.0, 2.0, 12.0),
+                "music clip untouched"
+            );
+        }
+        assert_eq!(
+            (
+                app.timeline_clips[0].start_sec,
+                app.timeline_clips[0].duration_sec
+            ),
+            (1.0, 3.0)
+        );
+        assert_eq!(
+            (
+                app.timeline_clips[1].start_sec,
+                app.timeline_clips[1].duration_sec
+            ),
+            (4.0, 4.0)
+        );
+        assert_eq!(
+            (
+                app.timeline_clips[2].start_sec,
+                app.timeline_clips[2].duration_sec
+            ),
+            (1.0, 10.0),
+            "music mirror untouched"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "one snapshot step");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Sync video cuts to beats")
+        );
+
+        app.do_undo();
+        assert_eq!(app.timeline_clips, before_mirror, "undo restores mirror");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert_eq!(app.undo_stack.redo_len(), 1);
+        {
+            // Undo restores only the mirror; the typed trim stands
+            // until the save-path sync (T2806 coherence contract).
+            let v1 = &app
+                .project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            assert_eq!(
+                (v1.start_time, v1.duration, v1.out_point),
+                (1.0, 3.0, 3.5)
+            );
+        }
+        app.sync_typed_from_mirror();
+        let v1 = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(
+            (v1.start_time, v1.duration, v1.out_point),
+            (0.0, 4.0, 4.5),
+            "undo->sync repairs out_point: 0.5 + 4*1 (not the synced 3.5)"
+        );
+    }
+
+    #[test]
+    fn beat_sync_apply_stale_preview_key_refuses_without_writes() {
+        // T2809 stale guard: a stored key that no longer matches a
+        // fresh recompute refuses with zero writes (typed, mirror,
+        // undo, dirty all untouched).
+        let mut app = beat_sync_apply_fixture_app();
+        let timeline_before = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .clone();
+        let mirror_before = app.timeline_clips.clone();
+        app.beat_sync_preview_key = "stale-key".to_string();
+        assert!(!app.apply_beat_sync());
+        assert!(
+            app.status_line.contains("preview stale, refresh"),
+            "{}",
+            app.status_line
+        );
+        assert_eq!(
+            app.project_file.as_ref().expect("typed project").project.timeline,
+            timeline_before
+        );
+        assert_eq!(app.timeline_clips, mirror_before);
+        assert!(!app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+    }
+
+    #[test]
+    fn beat_sync_apply_preserve_duration_leaves_duration_and_out_untouched() {
+        // T2809 preserve-duration: starts move to the next beats
+        // (v1 -> 1s, v2 -> 2s) while typed duration/out-point and
+        // the mirror duration stay exactly as stored.
+        let mut app = beat_sync_apply_fixture_app();
+        app.beat_sync_config.sync_mode = crate::markers::BeatSyncMode::PreserveDuration;
+        beat_sync_reseed_preview(&mut app);
+        assert!(app.apply_beat_sync());
+        assert_eq!(
+            app.status_line, "Synced 2 clips to beats (preserve-duration)"
+        );
+        let timeline = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline;
+        let v1 = &timeline.tracks[0].clips[0];
+        assert_eq!(
+            (v1.start_time, v1.duration, v1.in_point, v1.out_point),
+            (1.0, 4.0, 0.5, 4.5)
+        );
+        let v2 = &timeline.tracks[0].clips[1];
+        assert_eq!(
+            (v2.start_time, v2.duration, v2.in_point, v2.out_point),
+            (2.0, 4.0, 1.25, 5.25)
+        );
+        assert_eq!(
+            (
+                app.timeline_clips[0].start_sec,
+                app.timeline_clips[0].duration_sec
+            ),
+            (1.0, 4.0)
+        );
+        assert_eq!(
+            (
+                app.timeline_clips[1].start_sec,
+                app.timeline_clips[1].duration_sec
+            ),
+            (2.0, 4.0)
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1);
+    }
+
+    #[test]
+    fn beat_sync_apply_unknown_timing_id_refused_before_any_mutation() {
+        // T2809 pre-validation: an unknown timing id refuses with
+        // the id named, and even the valid first timing is not
+        // applied (validation completes before any write).
+        let app = beat_sync_apply_fixture_app();
+        let mut timeline = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .clone();
+        let before = timeline.clone();
+        let timings = vec![
+            crate::markers::SyncedTiming {
+                clip_id: "v1".to_string(),
+                new_start: 9.0,
+                new_duration: 1.0,
+            },
+            crate::markers::SyncedTiming {
+                clip_id: "ghost-9".to_string(),
+                new_start: 10.0,
+                new_duration: 1.0,
+            },
+        ];
+        let error = beat_sync_apply_timings_to_timeline(&mut timeline, &timings, false)
+            .expect_err("unknown id must refuse");
+        assert!(error.contains("ghost-9"), "{error}");
+        assert!(error.contains("not found"), "{error}");
+        assert_eq!(timeline, before);
+    }
+
+    #[test]
+    fn beat_sync_apply_planner_err_surfaces_verbatim_without_writes() {
+        // T2809 refusal path: with the stored key reseeded to the
+        // retimed preview (as the render would), the planner `Err`
+        // reaches the status line verbatim and nothing writes.
+        let mut app = beat_sync_apply_fixture_app();
+        {
+            let v1 = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0].clips[0];
+            v1.speed = Some(2.0);
+        }
+        beat_sync_reseed_preview(&mut app);
+        let timeline_before = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .clone();
+        let mirror_before = app.timeline_clips.clone();
+        assert!(!app.apply_beat_sync());
+        assert!(
+            app.status_line
+                .contains("speed-retimed clips cannot be beat-synced"),
+            "{}",
+            app.status_line
+        );
+        assert!(app.status_line.contains("v1"), "{}", app.status_line);
+        assert_eq!(
+            app.project_file.as_ref().expect("typed project").project.timeline,
+            timeline_before
+        );
+        assert_eq!(app.timeline_clips, mirror_before);
+        assert!(!app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+    }
+
     #[test]
     fn marker_change_label_and_label_only_pure_helpers() {
         // T2625 pure helpers: growth/shrinkage name the undo entry,
@@ -60284,6 +60855,4 @@ mod tests {
             app.transport.playhead_sec
         );
     }
-}
-}
 }
