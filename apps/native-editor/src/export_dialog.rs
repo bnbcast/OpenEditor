@@ -1655,11 +1655,10 @@ impl ExportDialogState {
     /// choices. The `started`/`progress`/`result` run state is
     /// deliberately *not* included: a snapshot taken mid-export or after
     /// a failure restores as plain settings, never as a resumed run.
-    /// `burn_in_captions` is likewise deliberately *not* included: it
-    /// is dialog-state only (not an [`ExportSettings`] field); confirm
-    /// only probe-gates it today, and threading it into the queue
-    /// runner's ctx (`with_caption_burn_in`, T1314) remains the runner
-    /// follow-up (see the field doc). `loudnorm` is likewise
+    /// `burn_in_captions` IS included since T2569: it is now an
+    /// [`ExportSettings`] field synced from the dialog toggle in
+    /// `ui()`/confirm, so snapshots carry it like `sei_embed`.
+    /// `loudnorm` is likewise
     /// deliberately *not* included, for the same reason; confirm
     /// instead threads the in-memory toggle into the runner via
     /// [`ExportRunner::with_loudnorm`]. The dialog-only range fields
@@ -3516,6 +3515,7 @@ mod tests {
         let mut state = ExportDialogState::default();
         apply_resolution_preset(&mut state.settings, 1280, 720);
         state.burn_in_captions = true;
+        state.settings.burn_in_captions = true;
         state.loudnorm = true;
         let before = state.clone();
         let mut clicked = false;
@@ -3566,6 +3566,7 @@ mod tests {
                 "audio_bitrate_kbps": 0,
                 "format": "mp4",
                 "sei_embed": true,
+                "burn_in_captions": false,
             })
         );
         assert_eq!(
@@ -3794,16 +3795,16 @@ mod tests {
 
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
-        // Run state and the dialog-only burn-in/loudnorm toggles,
-        // range fields, HDR choices and source dimensions are not
-        // persisted: exactly the eight settings fields.
+        // Run state and the dialog-only loudnorm toggle, range
+        // fields, HDR choices and source dimensions are not
+        // persisted: exactly the nine settings fields (burn-in now
+        // persists as a settings flag, T2569).
         let object = snapshot.as_object().expect("snapshot is an object");
-        assert_eq!(object.len(), 8);
+        assert_eq!(object.len(), 9);
         for run_field in [
             "started",
             "progress",
             "result",
-            "burn_in_captions",
             "loudnorm",
             "range_in_sec",
             "range_out_sec",
@@ -4846,6 +4847,10 @@ mod tests {
         let ctx = Context::default();
         let mut state = ExportDialogState {
             burn_in_captions: true,
+            settings: ExportSettings {
+                burn_in_captions: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let before = state.clone();
@@ -5167,16 +5172,17 @@ mod tests {
             vec!["archive".to_string(), "web".to_string()]
         );
 
-        // On disk each entry is exactly the eight settings fields of
-        // the snapshot (no dialog-only toggles/range leaked in).
+        // On disk each entry is exactly the nine settings fields of
+        // the snapshot (no dialog-only toggles/range leaked in;
+        // burn-in persists as a settings flag, T2569).
         let text = std::fs::read_to_string(&path).expect("presets file reads back");
         let value: Value = serde_json::from_str(&text).expect("presets file is JSON");
         let map = value.as_object().expect("presets file is an object");
         assert_eq!(map.len(), 2);
         for name in ["web", "archive"] {
             let entry = map[name].as_object().expect("preset entry is an object");
-            assert_eq!(entry.len(), 8, "{name} entry must hold settings only");
-            for dialog_only in ["burn_in_captions", "loudnorm", "range_in_sec", "source_dimensions"] {
+            assert_eq!(entry.len(), 9, "{name} entry must hold settings only");
+            for dialog_only in ["loudnorm", "range_in_sec", "source_dimensions"] {
                 assert!(!entry.contains_key(dialog_only), "{dialog_only} leaked");
             }
         }
@@ -5591,10 +5597,10 @@ mod tests {
 
         // The preset fields are dialog UI state over the separate
         // named-presets file: a settings snapshot holds exactly the
-        // eight settings fields and none of them.
+        // nine settings fields and none of them.
         let snapshot = state.snapshot_settings_json();
         let object = snapshot.as_object().expect("snapshot is an object");
-        assert_eq!(object.len(), 8);
+        assert_eq!(object.len(), 9);
         for field in [
             "preset_names",
             "preset_name_draft",

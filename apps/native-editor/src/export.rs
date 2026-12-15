@@ -17286,6 +17286,7 @@ mod tests {
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(0.5);
         value["timeline"]["tracks"][0]["clips"][1]["duration"] = serde_json::json!(2.0);
+        value["timeline"]["tracks"][0]["clips"][1]["outPoint"] = serde_json::json!(2.5);
         let project = export_spec_fx_parse(value);
         let (video, _, _, _) =
             export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
