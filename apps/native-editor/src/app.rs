@@ -3163,6 +3163,14 @@ pub struct NativeEditorApp {
     /// onto another. `None` = not seeded yet for any track.
     transitions_track: Option<usize>,
     transitions_open: bool,
+    /// Name draft for the transitions preset row's "Save preset"
+    /// button (T2491, MIGRATION 3.6.4 remainder): the name under
+    /// which the selected cut's current kind+duration is saved to
+    /// the per-user global presets file. Blank-seeded in `blank()`
+    /// (the `ExportDialogState::preset_name_draft` precedent in
+    /// `export_dialog.rs`); the save never modifies it, so a failed
+    /// save retains the typed name for correction and retry.
+    transitions_preset_draft: String,
     /// Shared effects/color state (T757): the effects sliders and the
     /// color preset grids edit the same `EffectState`. T2098: seeded
     /// per selected clip in `reconcile_inspector` (the previously
@@ -3545,6 +3553,7 @@ impl NativeEditorApp {
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_track: None,
             transitions_open: false,
+            transitions_preset_draft: String::new(),
             effect_state: crate::effects::EffectState::default(),
             speed_state: crate::speed::SpeedState::default(),
             color_wb: crate::color::ColorPanelState::default(),
@@ -6968,6 +6977,17 @@ impl NativeEditorApp {
     /// the panel state, inside the same render the T2303 snapshot
     /// already brackets, so the existing write-back diff persists
     /// it with unchanged dirty semantics.
+    ///
+    /// T2491 (MIGRATION 3.6.4 remainder): the same row also saves —
+    /// a name draft (`transitions_preset_draft`) plus a "Save
+    /// preset" button (enabled only for a non-blank trimmed draft)
+    /// persisting the selected cut's current kind+duration as a
+    /// named global preset via `save_current_transition_preset`
+    /// (the lib's `load_presets` + `save_presets` at
+    /// `transition_presets_path()`; outcome verbatim on
+    /// `status_line`, draft retained on failure). The row reloads
+    /// the presets file every frame, so a just-saved preset's
+    /// button appears on the next frame with no refresh call.
     fn transitions_window(&mut self, ctx: &egui::Context) {
         if !self.transitions_open {
             return;
@@ -7027,6 +7047,11 @@ impl NativeEditorApp {
         // the write-back helper diffs after the render.
         let cuts_before = self.transitions_state.cuts.clone();
         let mut open = self.transitions_open;
+        // T2491: "Save preset" click captured in a local and applied
+        // after the window closure (the export presets-row pattern,
+        // `render_presets_section`), so the save's `&mut self` call
+        // stays out of the render closure's field borrows.
+        let mut preset_save_clicked = false;
         egui::Window::new(self.i18n.t("Transitions", &[]))
             .id(egui::Id::new("openeditor.transitions"))
             .open(&mut open)
@@ -7076,11 +7101,49 @@ impl NativeEditorApp {
                             ui.label(format!("Transition presets unavailable: {err}"));
                         }
                     }
+                    // T2491: save the selected cut's current
+                    // kind+duration under the drafted name. The
+                    // button is enabled only when the trimmed draft
+                    // is non-blank; the click is applied after the
+                    // closure via `save_current_transition_preset`
+                    // (see `preset_save_clicked` above). Rendered
+                    // even when the load above failed, so the draft
+                    // and button stay usable (the save surfaces its
+                    // own verbatim error on `status_line`).
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.transitions_preset_draft)
+                                .hint_text("Preset name"),
+                        );
+                        let draft_non_blank = !self.transitions_preset_draft.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                draft_non_blank,
+                                egui::Button::new("Save preset"),
+                            )
+                            .on_hover_text(
+                                "Save the selected cut as a preset \
+                                 under the typed name",
+                            )
+                            .clicked()
+                        {
+                            preset_save_clicked = true;
+                        }
+                    });
                 }
             });
         self.transitions_open = open;
         // T2303: persist any edit made during the render above.
         self.write_back_transition_edits_if_changed(&cuts_before, track);
+        // T2491: apply a "Save preset" click captured during the
+        // render, after the write-back above so its result is the
+        // final `status_line` text this frame (the write-back's
+        // no-typed-project status must not swallow a save outcome).
+        // The preset row reloads the file per frame, so the saved
+        // preset's button appears next frame.
+        if preset_save_clicked {
+            self.save_current_transition_preset();
+        }
     }
 
     /// Transitions-panel write-back (T2303, MIGRATION 3.6.4):
@@ -7288,6 +7351,115 @@ impl NativeEditorApp {
         state.selected_cut = cut_index;
         crate::transitions::apply_preset_to_state(state, preset);
         state.get(cut_index) != before
+    }
+
+    /// Build the global preset a "Save preset" click stores for
+    /// `cut` under `name` (T2491): delegates to the lib's
+    /// `TransitionPreset::from_cut`, which sanitises on a copy —
+    /// `name` trimmed (blank falls back to the kind's label; the
+    /// window's button is disabled for a blank draft, so that arm
+    /// is only reachable headlessly), the kind canonicalised to
+    /// its core wire string, and the duration clamped into the
+    /// kind's own range. Presets carry NO alignment (lib T2413:
+    /// `TransitionPreset` has no alignment field, and applying a
+    /// preset leaves the target cut's alignment untouched), so
+    /// `cut.alignment` is deliberately not copied — a saved preset
+    /// round-trips to a Center cut via `to_cut_transition`. Pure.
+    fn transition_preset_from_cut(
+        name: &str,
+        cut: &crate::transitions::CutTransition,
+    ) -> crate::transitions::TransitionPreset {
+        crate::transitions::TransitionPreset::from_cut(name, cut)
+    }
+
+    /// Insert `preset` into `presets` by name (T2491): replaces the
+    /// existing entry whose sanitised name equals `preset`'s
+    /// sanitised name (exact, case-sensitive match — the
+    /// named-export-presets map precedent), preserving its
+    /// position and every other entry, or appends when no entry
+    /// matches. The lib has no preset upsert (only the effects
+    /// module's `upsert_user_preset`), so the save flow does this
+    /// replace-by-name on its loaded vec before `save_presets`.
+    /// Pure: no IO, mutates only `presets`.
+    fn upsert_transition_preset(
+        presets: &mut Vec<crate::transitions::TransitionPreset>,
+        preset: crate::transitions::TransitionPreset,
+    ) {
+        let preset = preset.sanitized();
+        match presets
+            .iter_mut()
+            .find(|existing| existing.clone().sanitized().name == preset.name)
+        {
+            Some(existing) => *existing = preset,
+            None => presets.push(preset),
+        }
+    }
+
+    /// Save the selected cut's current transition as a named global
+    /// preset in the default presets file
+    /// (`transitions::transition_presets_path()`), via
+    /// [`Self::save_current_transition_preset_to`]. Returns `true`
+    /// iff the preset was written.
+    fn save_current_transition_preset(&mut self) -> bool {
+        self.save_current_transition_preset_to(
+            &crate::transitions::transition_presets_path(),
+        )
+    }
+
+    /// Path-param core of [`Self::save_current_transition_preset`]
+    /// (T2491; the `ExportDialogState::save_current_preset_to`
+    /// precedent in `export_dialog.rs`, whose path-param shape is
+    /// what makes the save flow headlessly testable).
+    ///
+    /// Builds the preset from the SELECTED cut
+    /// (`transitions_state.selected()`: the stored cut, or the
+    /// materialized default when none is stored — the preset row
+    /// only renders with `cut_count > 0`, after the panel render
+    /// has synced the selected cut) under the trimmed
+    /// `transitions_preset_draft`, loads the existing presets at
+    /// `path` (`load_presets`: a missing file starts empty; a
+    /// malformed file is an `Err` naming `path` and is never
+    /// clobbered), upserts by sanitised name
+    /// ([`Self::upsert_transition_preset`]), and writes the whole
+    /// vec back atomically via the lib's `save_presets`.
+    ///
+    /// Outcomes land verbatim on `status_line`, mirroring the
+    /// export preset strings: on success exactly
+    /// `"Saved preset {name}"` (the sanitised preset name) and
+    /// `true`; on a load/save `Err` the lib error string unchanged
+    /// and `false`; a blank trimmed draft (unreachable from the
+    /// `add_enabled` button, kept as the headless/defensive arm)
+    /// sets exactly `"Preset name must not be empty"` and writes
+    /// nothing. The draft is never modified — on failure it is
+    /// retained for correction and retry, and on success it stays
+    /// so an immediate re-save overwrites the same entry (the
+    /// export draft precedent). No project-dirty semantics: the
+    /// presets file is per-user config, not project state.
+    fn save_current_transition_preset_to(&mut self, path: &std::path::Path) -> bool {
+        if self.transitions_preset_draft.trim().is_empty() {
+            self.status_line = "Preset name must not be empty".to_string();
+            return false;
+        }
+        let cut = self.transitions_state.selected();
+        let preset = Self::transition_preset_from_cut(
+            self.transitions_preset_draft.trim(),
+            &cut,
+        );
+        let saved_name = preset.name.clone();
+        let result = crate::transitions::load_presets(path).and_then(|mut presets| {
+            Self::upsert_transition_preset(&mut presets, preset);
+            crate::transitions::save_presets(path, &presets)
+        });
+        match result {
+            Ok(()) => {
+                self.status_line = format!("Saved preset {saved_name}");
+                true
+            }
+            Err(err) => {
+                self.status_line = err;
+                false
+            }
+        }
     }
 
     /// Effects panel (T757): toggled window hosting
@@ -7868,6 +8040,36 @@ impl NativeEditorApp {
             .flat_map(|s| s.angles.iter())
             .find(|a| a.id == target_angle_id)
             .map(|a| a.name.clone());
+        // T2487: rebuild the source's derived audio with its stored
+        // mode (Fixed derives the fixed angle's clips and silences
+        // the pictures; Follow drops stale derived clips and
+        // restores picture volume to 1) BEFORE committing the
+        // retarget below — the helper snapshots all clips with
+        // `plain` substituted and checks the locked
+        // "Multicam Audio" track before any model write, so its
+        // refusal leaves model/mirror/pane untouched (atomic). On
+        // success the helper's write-back already carries the
+        // retarget; the commit loop below re-applies it idempotently.
+        let source_mode: Option<(String, crate::multicam::MulticamAudioMode)> = plain
+            .metadata
+            .as_ref()
+            .and_then(crate::multicam::clip_multicam_tag)
+            .and_then(|tag| {
+                sources
+                    .iter()
+                    .find(|s| s.id == tag.source_id)
+                    .map(|s| (tag.source_id.clone(), s.audio.clone()))
+            });
+        let mut derived_structural = false;
+        if let Some((source_id, mode)) = &source_mode {
+            match self.rebuild_multicam_audio_for_source(source_id, mode, Some(&plain)) {
+                Ok(structural) => derived_structural = structural,
+                Err(message) => {
+                    self.status_line = message;
+                    return false;
+                }
+            }
+        }
         // Commit to the typed clip (media/in/out/tag only — the op
         // already refused locked tracks and out-of-footage spans).
         let Some(file) = self.project_file.as_mut() else {
@@ -7899,14 +8101,20 @@ impl NativeEditorApp {
         }
         // Mirror surgery (T2325 pattern): timing is span-preserved,
         // so only the media link (and possibly the label) follows
-        // the new angle.
-        if let Some(meta) = self.clip_media.get_mut(idx) {
-            meta.model_media_id = Some(target_media_id);
-            meta.path = Some(target_path);
-        }
-        if let Some(label) = mirror_label {
-            if let Some(mirror) = self.timeline_clips.get_mut(idx) {
-                mirror.label = label;
+        // the new angle. Skipped when the T2487 derived-audio
+        // rebuild already re-mirrored from the model (structural
+        // change — surgery would address a stale mirror index);
+        // `idx` is refreshed from the restored selection either way.
+        let idx = self.selected_clip.unwrap_or(idx);
+        if !derived_structural {
+            if let Some(meta) = self.clip_media.get_mut(idx) {
+                meta.model_media_id = Some(target_media_id);
+                meta.path = Some(target_path);
+            }
+            if let Some(label) = mirror_label {
+                if let Some(mirror) = self.timeline_clips.get_mut(idx) {
+                    mirror.label = label;
+                }
             }
         }
         self.sync_undo_clips_from_timeline();
@@ -7920,6 +8128,300 @@ impl NativeEditorApp {
             self.status_line = format!("Switched angle to {name}");
         }
         true
+    }
+
+    /// Snapshot every typed clip as a multicam
+    /// [`crate::multicam::PlainClip`] (T2487): generalizes the
+    /// single-clip snapshot `switch_selected_clip_angle` builds
+    /// inline (track index/kind/name and locked flag from its
+    /// track, volume, metadata clone) to ALL clips, because
+    /// `rebuild_multicam_audio` needs the whole timeline to derive
+    /// fixed-audio runs and to find the `"Multicam Audio"` track.
+    /// Empty without a typed project.
+    fn multicam_plain_clips_snapshot(&self) -> Vec<crate::multicam::PlainClip> {
+        let mut plains = Vec::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for (track_index, track) in file.project.timeline.tracks.iter().enumerate() {
+                let track_kind = match track.track_type {
+                    crate::model::TrackType::Video => "video".to_string(),
+                    crate::model::TrackType::Audio => "audio".to_string(),
+                    crate::model::TrackType::Image => "image".to_string(),
+                    crate::model::TrackType::Text => "text".to_string(),
+                    crate::model::TrackType::Graphics => "graphics".to_string(),
+                };
+                for clip in &track.clips {
+                    plains.push(crate::multicam::PlainClip {
+                        id: clip.id.clone(),
+                        track_id: track.id.clone(),
+                        track_index,
+                        track_locked: track.locked,
+                        track_kind: track_kind.clone(),
+                        track_name: track.name.clone(),
+                        volume: clip.volume,
+                        media_id: clip.media_id.clone(),
+                        start_time: clip.start_time,
+                        duration: clip.duration,
+                        in_point: clip.in_point,
+                        out_point: clip.out_point,
+                        metadata: clip.metadata.clone(),
+                    });
+                }
+            }
+        }
+        plains
+    }
+
+    /// Rebuild one source's derived audio and write it back to the
+    /// typed model (T2487; [`crate::multicam::rebuild_multicam_audio`],
+    /// T2484 — web `rebuildMulticamAudio`, `source.ts:512-538`):
+    /// snapshot ALL model clips, substitute `override_clip` when
+    /// given (the switch path's already-retargeted plain, so runs
+    /// derive from the post-switch picture while the model is
+    /// still untouched), run the pure rebuild on the snapshot +
+    /// a `multicam_sources` clone (the fallback audio-track id is
+    /// the existing `"Multicam Audio"` track's id when its clips
+    /// show one — rebuild captures it itself — else
+    /// `project_io::fresh_id("track")`, web's `track_<uuid>`), then
+    /// write back: surviving clips take the snapshot's
+    /// media/in/out/metadata/volume (identity for untouched clips;
+    /// the switch retarget and the fixed-silence / follow-restore
+    /// volume pass for tagged ones), every earlier derived clip
+    /// this source created (`multicamAudio` tag) is removed, each
+    /// rebuilt derived clip is appended to its track — creating
+    /// that audio track (`empty_track`, name `"Multicam Audio"`)
+    /// first when the fallback id is not in the model — and the
+    /// source's stored audio mode is updated. New derived clips
+    /// are built via `model_clip_for_pool` (typed-library label,
+    /// media-id fallback) with timing/volume/metadata/id/track
+    /// overwritten from the plain.
+    ///
+    /// Locked refusal (checked on the snapshot BEFORE any model
+    /// write, so aborting is atomic): `rebuild_multicam_audio`
+    /// itself has no locked check (web's is in
+    /// `set_multicam_audio_mode`), so a derived clip for this
+    /// source on the locked `"Multicam Audio"` audio track errors
+    /// here with an honest status string. Returns whether the
+    /// derived set changed structurally; only then is the mirror
+    /// re-synced via [`Self::rebuild_after_remote_apply`] — the
+    /// T2330 snapshot/restore funnel around `rebuild_from_project`
+    /// (undo stack + collab transport/state/seq/active/presence
+    /// swapped out and restored, then `mark_dirty`) — extended
+    /// here with the switch context that funnel does not know:
+    /// canonical + preview-pane transport playback state and the
+    /// selection (app primary and timeline set, remapped by model
+    /// clip id). Volume-only and identical-derived rebuilds skip
+    /// the full rebuild: the timeline mirror carries no volume,
+    /// and an identical derived set needs no re-mirror.
+    fn rebuild_multicam_audio_for_source(
+        &mut self,
+        source_id: &str,
+        mode: &crate::multicam::MulticamAudioMode,
+        override_clip: Option<&crate::multicam::PlainClip>,
+    ) -> Result<bool, String> {
+        let is_derived = |plain: &crate::multicam::PlainClip| {
+            plain
+                .metadata
+                .as_ref()
+                .and_then(crate::multicam::clip_multicam_audio_tag)
+                .as_deref()
+                == Some(source_id)
+        };
+        let mut plains = self.multicam_plain_clips_snapshot();
+        if let Some(over) = override_clip {
+            if let Some(slot) = plains.iter_mut().find(|p| p.id == over.id) {
+                *slot = over.clone();
+            }
+        }
+        let locked_derived = plains.iter().any(|p| {
+            p.track_locked
+                && p.track_kind == "audio"
+                && p.track_name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME
+                && is_derived(p)
+        });
+        if locked_derived {
+            return Err("Unlock the Multicam Audio track first.".to_string());
+        }
+        let mut sources = match self.project_file.as_ref() {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => return Ok(false),
+        };
+        let audio_track_id = plains
+            .iter()
+            .find(|p| {
+                p.track_kind == "audio"
+                && p.track_name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME
+            })
+            .map(|p| p.track_id.clone())
+            .unwrap_or_else(|| project_io::fresh_id("track"));
+        let derived_fp = |list: &[crate::multicam::PlainClip]| {
+            list.iter()
+                .filter(|p| is_derived(*p))
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        p.track_id.clone(),
+                        p.media_id.clone(),
+                        p.start_time,
+                        p.duration,
+                        p.in_point,
+                        p.out_point,
+                        p.volume,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = derived_fp(&plains);
+        crate::multicam::rebuild_multicam_audio(
+            &mut plains,
+            &mut sources,
+            source_id,
+            mode,
+            &audio_track_id,
+        );
+        let structural = derived_fp(&plains) != before;
+        let derived: Vec<crate::multicam::PlainClip> = plains
+            .iter()
+            .filter(|p| is_derived(*p))
+            .cloned()
+            .collect();
+        let rebuilt_audio = sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .map(|s| s.audio.clone());
+        let mut media_names: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for item in &file.project.media_library.items {
+                media_names.insert(item.id.clone(), item.name.clone());
+            }
+        }
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                return Ok(false);
+            };
+            // Drop this source's earlier derived clips from the
+            // model (rebuild already dropped them from the
+            // snapshot), then apply snapshot fields to survivors.
+            for track in &mut file.project.timeline.tracks {
+                track.clips.retain(|clip| {
+                    clip.metadata
+                        .as_ref()
+                        .and_then(crate::multicam::clip_multicam_audio_tag)
+                        .as_deref()
+                        != Some(source_id)
+                });
+                for clip in &mut track.clips {
+                    if let Some(p) = plains.iter().find(|p| p.id == clip.id) {
+                        clip.media_id = p.media_id.clone();
+                        clip.in_point = p.in_point;
+                        clip.out_point = p.out_point;
+                        clip.metadata = p.metadata.clone();
+                        clip.volume = p.volume;
+                    }
+                }
+            }
+            // Create the derived clips' track when the fallback
+            // id is not in the model yet (audio, "Multicam Audio").
+            for p in &derived {
+                if !file
+                    .project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .any(|t| t.id == p.track_id)
+                {
+                    file.project.timeline.tracks.push(empty_track(
+                        p.track_id.clone(),
+                        crate::model::TrackType::Audio,
+                        crate::multicam::MULTICAM_AUDIO_TRACK_NAME.to_string(),
+                    ));
+                }
+            }
+            for p in &derived {
+                let label = media_names
+                    .get(&p.media_id)
+                    .cloned()
+                    .unwrap_or_else(|| p.media_id.clone());
+                let mut clip = model_clip_for_pool(
+                    p.id.clone(),
+                    p.media_id.clone(),
+                    p.track_id.clone(),
+                    label,
+                    p.start_time,
+                    p.duration,
+                );
+                clip.in_point = p.in_point;
+                clip.out_point = p.out_point;
+                clip.volume = p.volume;
+                clip.metadata = p.metadata.clone();
+                if let Some(track) = file
+                    .project
+                    .timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == p.track_id)
+                {
+                    track.clips.push(clip);
+                }
+            }
+            if let Some(audio) = rebuilt_audio {
+                if let Some(s) = file
+                    .project
+                    .multicam_sources
+                    .iter_mut()
+                    .find(|s| s.id == source_id)
+                {
+                    s.audio = audio;
+                }
+            }
+        }
+        if structural {
+            let saved_selected_id = self.selected_model_clip_id();
+            let saved_selection_ids: Vec<String> = self
+                .timeline
+                .selection_set
+                .selected_sorted()
+                .iter()
+                .filter_map(|i| self.clip_media.get(*i))
+                .filter_map(|m| m.model_clip_id.clone())
+                .collect();
+            let saved_transport = self.transport.clone();
+            let saved_preview_transport = self.preview.transport.clone();
+            self.rebuild_after_remote_apply();
+            // Keep the rebuilt duration/fps; restore playback state.
+            self.transport.playhead_sec = saved_transport.playhead_sec;
+            self.transport.playing = saved_transport.playing;
+            self.transport.rate = saved_transport.rate;
+            self.transport.loop_enabled = saved_transport.loop_enabled;
+            self.transport.loop_in_sec = saved_transport.loop_in_sec;
+            self.transport.loop_out_sec = saved_transport.loop_out_sec;
+            self.transport.last_shuttle_dir = saved_transport.last_shuttle_dir;
+            self.transport.last_shuttle_press = saved_transport.last_shuttle_press;
+            self.preview.transport.playhead_sec = saved_preview_transport.playhead_sec;
+            self.preview.transport.playing = saved_preview_transport.playing;
+            self.preview.transport.loop_enabled = saved_preview_transport.loop_enabled;
+            self.preview.transport.loop_in_sec = saved_preview_transport.loop_in_sec;
+            self.preview.transport.loop_out_sec = saved_preview_transport.loop_out_sec;
+            if let Some(id) = &saved_selected_id {
+                if let Some(idx) = self
+                    .clip_media
+                    .iter()
+                    .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+                {
+                    self.selected_clip = Some(idx);
+                    self.timeline.selected = Some(idx);
+                }
+            }
+            for id in &saved_selection_ids {
+                if let Some(idx) = self
+                    .clip_media
+                    .iter()
+                    .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+                {
+                    self.timeline.selection_set.indices.insert(idx);
+                }
+            }
+        }
+        Ok(structural)
     }
 
     /// Selected clip indices for multicam create-from-selection
@@ -11201,8 +11703,10 @@ impl NativeEditorApp {
     /// mark describes via [`coach_anchor_pos`] over the persisted
     /// panel rects from [`coach_panel_rects`] (media pool /
     /// inspector inside their panels, timeline card above its
-    /// panel; preview and menu/window marks stay centred) instead
-    /// of always floating centred over the preview.
+    /// panel; preview and menu/window marks sit top-centred below
+    /// the menu bar, T2388 — only unknown ids fall back to
+    /// screen-centred) instead of always floating centred over
+    /// the preview.
     ///
     /// T2200 live-GUI fixes: (a) the tour is gated to the editor
     /// screen via [`coach_visible_on_screen`] — it previously
@@ -11285,8 +11789,10 @@ impl NativeEditorApp {
         // T2296: anchor the card to the panel the mark describes
         // (loaded persisted panel rects; default-sized fallback on
         // the first/headless frame) instead of always centring it
-        // over the preview; preview/export/menu marks stay centred
-        // inside `coach_anchor_pos`.
+        // over the preview. Per `coach_anchor_pos` (T2388): the
+        // preview mark sits top-centred (+56) and the
+        // export/menu/window marks top-centred below the menu bar
+        // (+40); only unknown ids stay screen-centred.
         let pos = coach_anchor_pos(mark_id, coach_panel_rects(ctx), size, screen);
         let style = ctx.style();
         let mut action = crate::onboarding::CoachOverlayAction::None;
@@ -23202,6 +23708,236 @@ mod tests {
             )],
             "preset upserted; materialized cut-1 default not written"
         );
+    }
+
+    #[test]
+    fn transition_preset_from_cut_copies_kind_and_clamped_duration_not_alignment() {
+        // T2491 (MIGRATION 3.6.4 remainder): the "Save preset"
+        // builder copies the cut's kind + per-kind-clamped duration
+        // under the trimmed name. Alignment is NOT carried — the
+        // lib `TransitionPreset` has no alignment field (T2413), so
+        // a preset round-trips to a Center cut regardless of the
+        // source cut's alignment.
+        let cut = crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::Flash,
+            duration_sec: 0.3,
+            alignment: crate::transitions::TransitionAlignment::Start,
+        };
+        let preset = NativeEditorApp::transition_preset_from_cut("  Punch  ", &cut);
+        assert_eq!(preset.name, "Punch", "name trimmed");
+        assert_eq!(preset.kind, "flash", "kind copied as wire string");
+        assert_eq!(preset.duration_sec, 0.3, "duration copied");
+        assert_eq!(
+            preset.to_cut_transition(),
+            crate::transitions::CutTransition {
+                kind: crate::transitions::TransitionKind::Flash,
+                duration_sec: 0.3,
+                alignment: crate::transitions::TransitionAlignment::Center,
+            },
+            "alignment intentionally dropped: preset applies Center"
+        );
+
+        // Out-of-range durations clamp into the kind's own range
+        // (Flash caps at 1.0s, the T1743 ranges).
+        let cut = crate::transitions::CutTransition::new(
+            crate::transitions::TransitionKind::Flash,
+            99.0,
+        );
+        let preset = NativeEditorApp::transition_preset_from_cut("Punch", &cut);
+        assert_eq!(preset.duration_sec, 1.0, "per-kind clamped");
+
+        // A blank name falls back to the kind's label in the lib
+        // builder (the window's button is disabled for a blank
+        // draft; only headless callers reach this arm).
+        let cut = crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::Crossfade,
+            duration_sec: 1.0,
+            alignment: crate::transitions::TransitionAlignment::End,
+        };
+        let preset = NativeEditorApp::transition_preset_from_cut("   ", &cut);
+        assert_eq!(preset.name, "Crossfade", "blank -> kind label");
+        assert_eq!(preset.kind, "crossfade");
+        assert_eq!(preset.duration_sec, 1.0);
+    }
+
+    #[test]
+    fn upsert_transition_preset_replaces_by_sanitised_name_in_place() {
+        // T2491: the lib has no preset upsert, so the save flow
+        // replace-by-name on its loaded vec: an existing sanitised
+        // name is replaced in place (position + other entries
+        // preserved), a new name appends. Matching is exact on the
+        // sanitised name, so casing distinguishes entries (the
+        // named-export-presets map precedent).
+        let mut presets = vec![
+            crate::transitions::TransitionPreset::new(
+                "Soft fade",
+                crate::transitions::TransitionKind::Crossfade,
+                0.75,
+            ),
+            crate::transitions::TransitionPreset::new(
+                "Punch",
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+            ),
+        ];
+        NativeEditorApp::upsert_transition_preset(
+            &mut presets,
+            crate::transitions::TransitionPreset {
+                name: " Punch ".to_string(),
+                kind: "wipe".to_string(),
+                duration_sec: 0.75,
+            },
+        );
+        assert_eq!(
+            presets,
+            vec![
+                crate::transitions::TransitionPreset::new(
+                    "Soft fade",
+                    crate::transitions::TransitionKind::Crossfade,
+                    0.75,
+                ),
+                crate::transitions::TransitionPreset::new(
+                    "Punch",
+                    crate::transitions::TransitionKind::Wipe,
+                    0.75,
+                ),
+            ],
+            "same-name entry replaced in place, sanitised"
+        );
+        NativeEditorApp::upsert_transition_preset(
+            &mut presets,
+            crate::transitions::TransitionPreset::new(
+                "punch",
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+            ),
+        );
+        assert_eq!(presets.len(), 3, "different casing is a new entry");
+        assert_eq!(presets[2].name, "punch");
+    }
+
+    #[test]
+    fn save_current_transition_preset_to_saves_upserts_and_reports() {
+        // T2491: the save flow over an explicit temp presets path
+        // (the `save_current_preset_to` precedent makes the IO
+        // headlessly testable, unlike the fixed
+        // `transition_presets_path()` the window passes): builds
+        // from the selected cut, loads + upserts by name, writes
+        // atomically via the lib, reports "Saved preset {name}" on
+        // `status_line` verbatim, and never modifies the draft.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2491-preset-save-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("transition-presets.json");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(
+            app.transitions_preset_draft.is_empty(),
+            "blank() seeds an empty preset draft"
+        );
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+            ),
+        );
+        app.transitions_preset_draft = "  Punch  ".to_string();
+
+        assert!(app.save_current_transition_preset_to(&path));
+        assert_eq!(app.status_line, "Saved preset Punch");
+        assert_eq!(
+            app.transitions_preset_draft, "  Punch  ",
+            "draft never modified by a save"
+        );
+        assert_eq!(
+            crate::transitions::load_presets(&path).expect("presets load"),
+            vec![crate::transitions::TransitionPreset::new(
+                "Punch",
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+            )],
+            "selected cut saved under the trimmed name"
+        );
+
+        // Re-saving under the same name upserts: still one entry,
+        // now carrying the selected cut's new kind+duration.
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+            ),
+        );
+        app.transitions_preset_draft = "Punch".to_string();
+        assert!(app.save_current_transition_preset_to(&path));
+        assert_eq!(app.status_line, "Saved preset Punch");
+        assert_eq!(
+            crate::transitions::load_presets(&path).expect("presets load"),
+            vec![crate::transitions::TransitionPreset::new(
+                "Punch",
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+            )],
+            "same name overwritten, not duplicated"
+        );
+
+        // A blank draft writes nothing and reports the export
+        // precedent's exact guard string.
+        app.transitions_preset_draft = "   ".to_string();
+        assert!(!app.save_current_transition_preset_to(&path));
+        assert_eq!(app.status_line, "Preset name must not be empty");
+        assert_eq!(
+            crate::transitions::load_presets(&path)
+                .expect("presets load")
+                .len(),
+            1,
+            "blank save left the file untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_current_transition_preset_to_error_is_verbatim_and_retains_draft() {
+        // T2491: a malformed existing presets file fails the load
+        // inside the save; the lib error lands on `status_line`
+        // verbatim, the draft is retained for correction/retry,
+        // and the corrupt file is never clobbered.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2491-preset-save-err-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("transition-presets.json");
+        std::fs::write(&path, "{not json").expect("malformed fixture");
+        let lib_error = crate::transitions::load_presets(&path).expect_err("malformed");
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+            ),
+        );
+        app.transitions_preset_draft = "Punch".to_string();
+        assert!(!app.save_current_transition_preset_to(&path));
+        assert_eq!(app.status_line, lib_error, "lib error verbatim");
+        assert_eq!(app.transitions_preset_draft, "Punch", "draft retained");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("fixture read"),
+            "{not json",
+            "malformed file left in place"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

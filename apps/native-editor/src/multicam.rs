@@ -1443,7 +1443,7 @@ pub fn record_multicam_cuts(
         return Err("No cuts were recorded.".to_string());
     }
     let end_time = snap_to_frame(options.end_time, fps);
-    if !(end_time > cuts[0].time) {
+    if end_time.partial_cmp(&cuts[0].time) != Some(std::cmp::Ordering::Greater) {
         return Err("The recording pass is too short to cut.".to_string());
     }
     let refs = list_multicam_clips(clips, sources, options.source_id.as_deref());

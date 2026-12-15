@@ -143,10 +143,9 @@
 //! **Integrator must-fix (T1846):** adding `persona` breaks the
 //! exhaustive `OnboardingState { ... }` literal in the
 //! `settings.rs` tests again (fixed for `seen_coach_marks` by
-//! T1721; literal at `settings.rs:3841-3852` as of T1846): add
-//! `persona: None,` after `seen_coach_marks: Vec::new(),`
-//! (`settings.rs:3851`). T1846 is confined to this file and does
-//! not edit `settings.rs`.
+//! T1721): add `persona: None,` after
+//! `seen_coach_marks: Vec::new(),` in that literal. T1846 is
+//! confined to this file and does not edit `settings.rs`.
 //!
 //! # Coach marks (T1680 data layer; T1746 overlay rendering)
 //!
@@ -154,17 +153,23 @@
 //! pool, timeline, preview, inspector, export). Each
 //! [`CoachMark::target`] is a real native UI label/string verified
 //! in `app.rs` (plus the owning module where `app.rs` only hosts
-//! the panel): `"Timeline"` heading (`app.rs:6590`), `"Export"`
-//! window title (`app.rs:4469`) and `"Export MP4..."` File-menu
-//! item (`app.rs:2046`), `"Templates"` (`app.rs:2144,3391`),
-//! `"Keyboard Shortcuts"` (`app.rs:2152,4674`), `"Media Pool"`
-//! heading (`media_pool.rs:2446`; panel id `"media_pool_panel"`
-//! `app.rs:6521`) and `"Inspector"` heading (`inspector.rs:1709`;
-//! panel id `"inspector_panel"`, `app.rs:6552`). The preview pane
-//! has **no heading** in `app.rs` (bare `CentralPanel`,
-//! `app.rs:6907`), so its lesson anchors on the transport `"Play"`
-//! button (`preview.rs:2866`) instead of an invented
-//! "Program monitor" label. [`coach_marks_for_step`] maps each
+//! the panel): `"Timeline"` heading (`editor_ui`'s
+//! `TopBottomPanel::bottom("timeline_panel")` in `app.rs`),
+//! `"Export"` window title (`export_window` in `app.rs`) and
+//! `"Export MP4..."` File-menu item (`menu_bar` in `app.rs`),
+//! `"Templates"` (`WINDOW_TOGGLE_DEFS` menu entry and
+//! `templates_window`'s window title in `app.rs`),
+//! `"Keyboard Shortcuts"` (Help-menu item in `menu_bar` in
+//! `app.rs`), `"Media Pool"` heading (`MediaPool::show_panel`
+//! in `media_pool.rs`; panel id `"media_pool_panel"` in
+//! `editor_ui`) and `"Inspector"` heading (`render_inspector`
+//! in `inspector.rs`; panel id `"inspector_panel"` from
+//! `render_inspector_panel`). The preview pane has **no
+//! heading** in `app.rs` (the `CentralPanel` in `editor_ui`),
+//! so its lesson anchors on the transport `"Play"` button
+//! (`PreviewPane::ui`'s transport bar in `preview.rs`) instead
+//! of an invented "Program monitor" label.
+//! [`coach_marks_for_step`] maps each
 //! wizard step to its marks (every real step has at least one;
 //! terminal `Done` has none); [`coach_mark_by_id`] looks a mark up
 //! by id. Seen ids persist on [`OnboardingState::seen_coach_marks`]
@@ -610,10 +615,10 @@ impl OnboardingState {
 // `app.rs` + the owning panel module; see module docs). `target`
 // is the anchor string a future overlay will position against:
 // normally the displayed label itself. The preview pane has no
-// heading in `app.rs` (bare `CentralPanel`, `app.rs:6907`), so
+// heading in `app.rs` (the `CentralPanel` in `editor_ui`), so
 // `preview_intro` anchors on the transport `"Play"` button
-// (`preview.rs:2866`; `app.rs:6894` comment) — there is no
-// "Program monitor" label in the native UI.
+// (`PreviewPane::ui`'s transport bar in `preview.rs`) — there is
+// no "Program monitor" label in the native UI.
 
 /// One first-run coach-mark lesson (pure data; an overlay UI is a
 /// future integrator).
@@ -2208,12 +2213,17 @@ mod tests {
     fn t1680_coach_mark_targets_are_real_native_ui_labels() {
         // Every target is a string verified present in `app.rs`
         // (or, for panels `app.rs` only hosts, the owning module):
-        // "Media Pool" heading media_pool.rs:2446 (panel id
-        // "media_pool_panel" app.rs:6521), "Timeline" app.rs:6590,
-        // "Play" transport button preview.rs:2866 (preview pane has
-        // no heading in app.rs), "Inspector" inspector.rs:1709,
-        // "Export MP4..." app.rs:2046, "Export" app.rs:4469,
-        // "Templates" app.rs:2144, "Keyboard Shortcuts" app.rs:2152.
+        // "Media Pool" heading (`MediaPool::show_panel` in
+        // media_pool.rs; panel id "media_pool_panel" in
+        // `editor_ui`), "Timeline" heading (`editor_ui`'s
+        // timeline panel in app.rs), "Play" transport button
+        // (`PreviewPane::ui` in preview.rs; the preview pane has
+        // no heading in app.rs), "Inspector" heading
+        // (`render_inspector` in inspector.rs), "Export MP4..."
+        // (File-menu item in `menu_bar`), "Export" (`export_window`
+        // title), "Templates" (`WINDOW_TOGGLE_DEFS` /
+        // `templates_window`), "Keyboard Shortcuts" (Help-menu
+        // item in `menu_bar`).
         let targets: Vec<&str> = COACH_MARKS.iter().map(|m| m.target).collect();
         assert_eq!(
             targets,

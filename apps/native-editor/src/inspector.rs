@@ -8176,7 +8176,7 @@ mod tests {
         // Out-of-range stored rate: seed and view both clamp to the
         // max, so still clean and the raw spelling is preserved.
         clip.speed = Some(99.0);
-        let mut view = ClipPropsView::from_model_clip(&clip);
+        let view = ClipPropsView::from_model_clip(&clip);
         assert_eq!(view.speed_rate, crate::speed::MAX_RATE);
         assert_eq!(clip_speed_rate_from_model(&clip), crate::speed::MAX_RATE);
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());

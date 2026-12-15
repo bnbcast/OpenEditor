@@ -3047,11 +3047,11 @@ pub fn show_welcome_with_thumb_loader(
                 // live GUI checks (`gui-check-3.png` / `gui-check-7.png`)
                 // showed the card row running past the window's bottom and
                 // right edges with no scroll affordance — later cards were
-                // clipped unreachable. The gallery grid itself lays its
-                // cards out in one endless row (its `egui::Grid` never calls
-                // `end_row()` — see the `templates.rs` gallery; the proper
-                // wrap-to-column-count fix belongs there), so the welcome
-                // side scrolls both axes: cards past the right edge stay
+                // clipped unreachable. The gallery grid wraps cards to its
+                // computed column count via `end_row()` (see the
+                // `templates.rs` gallery), so the welcome side mainly
+                // bounds the gallery height (both-axes scroll absorbs
+                // overflow): cards past the right edge stay
                 // reachable, and the height cap (remaining height minus a
                 // reserve for the recents section below, floored so the
                 // gallery keeps a usable viewport at small heights) keeps
