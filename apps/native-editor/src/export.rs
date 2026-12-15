@@ -110,8 +110,10 @@
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
 //! standalone WAV-mixdown argv on top of the latter. [`XfadeJoin`] /
 //! [`xfade_join_filter`] (T2024) build the single two-stream `xfade`
-//! join fragment, validating the transition name against the same
-//! allowlist as `crate::transitions`. [`ExportClipSpec`],
+//! join fragment, validating the transition name against the
+//! `crate::transitions` allowlist plus the directional
+//! `wipe`/`slide` names an edited `params.direction` resolves to
+//! at extract (T2557; see [`XfadeJoin`]). [`ExportClipSpec`],
 //! [`concat_video_filter_complex`] and [`build_concat_export_args`] add
 //! the P0 cuts-only video-only concat shape on top of those.
 //! [`export_specs_from_project`] (Phase 0) snapshots a typed
@@ -2390,6 +2392,19 @@ fn format_concat_sec(sec: f64) -> String {
 /// the already-resolved ffmpeg `xfade` name; [`xfade_join_filter`]
 /// validates it against the same allowlist (see
 /// `XFADE_JOIN_TRANSITIONS`).
+///
+/// This spec deliberately carries NO per-kind `params` (T2557):
+/// ffmpeg `xfade` takes only `transition` / `duration` / `offset`
+/// (plus `expr` for `custom`), so a segmented param such as
+/// `params.direction` can never be passed through. The project
+/// extractor resolves it upstream instead -- `wipe`/`slide`
+/// directions map to the directional ffmpeg names (`wipeleft` /
+/// `wiperight` / `wipeup` / `wipedown`, `slideleft` / `slideright`
+/// / `slideup` / `slidedown`), params at their web defaults keep
+/// the kind-only name, and every other deviating segmented param
+/// rejects by name at stage `'extract'` (see
+/// `validate_track_xfade_transitions`). Direct callers holding an
+/// already-resolved directional name may use it here verbatim.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct XfadeJoin {
     /// Cumulative timeline position, in seconds, of the cut this
@@ -2418,9 +2433,12 @@ pub struct XfadeJoin {
     /// `crate::transitions::xfade_transition_name`), and this field
     /// is what the extractor fills from `model::Transition::alignment()`.)
     pub alignment: crate::transitions::TransitionAlignment,
-    /// ffmpeg `xfade` transition name (e.g. `"fade"`, `"wipeleft"`);
-    /// must be in `XFADE_JOIN_TRANSITIONS` or [`xfade_join_filter`]
-    /// rejects it by name.
+    /// ffmpeg `xfade` transition name (e.g. `"fade"`, `"wipeleft"`,
+    /// `"wiperight"`); must be in `XFADE_JOIN_TRANSITIONS` or
+    /// [`xfade_join_filter`] rejects it by name. For `wipe`/`slide`
+    /// cuts this is where an edited `params.direction` lands (see
+    /// the struct docs): the extractor stores the directional name
+    /// here, never the raw kind or param value.
     pub transition: String,
 }
 
@@ -2465,26 +2483,80 @@ impl XfadeJoin {
     }
 }
 
-/// ffmpeg `xfade` transition names accepted by [`xfade_join_filter`],
-/// mirroring exactly -- in the same order -- the values of
-/// `crate::transitions::XFADE_TRANSITIONS` (the names
+/// ffmpeg `xfade` transition names accepted by [`xfade_join_filter`]:
+/// the values of `crate::transitions::XFADE_TRANSITIONS` (the names
 /// `crate::transitions::build_xfade_args` /
-/// `crate::transitions::build_xfade_chain_filter` can emit). Model
-/// kind names that are not ffmpeg `xfade` names (`"wipe"`, `"slide"`,
-/// `"crossfade"`, `"zoom"`, ...) and ffmpeg names outside that table
-/// (`"glitch"`, ...) are deliberately NOT accepted.
-const XFADE_JOIN_TRANSITIONS: [&str; 10] = [
+/// `crate::transitions::build_xfade_chain_filter` can emit), in the
+/// same relative order, PLUS the six directional variants those
+/// kind-only builders cannot emit (T2557): `wiperight`, `wipeup`,
+/// `wipedown`, `slideright`, `slideup`, `slidedown`. The
+/// `transitions.rs` table is kind-only (it never reads
+/// `CutTransition::params`), so it maps `wipe`/`slide` at their web
+/// default `direction: "left"` to `wipeleft`/`slideleft`; the
+/// ffmpeg `xfade` documentation lists the remaining directional
+/// names (`wiperight`/`wipeup`/`wipedown` and
+/// `slideright`/`slideup`/`slidedown` alongside `wipeleft` /
+/// `slideleft`) as `transition` values, which is what lets this
+/// module resolve an edited `params.direction` instead of dropping
+/// it. Model kind names that are not ffmpeg `xfade` names
+/// (`"wipe"`, `"slide"`, `"crossfade"`, `"zoom"`, ...) and ffmpeg
+/// names outside this list (`"glitch"`, ...) are deliberately NOT
+/// accepted.
+const XFADE_JOIN_TRANSITIONS: [&str; 16] = [
     "fade",
     "fadeblack",
     "fadewhite",
     "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
     "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
     "zoomin",
     "circleopen",
     "radial",
     "pixelize",
     "dissolve",
 ];
+
+/// The directional ffmpeg `xfade` name for a `wipe`/`slide`
+/// `params.direction` value (T2557), or `None` when the
+/// `(kind, key, value)` triple has no ffmpeg equivalent. Only
+/// `direction` on `Wipe`/`Slide` maps: `left`/`right`/`up`/`down`
+/// are the four wire values in
+/// `crate::transitions::TRANSITION_DIRECTION_VALUES`, and ffmpeg
+/// spells the suffixes `left`/`right`/`up`/`down` directly onto the
+/// `wipe`/`slide` stems already present in
+/// `crate::transitions::XFADE_TRANSITIONS` (`wipeleft`,
+/// `slideleft`). Every other kind that takes a `direction`
+/// (`push`, `whipPan`, `blinds`, ...) and every `orientation` /
+/// `axis` / `corner` value returns `None` here -- `push` in
+/// particular stays unmapped because no `xfade` name preserves the
+/// web slide-vs-push distinction (see the `XFADE_TRANSITIONS`
+/// docs), so its directions reject by name at extract rather than
+/// silently rendering as a slide. Pure.
+fn directional_xfade_transition_name(
+    kind: crate::transitions::TransitionKind,
+    key: &str,
+    direction: &str,
+) -> Option<&'static str> {
+    if key != "direction" {
+        return None;
+    }
+    match (kind, direction) {
+        (crate::transitions::TransitionKind::Wipe, "left") => Some("wipeleft"),
+        (crate::transitions::TransitionKind::Wipe, "right") => Some("wiperight"),
+        (crate::transitions::TransitionKind::Wipe, "up") => Some("wipeup"),
+        (crate::transitions::TransitionKind::Wipe, "down") => Some("wipedown"),
+        (crate::transitions::TransitionKind::Slide, "left") => Some("slideleft"),
+        (crate::transitions::TransitionKind::Slide, "right") => Some("slideright"),
+        (crate::transitions::TransitionKind::Slide, "up") => Some("slideup"),
+        (crate::transitions::TransitionKind::Slide, "down") => Some("slidedown"),
+        _ => None,
+    }
+}
 
 /// Normalise one stream label for [`xfade_join_filter`]: a single
 /// surrounding `[...]` pair is stripped (so `"0:v"` and `"[0:v]"` are
@@ -2537,9 +2609,14 @@ fn xfade_join_label(name: &str, label: &str) -> Result<String, String> {
 /// Pure: `join` is only read, and nothing is clamped. Validation
 /// (every failure is an `Err` naming the offending field/value):
 ///
-/// - `join.transition` not in `XFADE_JOIN_TRANSITIONS` -- the exact
-///   allowlist of `crate::transitions::XFADE_TRANSITIONS`, see that
-///   const's docs. Rejected by name, never coerced to a substitute;
+/// - `join.transition` not in `XFADE_JOIN_TRANSITIONS` -- the
+///   `crate::transitions::XFADE_TRANSITIONS` values plus the six
+///   directional `wipe`/`slide` variants, see that const's docs.
+///   Rejected by name, never coerced to a substitute. Per-kind
+///   `params` never reach this builder (see [`XfadeJoin`]): an
+///   edited `wipe`/`slide` direction arrives already resolved to
+///   its directional transition name, and unmappable params reject
+///   earlier, at stage `'extract'`;
 /// - `join.cut_sec` negative or non-finite (`-0.0` is a valid
 ///   zero);
 /// - `join.duration_sec` non-finite or `<= 0.0`;
@@ -2927,6 +3004,18 @@ pub fn build_concat_export_args(
 /// (`offset + duration`) exceeds the accumulated extended length
 /// before it is a named `Err` — the transition would reach past
 /// the left stream.
+///
+/// Per-kind params (T2557): `joins` carry the already-resolved
+/// ffmpeg name only -- there is no `params` channel into this
+/// builder, because ffmpeg `xfade` has no direction / orientation /
+/// axis / corner option. The project extractor
+/// (`validate_track_xfade_transitions`) is where params resolve:
+/// `wipe`/`slide` `params.direction` values become the directional
+/// names in `XFADE_JOIN_TRANSITIONS` (`wiperight`, `slideup`, ...),
+/// params at their `crate::transitions::param_support` defaults
+/// keep the kind-only name byte-identically, and every other
+/// deviating segmented param is a named stage `'extract'` reject
+/// there -- never a silent drop here.
 ///
 /// Delegation: an empty `clips`, a single clip, or an all-`None`
 /// `joins` delegates to [`build_concat_export_args`] (after the
@@ -7135,8 +7224,11 @@ struct XfadeCutPlan {
     /// (`crate::transitions::clamp_duration_for`).
     duration_sec: f64,
     alignment: crate::transitions::TransitionAlignment,
-    /// ffmpeg `xfade` name (`xfade_transition_name(kind)`, always
-    /// `Some` here — the other 36 kinds are named rejects).
+    /// ffmpeg `xfade` name (`xfade_transition_name(kind)`, or the
+    /// directional variant when a `wipe`/`slide`
+    /// `params.direction` deviates from its `"left"` default,
+    /// T2557; always resolved here — the other 36 kinds are named
+    /// rejects).
     ffmpeg_name: &'static str,
     /// Aligned window (`transition_window_at_cut(cut, D, alignment)`).
     window_start_sec: f64,
@@ -7163,14 +7255,36 @@ struct XfadeCutPlan {
 /// no ffmpeg `xfade` equivalent (`xfade_transition_name` is `None`
 /// — 10 kinds map, the other 36 reject by name, `morphCut`/`glitch`
 /// included); not pair-shaped (`edge` set, or `clip_b_id` absent);
-/// a `wipe`/`slide` whose `params.direction` is present and not
-/// `"left"` (the only direction the mapped `wipeleft`/`slideleft`
-/// names render); unknown `clip_a_id`/`clip_b_id`; a pair that is
-/// not ADJACENT in the sorted clip order; a duplicate transition
-/// for an already-claimed adjacency. `params.holdDuration` is
-/// accepted and IGNORED (accept-and-ignore, documented: the xfade
-/// filter has no hold concept — storage carries it, rendering
-/// does not read it).
+/// a deviating segmented param (see below); unknown
+/// `clip_a_id`/`clip_b_id`; a pair that is not ADJACENT in the
+/// sorted clip order; a duplicate transition for an
+/// already-claimed adjacency. `params.holdDuration` is accepted
+/// and IGNORED (accept-and-ignore, documented: the xfade filter
+/// has no hold concept — storage carries it, rendering does not
+/// read it).
+///
+/// Segmented params (T2557): ffmpeg `xfade` has no
+/// direction/orientation/axis/corner option (only `transition` /
+/// `duration` / `offset`), so for each key in
+/// `crate::transitions::TRANSITION_PARAM_KEYS` present on the
+/// stored transition, a value that deviates from its
+/// `crate::transitions::param_default_for` default must resolve to
+/// a directional ffmpeg name or reject by name -- it must never
+/// silently drop at export. The only resolvable deviations are
+/// `wipe`/`slide` `params.direction` (`left`/`right`/`up`/`down`
+/// -> `wipeleft`/`wiperight`/`wipeup`/`wipedown` /
+/// `slideleft`/`slideright`/`slideup`/`slidedown`, via
+/// `directional_xfade_transition_name`); the resolved name lands
+/// on the plan's `ffmpeg_name` and hence the emitted
+/// [`XfadeJoin`]. Absent params and params at their defaults keep
+/// the kind-only `xfade_transition_name` byte-identically. Every
+/// other deviating value -- a non-default `corner` on
+/// `pagePeel`/`inset`, a non-default `direction` on `blinds` /
+/// `push` / `pageTurn` / ..., a non-default `orientation`/`axis`,
+/// a segmented param on a kind that takes none, a non-string or
+/// unknown wire value -- rejects as `transition <kind> with
+/// <key>=<value> is not supported by the native exporter yet`
+/// before the unmapped-kind reject below.
 ///
 /// Geometry per adjacent pair (cut = `A.start_time +
 /// A.effective_duration()`, `D` = per-kind clamped stored duration,
@@ -7223,14 +7337,6 @@ fn validate_track_xfade_transitions(
                 track.id, transition.transition_type
             ));
         };
-        let Some(ffmpeg_name) = crate::transitions::xfade_transition_name(kind) else {
-            return Err(format!(
-                "stage 'extract': track {}: transition {transition_id}: transition \
-                 kind {:?} ({kind}) has no ffmpeg xfade equivalent and is not \
-                 supported for export yet",
-                track.id, transition.transition_type
-            ));
-        };
         if let Some(edge) = &transition.edge {
             return Err(format!(
                 "stage 'extract': track {}: transition {transition_id}: edge \
@@ -7247,28 +7353,55 @@ fn validate_track_xfade_transitions(
                 track.id, transition.clip_a_id
             ));
         };
-        // Direction: only `wipe`/`slide` carry one in the mapped
-        // xfade names (`wipeleft`/`slideleft`); absent or "left"
-        // renders, anything else would need a differently-named
-        // xfade and rejects by name. Other kinds' params are not
-        // consulted here.
-        if matches!(
-            kind,
-            crate::transitions::TransitionKind::Wipe | crate::transitions::TransitionKind::Slide
-        ) {
-            match transition.params.get("direction") {
-                None => {}
-                Some(value) if value.as_str() == Some("left") => {}
-                Some(other) => {
-                    return Err(format!(
-                        "stage 'extract': track {}: transition {transition_id}: \
-                         params.direction {other} for kind {} is not supported \
-                         (only absent or \"left\" renders as {ffmpeg_name})",
-                        track.id, transition.transition_type
-                    ));
+        // Segmented params (T2557): never silently drop an edited
+        // `direction`/`orientation`/`axis`/`corner`. Absent or
+        // at-default (`param_default_for`) values keep the kind-only
+        // `xfade_transition_name` below byte-identically; a
+        // deviating `wipe`/`slide` direction resolves to its
+        // directional ffmpeg name; every other deviating value
+        // rejects by name here -- before the unmapped-kind reject,
+        // so e.g. a `pagePeel` `corner=bottomLeft` names the corner
+        // rather than only the missing xfade equivalent, while a
+        // default-valued param on an unmapped kind still falls
+        // through to that unmapped reject unchanged.
+        let mut ffmpeg_name = crate::transitions::xfade_transition_name(kind);
+        for key in crate::transitions::TRANSITION_PARAM_KEYS {
+            let Some(value) = transition.params.get(key) else {
+                continue;
+            };
+            if let Some(default) = crate::transitions::param_default_for(kind, key) {
+                if value.as_str() == Some(default) {
+                    continue;
                 }
             }
+            let mapped = value
+                .as_str()
+                .and_then(|direction| directional_xfade_transition_name(kind, key, direction));
+            if let Some(mapped) = mapped {
+                ffmpeg_name = Some(mapped);
+                continue;
+            }
+            let rendered = value
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| value.to_string());
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: transition \
+                 {} with {key}={rendered} is not supported by the native exporter \
+                 yet (ffmpeg xfade has no {key} parameter and no equivalent \
+                 transition name for kind {} with {key}={rendered}; params.{key} \
+                 edits must not silently drop at export)",
+                track.id, transition.transition_type, transition.transition_type
+            ));
         }
+        let Some(ffmpeg_name) = ffmpeg_name else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: transition \
+                 kind {:?} ({kind}) has no ffmpeg xfade equivalent and is not \
+                 supported for export yet",
+                track.id, transition.transition_type
+            ));
+        };
         // `params.holdDuration`: accepted and ignored (see docs).
         let audio_fade =
             transition.params.get("audioFade").and_then(|value| value.as_bool()) == Some(true);
@@ -7770,7 +7903,8 @@ pub fn export_specs_from_project(
 /// entries, all `None` on a cuts-only track, so legacy behaviour
 /// is byte-identical). Each pair transition on the chosen track
 /// is validated by [`validate_track_xfade_transitions`] (known
-/// kind, ffmpeg `xfade` name, pair shape, direction, adjacency,
+/// kind, ffmpeg `xfade` name, pair shape, segmented params
+/// (directional mapping / named rejects, T2557), adjacency,
 /// duplicates, handle + ramped-edge checks); its source-handle
 /// extensions are applied to the final specs after the
 /// contiguity/range passes (A's last spec `out_sec` grows by
@@ -7898,7 +8032,7 @@ fn export_specs_from_project_core(
     // Track transitions (T2462 Model B): no longer a blanket reject.
     // Every transition on this track is validated after the per-clip
     // mapping/segmentation below (`validate_track_xfade_transitions`:
-    // kind/name/pair/direction/adjacency/duplicates, handle geometry,
+    // kind/name/pair/segmented-params/adjacency/duplicates, handle geometry,
     // ramped-edge phase-1 restriction, audio-fade pre-validation),
     // and its source-handle extensions are applied to the FINAL
     // specs after the contiguity/range passes.
@@ -12470,19 +12604,53 @@ mod tests {
 
     #[test]
     fn xfade_join_filter_allowlist_mirrors_transitions_table() {
-        // The accepted set is exactly the `XFADE_TRANSITIONS` values
-        // in `crate::transitions`, in the same order -- not a subset
-        // or superset invented here.
+        // The accepted set is the `XFADE_TRANSITIONS` values in
+        // `crate::transitions`, in the same relative order, plus
+        // exactly the six directional `wipe`/`slide` variants
+        // (T2557) that the kind-only `transitions.rs` builders
+        // cannot emit but ffmpeg `xfade` lists as transition names
+        // -- not a subset or other superset invented here.
         let mirrored: Vec<&str> = crate::transitions::XFADE_TRANSITIONS
             .iter()
             .map(|(_, name)| *name)
             .collect();
         assert_eq!(mirrored.len(), 10);
-        assert_eq!(
-            XFADE_JOIN_TRANSITIONS.as_slice(),
-            mirrored.as_slice(),
-            "xfade_join_filter allowlist must mirror transitions.rs"
+        let directional = [
+            "wiperight",
+            "wipeup",
+            "wipedown",
+            "slideright",
+            "slideup",
+            "slidedown",
+        ];
+        assert_eq!(XFADE_JOIN_TRANSITIONS.len(), mirrored.len() + directional.len());
+        let mirrored_positions: Vec<usize> = mirrored
+            .iter()
+            .map(|name| {
+                XFADE_JOIN_TRANSITIONS
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .unwrap_or_else(|| panic!("{name} must be in the allowlist"))
+            })
+            .collect();
+        assert!(
+            mirrored_positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "xfade_join_filter allowlist must keep transitions.rs order: \
+             {mirrored_positions:?}"
         );
+        for name in directional {
+            let join = XfadeJoin {
+                cut_sec: 2.0,
+                duration_sec: 1.0,
+                alignment: crate::transitions::TransitionAlignment::Start,
+                transition: name.to_string(),
+            };
+            assert_eq!(
+                xfade_join_filter(&join, "0:v", "1:v", "v"),
+                Ok(format!("[0:v][1:v]xfade=transition={name}:duration=1:offset=2[v]")),
+                "{name} must be accepted"
+            );
+        }
 
         for name in mirrored {
             // Start alignment: offset = cut = 2 (the pre-T2413 golden
@@ -14980,8 +15148,86 @@ mod tests {
     }
 
     #[test]
-    fn export_specs_xfade_wipe_direction_left_ok_right_rejected() {
-        // `wipe` maps to `wipeleft` only for absent/"left" direction.
+    fn export_specs_xfade_wipe_slide_directions_map_to_directional_xfade_names() {
+        // T2557: edited `wipe`/`slide` directions resolve to the
+        // directional ffmpeg `xfade` names (all eight are listed
+        // `transition` values by ffmpeg, and the base pair is the
+        // `transitions.rs` kind-only mapping) instead of silently
+        // dropping. Absent/"left" keeps the pre-T2557 golden name.
+        for (kind, direction, expected) in [
+            ("wipe", "left", "wipeleft"),
+            ("wipe", "right", "wiperight"),
+            ("wipe", "up", "wipeup"),
+            ("wipe", "down", "wipedown"),
+            ("slide", "left", "slideleft"),
+            ("slide", "right", "slideright"),
+            ("slide", "up", "slideup"),
+            ("slide", "down", "slidedown"),
+        ] {
+            let mut value = export_spec_fx_base();
+            export_spec_fx_add_transitions(
+                &mut value,
+                vec![export_spec_fx_transition(
+                    "t1",
+                    "clip-a",
+                    "clip-b",
+                    kind,
+                    1.0,
+                    serde_json::json!({"direction": direction}),
+                )],
+            );
+            let project = export_spec_fx_parse(value);
+            let (video, _, _, joins) =
+                export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                    .unwrap_or_else(|err| {
+                        panic!("{kind} direction={direction} must extract: {err}")
+                    });
+            assert_eq!(
+                joins[0].as_ref().expect("directional join").transition,
+                expected,
+                "{kind} direction={direction}"
+            );
+            // The resolved name builds end-to-end (the allowlist
+            // accepts the directional variants): base-fixture cut
+            // 2.5, Center D=1 -> offset 2.
+            let args = build_xfade_export_args(&video, &joins, Path::new("joined.mp4"))
+                .expect("xfade build");
+            let joined = str_args(&args).join(" ");
+            assert!(
+                joined.contains(&format!("xfade=transition={expected}:duration=1:offset=2")),
+                "{kind} direction={direction}: {joined}"
+            );
+        }
+
+        // Absent direction (and an ignored `holdDuration` beside
+        // the default "left") keep the kind-only golden names.
+        for (kind, params, expected) in [
+            ("wipe", serde_json::json!({}), "wipeleft"),
+            ("slide", serde_json::json!({}), "slideleft"),
+            (
+                "wipe",
+                serde_json::json!({"direction": "left", "holdDuration": 2.0}),
+                "wipeleft",
+            ),
+        ] {
+            let mut value = export_spec_fx_base();
+            export_spec_fx_add_transitions(
+                &mut value,
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", kind, 1.0, params)],
+            );
+            let project = export_spec_fx_parse(value);
+            let (_, _, _, joins) =
+                export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                    .expect("default-direction wipe/slide must extract");
+            assert_eq!(
+                joins[0].as_ref().expect("default wipe/slide join").transition,
+                expected,
+                "{kind} default direction"
+            );
+        }
+
+        // An unknown direction wire value has no ffmpeg equivalent:
+        // named reject, never a silent drop to the default name.
         let mut value = export_spec_fx_base();
         export_spec_fx_add_transitions(
             &mut value,
@@ -14991,34 +15237,99 @@ mod tests {
                 "clip-b",
                 "wipe",
                 1.0,
-                serde_json::json!({"direction": "right"}),
+                serde_json::json!({"direction": "diagonal"}),
             )],
         );
         let project = export_spec_fx_parse(value);
         let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
-            .expect_err("wipe direction right must fail");
-        assert!(err.contains("direction") && err.contains("left"), "{err}");
+            .expect_err("wipe direction diagonal must fail");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(
+            err.contains("t1")
+                && err.contains("wipe")
+                && err.contains("direction=diagonal")
+                && err.contains("is not supported by the native exporter yet"),
+            "{err}"
+        );
+    }
 
-        let mut value = export_spec_fx_base();
-        export_spec_fx_add_transitions(
-            &mut value,
-            vec![export_spec_fx_transition(
-                "t1",
-                "clip-a",
-                "clip-b",
+    #[test]
+    fn export_specs_xfade_deviating_segmented_params_reject_by_name() {
+        // T2557: a segmented param deviating from its
+        // `param_support` default with no ffmpeg `xfade` equivalent
+        // rejects by name (kind + `param=value`) instead of
+        // silently dropping at export. At-default params on
+        // unmapped kinds keep the existing unmapped-kind reject.
+        let cases: Vec<(&str, serde_json::Value, &[&str])> = vec![
+            (
+                "pagePeel",
+                serde_json::json!({"corner": "bottomLeft"}),
+                &["t1", "pagePeel", "corner=bottomLeft", "corner", "bottomLeft"],
+            ),
+            (
+                "blinds",
+                serde_json::json!({"direction": "horizontal"}),
+                &["t1", "blinds", "direction=horizontal", "xfade"],
+            ),
+            // At the `blinds` default (`direction=vertical`): the
+            // param is unchanged, so the existing unmapped-kind
+            // reject applies.
+            (
+                "blinds",
+                serde_json::json!({"direction": "vertical"}),
+                &["t1", "blinds", "xfade"],
+            ),
+            (
+                "flip",
+                serde_json::json!({"axis": "vertical"}),
+                &["t1", "flip", "axis=vertical"],
+            ),
+            (
+                "splitReveal",
+                serde_json::json!({"orientation": "vertical"}),
+                &["t1", "splitReveal", "orientation=vertical"],
+            ),
+            // `push` has no `xfade` name (it must not silently
+            // render as `slideright`).
+            (
+                "push",
+                serde_json::json!({"direction": "right"}),
+                &["t1", "push", "direction=right"],
+            ),
+            // A segmented param on a kind that takes none.
+            (
+                "crossfade",
+                serde_json::json!({"direction": "right"}),
+                &["t1", "crossfade", "direction=right"],
+            ),
+            // Non-string param values reject by name too.
+            (
                 "wipe",
-                1.0,
-                serde_json::json!({"direction": "left", "holdDuration": 2.0}),
-            )],
-        );
-        let project = export_spec_fx_parse(value);
-        let (_, _, _, joins) =
-            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
-                .expect("wipe left (+ignored holdDuration) must extract");
-        assert_eq!(
-            joins[0].as_ref().expect("wipe join").transition,
-            "wipeleft"
-        );
+                serde_json::json!({"direction": 123}),
+                &["t1", "wipe", "direction=123"],
+            ),
+            // At the `inset` default (`corner=topLeft`): falls
+            // through to the existing unmapped-kind reject.
+            (
+                "inset",
+                serde_json::json!({"corner": "topLeft"}),
+                &["t1", "inset", "xfade"],
+            ),
+        ];
+        for (kind, params, needles) in cases {
+            let mut value = export_spec_fx_base();
+            export_spec_fx_add_transitions(
+                &mut value,
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", kind, 1.0, params)],
+            );
+            let project = export_spec_fx_parse(value);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("deviating segmented param must fail extraction");
+            assert!(err.starts_with("stage 'extract':"), "{err}");
+            for needle in needles {
+                assert!(err.contains(needle), "expected {needle:?} in: {err}");
+            }
+        }
     }
 
     #[test]
