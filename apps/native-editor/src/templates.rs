@@ -4142,6 +4142,7 @@ mod tests {
             project: model::Project {
             linked_compositions: None,
                 multicam_sources: Vec::new(),
+                masks: Vec::new(),
                 id: "base-project".to_string(),
                 name: "Base Project".to_string(),
                 created_at: 111,

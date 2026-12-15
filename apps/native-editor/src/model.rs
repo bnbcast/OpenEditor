@@ -244,6 +244,129 @@ fn sequences_none_or_empty(sequences: &Option<Vec<Sequence>>) -> bool {
     }
 }
 
+/// Lenient `Project.masks` deserializer (T2599 STOP A): absent is
+/// handled by `#[serde(default)]`; `null`/non-array yields empty
+/// and malformed entries drop per-entry, mirroring
+/// [`deserialize_lenient_multicam_sources`] instead of failing the
+/// whole load. An entry is malformed here when [`ProjectMask`]
+/// validation fails (non-string/missing `id`/`clipId`/`type`, a
+/// wrong-typed known scalar such as `feathering: "hot"`, ...).
+/// Nested salvage inside a kept entry mirrors the inspector's
+/// `Value` reader (`inspector::mask_entry_from_value`): malformed
+/// path points, handles and keyframes drop at their own level
+/// instead of taking the whole mask with them (see the
+/// `deserialize_lenient_*` helpers below and [`ProjectMask`]).
+fn deserialize_lenient_masks<'de, D>(deserializer: D) -> Result<Vec<ProjectMask>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<ProjectMask>(entry).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Lenient `ProjectMask.keyframes` deserializer (T2599): absent is
+/// handled by `#[serde(default)]`; `null`/non-array yields empty
+/// and malformed keyframes drop per-keyframe, mirroring the
+/// inspector skipping non-object/non-numeric-time keyframes
+/// (`inspector::mask_entry_from_value`) instead of dropping the
+/// whole mask. A keyframe is kept only when it carries the
+/// TS-required `id`/`time`/`path`/`easing` fields
+/// (`mask-engine.ts:45-50`); web writers always emit all four.
+fn deserialize_lenient_mask_keyframes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<MaskKeyframe>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<MaskKeyframe>(entry).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Lenient `BezierPath.points` deserializer (T2599): absent is
+/// handled by `#[serde(default)]`; `null`/non-array yields empty
+/// and malformed points drop per-point, mirroring the inspector
+/// (`points.iter().filter_map(mask_point_from_value)`,
+/// `inspector::mask_entry_from_value`) instead of dropping the
+/// whole mask.
+fn deserialize_lenient_bezier_points<'de, D>(
+    deserializer: D,
+) -> Result<Vec<BezierPoint>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<BezierPoint>(entry).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Lenient `BezierPoint.handle_in`/`handle_out` deserializer
+/// (T2599): absent is handled by `#[serde(default)]`;
+/// `null`/non-object/malformed handles yield `None`, mirroring the
+/// inspector dropping just the handle and keeping the point as a
+/// corner (`inspector::mask_point_from_value`) instead of dropping
+/// the point (or the mask).
+fn deserialize_lenient_mask_handle<'de, D>(deserializer: D) -> Result<Option<Point>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(v @ Value::Object(_)) => serde_json::from_value::<Point>(v).ok(),
+        _ => None,
+    })
+}
+
+/// Lenient `BezierPath` deserializer (T2599, for `ProjectMask.path`
+/// and `MaskKeyframe.path`): absent is handled by
+/// `#[serde(default)]`; `null`/non-object/malformed values yield
+/// the default empty closed path, mirroring the inspector reading
+/// a missing path as no points + `closed: true`
+/// (`inspector::mask_entry_from_value`) instead of dropping the
+/// enclosing mask/keyframe.
+fn deserialize_lenient_bezier_path<'de, D>(deserializer: D) -> Result<BezierPath, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(v @ Value::Object(_)) => {
+            serde_json::from_value::<BezierPath>(v).unwrap_or_default()
+        }
+        _ => BezierPath::default(),
+    })
+}
+
+/// Lenient `BezierPath.closed` deserializer (T2599):
+/// `null`/non-bool yields `true`, mirroring the inspector's
+/// `as_bool().unwrap_or(true)` (every web creator sets `closed`).
+fn deserialize_lenient_bezier_closed<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Bool(closed)) => closed,
+        _ => true,
+    })
+}
+
 /// Lenient `Clip.color_grading` deserializer (T2550): absent/`null`/
 /// non-object values yield `None`, and an object that fails
 /// [`ClipColorGrading`] validation (e.g. a wrong-typed known field)
@@ -548,8 +671,23 @@ pub struct Project {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub multicam_sources: Vec<MulticamSource>,
+    /// Typed project-level masks (`masks`, `types/project.ts:131`
+    /// `masks?: Mask[]`; web `Mask` in
+    /// `packages/core/src/video/mask-engine.ts:83-125` — see
+    /// [`ProjectMask`]). Empty on pre-mask projects and omitted on
+    /// serialize (`Vec::is_empty`), so files without the field are
+    /// unchanged. Lenient deserializer (T2599 STOP A):
+    /// `null`/non-array -> empty, malformed entries drop per-entry
+    /// instead of failing the whole load (the multicam posture).
+    #[serde(
+        default,
+        rename = "masks",
+        deserialize_with = "deserialize_lenient_masks",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub masks: Vec<ProjectMask>,
     /// Unknown project-level keys (e.g. `savedStyles`, `speakers`,
-    /// `adjustmentLayers`, `masks`, `effectPresets`, `creation`, plus
+    /// `adjustmentLayers`, `effectPresets`, `creation`, plus
     /// legacy `multicamGroups` — a different model from
     /// `multicamSources`, deliberately untyped, spec §2.1/§3.1) are
     /// preserved here until ported.
@@ -621,6 +759,219 @@ impl Project {
     pub fn sequence_for_nest_clip(&self, clip: &Clip) -> Option<&Sequence> {
         self.get_sequence(clip.nested_sequence_id()?)
     }
+
+    /// Masks stored for `clip_id`, in stored order (web
+    /// `MaskSection.tsx:98` reads `(project.masks ?? []).filter(
+    /// mask => mask.clipId === clipId)` — exact match, no trimming
+    /// or prefix semantics; combine modes are positional, so order
+    /// is part of the meaning). Pure. See also the free
+    /// [`masks_for_clip`] helper.
+    pub fn masks_for_clip(&self, clip_id: &str) -> Vec<&ProjectMask> {
+        self.masks
+            .iter()
+            .filter(|mask| mask.clip_id == clip_id)
+            .collect()
+    }
+}
+
+/// Masks stored for `clip_id` (T2599 STOP A): the free-function
+/// spelling of [`Project::masks_for_clip`] — exact `clipId` match
+/// (web `MaskSection.tsx:98`), in stored order. Pure.
+pub fn masks_for_clip(project: &Project, clip_id: &str) -> Vec<&ProjectMask> {
+    project.masks_for_clip(clip_id)
+}
+
+/// `ProjectMask`: one web `Mask` (`mask-engine.ts:83-125`), stored
+/// project-level on [`Project::masks`] (`types/project.ts:131`)
+/// with a `clipId` naming the clip it applies to — there is no
+/// mask field on [`Clip`]. The T2599 STOP A typed carrier
+/// replacing the former verbatim `extra["masks"]`; unknown keys at
+/// every level (mask, path, point, handle, keyframe) round-trip
+/// in the flattened `extra`s.
+///
+/// Defaults mirror the inspector's `Value` reader and the web
+/// fresh-mask values (`createEditorMask`,
+/// `apps/web/src/services/clip-masks.ts:25-26`): absent
+/// `feathering`/`expansion` -> `0`, absent `opacity` -> `1`,
+/// absent `inverted` -> `false`, absent `path` -> the default
+/// empty closed [`BezierPath`], absent `keyframes` -> empty (see
+/// [`deserialize_lenient_bezier_path`]). The optional web fields
+/// (`sourceClipId`, `matteSource`, `combine`, `appliesTo`, `space`)
+/// stay absent when absent — the inspector applies its semantic
+/// defaults at seed time (missing `combine` reads as intersect,
+/// `matteSource` as bounds, `appliesTo` as visibility), not at
+/// storage time — so a web file that omits them re-serialises
+/// without inventing keys. Union spellings (`type`, `matteSource`,
+/// `combine`, `appliesTo`, `space`, keyframe `easing`) are kept as
+/// verbatim `String`s (the `Keyframe.easing` precedent): an
+/// unknown future spelling round-trips here and is interpreted —
+/// unknown `type` drops, unknown `combine`/`matteSource`/
+/// `appliesTo` falls back — by the inspector's `from_web_str`
+/// readers. Values are stored raw: range clamping (feathering
+/// `0..=100`, expansion `-100..=100`, opacity `0..=1`, path
+/// fractions `0..=1`) belongs to the inspector's sanitize pass, as
+/// with [`ClipColorGrading`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMask {
+    pub id: String,
+    /// Clip this mask applies to (`Mask.clipId`).
+    pub clip_id: String,
+    /// `Mask.type`: `"shape" | "drawn" | "track-matte"` on web
+    /// (kept as its TS string spelling — see the struct docs).
+    #[serde(rename = "type")]
+    pub mask_type: String,
+    /// Mask path (`Mask.path`); absent reads as the default empty
+    /// closed path (see the struct docs).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bezier_path"
+    )]
+    pub path: BezierPath,
+    /// Feather width in px (`Mask.feathering`); `0` when absent.
+    #[serde(default)]
+    pub feathering: f64,
+    /// Whether the matte is inverted (`Mask.inverted`); `false`
+    /// when absent.
+    #[serde(default)]
+    pub inverted: bool,
+    /// Mask expansion in px (`Mask.expansion`); `0` when absent.
+    #[serde(default)]
+    pub expansion: f64,
+    /// Matte opacity `0..=1` (`Mask.opacity`); `1` when absent.
+    #[serde(default = "default_one")]
+    pub opacity: f64,
+    /// Path keyframes (`Mask.keyframes`); empty when absent.
+    /// Malformed keyframes drop per-keyframe (see
+    /// [`deserialize_lenient_mask_keyframes`]).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_mask_keyframes"
+    )]
+    pub keyframes: Vec<MaskKeyframe>,
+    /// Track-matte source clip id (`Mask.sourceClipId`); stored
+    /// verbatim (the inspector trims and treats blank as absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_clip_id: Option<String>,
+    /// Track-matte channel (`Mask.matteSource`):
+    /// `"alpha" | "luminance" | "bounds"` on web; absent stays
+    /// absent (the inspector reads it as `"bounds"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matte_source: Option<String>,
+    /// Combine mode against previous masks (`Mask.combine`):
+    /// `"add" | "subtract" | "intersect" | "difference"` on web;
+    /// absent stays absent (the inspector reads it as
+    /// `"intersect"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combine: Option<String>,
+    /// What the matte controls (`Mask.appliesTo`):
+    /// `"visibility" | "effects"` on web; absent stays absent (the
+    /// inspector reads it as `"visibility"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to: Option<String>,
+    /// Path space (`Mask.space`): `"source"` on web when the path
+    /// lives on the clip's decoded picture; absent/Unset stays
+    /// absent (monitor space).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    /// Unknown mask keys (newer web writers) are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `BezierPath` from `mask-engine.ts:11-14` (`Mask.path` and
+/// `MaskKeyframe.path`): `points` in composition fractions plus
+/// whether the path closes. Absent `points` -> empty, absent/
+/// non-bool `closed` -> `true` (every web creator sets it),
+/// mirroring the inspector's reader; malformed points drop
+/// per-point (see [`deserialize_lenient_bezier_points`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BezierPath {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bezier_points"
+    )]
+    pub points: Vec<BezierPoint>,
+    /// `true` when absent/non-bool (see the struct docs).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_lenient_bezier_closed"
+    )]
+    pub closed: bool,
+    /// Unknown path keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for BezierPath {
+    /// The inspector's missing-path reading: no points, closed.
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            closed: true,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// `BezierPoint` from `mask-engine.ts:6-9`: a path point
+/// (`x`/`y` composition fractions) plus optional bezier handles
+/// (`handleIn`/`handleOut`, each a plain `{x, y}` [`Point`];
+/// absent on corner points). A malformed handle drops just the
+/// handle (see [`deserialize_lenient_mask_handle`]); a point with
+/// non-numeric/missing `x`/`y` drops per-point (see
+/// [`deserialize_lenient_bezier_points`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BezierPoint {
+    pub x: f64,
+    pub y: f64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_mask_handle",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handle_in: Option<Point>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_mask_handle",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handle_out: Option<Point>,
+    /// Unknown point keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `MaskKeyframe` from `mask-engine.ts:45-50`: one animated path
+/// state at `time` (seconds) — the full path travels with the
+/// keyframe (web writers emit all four fields, e.g. `easing:
+/// "linear"` in `object-mask/keyframes.ts:22`), unlike the
+/// inspector snapshot which carries times only. Absent `path`
+/// reads as the default empty closed [`BezierPath`] (see
+/// [`deserialize_lenient_bezier_path`]); a keyframe missing
+/// `id`/`time`/`easing` (or with them wrong-typed) drops at its
+/// own level (see [`deserialize_lenient_mask_keyframes`]) — the
+/// one divergence from the inspector's `Value` reader, which
+/// keeps even a bare `{time}` keyframe's time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskKeyframe {
+    pub id: String,
+    /// Timeline seconds.
+    pub time: f64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bezier_path"
+    )]
+    pub path: BezierPath,
+    /// `"linear" | "ease-in" | "ease-out" | "ease-in-out"` on web
+    /// (kept as its TS string spelling).
+    pub easing: String,
+    /// Unknown keyframe keys are preserved here.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// `Sequence` from `types/project.ts:98-112`: a named timeline + its
@@ -4584,5 +4935,392 @@ mod tests {
         assert_eq!(clip.nested_sequence_id(), None);
         clip.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
         assert_eq!(clip.nested_sequence_id(), Some("seq-2"));
+    }
+
+    // T2599 STOP A mask carrier tests. Web shape: `Mask`
+    // (`mask-engine.ts:83-125`) + `BezierPath`/`BezierPoint`
+    // (`mask-engine.ts:1-14`) + `MaskKeyframe`
+    // (`mask-engine.ts:45-50`), stored project-level
+    // (`types/project.ts:131` `masks?: Mask[]`, read per clip by
+    // `MaskSection.tsx:98`). Defaults mirror the inspector reader
+    // (`inspector::mask_entry_from_value`).
+    fn project_json_with_masks(masks: Value) -> Value {
+        let mut document = serde_json::to_value(test_project()).expect("serialize base");
+        document
+            .as_object_mut()
+            .expect("project object")
+            .insert("masks".to_string(), masks);
+        document
+    }
+
+    fn project_with_masks(masks: Value) -> Project {
+        serde_json::from_value(project_json_with_masks(masks))
+            .expect("project with masks must parse")
+    }
+
+    /// Web-fixture masks: a full shape mask for `clip-1` (handles,
+    /// keyframe paths/easing, unknown keys at every level), a
+    /// track-matte mask for `clip-1`, and one mask for `clip-2`.
+    fn web_fixture_masks() -> Value {
+        serde_json::json!([
+            {
+                "id": "mask-1",
+                "clipId": "clip-1",
+                "type": "shape",
+                "path": {
+                    "closed": true,
+                    "futurePathField": "p1",
+                    "points": [
+                        { "x": 0.25, "y": 0.25, "futurePointField": 1 },
+                        {
+                            "x": 0.75, "y": 0.25,
+                            "handleIn": { "x": 0.5, "y": 0.125, "futureHandleField": true },
+                            "handleOut": { "x": 0.625, "y": 0.375 }
+                        },
+                        { "x": 0.75, "y": 0.75 }
+                    ]
+                },
+                "feathering": 12,
+                "inverted": true,
+                "expansion": -5,
+                "opacity": 0.75,
+                "combine": "subtract",
+                "appliesTo": "effects",
+                "futureMaskField": { "x": 1 },
+                "keyframes": [
+                    {
+                        "id": "k2", "time": 2.5, "easing": "ease-in-out",
+                        "futureKeyframeField": 2,
+                        "path": { "closed": false, "points": [{ "x": 0.5, "y": 0.5 }] }
+                    },
+                    {
+                        "id": "k1", "time": 0.5, "easing": "linear",
+                        "path": { "closed": true, "points": [] }
+                    }
+                ]
+            },
+            {
+                "id": "mask-2",
+                "clipId": "clip-1",
+                "type": "track-matte",
+                "sourceClipId": "clip-9",
+                "matteSource": "alpha",
+                "space": "source",
+                "path": { "points": [], "closed": true },
+                "feathering": 0,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            },
+            {
+                "id": "mask-other",
+                "clipId": "clip-2",
+                "type": "drawn",
+                "path": { "points": [{ "x": 0.5, "y": 0.5 }], "closed": true },
+                "feathering": 3,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            }
+        ])
+    }
+
+    #[test]
+    fn project_masks_web_fixture_round_trips_typed() {
+        let project = project_with_masks(web_fixture_masks());
+
+        assert_eq!(project.masks.len(), 3);
+        let first = &project.masks[0];
+        assert_eq!(first.id, "mask-1");
+        assert_eq!(first.clip_id, "clip-1");
+        assert_eq!(first.mask_type, "shape");
+        assert!(first.path.closed);
+        assert_eq!(
+            first.path.extra.get("futurePathField"),
+            Some(&serde_json::json!("p1"))
+        );
+        assert_eq!(first.path.points.len(), 3);
+        assert_eq!(
+            first.path.points[0].extra.get("futurePointField"),
+            Some(&serde_json::json!(1))
+        );
+        let smooth = &first.path.points[1];
+        assert_eq!((smooth.x, smooth.y), (0.75, 0.25));
+        let handle_in = smooth.handle_in.as_ref().expect("handleIn present");
+        assert_eq!((handle_in.x, handle_in.y), (0.5, 0.125));
+        assert_eq!(
+            handle_in.extra.get("futureHandleField"),
+            Some(&serde_json::json!(true))
+        );
+        let handle_out = smooth.handle_out.as_ref().expect("handleOut present");
+        assert_eq!((handle_out.x, handle_out.y), (0.625, 0.375));
+        assert!(smooth.handle_in.is_some() && smooth.handle_out.is_some());
+        assert!(first.path.points[0].handle_in.is_none());
+        assert!(first.path.points[0].handle_out.is_none());
+        assert_eq!(first.feathering, 12.0);
+        assert!(first.inverted);
+        assert_eq!(first.expansion, -5.0);
+        assert_eq!(first.opacity, 0.75);
+        assert_eq!(first.combine.as_deref(), Some("subtract"));
+        assert_eq!(first.applies_to.as_deref(), Some("effects"));
+        assert_eq!(first.source_clip_id, None);
+        assert_eq!(first.matte_source, None);
+        assert_eq!(first.space, None);
+        assert_eq!(
+            first.extra.get("futureMaskField"),
+            Some(&serde_json::json!({"x": 1}))
+        );
+        // Keyframe paths/easing travel verbatim (the inspector
+        // snapshot carries times only; the carrier keeps all).
+        assert_eq!(first.keyframes.len(), 2);
+        let kf = &first.keyframes[0];
+        assert_eq!(kf.id, "k2");
+        assert_eq!(kf.time, 2.5);
+        assert_eq!(kf.easing, "ease-in-out");
+        assert!(!kf.path.closed);
+        assert_eq!(kf.path.points.len(), 1);
+        assert_eq!((kf.path.points[0].x, kf.path.points[0].y), (0.5, 0.5));
+        assert_eq!(
+            kf.extra.get("futureKeyframeField"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(first.keyframes[1].easing, "linear");
+
+        let matte = &project.masks[1];
+        assert_eq!(matte.mask_type, "track-matte");
+        assert_eq!(matte.source_clip_id.as_deref(), Some("clip-9"));
+        assert_eq!(matte.matte_source.as_deref(), Some("alpha"));
+        assert_eq!(matte.space.as_deref(), Some("source"));
+        assert_eq!(matte.combine, None);
+
+        // Named field wins over the flattened `extra` (no
+        // duplicate key on re-serialize).
+        assert!(!project.extra.contains_key("masks"));
+        let json = serde_json::to_string(&project).expect("serialize project");
+        assert_eq!(
+            json.matches("\"masks\"").count(),
+            1,
+            "masks must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        let masks = value["masks"].as_array().expect("masks array");
+        assert_eq!(masks.len(), 3);
+        assert_eq!(masks[0]["type"], serde_json::json!("shape"));
+        assert_eq!(masks[0]["clipId"], serde_json::json!("clip-1"));
+        assert_eq!(masks[0]["feathering"].as_f64(), Some(12.0));
+        assert_eq!(masks[0]["expansion"].as_f64(), Some(-5.0));
+        assert_eq!(masks[0]["opacity"].as_f64(), Some(0.75));
+        assert_eq!(masks[0]["inverted"], serde_json::json!(true));
+        assert_eq!(masks[0]["combine"], serde_json::json!("subtract"));
+        assert_eq!(masks[0]["appliesTo"], serde_json::json!("effects"));
+        assert_eq!(masks[0]["path"]["points"][1]["handleIn"]["x"].as_f64(), Some(0.5));
+        assert_eq!(masks[0]["path"]["points"][1]["handleIn"]["y"].as_f64(), Some(0.125));
+        assert_eq!(
+            masks[0]["path"]["points"][1]["handleIn"]["futureHandleField"],
+            serde_json::json!(true)
+        );
+        assert_eq!(masks[0]["path"]["points"][1]["handleOut"]["y"].as_f64(), Some(0.375));
+        assert_eq!(masks[0]["keyframes"][0]["easing"], serde_json::json!("ease-in-out"));
+        assert_eq!(masks[0]["keyframes"][0]["path"]["closed"], serde_json::json!(false));
+        assert_eq!(masks[0]["keyframes"][0]["path"]["points"][0]["x"].as_f64(), Some(0.5));
+        assert_eq!(masks[0]["futureMaskField"]["x"], serde_json::json!(1));
+        assert_eq!(masks[0]["path"]["futurePathField"], serde_json::json!("p1"));
+        assert_eq!(masks[1]["matteSource"], serde_json::json!("alpha"));
+        assert_eq!(masks[1]["sourceClipId"], serde_json::json!("clip-9"));
+        assert_eq!(masks[1]["space"], serde_json::json!("source"));
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_without_masks_stays_empty_and_omitted() {
+        // Old JSON (no `masks` key, as in `test_project()`): typed
+        // field is empty and re-serialize omits the key, so
+        // existing fixture bytes are unchanged.
+        let project = test_project();
+        assert!(project.masks.is_empty());
+        let value = serde_json::to_value(&project).expect("serialize project");
+        assert!(
+            value.as_object().expect("project object").get("masks").is_none(),
+            "empty masks must be omitted: {value}"
+        );
+
+        // Lenient load (T2599): null / non-array / empty /
+        // malformed-only values all read as empty, never fail the
+        // load, never land in `extra`, and never re-invent the key.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{ "bogus": true }]),
+        ] {
+            let parsed = project_with_masks(bad.clone());
+            assert!(parsed.masks.is_empty(), "bad value {bad} must read empty");
+            assert!(!parsed.extra.contains_key("masks"), "bad value {bad}");
+            let out = serde_json::to_value(&parsed).expect("serialize parsed");
+            assert!(
+                out.as_object().expect("project object").get("masks").is_none(),
+                "bad value {bad} must not re-invent the key: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_masks_lenient_bad_entries_drop_per_level() {
+        // Top level: entries failing `ProjectMask` validation drop
+        // per-entry (missing/wrong-typed `id`/`clipId`/`type`, a
+        // wrong-typed known scalar) instead of failing the load.
+        // Nested level mirrors the inspector: a malformed point,
+        // handle or keyframe drops at its own level only.
+        let project = project_with_masks(serde_json::json!([
+            42,
+            "junk",
+            { "bogus": true },
+            { "clipId": "clip-1", "type": "shape" },
+            { "id": "no-clip", "type": "shape" },
+            { "id": "no-type", "clipId": "clip-1" },
+            { "id": 7, "clipId": "clip-1", "type": "shape" },
+            { "id": "bad-feather", "clipId": "clip-1", "type": "shape",
+              "feathering": "hot" },
+            {
+                "id": "keep-salvage", "clipId": "clip-1", "type": "drawn",
+                "path": {
+                    "closed": true,
+                    "points": [
+                        { "x": 0.25, "y": 0.25 },
+                        { "x": "bad", "y": 0.5 },
+                        { "x": 0.75, "y": 0.5, "handleIn": { "x": "bad" } }
+                    ]
+                },
+                "keyframes": [
+                    { "id": "k1", "time": 0.5, "easing": "linear",
+                      "path": { "points": [], "closed": true } },
+                    { "id": "bad-time", "time": "soon", "easing": "linear",
+                      "path": { "points": [], "closed": true } },
+                    42,
+                    { "id": "k2", "time": 1.25, "easing": "ease-out",
+                      "path": { "points": [{ "x": 0.5, "y": 0.5 }], "closed": true } }
+                ]
+            },
+            { "id": "keep-minimal", "clipId": "clip-2", "type": "shape" }
+        ]));
+
+        let ids: Vec<&str> = project.masks.iter().map(|mask| mask.id.as_str()).collect();
+        assert_eq!(ids, ["keep-salvage", "keep-minimal"]);
+        let salvage = &project.masks[0];
+        // Malformed point dropped; malformed handle dropped with
+        // its point kept as a corner (inspector salvage).
+        assert_eq!(salvage.path.points.len(), 2);
+        assert_eq!((salvage.path.points[1].x, salvage.path.points[1].y), (0.75, 0.5));
+        assert_eq!(salvage.path.points[1].handle_in, None);
+        // Malformed keyframes dropped; good ones kept in order.
+        let kf_ids: Vec<&str> = salvage
+            .keyframes
+            .iter()
+            .map(|keyframe| keyframe.id.as_str())
+            .collect();
+        assert_eq!(kf_ids, ["k1", "k2"]);
+
+        // Dropped entries/points/keyframes stay dropped on
+        // re-serialize/re-parse.
+        let json = serde_json::to_string(&project).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_masks_partial_defaults_mirror_inspector() {
+        // Minimal mask (`id`/`clipId`/`type` only): absent fields
+        // fill the inspector/web fresh-mask defaults
+        // (`mask_entry_from_value` + `clip-masks.ts:25-26`).
+        let project = project_with_masks(serde_json::json!([
+            { "id": "m-min", "clipId": "clip-1", "type": "drawn" }
+        ]));
+        let mask = &project.masks[0];
+        assert_eq!(mask.path, BezierPath::default());
+        assert!(mask.path.points.is_empty());
+        assert!(mask.path.closed);
+        assert_eq!(mask.feathering, 0.0);
+        assert!(!mask.inverted);
+        assert_eq!(mask.expansion, 0.0);
+        assert_eq!(mask.opacity, 1.0);
+        assert!(mask.keyframes.is_empty());
+        // Optional web fields stay absent (inspector semantic
+        // defaults are seed-time, not storage-time).
+        assert_eq!(mask.source_clip_id, None);
+        assert_eq!(mask.matte_source, None);
+        assert_eq!(mask.combine, None);
+        assert_eq!(mask.applies_to, None);
+        assert_eq!(mask.space, None);
+
+        let value = serde_json::to_value(&project).expect("serialize project");
+        let stored = &value["masks"][0];
+        let stored = stored.as_object().expect("mask object");
+        assert_eq!(stored["feathering"].as_f64(), Some(0.0));
+        assert_eq!(stored["expansion"].as_f64(), Some(0.0));
+        assert_eq!(stored["opacity"].as_f64(), Some(1.0));
+        assert_eq!(stored["inverted"], serde_json::json!(false));
+        assert_eq!(stored["path"]["closed"], serde_json::json!(true));
+        assert_eq!(stored["path"]["points"], serde_json::json!([]));
+        assert_eq!(stored["keyframes"], serde_json::json!([]));
+        for key in ["sourceClipId", "matteSource", "combine", "appliesTo", "space"] {
+            assert!(!stored.contains_key(key), "absent {key} must stay absent: {stored:?}");
+        }
+
+        // Present-but-partial path/keyframe: missing `closed`
+        // fills `true`; a keyframe without `path` fills the
+        // default empty closed path.
+        let project = project_with_masks(serde_json::json!([{
+            "id": "m-partial", "clipId": "clip-1", "type": "shape",
+            "path": { "points": [{ "x": 0.5, "y": 0.25 }] },
+            "keyframes": [{ "id": "k1", "time": 0.5, "easing": "linear" }]
+        }]));
+        let mask = &project.masks[0];
+        assert!(mask.path.closed);
+        assert_eq!(mask.path.points.len(), 1);
+        assert_eq!(mask.keyframes[0].path, BezierPath::default());
+
+        // Direct `BezierPath` parse: `{}` reads empty + closed.
+        let path: BezierPath =
+            serde_json::from_str("{}").expect("empty path object must parse");
+        assert_eq!(path, BezierPath::default());
+    }
+
+    #[test]
+    fn masks_for_clip_filters_exact_clip_id() {
+        let project = project_with_masks(web_fixture_masks());
+
+        // Method and free helper agree; matching is exact.
+        let for_clip_1: Vec<&str> = project
+            .masks_for_clip("clip-1")
+            .iter()
+            .map(|mask| mask.id.as_str())
+            .collect();
+        assert_eq!(for_clip_1, ["mask-1", "mask-2"]);
+        let via_free: Vec<&str> = masks_for_clip(&project, "clip-1")
+            .iter()
+            .map(|mask| mask.id.as_str())
+            .collect();
+        assert_eq!(via_free, for_clip_1);
+        let for_clip_2: Vec<&str> = project
+            .masks_for_clip("clip-2")
+            .iter()
+            .map(|mask| mask.id.as_str())
+            .collect();
+        assert_eq!(for_clip_2, ["mask-other"]);
+        // No prefix/substring semantics, unknown/empty ids miss.
+        assert!(project.masks_for_clip("clip").is_empty());
+        assert!(project.masks_for_clip("clip-1 ").is_empty());
+        assert!(project.masks_for_clip("missing").is_empty());
+        assert!(masks_for_clip(&project, "").is_empty());
+        // No masks at all: empty, never a panic.
+        assert!(test_project().masks_for_clip("clip-1").is_empty());
+        assert!(masks_for_clip(&test_project(), "clip-1").is_empty());
     }
 }

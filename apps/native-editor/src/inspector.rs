@@ -198,32 +198,38 @@
 //! mirroring the web Effects-tab "Masking" section
 //! (`EffectsTab.tsx:314-318` -> `MaskSection.tsx`, with
 //! `MaskPenControls.tsx` / `ObjectMaskControls.tsx` per mask).
-//! Read-first verdict: there is NO typed native mask carrier —
-//! `model::Clip` has no mask field and `model::Project::masks`
-//! (`types/project.ts:131`; web `Mask` in
-//! `packages/core/src/video/mask-engine.ts:83-125`) is kept verbatim
-//! in `model::Project::extra` (`model.rs:466-472`), while
+//! Read-first verdict (T2599; typed carrier landed T2604):
+//! `model::Clip` has no mask field — masks are project-level
+//! (`model::Project::masks`, the typed carrier for
+//! `types/project.ts:131`; web `Mask` in
+//! `packages/core/src/video/mask-engine.ts:83-125`) — while
 //! `from_model_clip*` receives only a clip. So, following the
 //! multicam/loudness precedents: `from_model_clip*` seeds an
 //! *unresolved* snapshot via [`mask_props_from_model_clip`] (the
 //! section then shows an honest unavailable note);
 //! [`ClipPropsView::new`] has no clip and stays `None`. The app host
 //! (STOP-reported hunk) resolves it in `reconcile_inspector` with
-//! [`mask_props_from_model_project`], which parses the stored
-//! project-level `masks` array filtered by `clipId` (the web
-//! `MaskSection.tsx:98` read). The section is READ-ONLY — a points /
-//! feather / invert / combine / target readout with no editors —
-//! because no native write-back or preview matte exists to honour
-//! an edit: `preview.rs` grabs frames through `crop_filter_string`
-//! plus the effects chain only (no mask matte, alphamerge or
-//! similar filter string), `effects.rs` effect params carry no
-//! mask scoping, and `Clip::object_removal` is an opaque value the
-//! export stage explicitly refuses (`export.rs` extract stage).
+//! [`mask_props_from_model_project`], which maps the typed carrier
+//! entries for the clip (`masks_for_clip`, the web
+//! `MaskSection.tsx:98` filter) through [`mask_entry_from_typed`]
+//! — always `Some(resolved)` now that the carrier is an
+//! always-present `Vec` (an empty carrier is resolved-empty, not
+//! absent); the legacy [`mask_props_from_project_masks`] `Value`
+//! reader stays for untyped callers/tests. The section is
+//! READ-ONLY — a points / feather / invert / combine / target
+//! readout with no editors — because no native write-back or
+//! preview matte exists to honour an edit: `preview.rs` grabs
+//! frames through `crop_filter_string` plus the effects chain only
+//! (no mask matte, alphamerge or similar filter string),
+//! `effects.rs` effect params carry no mask scoping, and
+//! `Clip::object_removal` is an opaque value the export stage
+//! explicitly refuses (`export.rs` extract stage).
 //! [`ClipPropsView::apply_to_model_clip`] never writes the snapshot
 //! back and neither `changed_fields` list reports it; the pure
-//! [`mask_props_differ_from_project_masks`] diff is the seam a
-//! future editable slice (once `model::Project` grows a typed
-//! `masks` carrier — see the STOP report) would apply through.
+//! diffs ([`mask_props_differ_from_project_masks`] over a `Value`,
+//! [`mask_props_differ_from_typed_masks`] over the typed carrier)
+//! are the seam a future editable slice (preview matte first)
+//! would apply through.
 //! Tracking audit (T2599, no UI added): `MotionTrackingSection` /
 //! `PlanarTrackingSection` (web `EffectsTab.tsx:274-285`) run on
 //! bridge jobs (`motion-tracking-bridge` / `planar-track-bridge`:
@@ -520,12 +526,12 @@ pub const LOUDNESS_NOT_MEASURED_LABEL: &str = "Not measured";
 pub const LOUDNESS_APPLY_NOTE: &str =
     "Loudness target + readouts are view-only — not saved to the clip model; measuring decodes the clip's audio in the app (loudnorm) and seeds the readout here";
 /// Honest scope note shown in the Masking section (T2599): masks
-/// are stored at project level (`Project.masks`, kept verbatim in
-/// `model::Project::extra` until a typed carrier lands — there is
-/// no mask field on `model::Clip`), and neither preview nor the
-/// effects chain applies a matte natively yet, so the section is a
-/// read-only readout of the seeded snapshot: it edits nothing,
-/// saves nothing, and `apply_to_model_clip` never writes it (see
+/// are stored at project level (the typed `Project.masks`
+/// carrier — there is no mask field on `model::Clip`), and
+/// neither preview nor the effects chain applies a matte natively
+/// yet, so the section is a read-only readout of the seeded
+/// snapshot: it edits nothing, saves nothing, and
+/// `apply_to_model_clip` never writes it (see
 /// [`ClipPropsView::masks`]).
 pub const MASK_APPLY_NOTE: &str =
     "Masks live at project level (not on this clip) and no native preview matte applies them yet — this readout is view-only and edits save nowhere";
@@ -1977,36 +1983,37 @@ pub struct ClipPropsView {
     /// visual kinds when `Some` (see [`render_inspector`], after
     /// Crop).
     ///
-    /// Seeding verdict (read-first, T2599): there is no typed
-    /// native mask carrier to read — `model::Clip` has no mask
-    /// field, and web masks are project-level
-    /// (`Project.masks?: Mask[]`, `types/project.ts:131`; one
-    /// `Mask` per entry with a `clipId`,
-    /// `packages/core/src/video/mask-engine.ts:83-125`), which the
-    /// native model keeps verbatim in `model::Project::extra`
-    /// ("`masks` … preserved here until ported", `model.rs:466`).
-    /// `from_model_clip*` receives only a clip, so it seeds an
-    /// *unresolved* snapshot via [`mask_props_from_model_clip`]
-    /// (empty list, [`resolved`](MaskProps::resolved) `false` — the
-    /// section honestly shows the unavailable note), exactly the
-    /// multicam tag-only pattern (T2505). Callers holding the
-    /// project (the app host, in `reconcile_inspector` —
-    /// STOP-reported hunk) replace it with the resolved snapshot
-    /// from [`mask_props_from_model_project`], which parses the
-    /// stored `extra["masks"]` array filtered by this clip's id.
+    /// Seeding verdict (read-first, T2599; typed carrier
+    /// T2604): `model::Clip` has no mask field — web masks are
+    /// project-level (`Project.masks?: Mask[]`,
+    /// `types/project.ts:131`; one `Mask` per entry with a
+    /// `clipId`, `packages/core/src/video/mask-engine.ts:83-125`),
+    /// carried natively by the typed `model::Project::masks`
+    /// carrier. `from_model_clip*` receives only a clip, so it
+    /// seeds an *unresolved* snapshot via
+    /// [`mask_props_from_model_clip`] (empty list,
+    /// [`resolved`](MaskProps::resolved) `false` — the section
+    /// honestly shows the unavailable note), exactly the multicam
+    /// tag-only pattern (T2505). Callers holding the project (the
+    /// app host, in `reconcile_inspector` — STOP-reported hunk)
+    /// replace it with the resolved snapshot from
+    /// [`mask_props_from_model_project`], which maps the typed
+    /// carrier entries filtered by this clip's id — always
+    /// `Some(resolved)` (an empty carrier is resolved-empty).
     ///
     /// Read-only seam (unlike [`multicam`](Self::multicam) /
     /// [`crop`](Self::crop), whose snapshots edit view state for
     /// the app to apply): the Masking section renders labels only.
     /// `apply_to_model_clip` deliberately does not write the
-    /// snapshot anywhere (`model::Project::extra["masks"]` — and
-    /// every other mask-adjacent clip field — is preserved
-    /// untouched) and neither `changed_fields` list reports it, so
-    /// a seeded snapshot never dirties the view; `refreshed_from_model`
+    /// snapshot anywhere (`model::Project::masks` — and every
+    /// other mask-adjacent clip field — is preserved untouched)
+    /// and neither `changed_fields` list reports it, so a seeded
+    /// snapshot never dirties the view; `refreshed_from_model`
     /// likewise preserves it untouched. Editing needs first a
-    /// typed model carrier and a native preview matte (neither
-    /// exists — see the module docs); the pure diff seam for that
-    /// future apply is [`mask_props_differ_from_project_masks`].
+    /// native preview matte (see the module docs); the pure diff
+    /// seams for that future apply are
+    /// [`mask_props_differ_from_project_masks`] (legacy `Value`)
+    /// and [`mask_props_differ_from_typed_masks`] (typed carrier).
     /// Sanitized by [`sanitize`](Self::sanitize) via
     /// [`sanitize_mask_props`] (web ranges: feathering `0..=100` px,
     /// expansion `-100..=100` px, opacity `0..=1`, path fractions
@@ -2614,10 +2621,10 @@ impl ClipPropsView {
             // from the source media item's measured `LoudnormStats`.
             loudness: loudness_props_from_model_clip(clip),
             // Mask snapshot (T2599): seeded *unresolved* here —
-            // masks are project-level data (`Project.masks`, kept
-            // verbatim in `Project::extra`) and this context has
-            // no project to read them from; the app host resolves
-            // it via `mask_props_from_model_project` (see `masks`).
+            // masks are project-level data (the typed
+            // `Project.masks` carrier) and this context has no
+            // project to read them from; the app host resolves it
+            // via `mask_props_from_model_project` (see `masks`).
             masks: mask_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
@@ -2783,10 +2790,10 @@ impl ClipPropsView {
     /// [`CropProps::to_model_crop_option`] at its boundary (see that
     /// field). [`masks`](Self::masks) is likewise not written
     /// (T2599 seam, read-only): masks live at project level in
-    /// `model::Project::extra["masks"]`, which this adapter cannot
-    /// reach (it takes only `&mut model::Clip`) — the stored array
-    /// is preserved untouched and the section edits nothing to
-    /// apply yet (see that field). All other
+    /// the typed `model::Project::masks` carrier, which this
+    /// adapter cannot reach (it takes only `&mut model::Clip`) —
+    /// the stored carrier is preserved untouched and the section
+    /// edits nothing to apply yet (see that field). All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -4672,10 +4679,9 @@ impl MaskMatteSource {
 /// One mask of a clip (T2599): the read-only snapshot spelling of
 /// one web `Mask` (`mask-engine.ts:83-125`). Keyframe *paths* are
 /// not carried — only their times ([`keyframe_times`](Self::keyframe_times)) —
-/// because the snapshot is a readout until a typed model carrier
-/// exists to round-trip full `MaskKeyframe`s (see
-/// [`ClipPropsView::masks`]); the stored values stay lossless in
-/// `model::Project::extra` in the meantime.
+/// because the snapshot is a readout; the full `MaskKeyframe`s
+/// stay lossless in the typed `model::Project::masks` carrier
+/// (see [`ClipPropsView::masks`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskEntryProps {
     /// Stored mask id (`Mask.id`), trimmed; never blank after
@@ -4764,8 +4770,10 @@ pub struct MaskProps {
     /// project masks (`true`) or are an unseeded placeholder
     /// (`false` — `from_model_clip*` has no project). The section
     /// shows an honest unavailable note and no readout while
-    /// `false`, and [`mask_props_differ_from_project_masks`] never
-    /// reports a diff for one (the multicam unresolved rule).
+    /// `false`, and neither mask differ
+    /// ([`mask_props_differ_from_project_masks`] /
+    /// [`mask_props_differ_from_typed_masks`]) ever reports a diff
+    /// for one (the multicam unresolved rule).
     pub resolved: bool,
 }
 
@@ -5082,19 +5090,134 @@ pub fn mask_props_from_project_masks(
     Some(props)
 }
 
-/// Mask snapshot for a model clip against its project (T2599) —
-/// the app host's seeding convenience over
-/// [`mask_props_from_project_masks`]: reads the stored array from
-/// `project.extra["masks"]` (where the native model keeps the web
-/// project-level `masks` verbatim until a typed carrier lands,
-/// `model.rs:466-472`) and filters it by `clip.id`. `None` when
-/// the project carries no stored masks array. Pure: reads
+/// Map one typed [`model::ProjectMask`] into a sanitized
+/// [`MaskEntryProps`] (T2604) — the typed counterpart of
+/// [`mask_entry_from_value`], shared by
+/// [`mask_props_from_model_project`] and
+/// [`mask_props_differ_from_typed_masks`]. `None` — the entry does
+/// not seed — when the id is blank after trimming or `mask_type`
+/// is not one of the three web spellings (see
+/// [`MaskKind::from_web_str`]), exactly the `Value` reader's drop
+/// rule. Every other fallback is also the `Value` reader's, applied
+/// to the typed values: `combine`/`matteSource`/`appliesTo` go
+/// through their `from_web_str` readers with the
+/// intersect/bounds/visibility fallbacks when absent or unknown,
+/// `space == "source"` sets `source_space`, the track-matte source
+/// id is trimmed (blank becomes `None`), and path points map
+/// `{x, y}` plus `handleIn`/`handleOut` (`model::Point`s) into
+/// [`MaskPointProps`]. The typed carrier has already defaulted the
+/// plain scalars at parse time (feathering/expansion `0`, opacity
+/// `1`, `inverted` `false`, closed empty path, no keyframes), so
+/// absent web optionals arrive here already at the fresh-mask
+/// values and only the semantic optionals above need fallbacks.
+/// `keyframe_times` carries only `time` values (paths/easing stay
+/// in the typed carrier); the sanitize pass keeps finite
+/// non-negative times and sorts ascending, dropping the rest.
+/// Malformed points/handles/keyframes never reach this fn — the
+/// model's lenient deserializers already dropped them per-level
+/// (so a bare `{time}` keyframe, which the `Value` reader keeps,
+/// is gone before seeding). Pure: reads `mask` only.
+pub fn mask_entry_from_typed(mask: &model::ProjectMask) -> Option<MaskEntryProps> {
+    let id = mask.id.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = MaskKind::from_web_str(&mask.mask_type)?;
+    let points: Vec<MaskPointProps> = mask
+        .path
+        .points
+        .iter()
+        .map(|point| MaskPointProps {
+            x: point.x as f32,
+            y: point.y as f32,
+            handle_in: point
+                .handle_in
+                .as_ref()
+                .map(|handle| (handle.x as f32, handle.y as f32)),
+            handle_out: point
+                .handle_out
+                .as_ref()
+                .map(|handle| (handle.x as f32, handle.y as f32)),
+        })
+        .collect();
+    let mut entry = MaskEntryProps {
+        id,
+        kind,
+        points,
+        closed: mask.path.closed,
+        feathering: mask.feathering as f32,
+        inverted: mask.inverted,
+        expansion: mask.expansion as f32,
+        opacity: mask.opacity as f32,
+        keyframe_times: mask.keyframes.iter().map(|keyframe| keyframe.time).collect(),
+        source_clip_id: mask
+            .source_clip_id
+            .as_deref()
+            .map(|source| source.trim().to_string())
+            .filter(|source| !source.is_empty()),
+        matte_source: mask
+            .matte_source
+            .as_deref()
+            .and_then(MaskMatteSource::from_web_str)
+            .unwrap_or(MaskMatteSource::Bounds),
+        combine: mask
+            .combine
+            .as_deref()
+            .and_then(MaskCombineMode::from_web_str)
+            .unwrap_or(MaskCombineMode::Intersect),
+        applies_to: mask
+            .applies_to
+            .as_deref()
+            .and_then(MaskTarget::from_web_str)
+            .unwrap_or(MaskTarget::Visibility),
+        source_space: mask
+            .space
+            .as_deref()
+            .map(|space| space == "source")
+            .unwrap_or(false),
+    };
+    sanitize_mask_entry(&mut entry);
+    Some(entry)
+}
+
+/// Mask snapshot for a model clip against its project (T2599,
+/// typed carrier T2604) — the app host's seeding convenience: maps
+/// the typed [`model::Project::masks`] entries for `clip_id`
+/// ([`model::Project::masks_for_clip`], exact `clipId` match, in
+/// stored order) through [`mask_entry_from_typed`] (unknown `type`
+/// entries are dropped, never guessed at) and sanitizes. The
+/// legacy [`mask_props_from_project_masks`] reader over a raw
+/// `Value` stays for tests/callers holding untyped JSON.
+///
+/// Semantic change (T2604) vs the former `project.extra["masks"]`
+/// reader: that path returned `None` when the project carried no
+/// stored array (or a non-array), so the caller kept whatever the
+/// view carried (the unresolved placeholder from
+/// `from_model_clip*`). The typed carrier is an always-present
+/// `Vec` — empty on pre-mask projects — so this fn now ALWAYS
+/// returns `Some` with
+/// [`resolved`](MaskProps::resolved) `true`: an empty carrier (or
+/// a clip with no masks) is a resolved-empty snapshot, which the
+/// section shows as [`MASK_NO_MASKS_LABEL`] instead of the
+/// unavailable note. The `Option` return is kept for the
+/// app-seed-site shape (an `if let Some` assignment still works;
+/// it just always fires when a project is at hand). Pure: reads
 /// `project` only.
 pub fn mask_props_from_model_project(
     project: &model::Project,
     clip_id: &str,
 ) -> Option<MaskProps> {
-    mask_props_from_project_masks(project.extra.get("masks"), clip_id)
+    let masks: Vec<MaskEntryProps> = project
+        .masks_for_clip(clip_id)
+        .into_iter()
+        .filter_map(mask_entry_from_typed)
+        .collect();
+    let mut props = MaskProps {
+        masks,
+        resolved: true,
+    };
+    sanitize_mask_props(&mut props);
+    Some(props)
 }
 
 /// Unresolved mask snapshot from a model clip (T2599): always
@@ -5124,8 +5247,10 @@ pub fn mask_props_from_model_clip(_clip: &model::Clip) -> Option<MaskProps> {
 /// unseeded placeholder never writes (the multicam/crop unresolved
 /// rule). The section is read-only today, so no UI path makes
 /// this return `true` — it is the tested contract an editable
-/// slice (typed carrier + preview matte first) would diff
-/// against before writing. Pure: reads both inputs only.
+/// slice (preview matte first) would diff against before writing;
+/// the typed-carrier spelling is
+/// [`mask_props_differ_from_typed_masks`]. Pure: reads both inputs
+/// only.
 pub fn mask_props_differ_from_project_masks(
     props: &MaskProps,
     masks_value: Option<&serde_json::Value>,
@@ -5140,6 +5265,40 @@ pub fn mask_props_differ_from_project_masks(
         .map(|seeded| seeded.masks)
         .unwrap_or_default();
     view_copy.masks != stored
+}
+
+/// Whether a mask snapshot's readout differs from the typed masks
+/// stored for the clip (T2604) — the typed counterpart of
+/// [`mask_props_differ_from_project_masks`], mirroring its
+/// semantics over the typed carrier: `true` when the sanitized
+/// snapshot entries differ from the sanitized entries mapped by
+/// [`mask_entry_from_typed`] from `typed_masks`. `typed_masks` is
+/// the stored set *for this clip* already (the caller passes
+/// `project.masks_for_clip(clip_id)`, collected) — there is no
+/// `clip_id` parameter and no filtering inside; an empty slice
+/// reads as no stored masks (web `(project.masks ?? [])`), so a
+/// resolved non-empty snapshot against an empty slice differs and
+/// a resolved empty one does not. Always `false` for unresolved
+/// snapshots (the multicam/crop unresolved rule). Pure: reads both
+/// inputs only.
+pub fn mask_props_differ_from_typed_masks(
+    props: &MaskProps,
+    typed_masks: &[model::ProjectMask],
+) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let mut view_copy = props.clone();
+    sanitize_mask_props(&mut view_copy);
+    let mut stored = MaskProps {
+        masks: typed_masks
+            .iter()
+            .filter_map(mask_entry_from_typed)
+            .collect(),
+        resolved: true,
+    };
+    sanitize_mask_props(&mut stored);
+    view_copy.masks != stored.masks
 }
 
 /// One-line readout summary of a mask entry (T2599): point count
@@ -5188,8 +5347,8 @@ pub fn mask_entry_summary(entry: &MaskEntryProps) -> String {
 /// snapshot shows an honest unavailable note with no readout; a
 /// resolved empty snapshot shows [`MASK_NO_MASKS_LABEL`]. No
 /// editors are offered: there is no native matte to preview
-/// through and no typed carrier to save to, so slider/pen/object
-/// controls here would be fake editing. [`render_inspector`]
+/// through and no write-back path, so slider/pen/object controls
+/// here would be fake editing. [`render_inspector`]
 /// calls this for visual kinds carrying a snapshot, after Crop;
 /// also callable standalone.
 pub fn render_mask_section(ui: &mut egui::Ui, masks: &mut MaskProps) {
@@ -5925,8 +6084,8 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 9. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
 /// 10. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
-///    via [`render_inspector_section_isolated`]; the standalone
-///    [`render_stabilization_section`] uses the same title.
+///     via [`render_inspector_section_isolated`]; the standalone
+///     [`render_stabilization_section`] uses the same title.
 /// 11. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
 /// 12. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
@@ -12739,6 +12898,136 @@ mod tests {
         ])
     }
 
+    /// Typed-carrier counterpart of [`sample_stored_masks`]
+    /// (T2604): the same web shape, except keyframes carry the
+    /// `id`/`easing` the typed `MaskKeyframe` requires, mask-2
+    /// adds `space: "source"`, and mask-3 (the lenient-defaults
+    /// entry) drops its scalar/enum optionals entirely while
+    /// keeping a negative-time keyframe (typed parse keeps it;
+    /// the inspector sanitize filters it).
+    fn sample_typed_stored_masks() -> serde_json::Value {
+        serde_json::json!([
+            {
+                "id": "mask-1",
+                "clipId": "clip-1",
+                "type": "shape",
+                "path": {
+                    "closed": true,
+                    "points": [
+                        { "x": 0.25, "y": 0.25 },
+                        {
+                            "x": 0.75,
+                            "y": 0.25,
+                            "handleIn": { "x": 0.5, "y": 0.125 },
+                            "handleOut": { "x": 0.625, "y": 0.375 }
+                        }
+                    ]
+                },
+                "feathering": 12,
+                "inverted": true,
+                "expansion": -5,
+                "opacity": 0.75,
+                "combine": "subtract",
+                "appliesTo": "effects",
+                "keyframes": [
+                    { "id": "k2", "time": 2.5, "easing": "ease-in-out", "path": { "points": [], "closed": true } },
+                    { "id": "k1", "time": 0.5, "easing": "linear", "path": { "points": [], "closed": true } }
+                ]
+            },
+            {
+                "id": "mask-2",
+                "clipId": "clip-1",
+                "type": "track-matte",
+                "sourceClipId": " clip-9 ",
+                "matteSource": "alpha",
+                "space": "source",
+                "path": { "points": [], "closed": true }
+            },
+            {
+                "id": "mask-3",
+                "clipId": "clip-1",
+                "type": "drawn",
+                "path": {
+                    "points": [
+                        { "x": 1.5, "y": -0.25, "handleIn": { "x": "bad" } }
+                    ]
+                },
+                "keyframes": [
+                    { "id": "k-neg", "time": -1, "easing": "linear", "path": { "points": [], "closed": true } },
+                    { "id": "k1", "time": 1.25, "easing": "linear", "path": { "points": [], "closed": true } }
+                ]
+            },
+            {
+                "id": "mask-other",
+                "clipId": "other-clip",
+                "type": "shape",
+                "path": { "points": [], "closed": true },
+                "feathering": 3,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            },
+            {
+                "id": "mask-bogus",
+                "clipId": "clip-1",
+                "type": "bogus",
+                "path": { "points": [], "closed": true },
+                "feathering": 0,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            }
+        ])
+    }
+
+    /// A typed [`model::Project`] parsed from the web project
+    /// shape (T2604): the minimal base project (mirroring
+    /// `model::test_project`) with `masks` inserted when given —
+    /// `None` leaves the key absent, i.e. the empty carrier.
+    fn sample_typed_mask_project(masks: Option<serde_json::Value>) -> crate::model::Project {
+        let mut document: serde_json::Value = serde_json::from_str(
+            r##"{
+              "id": "p-test", "name": "Test project",
+              "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                           "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": []},
+              "timeline": {
+                "duration": 5, "markers": [],
+                "subtitles": [{"id": "sub-1", "text": "Hi",
+                               "startTime": 0, "endTime": 1}],
+                "masterAudioRack": {"effects": [], "volume": 1, "pan": 0},
+                "tracks": [{
+                  "id": "trk-test", "name": "Audio", "type": "audio",
+                  "audioRack": {"effects": [], "volume": 0.9, "pan": -0.5},
+                  "clips": [{
+                    "id": "clip-test", "mediaId": "media-test",
+                    "trackId": "trk-test",
+                    "startTime": 0, "duration": 2, "inPoint": 0, "outPoint": 2,
+                    "effects": [], "audioEffects": [],
+                    "transform": {"position": {"x": 0.5, "y": 0.5},
+                                  "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                  "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                    "volume": 0.75, "keyframes": []
+                  }],
+                  "transitions": [], "locked": false, "hidden": false,
+                  "muted": false, "solo": false
+                }]
+              }
+            }"##,
+        )
+        .expect("minimal project JSON must parse");
+        if let Some(masks) = masks {
+            document
+                .as_object_mut()
+                .expect("project object")
+                .insert("masks".to_string(), masks);
+        }
+        serde_json::from_value(document).expect("project with masks must parse")
+    }
+
     #[test]
     fn mask_props_seed_from_stored_project_masks() {
         // Nothing stored (or a non-array) cannot seed: the caller
@@ -13014,11 +13303,169 @@ mod tests {
     }
 
     #[test]
+    fn mask_props_from_model_project_seeds_typed_masks() {
+        // T2604: the typed carrier landed — `masks` parses into
+        // `Project::masks` and never lands in `extra` (the former
+        // starved `extra["masks"]` read).
+        let project = sample_typed_mask_project(Some(sample_typed_stored_masks()));
+        assert!(!project.extra.contains_key("masks"));
+        assert_eq!(project.masks.len(), 5);
+        // Unknown `type` survives the typed carrier as a verbatim
+        // string but drops at the inspector mapping (the `Value`
+        // reader's drop rule).
+        let bogus = project
+            .masks
+            .iter()
+            .find(|mask| mask.id == "mask-bogus")
+            .expect("bogus-type mask is in the typed carrier");
+        assert_eq!(mask_entry_from_typed(bogus), None);
+
+        let props = mask_props_from_model_project(&project, "clip-1")
+            .expect("typed carrier always seeds Some");
+        assert!(props.resolved);
+        // Other-clip and unknown-type entries are out; stored
+        // order kept.
+        let ids: Vec<&str> = props.masks.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["mask-1", "mask-2", "mask-3"]);
+
+        // mask-1: full field read over the typed shape (handles
+        // via `Point {x, y}`, keyframe times sanitized + sorted).
+        let first = &props.masks[0];
+        assert_eq!(first.kind, MaskKind::Shape);
+        assert!(first.closed);
+        assert_eq!(first.feathering, 12.0);
+        assert_eq!(first.expansion, -5.0);
+        assert_eq!(first.opacity, 0.75);
+        assert!(first.inverted);
+        assert_eq!(first.combine, MaskCombineMode::Subtract);
+        assert_eq!(first.applies_to, MaskTarget::Effects);
+        assert_eq!(first.matte_source, MaskMatteSource::Bounds);
+        assert_eq!(first.source_clip_id, None);
+        assert!(!first.source_space);
+        assert_eq!(first.keyframe_times, [0.5, 2.5]);
+        assert_eq!(first.points.len(), 2);
+        assert_eq!(
+            first.points[0],
+            MaskPointProps { x: 0.25, y: 0.25, handle_in: None, handle_out: None }
+        );
+        assert_eq!(first.points[1].handle_in, Some((0.5, 0.125)));
+        assert_eq!(first.points[1].handle_out, Some((0.625, 0.375)));
+
+        // mask-2: track matte — trimmed source (stored verbatim
+        // in the carrier), alpha channel, `space: "source"`, and
+        // the absent-optionals fallbacks (intersect / visibility,
+        // typed-default scalars).
+        let matte = &props.masks[1];
+        assert_eq!(matte.kind, MaskKind::TrackMatte);
+        assert_eq!(matte.source_clip_id.as_deref(), Some("clip-9"));
+        assert_eq!(matte.matte_source, MaskMatteSource::Alpha);
+        assert!(matte.source_space);
+        assert_eq!(matte.combine, MaskCombineMode::Intersect);
+        assert_eq!(matte.applies_to, MaskTarget::Visibility);
+        assert_eq!(matte.feathering, DEFAULT_FEATHERING_PX);
+        assert_eq!(matte.opacity, DEFAULT_MASK_OPACITY);
+        assert!(matte.keyframe_times.is_empty());
+
+        // mask-3: minimal entry — every optional absent, so the
+        // typed defaults (feather/expansion 0, opacity 1, closed
+        // path, inverted false) and the inspector's semantic
+        // fallbacks (intersect / visibility / bounds, monitor
+        // space) apply; the malformed handle already dropped at
+        // typed parse, coordinates clamp, and the negative
+        // keyframe time is filtered by sanitize.
+        let drawn = &props.masks[2];
+        assert_eq!(drawn.kind, MaskKind::Drawn);
+        assert!(drawn.closed);
+        assert_eq!(drawn.feathering, DEFAULT_FEATHERING_PX);
+        assert_eq!(drawn.expansion, DEFAULT_EXPANSION_PX);
+        assert_eq!(drawn.opacity, DEFAULT_MASK_OPACITY);
+        assert!(!drawn.inverted);
+        assert_eq!(drawn.combine, MaskCombineMode::Intersect);
+        assert_eq!(drawn.applies_to, MaskTarget::Visibility);
+        assert_eq!(drawn.matte_source, MaskMatteSource::Bounds);
+        assert_eq!(drawn.source_clip_id, None);
+        assert!(!drawn.source_space);
+        assert_eq!(drawn.keyframe_times, [1.25]);
+        assert_eq!(drawn.points.len(), 1);
+        assert_eq!(drawn.points[0].x, 1.0);
+        assert_eq!(drawn.points[0].y, 0.0);
+        assert_eq!(drawn.points[0].handle_in, None);
+
+        // The typed seed agrees with the legacy `Value` reader on
+        // the same web-shaped fixture.
+        assert_eq!(
+            props,
+            mask_props_from_project_masks(Some(&sample_typed_stored_masks()), "clip-1")
+                .expect("legacy reader seeds the same fixture")
+        );
+
+        // Empty carrier (no `masks` key at all): resolved-empty
+        // `Some`, NOT the former `None`-when-absent (T2604
+        // semantic change). An unmatched clip on a populated
+        // project resolves empty too.
+        let empty_project = sample_typed_mask_project(None);
+        assert!(empty_project.masks.is_empty());
+        let empty = mask_props_from_model_project(&empty_project, "clip-1")
+            .expect("empty carrier still seeds Some");
+        assert!(empty.resolved);
+        assert!(empty.masks.is_empty());
+        let unmatched = mask_props_from_model_project(&project, "no-such-clip")
+            .expect("typed carrier seeds for any clip id");
+        assert!(unmatched.resolved);
+        assert!(unmatched.masks.is_empty());
+    }
+
+    #[test]
+    fn mask_props_differ_from_typed_masks_contract() {
+        let project = sample_typed_mask_project(Some(sample_typed_stored_masks()));
+        let seeded = mask_props_from_model_project(&project, "clip-1")
+            .expect("typed carrier seeds");
+        // The caller-side stored set for the clip: `masks_for_clip`
+        // (includes the unknown-type entry, which the mapping
+        // drops on both sides of the diff).
+        let typed_for_clip: Vec<crate::model::ProjectMask> = project
+            .masks_for_clip("clip-1")
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(typed_for_clip.len(), 4);
+
+        // Freshly seeded snapshot does not differ from the typed
+        // carrier.
+        assert!(!mask_props_differ_from_typed_masks(&seeded, &typed_for_clip));
+
+        // Any readout edit differs (the future apply seam).
+        let mut edited = seeded.clone();
+        edited.masks[0].feathering = 20.0;
+        assert!(mask_props_differ_from_typed_masks(&edited, &typed_for_clip));
+
+        // A whitespace-only difference sanitizes away: no diff.
+        let mut edited = seeded.clone();
+        edited.masks[0].id = " mask-1 ".to_string();
+        assert!(!mask_props_differ_from_typed_masks(&edited, &typed_for_clip));
+
+        // Unresolved snapshot never differs (nothing seeded to
+        // persist — the multicam/crop unresolved rule).
+        assert!(!mask_props_differ_from_typed_masks(
+            &MaskProps::unresolved(),
+            &typed_for_clip,
+        ));
+
+        // Empty stored slice reads as no stored masks: a resolved
+        // empty snapshot does not differ, a resolved non-empty
+        // one does.
+        let empty_resolved = MaskProps { masks: Vec::new(), resolved: true };
+        assert!(!mask_props_differ_from_typed_masks(&empty_resolved, &[]));
+        assert!(mask_props_differ_from_typed_masks(&seeded, &[]));
+    }
+
+    #[test]
     fn mask_snapshot_is_not_written_to_clip_or_changed_fields() {
-        // Seam (T2599): no typed model carrier exists, so
+        // Seam (T2599): the snapshot is read-only, so
         // `apply_to_model_clip` leaves the clip untouched (stored
-        // project masks live outside the clip entirely) and
-        // neither changed-fields list reports the snapshot.
+        // project masks live outside the clip entirely, in the
+        // typed `Project::masks` carrier) and neither
+        // changed-fields list reports the snapshot.
         let mut clip = sample_model_clip();
         let mut view = ClipPropsView::from_model_clip(&clip);
         view.masks = mask_props_from_project_masks(Some(&sample_stored_masks()), "clip-1");

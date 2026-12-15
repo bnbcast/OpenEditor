@@ -2291,6 +2291,7 @@ pub fn default_project_file(spec: NewProjectSpec) -> model::ProjectFile {
     let project = model::Project {
             linked_compositions: None,
         multicam_sources: Vec::new(),
+        masks: Vec::new(),
         id: fresh_id("project"),
         name: "Untitled Project".to_string(),
         created_at: now_ms,

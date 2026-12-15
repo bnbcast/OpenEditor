@@ -1638,6 +1638,377 @@ fn empty_track(id: String, track_type: model::TrackType, name: String) -> model:
     }
 }
 
+/// Web `MAIN_SEQUENCE_ID` (`packages/core/src/timeline/sequences.ts:47`):
+/// the id `ensureSequences` gives the project's own timeline on
+/// migration (`sequences.ts:178-183`).
+const MAIN_SEQUENCE_ID: &str = "seq_main";
+
+// ---------------------------------------------------------------------------
+// Multi-sequence switching (T2603; web `timeline/sequences.ts`)
+//
+// Web contract (sequences.ts:6-13): `project.timeline` + `project.settings`
+// ARE the active sequence (live mirror); the stored entry of the active
+// sequence may be stale until `syncActiveSequence` flushes the mirror
+// (sequences.ts:90-100). `activateSequence` (sequences.ts:290-308) flushes
+// main -> stored active, then swaps the target's stored
+// timeline/settings into the main fields and opens its tab. These pure
+// helpers are the native `model::Project` core of that contract; the app
+// wrappers (`sync_active_sequence_to_store` / `activate_sequence` /
+// `close_sequence_tab` / `create_new_sequence`) add the mirror rebuild,
+// status surfacing and dirty marking. Load-time migration is lite only
+// (see [`ensure_main_sequence_lite`]): full web `ensureSequences`
+// (sequences.ts:168-213) is deliberately NOT run from
+// `rebuild_from_project`, so legacy projects keep their pre-sequence
+// shape until the user explicitly creates a sequence; a dangling
+// `active_sequence_id` falls back to the main timeline via
+// `Project::active_sequence` / `Project::active_timeline`
+// (`model.rs`, T2598 carrier helpers).
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`activate_sequence_in_project`]: whether the caller must
+/// rebuild the mirrors (only `Swapped` changed the live timeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SequenceActivationOutcome {
+    /// Target already active and already open: nothing changed.
+    Unchanged,
+    /// Target already active; only missing open-tab entry appended
+    /// (web same-id arm, sequences.ts:292-295).
+    OpenedOnly,
+    /// Live timeline/settings swapped to the target sequence.
+    Swapped,
+}
+
+/// Outcome of [`close_sequence_tab_in_project`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SequenceTabCloseOutcome {
+    /// Id was not an open tab: nothing changed (web ok arm,
+    /// sequences.ts:472).
+    Unchanged,
+    /// Non-active tab removed from the open list; live timeline untouched.
+    RemovedOnly,
+    /// Active tab closed: neighbour activated first (web,
+    /// sequences.ts:474-478), so the caller must rebuild the mirrors.
+    Swapped,
+}
+
+/// Tab ids to paint for `project` (pure): the stored
+/// `open_sequence_ids` filtered to sequences that exist (dangling ids
+/// drop, duplicates keep first occurrence — web `ensureSequences` step 3,
+/// sequences.ts:204), with the active sequence unshifted when it exists
+/// but is not open (sequences.ts:205). When the filtered open list is
+/// empty (absent, empty, or every id dangling) the fallback is every
+/// stored sequence in stored order. No sequences -> no tabs. Pure.
+fn sequence_tab_ids(project: &model::Project) -> Vec<String> {
+    let mut stored_ids: Vec<String> = Vec::new();
+    for sequence in project.list_sequences() {
+        if !stored_ids.contains(&sequence.id) {
+            stored_ids.push(sequence.id.clone());
+        }
+    }
+    if stored_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut tabs: Vec<String> = Vec::new();
+    for id in project.open_sequence_ids.as_deref().unwrap_or(&[]) {
+        if stored_ids.contains(&id.to_string()) && !tabs.iter().any(|t| t == id) {
+            tabs.push(id.to_string());
+        }
+    }
+    if tabs.is_empty() {
+        return stored_ids;
+    }
+    if let Some(active) = project.active_sequence_id.as_deref() {
+        if stored_ids.iter().any(|id| id == active) && !tabs.iter().any(|t| t == active) {
+            tabs.insert(0, active.to_string());
+        }
+    }
+    tabs
+}
+
+/// Flush the live main `timeline`/`settings` into the stored entry named
+/// by `active_sequence_id` (web `syncActiveSequence`,
+/// sequences.ts:90-100). Returns `true` only when the stored entry
+/// actually changed: absent/dangling active id or absent `sequences`
+/// (model carrier fallbacks) is a no-op, and web's reference-identity
+/// no-op (sequences.ts:96) becomes value equality here. On a flush the
+/// entry's `modified_at` bumps to `now` (epoch milliseconds — the field's
+/// unit, `model.rs` `Sequence::modified_at`; web stamps `Date.now()` ms
+/// on sequence writes, e.g. sequences.ts:374). Pure in place.
+fn sync_active_sequence_in_project(project: &mut model::Project, now: i64) -> bool {
+    let Some(active_id) = project.active_sequence_id.clone() else {
+        return false;
+    };
+    if project.get_sequence(&active_id).is_none() {
+        return false;
+    }
+    let timeline = project.timeline.clone();
+    let settings = project.settings.clone();
+    let Some(sequences) = project.sequences.as_mut() else {
+        return false;
+    };
+    let Some(entry) = sequences.iter_mut().find(|s| s.id == active_id) else {
+        return false;
+    };
+    if entry.timeline == timeline && entry.settings == settings {
+        return false;
+    }
+    entry.timeline = timeline;
+    entry.settings = settings;
+    entry.modified_at = now;
+    true
+}
+
+/// Make `sequence_id` the live timeline/settings (web `activateSequence`,
+/// sequences.ts:290-308), mutating only the typed project: on success the
+/// previous active entry holds the flushed mirror, `timeline`/`settings`
+/// hold the target's stored copies, `active_sequence_id` is the target,
+/// and the target is in `open_sequence_ids` (appended when missing,
+/// sequences.ts:305). Same-id activation only repairs a missing open
+/// entry (sequences.ts:292-295). Unknown id fails with the exact web
+/// string `"That sequence no longer exists."` (sequences.ts:298) BEFORE
+/// any mutation, so refusal is atomic. Pure in place (no rebuild, no
+/// dirty/status — the app wrapper owns those).
+fn activate_sequence_in_project(
+    project: &mut model::Project,
+    sequence_id: &str,
+    now: i64,
+) -> Result<SequenceActivationOutcome, String> {
+    if project.get_sequence(sequence_id).is_none() {
+        return Err("That sequence no longer exists.".to_string());
+    }
+    if project.active_sequence_id.as_deref() == Some(sequence_id) {
+        let open = project.open_sequence_ids.get_or_insert_with(Vec::new);
+        if open.iter().any(|id| id == sequence_id) {
+            return Ok(SequenceActivationOutcome::Unchanged);
+        }
+        open.push(sequence_id.to_string());
+        return Ok(SequenceActivationOutcome::OpenedOnly);
+    }
+    sync_active_sequence_in_project(project, now);
+    let Some(target) = project.get_sequence(sequence_id).cloned() else {
+        return Err("That sequence no longer exists.".to_string());
+    };
+    project.timeline = target.timeline;
+    project.settings = target.settings;
+    project.active_sequence_id = Some(sequence_id.to_string());
+    let open = project.open_sequence_ids.get_or_insert_with(Vec::new);
+    if !open.iter().any(|id| id == sequence_id) {
+        open.push(sequence_id.to_string());
+    }
+    Ok(SequenceActivationOutcome::Swapped)
+}
+
+/// Close a sequence tab without deleting the sequence (web
+/// `closeSequenceTab`, sequences.ts:468-479): a non-open id is a no-op,
+/// the last open tab refuses with `"The last open sequence cannot be
+/// closed."` (sequences.ts:473), closing the active tab activates its
+/// neighbour (`open[at - 1]` else `open[at + 1]`, sequences.ts:475)
+/// first. The resulting open list is the resolved tab list
+/// ([`sequence_tab_ids`]) minus the closed id, materialized into
+/// `open_sequence_ids` — in the fallback-all-sequences state this keeps
+/// the remaining tabs painted instead of collapsing to the neighbour
+/// alone. Pure in place; `Err` (web string) happens before mutation.
+fn close_sequence_tab_in_project(
+    project: &mut model::Project,
+    sequence_id: &str,
+    now: i64,
+) -> Result<SequenceTabCloseOutcome, String> {
+    let tabs = sequence_tab_ids(project);
+    let Some(at) = tabs.iter().position(|id| id == sequence_id) else {
+        return Ok(SequenceTabCloseOutcome::Unchanged);
+    };
+    if tabs.len() <= 1 {
+        return Err("The last open sequence cannot be closed.".to_string());
+    }
+    let is_active = project.active_sequence_id.as_deref() == Some(sequence_id);
+    let remaining: Vec<String> = tabs
+        .iter()
+        .filter(|id| id.as_str() != sequence_id)
+        .cloned()
+        .collect();
+    if !is_active {
+        project.open_sequence_ids = Some(remaining);
+        return Ok(SequenceTabCloseOutcome::RemovedOnly);
+    }
+    let neighbour = if at > 0 {
+        tabs[at - 1].clone()
+    } else {
+        tabs[at + 1].clone()
+    };
+    activate_sequence_in_project(project, &neighbour, now)?;
+    project.open_sequence_ids = Some(remaining);
+    Ok(SequenceTabCloseOutcome::Swapped)
+}
+
+/// Effective duration (seconds) of a sequence timeline for playhead
+/// clamping: the stored `duration` when finite and positive, else the
+/// latest clip end (`Timeline::max_clip_end`), matching the rebuild
+/// funnel's duration derivation in `rebuild_from_project`. Pure.
+fn sequence_timeline_duration_sec(timeline: &model::Timeline) -> f64 {
+    let stored = if timeline.duration.is_finite() && timeline.duration > 0.0 {
+        timeline.duration
+    } else {
+        0.0
+    };
+    let clip_end = timeline.max_clip_end();
+    let clip_end = if clip_end.is_finite() && clip_end > 0.0 {
+        clip_end
+    } else {
+        0.0
+    };
+    stored.max(clip_end)
+}
+
+/// First invalid settings key for sequence creation (web `createSequence`
+/// validation, sequences.ts:327-329): `width` / `height` / `frameRate` /
+/// `sampleRate` must each be positive and finite. Returns the web key
+/// name for the `"Sequence {key} must be a positive number."` message.
+/// Pure.
+fn sequence_settings_invalid_key(settings: &model::ProjectSettings) -> Option<&'static str> {
+    if settings.width <= 0 {
+        return Some("width");
+    }
+    if settings.height <= 0 {
+        return Some("height");
+    }
+    if !settings.frame_rate.is_finite() || settings.frame_rate <= 0.0 {
+        return Some("frameRate");
+    }
+    if settings.sample_rate <= 0 {
+        return Some("sampleRate");
+    }
+    None
+}
+
+/// Web `uniqueName` for sequences (sequences.ts:280-287) over the base
+/// `Sequence {count + 1}` (sequences.ts:325): the base when unused, else
+/// `"{base} {n}"` for the first free `n` starting at 2. Pure.
+fn unique_sequence_name(project: &model::Project) -> String {
+    let names: HashSet<&str> = project
+        .list_sequences()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let base = format!("Sequence {}", project.list_sequences().len() + 1);
+    if !names.contains(base.as_str()) {
+        return base;
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !names.contains(candidate.as_str()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Web `emptyTimeline` (sequences.ts:74-83): one empty video track
+/// (`"Video 1"`, role `"general"`) and one empty audio track
+/// (`"Audio 1"`, role `"dialogue"`), both mode `"standard"`, no
+/// subtitles/markers, duration `0`. Track ids mint via the crate's
+/// canonical `project_io::fresh_id("track")`. Pure apart from id minting.
+fn empty_sequence_timeline() -> model::Timeline {
+    let mut video = empty_track(
+        project_io::fresh_id("track"),
+        model::TrackType::Video,
+        "Video 1".to_string(),
+    );
+    video.mode = Some("standard".to_string());
+    video.role = Some("general".to_string());
+    let mut audio = empty_track(
+        project_io::fresh_id("track"),
+        model::TrackType::Audio,
+        "Audio 1".to_string(),
+    );
+    audio.mode = Some("standard".to_string());
+    audio.role = Some("dialogue".to_string());
+    model::Timeline {
+        tracks: vec![video, audio],
+        subtitles: Vec::new(),
+        duration: 0.0,
+        markers: Vec::new(),
+        beat_markers: None,
+        beat_analysis: None,
+        background_fill_mode: None,
+        layout_background_color: None,
+        master_audio_rack: None,
+        master_plugin_rack: None,
+        audio_buses: None,
+        mixer_snapshots: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// A new stored sequence for `project` (web `createSequence` defaults,
+/// sequences.ts:322-330): settings cloned from the project's current
+/// (active) settings, an [`empty_sequence_timeline`], `created_at` /
+/// `modified_at` both `now` (epoch ms). The caller supplies the minted
+/// `id` and the `unique_sequence_name`. Pure apart from track-id minting
+/// inside the empty timeline.
+fn new_sequence_for_project(
+    project: &model::Project,
+    id: String,
+    name: String,
+    now: i64,
+) -> model::Sequence {
+    model::Sequence {
+        id,
+        name,
+        settings: project.settings.clone(),
+        timeline: empty_sequence_timeline(),
+        in_point: None,
+        out_point: None,
+        color: None,
+        bin_id: None,
+        source_track_ids: None,
+        created_at: now,
+        modified_at: now,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// ensureSequences-lite step 1 only (web sequences.ts:177-185): when no
+/// stored sequences exist, the live main timeline/settings become the
+/// stored `"seq_main"` sequence (`"Sequence 1"`) and are made active +
+/// open, returning `true`. Step 2 (lifting legacy `compoundClips` into
+/// sequences, sequences.ts:187-197) is deliberately SKIPPED — carrier
+/// only in this slice; `compound_clips` stays untouched and keeps
+/// resolving as before. Step 3 active-id repair is likewise skipped: a
+/// dangling active id keeps falling back to the main timeline
+/// (`Project::active_timeline`). Called lazily from
+/// `create_new_sequence` (web `createSequence` ensures first,
+/// sequences.ts:323), never from `rebuild_from_project`, so merely
+/// opening a legacy project does not reshape it. Pure in place.
+fn ensure_main_sequence_lite(project: &mut model::Project, now: i64) -> bool {
+    if !project.list_sequences().is_empty() {
+        return false;
+    }
+    let created_at = if project.created_at != 0 {
+        project.created_at
+    } else {
+        now
+    };
+    let main = model::Sequence {
+        id: MAIN_SEQUENCE_ID.to_string(),
+        name: "Sequence 1".to_string(),
+        settings: project.settings.clone(),
+        timeline: project.timeline.clone(),
+        in_point: None,
+        out_point: None,
+        color: None,
+        bin_id: None,
+        source_track_ids: None,
+        created_at,
+        modified_at: now,
+        extra: BTreeMap::new(),
+    };
+    project.sequences = Some(vec![main]);
+    project.active_sequence_id = Some(MAIN_SEQUENCE_ID.to_string());
+    project.open_sequence_ids = Some(vec![MAIN_SEQUENCE_ID.to_string()]);
+    true
+}
+
 fn default_transform() -> model::Transform {
     model::Transform {
         position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -1793,6 +2164,7 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
         project: model::Project {
             linked_compositions: None,
             multicam_sources: Vec::new(),
+            masks: Vec::new(),
             id: format!("native-{}-{now}", std::process::id()),
             name: spec.name.clone(),
             created_at: now,
@@ -13592,6 +13964,249 @@ impl NativeEditorApp {
         self.mark_dirty();
     }
 
+    /// Flush the live main timeline/settings into the stored active
+    /// sequence entry (T2603; web `syncActiveSequence`,
+    /// sequences.ts:90-100). Returns `true` when the stored entry
+    /// changed. No typed project / absent or dangling active id ->
+    /// `false`, nothing mutated (the main timeline stays the fallback
+    /// mirror, `Project::active_timeline`). The `modified_at` bump
+    /// inside uses `now_ms()` — the millisecond sibling of
+    /// `now_unix_secs()` — because `Sequence::modified_at` is epoch
+    /// milliseconds (`model.rs`); writing raw seconds there would move
+    /// the timestamp backwards against every other ms field.
+    fn sync_active_sequence_to_store(&mut self) -> bool {
+        let Some(f) = &mut self.project_file else {
+            return false;
+        };
+        sync_active_sequence_in_project(&mut f.project, now_ms())
+    }
+
+    /// Name + effective duration of the now-active sequence, for the
+    /// status line and playhead clamping after a swap. Falls back to
+    /// the requested id / `0.0` when no stored entry resolves.
+    fn active_sequence_name_and_duration(&self, fallback: &str) -> (String, f64) {
+        match &self.project_file {
+            Some(f) => (
+                f.project
+                    .active_sequence()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| fallback.to_string()),
+                sequence_timeline_duration_sec(&f.project.timeline),
+            ),
+            None => (fallback.to_string(), 0.0),
+        }
+    }
+
+    /// Rebuild the mirrors after a sequence swap through the
+    /// [`Self::rebuild_after_remote_apply`] funnel (T2603): that
+    /// snapshot/restore wrapper preserves the undo stack and the collab
+    /// session around [`Self::rebuild_from_project`], then marks dirty
+    /// (activation changed the persisted active id, web
+    /// `activateSequence` sequences.ts:300-306). Selection is NOT
+    /// restored — `rebuild_from_project` clears `selected_clip` and the
+    /// inspector because those mirror indices belong to the previous
+    /// sequence's timeline. Playback state resets with the funnel's
+    /// transport, but the playhead position is restored clamped to
+    /// `new_duration_sec` (computed from the typed timeline via
+    /// [`sequence_timeline_duration_sec`], not `transport.duration_sec`,
+    /// whose rebuild seed comes from the raw model's duration for the
+    /// previously active sequence). A zero/unknown new duration clamps
+    /// the playhead to `0.0` (`seek_clamped` alone would not: duration
+    /// `0.0` means "unknown" to the transport).
+    fn rebuild_for_sequence_activation(&mut self, saved_playhead_sec: f64, new_duration_sec: f64) {
+        self.rebuild_after_remote_apply();
+        let mut clamped = if saved_playhead_sec.is_finite() {
+            saved_playhead_sec.max(0.0)
+        } else {
+            0.0
+        };
+        if new_duration_sec.is_finite() && new_duration_sec > 0.0 {
+            clamped = clamped.min(new_duration_sec);
+        } else {
+            clamped = 0.0;
+        }
+        if self.transport.duration_sec > 0.0 {
+            clamped = clamped.min(self.transport.duration_sec);
+        }
+        self.transport.playhead_sec = clamped;
+        self.timeline.playhead_sec = clamped as f32;
+    }
+
+    /// Activate a stored sequence by id (T2603; web `activateSequence`,
+    /// sequences.ts:290-308): flushes the current sequence's edits to
+    /// its stored entry, swaps the target's timeline/settings into the
+    /// main fields, opens its tab, and rebuilds the mirrors via
+    /// [`Self::rebuild_for_sequence_activation`]. Unknown id refuses
+    /// atomically with the exact web status `"That sequence no longer
+    /// exists."` (sequences.ts:298) — `set_status_error`, no flush, no
+    /// rebuild, no dirty. Same active id is a no-op `true` (repairing
+    /// a missing open-tab entry dirties without a rebuild). Returns
+    /// `false` with no typed project (the tabs row is hidden then).
+    fn activate_sequence(&mut self, sequence_id: &str) -> bool {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                return false;
+            };
+            activate_sequence_in_project(&mut f.project, sequence_id, now_ms())
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                self.set_status_error(message);
+                return false;
+            }
+        };
+        match outcome {
+            SequenceActivationOutcome::Unchanged => true,
+            SequenceActivationOutcome::OpenedOnly => {
+                self.mark_dirty();
+                true
+            }
+            SequenceActivationOutcome::Swapped => {
+                let saved_playhead = self.transport.playhead_sec;
+                let (name, new_duration) =
+                    self.active_sequence_name_and_duration(sequence_id);
+                self.rebuild_for_sequence_activation(saved_playhead, new_duration);
+                self.status_line = format!("Active sequence: {name}");
+                true
+            }
+        }
+    }
+
+    /// Close a sequence tab (T2603; web `closeSequenceTab`,
+    /// sequences.ts:468-479): removes the id from the open list (the
+    /// sequence itself is kept). Closing the active tab activates its
+    /// neighbour first (rebuild via the activation funnel); the last
+    /// open tab refuses with the exact web status `"The last open
+    /// sequence cannot be closed."` (sequences.ts:473). A non-open id
+    /// is a no-op `true`. Returns `false` with no typed project.
+    fn close_sequence_tab(&mut self, sequence_id: &str) -> bool {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                return false;
+            };
+            close_sequence_tab_in_project(&mut f.project, sequence_id, now_ms())
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                self.set_status_error(message);
+                return false;
+            }
+        };
+        match outcome {
+            SequenceTabCloseOutcome::Unchanged => true,
+            SequenceTabCloseOutcome::RemovedOnly => {
+                self.mark_dirty();
+                true
+            }
+            SequenceTabCloseOutcome::Swapped => {
+                let saved_playhead = self.transport.playhead_sec;
+                let (name, new_duration) =
+                    self.active_sequence_name_and_duration(sequence_id);
+                self.rebuild_for_sequence_activation(saved_playhead, new_duration);
+                self.status_line = format!("Active sequence: {name}");
+                true
+            }
+        }
+    }
+
+    /// Create a new empty sequence, open it and activate it (T2603;
+    /// web `createSequence`, sequences.ts:322-334): settings copied
+    /// from the active sequence, web `emptyTimeline`, name from
+    /// [`unique_sequence_name`], id minted via
+    /// `project_io::fresh_id("seq")` reminted on collision, appended
+    /// to `sequences`, then activated (which flushes the previous
+    /// active sequence first). With no stored sequences at all,
+    /// [`ensure_main_sequence_lite`] materializes `seq_main` from the
+    /// live timeline first so the current timeline is never stranded
+    /// by the swap. Settings are validated before any mutation (web
+    /// validates the copied settings at sequences.ts:327-329; the
+    /// pure web project is discarded on failure either way, so the
+    /// native refusal is likewise atomic). Returns `false` with no
+    /// typed project.
+    fn create_new_sequence(&mut self) -> bool {
+        let mut invalid_key: Option<&'static str> = None;
+        let mut new_id: Option<String> = None;
+        {
+            let Some(f) = &mut self.project_file else {
+                return false;
+            };
+            invalid_key = sequence_settings_invalid_key(&f.project.settings);
+            if invalid_key.is_none() {
+                let now = now_ms();
+                ensure_main_sequence_lite(&mut f.project, now);
+                sync_active_sequence_in_project(&mut f.project, now);
+                let name = unique_sequence_name(&f.project);
+                let mut id = project_io::fresh_id("seq");
+                while f.project.get_sequence(&id).is_some() {
+                    id = project_io::fresh_id("seq");
+                }
+                let sequence = new_sequence_for_project(&f.project, id.clone(), name, now);
+                f.project
+                    .sequences
+                    .get_or_insert_with(Vec::new)
+                    .push(sequence);
+                new_id = Some(id);
+            }
+        }
+        if let Some(key) = invalid_key {
+            self.set_status_error(format!("Sequence {key} must be a positive number."));
+            return false;
+        }
+        let Some(new_id) = new_id else {
+            return false;
+        };
+        self.activate_sequence(&new_id)
+    }
+
+    /// Sequence tabs row above the timeline (T2603): one selectable
+    /// tab per [`sequence_tab_ids`] entry (click activates, the active
+    /// sequence is selected), a `×` per tab (click closes the tab —
+    /// never deletes the sequence), and a `+` button creating a new
+    /// sequence (always shown for a typed project, including the
+    /// zero-sequences legacy state where it creates the first one).
+    /// Hidden entirely with no typed project. Entries snapshot
+    /// id/name/active up front so a mid-row activation rebuild cannot
+    /// borrow `project_file` across the row.
+    fn sequence_tabs_ui(&mut self, ui: &mut egui::Ui) {
+        let entries: Vec<(String, String, bool)> = match &self.project_file {
+            Some(f) => {
+                let tabs = sequence_tab_ids(&f.project);
+                let active = f.project.active_sequence_id.clone();
+                tabs.iter()
+                    .filter_map(|id| {
+                        f.project.get_sequence(id).map(|s| {
+                            (
+                                id.clone(),
+                                s.name.clone(),
+                                active.as_deref() == Some(id.as_str()),
+                            )
+                        })
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if self.project_file.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Sequences:");
+            for (id, name, is_active) in &entries {
+                if ui.selectable_label(*is_active, name.as_str()).clicked() {
+                    self.activate_sequence(id);
+                }
+                if ui.button("×").on_hover_text("Close tab").clicked() {
+                    self.close_sequence_tab(id);
+                }
+            }
+            if ui.button("+").on_hover_text("New sequence").clicked() {
+                self.create_new_sequence();
+            }
+        });
+    }
+
     /// Presence push at the canonical playhead (T1263 §A7): 100 ms
     /// trailing throttle + dedupe-by-gate, seek (≥1 s jump) bypasses.
     /// Selection is deliberately not sent: `PresenceUpdate` has no
@@ -20013,6 +20628,12 @@ impl NativeEditorApp {
             if let Some(cr) = crop_seed {
                 props.crop = Some(cr);
             }
+            // T2604: seed Masking snapshot from the typed project
+            // masks (always resolved when a project is at hand).
+            if let (Some(clip), Some(f)) = (model_clip.as_ref(), self.project_file.as_ref()) {
+                props.masks =
+                    inspector::mask_props_from_model_project(&f.project, &clip.id);
+            }
             // T2582: seed loudness readouts from the pool
             // measurement when present. These are whole-source-file
             // stats (media_pool attach_loudness), not the trimmed
@@ -22428,6 +23049,12 @@ impl NativeEditorApp {
             .resizable(true)
             .min_height(120.0)
             .show(ctx, |ui| {
+                // T2603: sequence tabs row above the timeline header
+                // (open-sequence tabs + close + new; hidden with no
+                // typed project). A click activates/creates through
+                // the activation funnel, so `timeline_ui` below paints
+                // the newly active sequence in this same frame.
+                self.sequence_tabs_ui(ui);
                 ui.horizontal(|ui| {
                     // T2247 (ui-audit-timeline #4): log-scale zoom
                     // slider. Captured before any row widget consumes
@@ -42914,5 +43541,518 @@ mod tests {
         assert_eq!(app.surface_frame_count, 0);
         assert_eq!(app.surface_nudge_base, None);
         assert!(!app.surface_was_maximized);
+    }
+
+    // -- multi-sequence switching (T2603) --------------------------------
+
+    /// Two-sequence fixture: main/seq-a holds clip-a (10 s) at the
+    /// minimal-file settings; seq-b holds clip-b (4 s) at 640x360.
+    /// Stored seq-a timeline/settings are the pre-edit copies, so a
+    /// typed-model edit to the live mirror is stale until flushed.
+    fn t2603_multi_sequence_file() -> model::ProjectFile {
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_a = file.project.timeline.tracks[0].id.clone();
+        file.project.timeline.duration = 10.0;
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-a".to_string(),
+            "media-a".to_string(),
+            track_a,
+            "A".to_string(),
+            0.0,
+            10.0,
+        ));
+        let mut settings_b = file.project.settings.clone();
+        settings_b.width = 640;
+        settings_b.height = 360;
+        let mut timeline_b = file.project.timeline.clone();
+        timeline_b.duration = 4.0;
+        timeline_b.tracks[0].id = "track-b".to_string();
+        timeline_b.tracks[0].clips = vec![model_clip_for_pool(
+            "clip-b".to_string(),
+            "media-b".to_string(),
+            "track-b".to_string(),
+            "B".to_string(),
+            0.0,
+            4.0,
+        )];
+        let make_seq = |id: &str,
+                          name: &str,
+                          settings: model::ProjectSettings,
+                          timeline: model::Timeline,
+                          created_at: i64,
+                          modified_at: i64| {
+            model::Sequence {
+                id: id.to_string(),
+                name: name.to_string(),
+                settings,
+                timeline,
+                in_point: None,
+                out_point: None,
+                color: None,
+                bin_id: None,
+                source_track_ids: None,
+                created_at,
+                modified_at,
+                extra: BTreeMap::new(),
+            }
+        };
+        let seq_a = make_seq(
+            "seq-a",
+            "Sequence 1",
+            file.project.settings.clone(),
+            file.project.timeline.clone(),
+            100,
+            100,
+        );
+        let seq_b = make_seq(
+            "seq-b",
+            "Sequence 2",
+            settings_b,
+            timeline_b,
+            200,
+            300,
+        );
+        file.project.sequences = Some(vec![seq_a, seq_b]);
+        file.project.active_sequence_id = Some("seq-a".to_string());
+        file.project.open_sequence_ids =
+            Some(vec!["seq-a".to_string(), "seq-b".to_string()]);
+        file
+    }
+
+    fn t2603_multi_sequence_app() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(t2603_multi_sequence_file());
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn sequence_activation_swaps_timelines_and_flushes_edits() {
+        let mut app = t2603_multi_sequence_app();
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert!(!app.dirty, "rebuild leaves the project clean");
+        // Edits to the live mirror: stored seq-a is stale until flushed.
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.timeline.tracks[0].clips[0].start_time = 2.5;
+            project.settings.width = 1111;
+        }
+        let stored_before = app
+            .project_file
+            .as_ref()
+            .expect("typed")
+            .project
+            .get_sequence("seq-a")
+            .expect("seq-a")
+            .clone();
+        assert_eq!(stored_before.timeline.tracks[0].clips[0].start_time, 0.0);
+        assert_eq!(stored_before.modified_at, 100);
+
+        app.transport.playhead_sec = 8.0;
+        app.selected_clip = Some(0);
+        assert!(app.activate_sequence("seq-b"));
+
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-b"));
+        assert_eq!(project.settings.width, 640, "seq-b settings swapped in");
+        assert_eq!(project.timeline.tracks[0].clips[0].id, "clip-b");
+        assert_eq!(project.timeline.tracks[0].clips[0].duration, 4.0);
+        // Previous active flushed before the swap (web sync order).
+        let seq_a = project.get_sequence("seq-a").expect("seq-a");
+        assert_eq!(seq_a.timeline.tracks[0].clips[0].start_time, 2.5);
+        assert_eq!(seq_a.settings.width, 1111);
+        assert!(seq_a.modified_at > 100, "flush bumps modified_at (ms)");
+        let seq_b = project.get_sequence("seq-b").expect("seq-b");
+        assert_eq!(seq_b.modified_at, 300, "target entry untouched by flush");
+        assert!(project
+            .open_sequence_ids
+            .as_ref()
+            .expect("open")
+            .iter()
+            .any(|id| id == "seq-b"));
+        // Rebuild funnel: mirrors rebuilt, selection cleared, dirty set,
+        // playhead clamped to the new 4 s duration.
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(
+            app.clip_media[0].model_clip_id.as_deref(),
+            Some("clip-b")
+        );
+        assert_eq!(app.selected_clip, None);
+        assert!(app.dirty);
+        assert_eq!(app.transport.playhead_sec, 4.0);
+        assert_eq!(app.status_line, "Active sequence: Sequence 2");
+    }
+
+    #[test]
+    fn sequence_activation_unknown_id_refuses_atomically() {
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.timeline.tracks[0].clips[0].start_time = 3.0;
+        }
+        let before = app.project_file.as_ref().expect("typed").project.clone();
+        app.transport.playhead_sec = 5.0;
+        app.selected_clip = Some(0);
+
+        assert!(!app.activate_sequence("seq-missing"));
+        assert_eq!(app.status_line, "That sequence no longer exists.");
+        // Atomic: no flush, no swap, no rebuild, no dirty.
+        assert_eq!(
+            app.project_file.as_ref().expect("typed").project,
+            before
+        );
+        assert!(!app.dirty);
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.transport.playhead_sec, 5.0);
+        assert_eq!(app.timeline_clips.len(), 1);
+    }
+
+    #[test]
+    fn sequence_activation_same_id_noop_and_open_repair() {
+        let mut app = t2603_multi_sequence_app();
+        app.transport.playhead_sec = 3.0;
+        // Already active + already open: web-ok no-op, no dirty.
+        assert!(app.activate_sequence("seq-a"));
+        assert!(!app.dirty);
+        assert_eq!(app.transport.playhead_sec, 3.0);
+        // Already active but missing from the open list: repair +
+        // dirty, still no rebuild (playhead/selection untouched).
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.open_sequence_ids = Some(vec!["seq-b".to_string()]);
+        }
+        app.selected_clip = Some(0);
+        assert!(app.activate_sequence("seq-a"));
+        assert!(app.dirty);
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed")
+                .project
+                .open_sequence_ids
+                .as_deref(),
+            Some(&["seq-b".to_string(), "seq-a".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn sync_active_sequence_to_store_flushes_once_then_noops() {
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.settings.width = 2222;
+            project.timeline.duration = 9.0;
+        }
+        assert!(app.sync_active_sequence_to_store());
+        let seq_a = app
+            .project_file
+            .as_ref()
+            .expect("typed")
+            .project
+            .get_sequence("seq-a")
+            .expect("seq-a")
+            .clone();
+        assert_eq!(seq_a.settings.width, 2222);
+        assert_eq!(seq_a.timeline.duration, 9.0);
+        assert!(seq_a.modified_at > 100);
+        // Second flush: mirror already stored -> equality no-op.
+        assert!(!app.sync_active_sequence_to_store());
+        let seq_a2 = app
+            .project_file
+            .as_ref()
+            .expect("typed")
+            .project
+            .get_sequence("seq-a")
+            .expect("seq-a")
+            .clone();
+        assert_eq!(seq_a2.modified_at, seq_a.modified_at);
+        // Dangling active id: no flush target, stored entry untouched.
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.active_sequence_id = Some("gone".to_string());
+            project.settings.width = 3333;
+        }
+        assert!(!app.sync_active_sequence_to_store());
+        let seq_a3 = app
+            .project_file
+            .as_ref()
+            .expect("typed")
+            .project
+            .get_sequence("seq-a")
+            .expect("seq-a");
+        assert_eq!(seq_a3.settings.width, 2222);
+    }
+
+    #[test]
+    fn new_sequence_defaults_copy_settings_and_empty_timeline() {
+        // Pure constructor (web createSequence defaults).
+        let file = t2603_multi_sequence_file();
+        let seq = new_sequence_for_project(&file.project, "seq-new".to_string(), "Sequence 99".to_string(), 4242);
+        assert_eq!(seq.settings, file.project.settings);
+        assert_eq!(seq.created_at, 4242);
+        assert_eq!(seq.modified_at, 4242);
+        assert_eq!(seq.timeline.tracks.len(), 2);
+        assert_eq!(seq.timeline.tracks[0].track_type, model::TrackType::Video);
+        assert_eq!(seq.timeline.tracks[0].name, "Video 1");
+        assert_eq!(seq.timeline.tracks[0].mode.as_deref(), Some("standard"));
+        assert_eq!(seq.timeline.tracks[0].role.as_deref(), Some("general"));
+        assert_eq!(seq.timeline.tracks[1].track_type, model::TrackType::Audio);
+        assert_eq!(seq.timeline.tracks[1].name, "Audio 1");
+        assert_eq!(seq.timeline.tracks[1].role.as_deref(), Some("dialogue"));
+        assert!(seq.timeline.tracks.iter().all(|t| t.clips.is_empty()));
+        assert_eq!(seq.timeline.duration, 0.0);
+        assert!(seq.timeline.subtitles.is_empty() && seq.timeline.markers.is_empty());
+        assert!(seq.in_point.is_none() && seq.out_point.is_none() && seq.color.is_none());
+
+        // App-level: appended + opened + activated; previous active
+        // flushed; playhead clamps to the empty timeline's 0.
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.settings.width = 777;
+        }
+        app.transport.playhead_sec = 6.0;
+        assert!(app.create_new_sequence());
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.list_sequences().len(), 3);
+        let active = project.active_sequence().expect("new active").clone();
+        assert_ne!(active.id, "seq-a");
+        assert_ne!(active.id, "seq-b");
+        assert!(active.id.starts_with("seq-"), "fresh_id seq mint: {}", active.id);
+        assert_eq!(active.name, "Sequence 3");
+        assert_eq!(active.settings.width, 777, "settings copied from active");
+        assert_eq!(active.timeline.tracks.len(), 2);
+        assert!(active.timeline.tracks.iter().all(|t| t.clips.is_empty()));
+        assert_eq!(
+            project.get_sequence("seq-a").expect("seq-a").settings.width,
+            777,
+            "previous active flushed before append/activate"
+        );
+        assert!(project
+            .open_sequence_ids
+            .as_ref()
+            .expect("open")
+            .iter()
+            .any(|id| id == &active.id));
+        assert!(app.dirty);
+        assert!(app.timeline_clips.is_empty());
+        assert_eq!(app.transport.playhead_sec, 0.0);
+    }
+
+    #[test]
+    fn new_sequence_name_uniqueness_and_settings_validation() {
+        let mut project = t2603_multi_sequence_file().project;
+        // len 2 -> base "Sequence 3" free.
+        assert_eq!(unique_sequence_name(&project), "Sequence 3");
+        // Base taken -> "{base} 2" (web uniqueName, sequences.ts:283-286).
+        project.sequences.as_mut().expect("seqs")[0].name = "Sequence 3".to_string();
+        assert_eq!(unique_sequence_name(&project), "Sequence 3 2");
+
+        let valid = t2603_multi_sequence_file().project.settings;
+        assert_eq!(sequence_settings_invalid_key(&valid), None);
+        let mut bad = valid.clone();
+        bad.width = 0;
+        assert_eq!(sequence_settings_invalid_key(&bad), Some("width"));
+        let mut bad = valid.clone();
+        bad.height = -1;
+        assert_eq!(sequence_settings_invalid_key(&bad), Some("height"));
+        let mut bad = valid.clone();
+        bad.frame_rate = f64::NAN;
+        assert_eq!(sequence_settings_invalid_key(&bad), Some("frameRate"));
+        let mut bad = valid.clone();
+        bad.sample_rate = 0;
+        assert_eq!(sequence_settings_invalid_key(&bad), Some("sampleRate"));
+
+        // Duration helper: stored wins when positive; clip end otherwise.
+        let mut timeline = valid_timeline_for_duration();
+        assert_eq!(sequence_timeline_duration_sec(&timeline), 7.5);
+        timeline.duration = 0.0;
+        assert_eq!(sequence_timeline_duration_sec(&timeline), 4.0);
+        timeline.duration = f64::NAN;
+        assert_eq!(sequence_timeline_duration_sec(&timeline), 4.0);
+    }
+
+    fn valid_timeline_for_duration() -> model::Timeline {
+        let mut timeline = t2603_multi_sequence_file().project.timeline.clone();
+        // main fixture timeline is 10 s (clip 0..10); shrink for the pin.
+        timeline.duration = 7.5;
+        timeline.tracks[0].clips[0].duration = 4.0;
+        timeline.tracks[0].clips[0].start_time = 0.0;
+        timeline
+    }
+
+    #[test]
+    fn create_sequence_on_legacy_project_materializes_main_lite() {
+        // ensureSequences-lite step 1 only: seq_main materializes on
+        // explicit creation; legacy compoundClips are NOT lifted
+        // (documented SKIP) and stay untouched.
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.compound_clips = Some(vec![serde_json::json!({"id": "legacy-1"})]);
+        let main_before = file.project.timeline.clone();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+
+        assert!(app.create_new_sequence());
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.list_sequences().len(), 2);
+        let main = project.get_sequence(MAIN_SEQUENCE_ID).expect("seq_main");
+        assert_eq!(main.name, "Sequence 1");
+        assert_eq!(main.timeline, main_before);
+        assert!(
+            project.get_sequence("legacy-1").is_none(),
+            "legacy compounds are not lifted in the lite carrier"
+        );
+        assert_eq!(
+            project.compound_clips.as_ref().expect("compounds").len(),
+            1,
+            "compound_clips untouched"
+        );
+        assert_ne!(
+            project.active_sequence_id.as_deref(),
+            Some(MAIN_SEQUENCE_ID),
+            "new sequence activated over the materialized main"
+        );
+    }
+
+    #[test]
+    fn create_sequence_invalid_settings_refuses_atomically() {
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.settings.width = 0;
+        }
+        let before = app.project_file.as_ref().expect("typed").project.clone();
+        assert!(!app.create_new_sequence());
+        assert_eq!(app.status_line, "Sequence width must be a positive number.");
+        assert_eq!(app.project_file.as_ref().expect("typed").project, before);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn sequence_tab_ids_filter_dangling_and_fallback_all() {
+        let mut project = t2603_multi_sequence_file().project;
+        // Dangling + duplicate open ids filter out, order preserved.
+        project.open_sequence_ids = Some(vec![
+            "seq-b".to_string(),
+            "gone".to_string(),
+            "seq-b".to_string(),
+            "seq-a".to_string(),
+        ]);
+        assert_eq!(
+            sequence_tab_ids(&project),
+            vec!["seq-b".to_string(), "seq-a".to_string()]
+        );
+        // Every open id dangling -> effective open list empty -> all.
+        project.open_sequence_ids = Some(vec!["gone".to_string()]);
+        assert_eq!(
+            sequence_tab_ids(&project),
+            vec!["seq-a".to_string(), "seq-b".to_string()]
+        );
+        // Absent open list -> all sequences (stored order).
+        project.open_sequence_ids = None;
+        assert_eq!(
+            sequence_tab_ids(&project),
+            vec!["seq-a".to_string(), "seq-b".to_string()]
+        );
+        // Stored open list without the (existing) active id -> web
+        // ensureSequences unshifts the active tab (sequences.ts:205).
+        project.open_sequence_ids = Some(vec!["seq-b".to_string()]);
+        assert_eq!(
+            sequence_tab_ids(&project),
+            vec!["seq-a".to_string(), "seq-b".to_string()]
+        );
+        // Dangling active id does not unshift anything.
+        project.active_sequence_id = Some("gone".to_string());
+        assert_eq!(sequence_tab_ids(&project), vec!["seq-b".to_string()]);
+        // No sequences at all (legacy carrier state) -> no tabs.
+        project.sequences = None;
+        project.open_sequence_ids = None;
+        assert!(sequence_tab_ids(&project).is_empty());
+    }
+
+    #[test]
+    fn close_sequence_tab_removes_only_and_refuses_last() {
+        let mut app = t2603_multi_sequence_app();
+        // Non-active close: removed from open list, never deleted.
+        assert!(app.close_sequence_tab("seq-b"));
+        assert!(app.dirty);
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&["seq-a".to_string()][..])
+        );
+        assert_eq!(project.list_sequences().len(), 2, "tab close keeps the sequence");
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-a"));
+        assert_eq!(app.clip_media[0].model_clip_id.as_deref(), Some("clip-a"));
+        // Closing a tab that is not open is a web-ok no-op.
+        app.dirty = false;
+        assert!(app.close_sequence_tab("seq-b"));
+        assert!(!app.dirty);
+        // Last open tab refuses with the exact web string (atomic).
+        let before = app.project_file.as_ref().expect("typed").project.clone();
+        assert!(!app.close_sequence_tab("seq-a"));
+        assert_eq!(
+            app.status_line,
+            "The last open sequence cannot be closed."
+        );
+        assert_eq!(app.project_file.as_ref().expect("typed").project, before);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn close_active_sequence_tab_switches_to_neighbour() {
+        // App level: closing active seq-a (tab index 0) activates its
+        // next neighbour seq-b, flushing seq-a edits first, then
+        // removes seq-a from the open list.
+        let mut app = t2603_multi_sequence_app();
+        {
+            let project = &mut app.project_file.as_mut().expect("typed").project;
+            project.timeline.tracks[0].clips[0].start_time = 1.25;
+        }
+        app.transport.playhead_sec = 8.0;
+        app.selected_clip = Some(0);
+        assert!(app.close_sequence_tab("seq-a"));
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-b"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&["seq-b".to_string()][..])
+        );
+        assert_eq!(project.list_sequences().len(), 2, "closing a tab never deletes");
+        assert_eq!(
+            project.get_sequence("seq-a").expect("seq-a").timeline.tracks[0].clips[0].start_time,
+            1.25,
+            "neighbour activation flushes the closed sequence first"
+        );
+        assert_eq!(project.timeline.tracks[0].clips[0].id, "clip-b");
+        assert_eq!(app.selected_clip, None);
+        assert_eq!(app.transport.playhead_sec, 4.0, "clamped to neighbour duration");
+        assert_eq!(app.status_line, "Active sequence: Sequence 2");
+
+        // Pure level, other direction: closing active seq-b (tab
+        // index 1) activates the previous tab seq-a (web at - 1).
+        let mut project = t2603_multi_sequence_file().project;
+        project.active_sequence_id = Some("seq-b".to_string());
+        let seq_b_timeline = project
+            .get_sequence("seq-b")
+            .expect("seq-b")
+            .timeline
+            .clone();
+        project.timeline = seq_b_timeline;
+        assert_eq!(
+            close_sequence_tab_in_project(&mut project, "seq-b", 999),
+            Ok(SequenceTabCloseOutcome::Swapped)
+        );
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-a"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&["seq-a".to_string()][..])
+        );
     }
 }
