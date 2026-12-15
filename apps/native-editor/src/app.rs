@@ -17491,7 +17491,8 @@ impl NativeEditorApp {
                 .map_or(neutral.rotation_degrees, |v| v as f32);
         merged.opacity = merge_scalar(views.iter().map(|v| f64::from(v.opacity)).collect())
             .map_or(neutral.opacity, |v| v as f32);
-        merged.volume = inspector::merged_volume_db(&views.iter().map(|v| v.volume).collect())
+        merged.volume =
+            inspector::merged_volume_db(&views.iter().map(|v| v.volume).collect::<Vec<f32>>())
             .unwrap_or(neutral.volume);
         merged.pan = merge_scalar(views.iter().map(|v| f64::from(v.pan)).collect())
             .map_or(neutral.pan, |v| v as f32);
@@ -17513,6 +17514,7 @@ impl NativeEditorApp {
         merged.transition = None;
         merged.transition_cut_index = None;
         merged.multicam = None;
+        merged.crop = None;
         merged.speed_keyframes.clear();
         merged
     }
@@ -17978,6 +17980,13 @@ impl NativeEditorApp {
             if let Some(mc) = multicam_seed {
                 props.multicam = Some(mc);
             }
+            // T2549: seed Crop snapshot (resolved, clip-local).
+            let crop_seed = model_clip
+                .as_ref()
+                .and_then(|c| inspector::crop_props_from_model_clip(c));
+            if let Some(cr) = crop_seed {
+                props.crop = Some(cr);
+            }
             // T2540: in multi-clip mode the merged seed replaces the
             // primary seed wholesale (the merge clears the Transition /
             // Multicam snapshots and the speed ramp — those sections
@@ -18006,15 +18015,24 @@ impl NativeEditorApp {
             } else {
                 seeded_speed_state
             };
-            // T2542: seed the colour-grade panel state with the view.
-            // No model carrier exists to seed from (model::Clip has
-            // no grade fields; the web `colorGrading` shapes differ
-            // from the lib's ColorGradeState and color.rs provides
-            // no conversion), so this is the identity default — the
-            // same fallback the effects seed uses for a clip with no
-            // stored state. Panel edits therefore do not leak across
-            // clips, but are not persisted per clip yet.
-            self.color_grade_state = crate::color::ColorGradeState::default();
+            // T2542/T2550: seed the colour panels from the clip's
+            // typed `color_grading` carrier (web wire shape; the
+            // color.rs conversions are documented approximations).
+            // Multi mode seeds identity defaults (no single carrier).
+            let seeded_grading = model_clip
+                .as_ref()
+                .and_then(|c| c.color_grading.clone())
+                .unwrap_or_default();
+            self.color_wb = if multi_active {
+                crate::color::ColorPanelState::default()
+            } else {
+                crate::color::color_panel_state_from_color_grading(&seeded_grading)
+            };
+            self.color_grade_state = if multi_active {
+                crate::color::ColorGradeState::default()
+            } else {
+                crate::color::color_grade_state_from_color_grading(&seeded_grading)
+            };
             return;
         }
         if self.inspector_seeded_for.is_none() {
@@ -18294,6 +18312,7 @@ impl NativeEditorApp {
             _ => false,
         };
         let mut clip_changed = false;
+        let mut crop_applied = false;
         {
             let Some(f) = self.project_file.as_mut() else {
                 return false;
@@ -18311,6 +18330,19 @@ impl NativeEditorApp {
             if inspector::has_unsynced_changes(&view, clip) {
                 view.apply_to_model_clip(clip);
                 clip_changed = true;
+            }
+            // T2549: Crop section writes at the same mut-clip
+            // boundary (unconditional — crop is excluded from
+            // `has_unsynced_changes` by design).
+            if let Some(p) = &view.crop {
+                if inspector::crop_props_differ_from_model(p, clip) {
+                    let mut next = p.to_model_crop_option();
+                    if let (Some(n), Some(old)) = (next.as_mut(), clip.transform.crop.as_mut()) {
+                        n.extra = old.extra.clone();
+                    }
+                    clip.transform.crop = next;
+                    crop_applied = true;
+                }
             }
         }
         // T2465: persist a changed Transition-section cut through
@@ -18454,7 +18486,15 @@ impl NativeEditorApp {
                 }
             }
         }
-        clip_changed || transition_applied || multicam_applied
+        // T2549: crop-only edits (no clip/transition change) still
+        // sync undo + dirty here; when either fired above their
+        // autosave snapshots already include the crop write (it ran
+        // inside the mut block, before both).
+        if crop_applied && !clip_changed && !transition_applied && !multicam_applied {
+            self.sync_undo_clips_from_timeline();
+            self.mark_dirty();
+        }
+        clip_changed || transition_applied || multicam_applied || crop_applied
     }
 
     // -- editing actions -----------------------------------------------
