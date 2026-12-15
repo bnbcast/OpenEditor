@@ -1686,12 +1686,12 @@ const MAIN_SEQUENCE_ID: &str = "seq_main";
 // helpers are the native `model::Project` core of that contract; the app
 // wrappers (`sync_active_sequence_to_store` / `activate_sequence` /
 // `close_sequence_tab` / `create_new_sequence`) add the mirror rebuild,
-// status surfacing and dirty marking. Load-time migration is lite only
-// (see [`ensure_main_sequence_lite`]): full web `ensureSequences`
-// (sequences.ts:168-213) is deliberately NOT run from
-// `rebuild_from_project`, so legacy projects keep their pre-sequence
-// shape until the user explicitly creates a sequence; a dangling
-// `active_sequence_id` falls back to the main timeline via
+// status surfacing and dirty marking. Load-time migration is lite
+// only (T2651, see [`ensure_sequences_lite_on_load`]): full web
+// `ensureSequences` (sequences.ts:168-213) is deliberately NOT run
+// from `rebuild_from_project`; the lite steps 1+3 run once from the
+// open path (`open_project_path`) before the rebuild. A dangling
+// `active_sequence_id` otherwise falls back to the main timeline via
 // `Project::active_sequence` / `Project::active_timeline`
 // (`model.rs`, T2598 carrier helpers).
 // ---------------------------------------------------------------------------
@@ -2005,12 +2005,13 @@ fn new_sequence_for_project(
 /// open, returning `true`. Step 2 (lifting legacy `compoundClips` into
 /// sequences, sequences.ts:187-197) is deliberately SKIPPED — carrier
 /// only in this slice; `compound_clips` stays untouched and keeps
-/// resolving as before. Step 3 active-id repair is likewise skipped: a
-/// dangling active id keeps falling back to the main timeline
-/// (`Project::active_timeline`). Called lazily from
+/// resolving as before. Step 3 active/open-id repair is likewise not
+/// done by this fn (a dangling active id keeps falling back to the
+/// main timeline, `Project::active_timeline`); the load path adds it
+/// via [`ensure_sequences_lite_on_load`]. Called lazily from
 /// `create_new_sequence` (web `createSequence` ensures first,
-/// sequences.ts:323), never from `rebuild_from_project`, so merely
-/// opening a legacy project does not reshape it. Pure in place.
+/// sequences.ts:323) and `nest_clips_in_project`, never from
+/// `rebuild_from_project`. Pure in place.
 fn ensure_main_sequence_lite(project: &mut model::Project, now: i64) -> bool {
     if !project.list_sequences().is_empty() {
         return false;
@@ -2038,6 +2039,87 @@ fn ensure_main_sequence_lite(project: &mut model::Project, now: i64) -> bool {
     project.active_sequence_id = Some(MAIN_SEQUENCE_ID.to_string());
     project.open_sequence_ids = Some(vec![MAIN_SEQUENCE_ID.to_string()]);
     true
+}
+
+/// Load-time lite ensure (T2651): web `ensureSequences` steps 1+3
+/// only (sequences.ts:175-185, 199-206), run once from the open path
+/// (`open_project_path`) before `rebuild_from_project` mirrors the
+/// typed project. Step 1 delegates to [`ensure_main_sequence_lite`]
+/// (empty/absent `sequences` -> `seq_main` cloned from the live main
+/// `timeline`/`settings`, made active + open). Step 3 then repairs
+/// ids exactly as web does: a missing/dangling `active_sequence_id`
+/// becomes the first stored sequence's id (sequences.ts:176,
+/// 200-203 — web's `sequences[0]`, `seq_main` only when it is first),
+/// and `open_sequence_ids` is filtered to existing ids, first
+/// occurrence kept, with the repaired active unshifted when absent
+/// (sequences.ts:204-205). The repair touches ids only: the live
+/// `timeline`/`settings` are never swapped on load (web `ensureSequences`
+/// likewise returns the main timeline untouched,
+/// sequences.test.ts:63-73,103-109), and the stored `sequences` vec
+/// itself is not deduped (web dedupes it at sequences.ts:170-172;
+/// native `get_sequence` already resolves first-wins).
+///
+/// Step 2 (lifting legacy `compoundClips` into sequences,
+/// sequences.ts:187-197) is SKIPPED, as is step 4 nest projection
+/// (sequences.ts:211-212 via `withNestProjection`, :141-155): native
+/// `compound_clips` is an opaque `Vec<Value>` carrier
+/// (`model.rs`, `Project::compound_clips`), so lifting web
+/// `compound.content.tracks` (typed `Track[]`, sequences.ts:191-194)
+/// would need a `Value` -> typed `Track`/`Timeline` parse plus the
+/// derived-projection invariants — not trivial in this slice. The
+/// carrier stays untouched and keeps resolving as before.
+///
+/// Dirty decision (T2651): in-memory only, deliberately NOT
+/// `mark_dirty`. Web's serializer applies `ensureSequences` on load
+/// and returns the ensured project with no write
+/// (`project-serializer.ts:339` `loadProject`); the ensured ids here
+/// live in the typed `project_file` and persist on the next save or
+/// autosave snapshot (both serialize `project_file`), while
+/// `rebuild_from_project` right after this call clears `dirty` — so
+/// opening never gains the modified dot / close prompt solely from
+/// the ensure. Documented divergence: web's store only ensures when
+/// `sequences`/`compoundClips` are present (`project-store.ts:1953`)
+/// and its autosave subscription marks autosave-dirty on any project
+/// set including load (`project-store.ts:3119-3125`); native `dirty`
+/// is the user-facing close-guard/title flag, not web's autosave
+/// flag. Returns `true` iff step 1 minted `seq_main` or step 3
+/// changed active/open ids. Pure in place.
+fn ensure_sequences_lite_on_load(project: &mut model::Project, now: i64) -> bool {
+    let mut changed = ensure_main_sequence_lite(project, now);
+    // Step 3 seen-id list: stored ids in order, first occurrence wins
+    // (web's `seen` set, sequences.ts:171-172).
+    let mut ids: Vec<String> = Vec::new();
+    for sequence in project.list_sequences() {
+        if !ids.iter().any(|id| id == &sequence.id) {
+            ids.push(sequence.id.clone());
+        }
+    }
+    let Some(first) = ids.first().cloned() else {
+        return changed; // unreachable after step 1: seq_main was minted
+    };
+    let active = project
+        .active_sequence_id
+        .clone()
+        .filter(|id| ids.iter().any(|seen| seen == id))
+        .unwrap_or(first);
+    if project.active_sequence_id.as_deref() != Some(active.as_str()) {
+        project.active_sequence_id = Some(active.clone());
+        changed = true;
+    }
+    let mut open: Vec<String> = Vec::new();
+    for id in project.open_sequence_ids.as_deref().unwrap_or(&[]) {
+        if ids.iter().any(|seen| seen == id) && !open.iter().any(|kept| kept == id) {
+            open.push(id.clone());
+        }
+    }
+    if !open.iter().any(|kept| kept == &active) {
+        open.insert(0, active);
+    }
+    if project.open_sequence_ids.as_deref() != Some(open.as_slice()) {
+        project.open_sequence_ids = Some(open);
+        changed = true;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -19070,6 +19152,20 @@ impl NativeEditorApp {
                                 format!(" — could not lock ({reason}) — editing without a lock");
                         }
                     }
+                }
+                // T2651 load-time lite ensure (web `ensureSequences`
+                // steps 1+3, sequences.ts:177-185,199-206): materialize
+                // `seq_main` on legacy projects and repair dangling
+                // active/open ids in the typed project, BEFORE the
+                // rebuild mirrors it. In-memory only: the rebuild
+                // clears `dirty` and this deliberately does NOT
+                // `mark_dirty` (see `ensure_sequences_lite_on_load`) —
+                // the ensured ids persist on the next save/autosave
+                // snapshot, which serialize `project_file`. No typed
+                // parse (`project_file == None`) keeps the raw-model
+                // fallback untouched.
+                if let Some(f) = &mut self.project_file {
+                    ensure_sequences_lite_on_load(&mut f.project, now_ms());
                 }
                 self.rebuild_from_project();
                 // T2588: load this project's named versions from
@@ -47376,6 +47472,137 @@ mod tests {
             Some(MAIN_SEQUENCE_ID),
             "new sequence activated over the materialized main"
         );
+    }
+
+    #[test]
+    fn ensure_sequences_lite_on_load_repairs_dangling_and_leaves_valid_untouched() {
+        // T2651 web step 3 (sequences.ts:199-206; sequences.test.ts:103-109):
+        // dangling active -> first stored sequence, open filtered to
+        // existing deduped ids with the repaired active unshifted; the
+        // live timeline is never swapped by the repair, and no
+        // `seq_main` is minted when sequences already exist.
+        let mut project = t2603_multi_sequence_file().project;
+        let timeline_before = project.timeline.clone();
+        project.active_sequence_id = Some("ghost".to_string());
+        project.open_sequence_ids = Some(vec![
+            "ghost".to_string(),
+            "seq-b".to_string(),
+            "seq-b".to_string(),
+            "ghost".to_string(),
+        ]);
+        assert!(ensure_sequences_lite_on_load(&mut project, 1000));
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-a"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&["seq-a".to_string(), "seq-b".to_string()][..])
+        );
+        assert_eq!(
+            project.timeline, timeline_before,
+            "id repair never swaps the live timeline"
+        );
+        assert_eq!(
+            project.list_sequences().len(),
+            2,
+            "no seq_main minted when sequences exist"
+        );
+        // Idempotent (sequences.test.ts:75-78): a second run is a no-op.
+        let fixed = project.clone();
+        assert!(!ensure_sequences_lite_on_load(&mut project, 2000));
+        assert_eq!(project, fixed);
+
+        // Absent active id repairs the same way (web: undefined -> [0]).
+        project.active_sequence_id = None;
+        project.open_sequence_ids = Some(vec!["seq-b".to_string()]);
+        assert!(ensure_sequences_lite_on_load(&mut project, 3000));
+        assert_eq!(project.active_sequence_id.as_deref(), Some("seq-a"));
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&["seq-a".to_string(), "seq-b".to_string()][..])
+        );
+
+        // Valid active + valid open: untouched, no duplicate seq_main.
+        let mut valid = t2603_multi_sequence_file().project;
+        let before = valid.clone();
+        assert!(!ensure_sequences_lite_on_load(&mut valid, 4000));
+        assert_eq!(valid, before);
+        assert!(valid.get_sequence(MAIN_SEQUENCE_ID).is_none());
+    }
+
+    #[test]
+    fn open_legacy_project_materializes_seq_main_without_dirty() {
+        // T2651: the open path runs lite steps 1+3 before the rebuild —
+        // a legacy project (no `sequences`) gains `seq_main` as
+        // active+open, its timeline content is unchanged, the project
+        // stays clean (no spurious modified dot / close prompt), and
+        // nothing is written to disk until the next save.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2651-open-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("legacy.oreel");
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        file.project.timeline.duration = 10.0;
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-a".to_string(),
+            "media-a".to_string(),
+            track_id,
+            "A".to_string(),
+            0.0,
+            10.0,
+        ));
+        assert!(file.project.list_sequences().is_empty(), "legacy fixture");
+        let timeline_before = file.project.timeline.clone();
+        project_io::save_project_as(&file, &project_path).expect("seed legacy project");
+
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
+        let mut app = NativeEditorApp::blank(test_settings);
+        assert!(app.open_project_path(project_path.clone()));
+
+        let project = &app.project_file.as_ref().expect("typed").project;
+        assert_eq!(project.list_sequences().len(), 1);
+        let main = project
+            .get_sequence(MAIN_SEQUENCE_ID)
+            .expect("seq_main materialized on open");
+        assert_eq!(main.name, "Sequence 1");
+        assert_eq!(main.timeline, timeline_before);
+        assert_eq!(
+            project.active_sequence_id.as_deref(),
+            Some(MAIN_SEQUENCE_ID)
+        );
+        assert_eq!(
+            project.open_sequence_ids.as_deref(),
+            Some(&[MAIN_SEQUENCE_ID.to_string()][..])
+        );
+        assert_eq!(
+            project.timeline, timeline_before,
+            "main timeline content unchanged"
+        );
+        assert_eq!(
+            app.timeline_clips.len(),
+            1,
+            "mirrors rebuilt from the unchanged timeline"
+        );
+        assert!(!app.dirty, "load-time ensure must not mark dirty");
+        let on_disk = std::fs::read_to_string(&project_path).expect("seeded file");
+        assert!(
+            !on_disk.contains(MAIN_SEQUENCE_ID),
+            "ensure is in-memory only until the next save"
+        );
+
+        app.shutdown_autosave_worker();
+        app.project_lock = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
