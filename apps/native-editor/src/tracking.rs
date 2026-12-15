@@ -6724,7 +6724,7 @@ mod tests {
                     }
                     let (px, py) = (cx + dx, cy + dy);
                     if px >= 0 && py >= 0 && px < width as i64 && py < height as i64 {
-                        data[py as usize * w + px as usize] = value;
+                        data[py as usize * w + px as usize] = value as f32;
                     }
                 }
             }
