@@ -2179,6 +2179,38 @@ pub struct ClipPropsView {
     /// [`LoudnessProps::measure_requested`]; not in `changed_fields`,
     /// never written by `apply_to_model_clip`.
     pub motion_tracking: Option<MotionTrackingProps>,
+    /// Planar-tracking snapshot (T2674): the anchor-quad draft
+    /// (normalized frame fractions, TL TR BR BL), the fixed v1
+    /// mask-only apply mode, and the Track-button request flag;
+    /// `None` only on unseeded views ([`ClipPropsView::new`] — no
+    /// clip to read). Only shown for visual kinds when `Some`
+    /// (see [`render_inspector`], after Motion Tracking — like
+    /// that section it has no tab-bar title).
+    ///
+    /// Seeding verdict (read-first, T2674): `model::Clip` carries
+    /// no planar anchor storage (web keeps the draft in the
+    /// section/overlay store, seeded from
+    /// `defaultPlanarCorners`), so `from_model_clip*` seeds the
+    /// inset-10% default via [`planar_props_from_model_clip`] —
+    /// the fractions matching T2673's `planar_anchor_quad_default`
+    /// (`0.1`/`0.9` on each axis).
+    ///
+    /// App-boundary seam (like
+    /// [`motion_tracking`](Self::motion_tracking)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere and
+    /// neither `changed_fields` list reports it, so corner/flag
+    /// edits never dirty the view; `refreshed_from_model`
+    /// likewise preserves it untouched. The Track button sets
+    /// [`PlanarProps::track_requested`]; the app host clears the
+    /// flag after handling it by stashing
+    /// [`PlanarProps::anchor_fractions`] into its planar anchor
+    /// override and calling
+    /// `start_planar_tracking_for_selected_clip` (STOP-reported
+    /// `app.rs` hunk — see [`planar_props_from_model_clip`]).
+    /// Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_planar_props`] (fractions `0..=1`).
+    pub planar: Option<PlanarProps>,
     /// Mask snapshot for the Masking section (T2599, migration
     /// 3.5.7): this clip's masks as a read-only readout (kind,
     /// path points, feathering / expansion / opacity, inverted,
@@ -2538,6 +2570,7 @@ impl ClipPropsView {
             crop: None,
             loudness: None,
             motion_tracking: None,
+            planar: None,
             masks: None,
             greenscreen: None,
             blend: None,
@@ -2613,6 +2646,15 @@ impl ClipPropsView {
         // handling a measure click (see `loudness`).
         if let Some(loudness) = self.loudness.as_mut() {
             sanitize_loudness_props(loudness);
+        }
+        // Planar-tracking snapshot (T2674): corner fractions
+        // clamped to `0..=1` via `sanitize_planar_props`
+        // (non-finite -> the default corner component).
+        // `track_requested` is deliberately preserved: the app
+        // host clears it after handling a Track click (see
+        // `planar`).
+        if let Some(planar) = self.planar.as_mut() {
+            sanitize_planar_props(planar);
         }
         // Mask snapshot (T2599): web mask ranges + blank/duplicate
         // id drop via `sanitize_mask_props`. `Some` stays `Some`
@@ -3014,6 +3056,10 @@ impl ClipPropsView {
             // from the source media item's measured `LoudnormStats`.
             loudness: loudness_props_from_model_clip(clip),
             motion_tracking: motion_tracking_props_from_model_clip(clip),
+            // Planar-tracking snapshot (T2674): seeded at the
+            // inset-10% default here — `model::Clip` carries no
+            // planar anchor storage (see `planar`).
+            planar: planar_props_from_model_clip(clip),
             // Mask snapshot (T2599): seeded *unresolved* here —
             // masks are project-level data (the typed
             // `Project.masks` carrier) and this context has no
@@ -3597,7 +3643,11 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// `blend` (T2624) and `anchor` (T2624) snapshots are likewise
 /// never reported here — they are diffed against the model clip
 /// by the app host via [`blend_props_differ_from_model`] /
-/// [`anchor_props_differ_from_model`], not view-vs-view.
+/// [`anchor_props_differ_from_model`], not view-vs-view. The
+/// `planar` snapshot (T2674) is likewise never reported by
+/// either list — it has no model counterpart at all (its
+/// Track-button flag is consumed by the app host, not diffed —
+/// see [`ClipPropsView::planar`]).
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -3718,7 +3768,7 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
 /// `preserve_end`, `muted`, text fields, the transition snapshot,
 /// the greenscreen snapshot, the blend snapshot, the anchor
-/// snapshot)
+/// snapshot, the planar snapshot)
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), and the base speed rate
@@ -7063,6 +7113,351 @@ pub fn render_motion_tracking_section(ui: &mut egui::Ui, tracking: &mut MotionTr
         });
 }
 
+/// Planar-tracking apply mode (T2674): web offers three modes
+/// (`PlanarTrackingSection.tsx` `MODES` — `"corner-pin"`,
+/// `"transform"`, `"mask"`); v1 natively applies mask mode only
+/// (T2673 stores the analysis and applies a mask that follows
+/// the surface), so this enum has the one variant and the
+/// section displays it without a selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanarMode {
+    /// `"mask"`: a four-point mask follows the tracked surface
+    /// (web "Mask Follows Surface").
+    MaskOnly,
+}
+
+impl Default for PlanarMode {
+    fn default() -> Self {
+        Self::MaskOnly
+    }
+}
+
+impl PlanarMode {
+    /// Display label for the section's fixed-mode readout.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MaskOnly => "Mask",
+        }
+    }
+}
+
+/// Default planar anchor corners (T2674): normalized frame
+/// fractions inset 10% on every side, TL TR BR BL — the fraction
+/// spelling of T2673's `planar_anchor_quad_default` (which
+/// builds the same inset quad in analysis pixels), and the
+/// per-component non-finite sanitize fallback. Web's draft
+/// default is tighter (`defaultPlanarCorners`, inset 30% in
+/// source pixels); the native job consumes fractions, so the
+/// T2673 inset is the matching default here.
+pub const DEFAULT_PLANAR_ANCHOR_CORNERS: [(f32, f32); 4] =
+    [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)];
+
+/// Planar-tracking snapshot (T2674): the anchor-quad draft
+/// (normalized source-frame fractions, TL TR BR BL — web
+/// `PlanarTrackingSection.tsx` seeds its draft the same way,
+/// from the tracked corners or `defaultPlanarCorners`, and
+/// edits it by dragging corners on the Program monitor or by
+/// typing them; natively only the typed percent fields exist),
+/// the fixed v1 [`PlanarMode::MaskOnly`] apply mode, and the
+/// Track-button request flag. Stored on
+/// [`ClipPropsView::planar`]; see that field for the seeding
+/// verdict and the app-boundary consume seam — this struct
+/// tracks nothing and writes nothing to the model itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarProps {
+    /// Anchor corners as `(x, y)` fractions of the frame
+    /// (`0..=1` after sanitizing), TL TR BR BL — the surface the
+    /// planar runner seeds on the anchor (first) frame.
+    pub anchor_corners: [(f32, f32); 4],
+    /// One-shot Track request set by the section's
+    /// "Track planar (mask)" button: the app host clears it
+    /// after handling the click (stash
+    /// [`anchor_fractions`](Self::anchor_fractions) into its
+    /// planar anchor override, then spawn via
+    /// `start_planar_tracking_for_selected_clip` — STOP-reported
+    /// `app.rs` hunk, see [`ClipPropsView::planar`]). Preserved
+    /// by [`sanitize_planar_props`] like
+    /// `LoudnessProps::measure_requested`.
+    pub track_requested: bool,
+    /// Apply mode: fixed [`PlanarMode::MaskOnly`] in v1,
+    /// display only (no selector rendered).
+    pub mode: PlanarMode,
+}
+
+impl Default for PlanarProps {
+    /// The inset-10% draft ([`DEFAULT_PLANAR_ANCHOR_CORNERS`]),
+    /// no pending Track request, mask-only mode. This is the
+    /// `from_model_clip*` seed (see
+    /// [`planar_props_from_model_clip`]).
+    fn default() -> Self {
+        Self {
+            anchor_corners: DEFAULT_PLANAR_ANCHOR_CORNERS,
+            track_requested: false,
+            mode: PlanarMode::MaskOnly,
+        }
+    }
+}
+
+impl PlanarProps {
+    /// Sanitize in place (see [`sanitize_planar_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_planar_props(self);
+    }
+
+    /// Reset the draft corners to
+    /// [`DEFAULT_PLANAR_ANCHOR_CORNERS`] (the section's
+    /// "Reset corners" button; web resets its draft the same
+    /// way). The request flag and mode are untouched.
+    pub fn reset_anchor_corners(&mut self) {
+        self.anchor_corners = DEFAULT_PLANAR_ANCHOR_CORNERS;
+    }
+
+    /// Whether the sanitized draft may seed a planar run
+    /// (convex, positive area — see
+    /// [`planar_anchor_quad_is_valid`], the fraction-domain
+    /// mirror of the job builder's analysis-pixel anchor rules).
+    pub fn anchor_is_valid(&self) -> bool {
+        let mut clean = self.clone();
+        clean.sanitize();
+        planar_anchor_quad_is_valid(&clean.anchor_corners)
+    }
+
+    /// The sanitized draft as the flat normalized-fractions list
+    /// `[x0, y0, x1, y1, x2, y2, x3, y3]` (TL TR BR BL) the app
+    /// host stashes as its planar anchor override before
+    /// spawning the run (T2673: converted to analysis pixels
+    /// there once the source geometry resolves). Pure
+    /// conversion of a sanitized copy.
+    pub fn anchor_fractions(&self) -> [f32; 8] {
+        let mut clean = self.clone();
+        clean.sanitize();
+        [
+            clean.anchor_corners[0].0,
+            clean.anchor_corners[0].1,
+            clean.anchor_corners[1].0,
+            clean.anchor_corners[1].1,
+            clean.anchor_corners[2].0,
+            clean.anchor_corners[2].1,
+            clean.anchor_corners[3].0,
+            clean.anchor_corners[3].1,
+        ]
+    }
+}
+
+/// Clamp one planar corner fraction into `0..=1` (T2674):
+/// finite input saturates at the bounds (`-0.0` normalises to
+/// `0.0`); non-finite input falls back to the corresponding
+/// [`DEFAULT_PLANAR_ANCHOR_CORNERS`] component, so a broken
+/// component repairs to the inset draft instead of the centre.
+fn clamp_planar_fraction(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Sanitize a [`PlanarProps`] snapshot in place (T2674): every
+/// corner component goes through [`clamp_planar_fraction`]
+/// against its default-corner counterpart;
+/// [`track_requested`](PlanarProps::track_requested) and
+/// [`mode`](PlanarProps::mode) are left untouched (a pending
+/// Track request must survive sanitizes until the app host
+/// handles it).
+pub fn sanitize_planar_props(props: &mut PlanarProps) {
+    for (corner, fallback) in props
+        .anchor_corners
+        .iter_mut()
+        .zip(DEFAULT_PLANAR_ANCHOR_CORNERS.iter())
+    {
+        corner.0 = clamp_planar_fraction(corner.0, fallback.0);
+        corner.1 = clamp_planar_fraction(corner.1, fallback.1);
+    }
+}
+
+/// Whether an anchor quad in normalized frame fractions may
+/// seed a planar run (T2674): every component finite, the quad
+/// strictly convex (all four successive cross products share
+/// one sign and clear the `1e-9` zero-cross tolerance, the
+/// fraction-domain mirror of `crate::tracking::is_convex_quad`)
+/// and enclosing positive area (shoelace, likewise mirroring
+/// `crate::tracking::quad_area`). A self-intersecting bowtie
+/// fails the consistent-sign test, a concave or collinear /
+/// duplicate-corner quad fails a cross product, and a collapsed
+/// quad fails the area test. Pure: reads `corners` only. (The
+/// job builder additionally requires `400 px^2` at analysis
+/// scale once the source geometry resolves — T2673.)
+pub fn planar_anchor_quad_is_valid(corners: &[(f32, f32); 4]) -> bool {
+    if !corners
+        .iter()
+        .all(|corner| corner.0.is_finite() && corner.1.is_finite())
+    {
+        return false;
+    }
+    let mut twice_area = 0.0f64;
+    for i in 0..4 {
+        let (x1, y1) = (
+            f64::from(corners[i].0),
+            f64::from(corners[i].1),
+        );
+        let (x2, y2) = (
+            f64::from(corners[(i + 1) % 4].0),
+            f64::from(corners[(i + 1) % 4].1),
+        );
+        twice_area += x1 * y2 - x2 * y1;
+    }
+    if twice_area.abs() <= 0.0 {
+        return false;
+    }
+    let mut sign = 0.0f64;
+    for i in 0..4 {
+        let (ax, ay) = (
+            f64::from(corners[i].0),
+            f64::from(corners[i].1),
+        );
+        let (bx, by) = (
+            f64::from(corners[(i + 1) % 4].0),
+            f64::from(corners[(i + 1) % 4].1),
+        );
+        let (cx, cy) = (
+            f64::from(corners[(i + 2) % 4].0),
+            f64::from(corners[(i + 2) % 4].1),
+        );
+        let cross = (bx - ax) * (cy - by) - (by - ay) * (cx - bx);
+        if !cross.is_finite() || cross.abs() < 1e-9 {
+            return false;
+        }
+        let turn = cross.signum();
+        if sign == 0.0 {
+            sign = turn;
+        } else if turn != sign {
+            return false;
+        }
+    }
+    true
+}
+
+/// Planar-tracking snapshot from a model clip (T2674) — the
+/// seeding entry point for `from_model_clip*`: always `Some`
+/// with the [`Default`] snapshot (inset-10% corners, no pending
+/// request, mask-only mode), because there is nothing
+/// planar-shaped to read off the clip: `model::Clip` has no
+/// anchor-quad field and no writer stores one in its opaque
+/// `metadata`/`extra` (read-first verdict — see
+/// [`ClipPropsView::planar`]). Pure: reads nothing (the clip is
+/// accepted for symmetry with
+/// [`motion_tracking_props_from_model_clip`] and future model
+/// fields).
+pub fn planar_props_from_model_clip(_clip: &model::Clip) -> Option<PlanarProps> {
+    Some(PlanarProps::default())
+}
+
+/// Honest scope note shown in the Planar Tracking section
+/// (T2674): mask-mode apply only in v1 (web's corner-pin and
+/// transform modes are not offered), corners are fractions of
+/// the frame (no on-preview drag handles natively yet), and
+/// the anchor frame is the clip's first frame.
+pub const PLANAR_TRACKING_APPLY_NOTE: &str =
+    "Mask-mode apply only (v1): the track stores a mask that follows the surface on this clip. \
+     Corners are fractions of the frame — no on-preview drag handles yet, type them here. \
+     The anchor frame is the clip's first frame.";
+
+/// Corner labels in anchor order (TL TR BR BL), verbatim from
+/// web `PlanarTrackingSection.tsx` (`CORNERS`).
+const PLANAR_CORNER_LABELS: [&str; 4] =
+    ["Top left", "Top right", "Bottom right", "Bottom left"];
+
+/// Render the Planar Tracking section (T2674): a
+/// "Planar Tracking" collapsing section over a [`PlanarProps`]
+/// snapshot, sanitized first. Shows the fixed mask-only mode
+/// readout, one percent `DragValue` pair per anchor corner
+/// (TL TR BR BL, fractions of the frame — web types source
+/// pixels and also drags corners on the Program monitor; the
+/// numeric percent fields are the native v1 editor), a
+/// "Reset corners" button restoring
+/// [`DEFAULT_PLANAR_ANCHOR_CORNERS`], a "Track planar (mask)"
+/// button that sets [`track_requested`](PlanarProps::track_requested)
+/// (disabled with an explanatory label while
+/// [`anchor_is_valid`](PlanarProps::anchor_is_valid) fails),
+/// and [`PLANAR_TRACKING_APPLY_NOTE`].
+///
+/// Honest scope: this fn only edits view state — it runs no
+/// tracking itself; the app host consumes the flag and spawns
+/// the T2673 planar worker (STOP-reported `app.rs` hunk — see
+/// [`ClipPropsView::planar`]). [`render_inspector`] calls this
+/// for visual kinds carrying a snapshot, after Motion
+/// Tracking; also callable standalone.
+pub fn render_planar_tracking_section(ui: &mut egui::Ui, planar: &mut PlanarProps) {
+    sanitize_planar_props(planar);
+    let _ = egui::CollapsingHeader::new("Planar Tracking")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(format!("Apply: {} (v1)", planar.mode.label()));
+            // One percent DragValue pair per corner: the widget
+            // binds a percent temp and writes the fraction back
+            // (sanitized after each row, like the crop edges).
+            for (index, label) in PLANAR_CORNER_LABELS.iter().enumerate() {
+                let corner_row = |ui: &mut egui::Ui, planar: &mut PlanarProps| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{label} X"));
+                        let mut percent_x = planar.anchor_corners[index].0 * 100.0;
+                        if ui
+                            .add(
+                                DragValue::new(&mut percent_x)
+                                    .range(0.0..=100.0)
+                                    .speed(0.5)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            planar.anchor_corners[index].0 = percent_x / 100.0;
+                        }
+                        ui.label(format!("{label} Y"));
+                        let mut percent_y = planar.anchor_corners[index].1 * 100.0;
+                        if ui
+                            .add(
+                                DragValue::new(&mut percent_y)
+                                    .range(0.0..=100.0)
+                                    .speed(0.5)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            planar.anchor_corners[index].1 = percent_y / 100.0;
+                        }
+                    });
+                };
+                corner_row(ui, planar);
+                sanitize_planar_props(planar);
+            }
+            if ui.button("Reset corners").clicked() {
+                planar.reset_anchor_corners();
+            }
+            let valid = planar.anchor_is_valid();
+            if !valid {
+                ui.label(
+                    egui::RichText::new(
+                        "Anchor quad must be convex and enclose an area — fix the corners to track",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            if ui
+                .add_enabled(valid, egui::Button::new("Track planar (mask)"))
+                .clicked()
+            {
+                planar.track_requested = true;
+            }
+            ui.label(egui::RichText::new(PLANAR_TRACKING_APPLY_NOTE).small().weak());
+        });
+}
+
 /// Loudness snapshot for the Loudness section (T2582, migration
 /// 3.5.11): the measured readouts seeded for this clip (integrated
 /// loudness, true peak, loudness range — the
@@ -8632,6 +9027,20 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             if clip.kind.is_visual() {
                 if let Some(tracking) = clip.motion_tracking.as_mut() {
                     render_motion_tracking_section(ui, tracking);
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Planar Tracking (T2674): after Motion Tracking
+            // (its tracking neighbour); the Track button sets a
+            // one-shot flag the app host consumes to spawn the
+            // planar worker. Like Motion Tracking it has no
+            // tab-bar title (sections without tab entries exist:
+            // motion tracking) — no `pending_inspector_tab_scroll`
+            // and no `INSPECTOR_SECTION_TITLES` entry.
+            if clip.kind.is_visual() {
+                if let Some(planar) = clip.planar.as_mut() {
+                    render_planar_tracking_section(ui, planar);
                     ui.add_space(8.0);
                 }
             }
@@ -15343,6 +15752,228 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.loudness, None);
+    }
+
+    // --- planar tracking snapshot (T2674, migration 3.5.7) ---
+
+    #[test]
+    fn planar_anchor_quad_validity_table() {
+        // (name, corners TL TR BR BL, valid): convex quads in
+        // either winding pass; a bowtie, a concave quad, and
+        // every degenerate shape fail.
+        let cases: [(&str, [(f32, f32); 4], bool); 9] = [
+            (
+                "default inset",
+                [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)],
+                true,
+            ),
+            (
+                "skewed convex",
+                [(0.2, 0.2), (0.8, 0.3), (0.7, 0.8), (0.3, 0.7)],
+                true,
+            ),
+            (
+                "counter-clockwise convex",
+                [(0.1, 0.1), (0.1, 0.9), (0.9, 0.9), (0.9, 0.1)],
+                true,
+            ),
+            (
+                "bowtie self-intersecting",
+                [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)],
+                false,
+            ),
+            (
+                "concave",
+                [(0.1, 0.1), (0.9, 0.1), (0.5, 0.4), (0.1, 0.9)],
+                false,
+            ),
+            (
+                "collinear degenerate",
+                [(0.1, 0.1), (0.3, 0.1), (0.5, 0.1), (0.7, 0.1)],
+                false,
+            ),
+            (
+                "duplicate corner",
+                [(0.1, 0.1), (0.9, 0.1), (0.9, 0.1), (0.1, 0.9)],
+                false,
+            ),
+            (
+                "single point",
+                [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (0.5, 0.5)],
+                false,
+            ),
+            (
+                "non-finite component",
+                [(0.1, 0.1), (f32::NAN, 0.1), (0.9, 0.9), (0.1, 0.9)],
+                false,
+            ),
+        ];
+        for (name, corners, expected) in cases {
+            assert_eq!(
+                planar_anchor_quad_is_valid(&corners),
+                expected,
+                "{name}: {corners:?}"
+            );
+        }
+        // The method form sanitizes a copy first: the default
+        // draft is valid, the bowtie draft is not.
+        assert!(PlanarProps::default().anchor_is_valid());
+        let bowtie = PlanarProps {
+            anchor_corners: cases[3].1,
+            ..PlanarProps::default()
+        };
+        assert!(!bowtie.anchor_is_valid());
+    }
+
+    #[test]
+    fn planar_props_seeding_sanitize_and_exclusion() {
+        // Model seed: `model::Clip` carries no planar anchor, so
+        // the snapshot is the inset-10% default in the free
+        // helper and in `from_model_clip*`; `new()` (no clip)
+        // and `Default` stay `None`.
+        let plain = sample_model_clip();
+        let seeded = planar_props_from_model_clip(&plain).expect("always seeds Some");
+        assert_eq!(seeded, PlanarProps::default());
+        assert_eq!(seeded.anchor_corners, DEFAULT_PLANAR_ANCHOR_CORNERS);
+        assert_eq!(
+            seeded.anchor_corners,
+            [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+        );
+        assert!(!seeded.track_requested);
+        assert_eq!(seeded.mode, PlanarMode::MaskOnly);
+        assert_eq!(seeded.mode.label(), "Mask");
+        assert_eq!(
+            ClipPropsView::from_model_clip(&plain).planar,
+            Some(seeded.clone())
+        );
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&plain, ClipKind::Video).planar,
+            Some(seeded.clone())
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").planar, None);
+        assert_eq!(ClipPropsView::default().planar, None);
+        // Flat override list the app host stashes (TL TR BR BL).
+        assert_eq!(
+            seeded.anchor_fractions(),
+            [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9]
+        );
+
+        // Sanitize: fractions clamp to `0..=1`, non-finite
+        // components fall back to the default corner component,
+        // `-0.0` normalises; the request flag is preserved.
+        let mut props = PlanarProps {
+            anchor_corners: [
+                (-1.0, 2.0),
+                (f32::NAN, 0.25),
+                (0.75, f32::INFINITY),
+                (-0.0, 0.5),
+            ],
+            track_requested: true,
+            mode: PlanarMode::MaskOnly,
+        };
+        sanitize_planar_props(&mut props);
+        assert_eq!(props.anchor_corners[0], (0.0, 1.0));
+        assert_eq!(props.anchor_corners[1], (0.9, 0.25));
+        assert_eq!(props.anchor_corners[2], (0.75, 0.9));
+        assert_eq!(props.anchor_corners[3], (0.0, 0.5));
+        assert!(props.anchor_corners[3].0.is_sign_positive());
+        assert!(props.track_requested);
+        assert_eq!(
+            props.anchor_fractions(),
+            [0.0, 1.0, 0.9, 0.25, 0.75, 0.9, 0.0, 0.5]
+        );
+
+        // Reset restores the inset draft.
+        props.reset_anchor_corners();
+        assert_eq!(props.anchor_corners, DEFAULT_PLANAR_ANCHOR_CORNERS);
+
+        // Seam (T2674): like motion tracking, the snapshot has
+        // no model storage, so `apply_to_model_clip` leaves the
+        // clip untouched and neither changed-fields list
+        // reports it — a corner/flag-only edit never dirties
+        // the view.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.planar = Some(PlanarProps {
+            anchor_corners: [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)],
+            track_requested: true,
+            mode: PlanarMode::MaskOnly,
+        });
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        view.apply_to_model_clip(&mut clip);
+
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+    }
+
+    #[test]
+    fn planar_section_and_inspector_render_headless() {
+        // Standalone section over the default draft: rendering
+        // alone mutates nothing (no click is simulated, so the
+        // track flag stays cleared).
+        let expected = PlanarProps::default();
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_planar_tracking_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+        assert!(!props.track_requested);
+
+        // An invalid (bowtie) draft also renders headlessly —
+        // the warning shows and the Track button is disabled,
+        // so no flag is latched and the corners stay put.
+        let bowtie = [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)];
+        let mut props = PlanarProps {
+            anchor_corners: bowtie,
+            ..PlanarProps::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_planar_tracking_section(ui, &mut props);
+            });
+        });
+        assert_eq!(props.anchor_corners, bowtie);
+        assert!(!props.track_requested);
+
+        // Full inspector from_model_clip* (visual seed): the
+        // snapshot survives the render untouched.
+        let clip = sample_model_clip();
+        let seeded = planar_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.planar, seeded);
+
+        // None case: an unseeded `new` view renders the
+        // inspector without a Planar Tracking section and keeps
+        // `planar == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.planar, None);
     }
 
     // --- mask snapshot (T2599, migration 3.5.7) ---

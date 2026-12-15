@@ -5084,7 +5084,7 @@ fn run_motion_tracking_job(
 /// refusals named there; the motion builder's validation is reused
 /// read-only so the two jobs refuse identically apart from the
 /// planar anchor checks).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct PlanarTrackingJob {
     path: PathBuf,
     clip_id: String,
@@ -5141,7 +5141,7 @@ struct PlanarTrackingOutcome {
 /// anchor quad actually used rides in the worker's job snapshot,
 /// not here; the pre-spawn override stash is
 /// `NativeEditorApp::planar_anchor_override`.)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct PlanarTrackingPending {
     token: u64,
     clip_index: usize,
@@ -26922,6 +26922,27 @@ impl NativeEditorApp {
                 .unwrap_or(false);
             if tracking_requested {
                 self.start_motion_tracking_for_selected_clip();
+            }
+            // T2674: Planar Tracking Track-button request, consumed
+            // beside the motion consume above (flag always cleared).
+            // The anchor draft rides `planar_anchor_override`
+            // (normalized fractions), which
+            // `start_planar_tracking_for_selected_clip` converts to
+            // analysis pixels and `take()`s at spawn — no signature
+            // change needed (T2673 builder already takes
+            // `anchor_override: Option<Quad>`).
+            let planar_request = self
+                .inspector_props
+                .as_mut()
+                .and_then(|props| props.planar.as_mut())
+                .map(|planar| {
+                    let requested = planar.track_requested;
+                    planar.track_requested = false;
+                    (requested, planar.anchor_fractions())
+                });
+            if let Some((true, fractions)) = planar_request {
+                self.planar_anchor_override = Some(fractions);
+                self.start_planar_tracking_for_selected_clip();
             }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
