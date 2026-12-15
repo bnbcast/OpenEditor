@@ -86,6 +86,18 @@
 //! consumer (`timeline_start + (beat.time - in_point)`). Wiring those
 //! targets into timeline move/trim/blade drags is the integrator's
 //! (STOP-report T2788); no timeline/app code changes in this slice.
+//!
+//! Beat-sync planner (T2794 pure core, T2785 audit slice B):
+//! [`calculate_synced_timings`] ports the web live
+//! `BeatSyncEngine.calculateSyncedTimings` +
+//! `getSubdividedBeats` math onto [`BeatSyncConfig`] /
+//! [`BeatSyncClipInput`] inputs and already-timeline-domain beat times,
+//! returning [`SyncedTiming`]s for a numeric preview
+//! ([`format_beat_sync_preview`]). It writes nothing: the markers-window
+//! preview UI and the bulk move+trim apply are the integrator's
+//! (STOP-report T2794), as is transforming stored beats into the
+//! timeline domain via [`beat_target_times`] (see the planner docs for
+//! the exact adapted math and deviations).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1416,6 +1428,648 @@ pub fn resolve_snap_target(
         }
     }
     best.map(|(target, _)| target)
+}
+
+// ---------------------------------------------------------------------------
+// Beat-sync planner (T2794; T2785 audit slice B, pure core only)
+// ---------------------------------------------------------------------------
+//
+// Port of the web *live* beat-sync flow only (audit §1A, §3 slice B):
+// the pure planner `BeatSyncEngine.calculateSyncedTimings`
+// (`packages/core/src/text/audio-text-sync-engine.ts:67-148`, with
+// `calculateBeatCuts` :150-186 and `getSubdividedBeats` :188-212), the
+// config type/defaults (:11-27), the bridge's target-clip refusals
+// (`apps/web/src/bridges/audio-text-sync-bridge.ts:149-154`), and the
+// panel's first-5 numeric preview shape
+// (`apps/web/src/components/editor/inspector/AudioTextSyncPanel.tsx:305-331`).
+// The dead legacy bridge (audit §1B) and `AutoEditPanel` (§1C) are not
+// ported. Behavior this slice deliberately does *not* do: no timeline
+// writes (the bulk move + in-point-preserving trim is the integrator's
+// apply, web bridge :265-281), no preview UI, no config persistence
+// (web parity: config is ephemeral bridge state, audit §1A.6).
+//
+// Timeline-domain adaptation (the one coordinate decision, audit
+// §2.2/§3-B1): the web planner receives trim-relative beats plus an
+// `audioStartTime` and adds `audioStartTime + offset` to every boundary
+// (:96, :173). Here the caller transforms stored beats first —
+// `timeline_beat = music.start + (beat.time - music.in_point)` via
+// [`beat_target_times`] — so [`calculate_synced_timings`] takes beats
+// already in the timeline domain and adds only the config offset to
+// each boundary; `audioStartTime` is *not* added again. The web
+// cut-to-beats upper filter `time + offset <= analysis.duration`
+// (:162) has no counterpart parameter here: the caller must pre-filter
+// beats to the music clip's audible span `[in_point, out_point]`
+// before transforming ([`beat_target_times`] already drops beats
+// before `in_point`; its docs flag the missing audible-end filter).
+//
+// Deliberate deviations, each pinned by a test:
+// - Refusals (speed != 1, reversed, freeze-framed, grouped,
+//   has-transition) apply in *every* mode. On web the bridge checks
+//   them only for cut-to-beats target clips (:149-154); the task spec
+//   for this slice rejects the five classes outright, which is also
+//   the safer reading for grouped/transition clips in any mode.
+// - Cut-to-beats treats the whole `clips` slice as one sequence sorted
+//   by start (:167-168 per track on web). The input carries no track
+//   id, so the web per-track beat restart (:165-184, parallel tracks
+//   each starting at beat 0) cannot be reproduced here: the caller
+//   invokes the planner once per track sequence. (The three non-cut
+//   modes are already a single global sequence on web, :81-93.)
+// - Downbeats-only filters `index % 4 == 0` over the cleaned, sorted
+//   timeline beat slice (:192-194 on web, over the analysis beat
+//   list). A bare `&[f64]` carries no `is_downbeat` flags, so bar
+//   phase is whatever the caller's slice starts at — dropping beats
+//   before `in_point` in the transform shifts the phase. Callers
+//   needing analysis-phase downbeats must slice accordingly.
+// - Boundaries shifted before t=0 by a negative offset are dropped
+//   in every mode (web does this only in cut-to-beats, :162; the
+//   non-cut web path can emit negative starts when the music clip
+//   starts near 0). A non-cut planner result therefore never starts
+//   before the timeline origin.
+// - Invalid `beats_per_clip` (not 1|2|4|8) / `beat_subdivision`
+//   (not 1|2|4) sanitize to the web defaults (4 / 1) instead of the
+//   web cut-mode throw (:157) — see [`BeatSyncConfig::sanitize`].
+//
+// `in_point` is validated but not used arithmetically by the planner:
+// durations are timeline seconds (speed == 1 is enforced by refusal),
+// and preserving the source in-point (`out = in_point + new_duration`,
+// web bridge :273-275) is the apply step's job, not the planner's.
+
+/// Web default `beatsPerClip` (`DEFAULT_BEAT_SYNC_CONFIG`,
+/// `audio-text-sync-engine.ts:21-27`): 4.
+pub const DEFAULT_BEAT_SYNC_BEATS_PER_CLIP: u8 = 4;
+
+/// Web default `beatSubdivision`: 1.
+pub const DEFAULT_BEAT_SYNC_SUBDIVISION: u8 = 1;
+
+/// Largest |offset| in seconds: the web offset slider range is
+/// ±500 ms (`AudioTextSyncPanel.tsx:278-286`, `offsetMs`).
+pub const MAX_BEAT_SYNC_OFFSET_SEC: f64 = 0.5;
+
+/// Minimum beat-span duration in seconds (web: cut mode throws below
+/// 0.1 s, :178-180; the non-cut modes floor durations at 0.1 via
+/// `Math.max(0.1, …)`, :121, :139).
+pub const MIN_BEAT_SYNC_DURATION_SEC: f64 = 0.1;
+
+/// `beatsPerClip` values the web cut-to-beats stride accepts
+/// (`audio-text-sync-engine.ts:157`; panel buttons :210).
+pub const BEAT_SYNC_BEATS_PER_CLIP_OPTIONS: [u8; 4] = [1, 2, 4, 8];
+
+/// `beatSubdivision` values the web panel offers (`1/1, 1/2, 1/4`,
+/// `AudioTextSyncPanel.tsx:270`).
+pub const BEAT_SYNC_SUBDIVISION_OPTIONS: [u8; 3] = [1, 2, 4];
+
+/// Rows shown by the web preview list before the
+/// `...and {remaining} more` line (`AudioTextSyncPanel.tsx:311,324`).
+pub const BEAT_SYNC_PREVIEW_MAX_ROWS: usize = 5;
+
+/// Sanitize a `beats_per_clip` stride: the web-accepted values
+/// ([`BEAT_SYNC_BEATS_PER_CLIP_OPTIONS`]) pass through; anything else
+/// falls back to the web default ([`DEFAULT_BEAT_SYNC_BEATS_PER_CLIP`]).
+fn sanitize_beats_per_clip(beats_per_clip: u8) -> u8 {
+    if BEAT_SYNC_BEATS_PER_CLIP_OPTIONS.contains(&beats_per_clip) {
+        beats_per_clip
+    } else {
+        DEFAULT_BEAT_SYNC_BEATS_PER_CLIP
+    }
+}
+
+/// Sanitize a `beat_subdivision`: the web values
+/// ([`BEAT_SYNC_SUBDIVISION_OPTIONS`]) pass through; anything else
+/// falls back to the web default ([`DEFAULT_BEAT_SYNC_SUBDIVISION`]).
+fn sanitize_beat_subdivision(beat_subdivision: u8) -> u8 {
+    if BEAT_SYNC_SUBDIVISION_OPTIONS.contains(&beat_subdivision) {
+        beat_subdivision
+    } else {
+        DEFAULT_BEAT_SYNC_SUBDIVISION
+    }
+}
+
+/// Sanitize a beat-sync offset in seconds: non-finite becomes `0.0`;
+/// finite values clamp to ±[`MAX_BEAT_SYNC_OFFSET_SEC`] (the web
+/// ±500 ms slider range); `-0.0` normalizes to `0.0`.
+fn sanitize_beat_sync_offset_sec(offset_sec: f64) -> f64 {
+    if !offset_sec.is_finite() {
+        0.0
+    } else {
+        let clamped = offset_sec.clamp(-MAX_BEAT_SYNC_OFFSET_SEC, MAX_BEAT_SYNC_OFFSET_SEC);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    }
+}
+
+/// Beat-sync mode: the web `SyncMode` union
+/// (`audio-text-sync-engine.ts:11`), spelled `cut-to-beats` /
+/// `smart` / `one-per-beat` / `preserve-duration` (see
+/// [`BeatSyncMode::web_spelling`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BeatSyncMode {
+    /// Web `cut-to-beats` (default): per sequence, each clip takes the
+    /// next `beats_per_clip` beat interval, contiguous from the first
+    /// beat (:150-186).
+    CutToBeats,
+    /// Web `smart`: each clip spans `round(duration / avgBeatInterval)`
+    /// beats (:127-143).
+    Smart,
+    /// Web `one-per-beat`: each clip spans exactly one beat interval
+    /// (:111-125).
+    OnePerBeat,
+    /// Web `preserve-duration`: move the start to the next beat, keep
+    /// the clip duration (:99-109).
+    PreserveDuration,
+}
+
+impl BeatSyncMode {
+    /// All modes in web panel order (`AudioTextSyncPanel.tsx:243-248`),
+    /// for radio-card UIs.
+    pub const ALL: [BeatSyncMode; 4] = [
+        BeatSyncMode::CutToBeats,
+        BeatSyncMode::Smart,
+        BeatSyncMode::OnePerBeat,
+        BeatSyncMode::PreserveDuration,
+    ];
+
+    /// The web `SyncMode` spelling (`audio-text-sync-engine.ts:11`):
+    /// `cut-to-beats` / `smart` / `one-per-beat` / `preserve-duration`.
+    pub fn web_spelling(self) -> &'static str {
+        match self {
+            BeatSyncMode::CutToBeats => "cut-to-beats",
+            BeatSyncMode::Smart => "smart",
+            BeatSyncMode::OnePerBeat => "one-per-beat",
+            BeatSyncMode::PreserveDuration => "preserve-duration",
+        }
+    }
+
+    /// Parse a web `SyncMode` spelling (exact match, case-sensitive);
+    /// `None` for anything else.
+    pub fn from_web_spelling(spelling: &str) -> Option<BeatSyncMode> {
+        match spelling {
+            "cut-to-beats" => Some(BeatSyncMode::CutToBeats),
+            "smart" => Some(BeatSyncMode::Smart),
+            "one-per-beat" => Some(BeatSyncMode::OnePerBeat),
+            "preserve-duration" => Some(BeatSyncMode::PreserveDuration),
+            _ => None,
+        }
+    }
+}
+
+/// Beat-sync configuration: the native mirror of the web
+/// `BeatSyncConfig` (`audio-text-sync-engine.ts:13-27`), with the web
+/// `offsetMs` expressed in seconds (`offset_sec`, clamped to ±0.5 by
+/// [`BeatSyncConfig::sanitize`]) and `snapToDownbeats` as
+/// `downbeats_only`. Stored verbatim (see [`BeatSyncConfig::new`]);
+/// [`calculate_synced_timings`] sanitizes internally, so a corrupt
+/// config can never produce a corrupt plan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeatSyncConfig {
+    /// Web `syncMode` (default [`BeatSyncMode::CutToBeats`]).
+    pub sync_mode: BeatSyncMode,
+    /// Web `beatsPerClip` (1|2|4|8, default 4): cut-to-beats stride
+    /// only; ignored by the other modes.
+    pub beats_per_clip: u8,
+    /// Web `beatSubdivision` (1|2|4, default 1): non-cut modes only.
+    pub beat_subdivision: u8,
+    /// Web `offsetMs` / 1000 (default 0.0, sanitized to ±0.5): added
+    /// to every beat boundary before clip starts are read off.
+    pub offset_sec: f64,
+    /// Web `snapToDownbeats` (default false): non-cut modes only —
+    /// use only every 4th beat (see the section docs on phase).
+    pub downbeats_only: bool,
+}
+
+impl BeatSyncConfig {
+    /// Config storing all fields verbatim (no sanitizing; see
+    /// [`Self::sanitize`] for the effective config).
+    pub fn new(
+        sync_mode: BeatSyncMode,
+        beats_per_clip: u8,
+        beat_subdivision: u8,
+        offset_sec: f64,
+        downbeats_only: bool,
+    ) -> Self {
+        Self {
+            sync_mode,
+            beats_per_clip,
+            beat_subdivision,
+            offset_sec,
+            downbeats_only,
+        }
+    }
+
+    /// The effective config: `beats_per_clip` restricted to
+    /// 1|2|4|8 (else the default 4), `beat_subdivision` to 1|2|4
+    /// (else the default 1), `offset_sec` clamped to ±0.5 with
+    /// non-finite becoming 0.0 (`-0.0` → `0.0`); `sync_mode` and
+    /// `downbeats_only` pass through. Pure.
+    pub fn sanitize(&self) -> Self {
+        Self {
+            sync_mode: self.sync_mode,
+            beats_per_clip: sanitize_beats_per_clip(self.beats_per_clip),
+            beat_subdivision: sanitize_beat_subdivision(self.beat_subdivision),
+            offset_sec: sanitize_beat_sync_offset_sec(self.offset_sec),
+            downbeats_only: self.downbeats_only,
+        }
+    }
+}
+
+impl Default for BeatSyncConfig {
+    /// The web defaults (`DEFAULT_BEAT_SYNC_CONFIG`,
+    /// `audio-text-sync-engine.ts:21-27`): cut-to-beats, 4 beats per
+    /// clip, subdivision 1, offset 0, all beats.
+    fn default() -> Self {
+        Self {
+            sync_mode: BeatSyncMode::CutToBeats,
+            beats_per_clip: DEFAULT_BEAT_SYNC_BEATS_PER_CLIP,
+            beat_subdivision: DEFAULT_BEAT_SYNC_SUBDIVISION,
+            offset_sec: 0.0,
+            downbeats_only: false,
+        }
+    }
+}
+
+/// One clip considered by [`calculate_synced_timings`]: the fields the
+/// web `ClipInfo` carries (`id`/`startTime`/`duration`,
+/// `audio-text-sync-engine.ts:37-42`) plus the model fields the web
+/// bridge's refusal checks and apply read (`in_point`, and the
+/// retime/group/transition classes, folded per clip by the caller).
+/// All times are timeline seconds except `in_point` (source seconds,
+/// validated but unused by the planner — see the section docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeatSyncClipInput {
+    /// Model clip id (the timing's match key on apply).
+    pub id: String,
+    /// Timeline start (`startTime`).
+    pub start: f64,
+    /// Timeline duration; at speed == 1 this equals the source span.
+    pub duration: f64,
+    /// Source in-point; preserved by the eventual apply, not moved
+    /// or consumed by the planner.
+    pub in_point: f64,
+    /// Playback speed; anything `!= 1.0` (including NaN) is refused.
+    pub speed: f64,
+    /// Reversed playback is refused.
+    pub reversed: bool,
+    /// Freeze-framed clip is refused.
+    pub frozen: bool,
+    /// Clip on a grouped track is refused.
+    pub grouped: bool,
+    /// Clip whose track carries transitions is refused.
+    pub has_transition: bool,
+}
+
+impl BeatSyncClipInput {
+    /// A plain clip: speed 1, not reversed/frozen/grouped, no
+    /// transitions. The caller sets the refusal fields from the model
+    /// (track `group_id`/transitions fold into `grouped` /
+    /// `has_transition` per clip).
+    pub fn new(
+        id: impl Into<String>,
+        start: f64,
+        duration: f64,
+        in_point: f64,
+    ) -> BeatSyncClipInput {
+        BeatSyncClipInput {
+            id: id.into(),
+            start,
+            duration,
+            in_point,
+            speed: 1.0,
+            reversed: false,
+            frozen: false,
+            grouped: false,
+            has_transition: false,
+        }
+    }
+}
+
+/// Planned placement for one clip: the native mirror of the web
+/// `ClipTiming`'s output fields (`newStartTime`/`newDuration`,
+/// `audio-text-sync-engine.ts:3-9`). `new_duration` is in timeline
+/// seconds; the apply step writes `out_point = in_point +
+/// new_duration` (in-point preserved) except in preserve-duration
+/// mode, where it equals the clip's original duration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncedTiming {
+    /// [`BeatSyncClipInput::id`] of the planned clip.
+    pub clip_id: String,
+    /// New timeline start.
+    pub new_start: f64,
+    /// New timeline duration.
+    pub new_duration: f64,
+}
+
+/// The web `getSubdividedBeats` (`audio-text-sync-engine.ts:188-212`)
+/// over an already-cleaned (valid, sorted, deduped) timeline beat
+/// slice: first the downbeats-only filter (`index % 4 == 0`, the web
+/// 4/4 phase over the given list — see the section docs' phase
+/// limitation), then subdivision — for each consecutive pair, emit
+/// `subdivision` points `start + j * (interval / subdivision)` for
+/// `j` in `0..<subdivision`, and finally the last beat. Subdivision
+/// 1 (or fewer than 2 beats) returns the filtered list unchanged.
+/// `config` is assumed sanitized (see [`BeatSyncConfig::sanitize`]).
+fn subdivided_beat_times(beats: &[f64], config: &BeatSyncConfig) -> Vec<f64> {
+    let filtered: Vec<f64> = if config.downbeats_only {
+        beats
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 4 == 0)
+            .map(|(_, time)| *time)
+            .collect()
+    } else {
+        beats.to_vec()
+    };
+    let subdivision = usize::from(config.beat_subdivision.max(1));
+    if subdivision == 1 || filtered.len() < 2 {
+        return filtered;
+    }
+    let mut times = Vec::with_capacity((filtered.len() - 1) * subdivision + 1);
+    for pair in filtered.windows(2) {
+        let start = pair[0];
+        let sub_interval = (pair[1] - pair[0]) / subdivision as f64;
+        for step in 0..subdivision {
+            times.push(start + step as f64 * sub_interval);
+        }
+    }
+    if let Some(&last) = filtered.last() {
+        times.push(last);
+    }
+    times
+}
+
+/// Plan beat-synced timings for `clips` against timeline-domain beat
+/// times — the pure port of `BeatSyncEngine.calculateSyncedTimings`
+/// (web cites in the section docs). The caller transforms stored
+/// beats with [`beat_target_times`] first and passes one track's
+/// sequence per call (see the section docs); `config` is sanitized
+/// internally. Returns timings in clip-start order (the web sorted
+/// order). Pure; writes nothing.
+///
+/// Math (web parity, adapted per the section docs):
+///
+/// - Common: beats are cleaned (finite, `>= 0.0`, sorted, exact
+///   duplicates removed — the web cut path's Set/sort/filter,
+///   :159-161, applied uniformly). Empty `clips` or no usable beats
+///   yields `Ok(vec![])` (:73-75). The sanitized offset is added to
+///   every boundary; boundaries shifted before 0 are dropped.
+/// - Cut-to-beats (:150-186): stride = sanitized `beats_per_clip`.
+///   Clip `i` (in start order) starts at boundary `i * stride` and
+///   spans to boundary `(i + 1) * stride` (offset cancels in the
+///   duration). Fewer than `clips * stride + 1` boundaries is a
+///   whole-plan `Err` ("Not enough beats…"); a span longer than the
+///   clip's duration (+1e-6) is a whole-plan `Err` ("Clip {i} is too
+///   short…"); a span under 0.1 s is a whole-plan `Err`.
+///   `beat_subdivision`/`downbeats_only` are ignored in this mode
+///   (web `calculateBeatCuts` never subdivides).
+/// - Preserve-duration (:99-109): start at the next boundary, keep
+///   the clip's duration; advance one boundary per clip.
+/// - One-per-beat (:111-125): start at the next boundary, duration =
+///   span to the following boundary floored at 0.1 s (a clip landing
+///   on the last boundary gets the 0.1 s floor — the web quirk,
+///   pinned by a test); advance one boundary per clip.
+/// - Smart (:127-143): span `round(duration / avg_interval)` beats
+///   (avg over the subdivided list, :90; minimum 1), duration to
+///   that boundary floored at 0.1 s; the next clip starts at the
+///   boundary this clip ended on (shared boundary).
+///
+/// Non-cut modes stop when boundaries run out (web `break`, :94):
+/// fewer timings than clips is `Ok`, never an error. Fewer than 2
+/// subdivided boundaries is `Ok(vec![])` (:86-88).
+///
+/// Refusals (whole-plan `Err`, no partial timings — the `Err` names
+/// the clip and its class): a clip with `speed != 1.0` (speed-keyframed
+/// clips have no field here; the caller folds that model state into
+/// one of the refusal fields), reversed, frozen, grouped, or
+/// has-transition; a clip with no id; or invalid clip geometry
+/// (non-finite/negative `start`/`in_point`, non-finite/negative
+/// `duration`). Refusal/geometry checks run after the empty-beats
+/// early return, matching the web empty result.
+pub fn calculate_synced_timings(
+    clips: &[BeatSyncClipInput],
+    beats_timeline_domain: &[f64],
+    config: &BeatSyncConfig,
+) -> Result<Vec<SyncedTiming>, String> {
+    if clips.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Cleaned timeline beats: valid times only, sorted, deduped
+    // (web cut path :159-161, applied to every mode).
+    let mut beats: Vec<f64> = beats_timeline_domain
+        .iter()
+        .filter_map(|&time| valid_time_sec(time))
+        .collect();
+    beats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    beats.dedup();
+    if beats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = config.sanitize();
+
+    // Whole-plan refusals, in input order (web bridge :149-154,
+    // extended to every mode — see the section docs).
+    for clip in clips {
+        if clip.id.is_empty() {
+            return Err("beat sync refused for a clip with no id".to_string());
+        }
+        let id = clip.id.as_str();
+        if clip.speed != 1.0 {
+            return Err(format!(
+                "clip {id}: speed-retimed clips cannot be beat-synced (speed = {}); reset speed to 1 before beat sync",
+                clip.speed
+            ));
+        }
+        if clip.reversed {
+            return Err(format!(
+                "clip {id}: reversed clips cannot be beat-synced; reset reverse before beat sync"
+            ));
+        }
+        if clip.frozen {
+            return Err(format!(
+                "clip {id}: freeze-framed clips cannot be beat-synced; reset freeze frames before beat sync"
+            ));
+        }
+        if clip.grouped {
+            return Err(format!(
+                "clip {id}: grouped clips cannot be beat-synced; ungroup the track before beat sync"
+            ));
+        }
+        if clip.has_transition {
+            return Err(format!(
+                "clip {id}: clips on tracks with transitions cannot be beat-synced; remove track transitions before beat sync"
+            ));
+        }
+        if valid_time_sec(clip.start).is_none()
+            || valid_time_sec(clip.in_point).is_none()
+            || !clip.duration.is_finite()
+            || clip.duration < 0.0
+        {
+            return Err(format!(
+                "clip {id}: invalid clip timing for beat sync (start = {}, duration = {}, in_point = {})",
+                clip.start, clip.duration, clip.in_point
+            ));
+        }
+    }
+
+    // Web sorts a copy by start time (:81, :168); stable for ties.
+    let mut sorted: Vec<&BeatSyncClipInput> = clips.iter().collect();
+    sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(Ordering::Equal));
+
+    if config.sync_mode == BeatSyncMode::CutToBeats {
+        let stride = usize::from(config.beats_per_clip);
+        // Shifted boundaries; the web upper filter
+        // (`time + offset <= duration`, :162) has no parameter here —
+        // the caller pre-filters to the audible span (section docs).
+        let boundaries: Vec<f64> = beats
+            .iter()
+            .map(|time| time + config.offset_sec)
+            .filter(|time| time.is_finite() && *time >= 0.0)
+            .collect();
+        let needed = sorted.len().saturating_mul(stride).saturating_add(1);
+        if boundaries.len() < needed {
+            return Err(
+                "Not enough beats for every clip. Choose fewer beats per clip or a longer music clip."
+                    .to_string(),
+            );
+        }
+        let mut timings = Vec::with_capacity(sorted.len());
+        for (index, clip) in sorted.iter().enumerate() {
+            let start_index = index * stride;
+            let end_index = (index + 1) * stride;
+            let new_start = boundaries[start_index];
+            let new_duration = boundaries[end_index] - boundaries[start_index];
+            if new_duration > clip.duration + 0.000001 {
+                return Err(format!(
+                    "Clip {} is too short for {stride} beats. Extend its trim or choose fewer beats per clip.",
+                    index + 1
+                ));
+            }
+            if !new_start.is_finite() || new_start < 0.0 || new_duration < MIN_BEAT_SYNC_DURATION_SEC {
+                return Err(
+                    "Beat intervals must be at least 0.1 seconds and start on the timeline."
+                        .to_string(),
+                );
+            }
+            timings.push(SyncedTiming {
+                clip_id: clip.id.clone(),
+                new_start,
+                new_duration,
+            });
+        }
+        return Ok(timings);
+    }
+
+    // Non-cut modes: subdivide/downbeat-filter first (:82, :188-212),
+    // then shift by the offset (:96) — here the beats are already
+    // timeline-domain, so only the offset is added.
+    let subdivided = subdivided_beat_times(&beats, &config);
+    let boundaries: Vec<f64> = subdivided
+        .iter()
+        .map(|time| time + config.offset_sec)
+        .filter(|time| time.is_finite() && *time >= 0.0)
+        .collect();
+    if subdivided.len() < 2 || boundaries.len() < 2 {
+        return Ok(Vec::new());
+    }
+    // Web average over the (pre-offset, pre-filter) subdivided list
+    // (:90); the offset cancels in the subtraction.
+    let avg_beat_interval = (subdivided[subdivided.len() - 1] - subdivided[0])
+        / (subdivided.len() - 1) as f64;
+
+    let mut timings: Vec<SyncedTiming> = Vec::new();
+    let mut current_beat_index: usize = 0;
+    for clip in &sorted {
+        if current_beat_index >= boundaries.len() {
+            break;
+        }
+        let beat_time = boundaries[current_beat_index];
+        match config.sync_mode {
+            BeatSyncMode::PreserveDuration => {
+                timings.push(SyncedTiming {
+                    clip_id: clip.id.clone(),
+                    new_start: beat_time,
+                    new_duration: sanitize_sec(clip.duration),
+                });
+                current_beat_index += 1;
+            }
+            BeatSyncMode::OnePerBeat => {
+                let next_beat_index = (current_beat_index + 1).min(boundaries.len() - 1);
+                let beat_duration = boundaries[next_beat_index] - beat_time;
+                let new_duration = beat_duration.max(MIN_BEAT_SYNC_DURATION_SEC);
+                if !new_duration.is_finite() {
+                    return Err(
+                        "Beat intervals must be at least 0.1 seconds and start on the timeline."
+                            .to_string(),
+                    );
+                }
+                timings.push(SyncedTiming {
+                    clip_id: clip.id.clone(),
+                    new_start: beat_time,
+                    new_duration,
+                });
+                current_beat_index += 1;
+            }
+            BeatSyncMode::Smart => {
+                let rounded = (clip.duration / avg_beat_interval).round();
+                let beats_to_span = if !(rounded >= 1.0) {
+                    1usize
+                } else if rounded > usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    rounded as usize
+                };
+                let end_beat_index =
+                    current_beat_index.saturating_add(beats_to_span).min(boundaries.len() - 1);
+                let new_duration =
+                    (boundaries[end_beat_index] - beat_time).max(MIN_BEAT_SYNC_DURATION_SEC);
+                if !new_duration.is_finite() {
+                    return Err(
+                        "Beat intervals must be at least 0.1 seconds and start on the timeline."
+                            .to_string(),
+                    );
+                }
+                timings.push(SyncedTiming {
+                    clip_id: clip.id.clone(),
+                    new_start: beat_time,
+                    new_duration,
+                });
+                current_beat_index = end_beat_index;
+            }
+            BeatSyncMode::CutToBeats => unreachable!("cut-to-beats handled above"),
+        }
+    }
+    Ok(timings)
+}
+
+/// Web-parity preview text for `timings`: the panel's first-5 list
+/// (`AudioTextSyncPanel.tsx:305-331`) as plain lines —
+/// `Clip {n}: {new_start:.2}s – {new_start + new_duration:.2}s` for
+/// the first [`BEAT_SYNC_PREVIEW_MAX_ROWS`] timings (1-based, in
+/// slice order), plus a trailing `...and {remaining} more` line when
+/// there are more. The dash is the web's en dash with spaces; times
+/// are raw seconds at 2 decimals (`toFixed(2)`), not timecodes.
+/// Empty input yields `""` (the web panel shows no preview card).
+/// Pure.
+pub fn format_beat_sync_preview(timings: &[SyncedTiming]) -> String {
+    if timings.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (index, timing) in timings.iter().take(BEAT_SYNC_PREVIEW_MAX_ROWS).enumerate() {
+        lines.push(format!(
+            "Clip {}: {:.2}s – {:.2}s",
+            index + 1,
+            timing.new_start,
+            timing.new_start + timing.new_duration
+        ));
+    }
+    if timings.len() > BEAT_SYNC_PREVIEW_MAX_ROWS {
+        lines.push(format!(
+            "...and {} more",
+            timings.len() - BEAT_SYNC_PREVIEW_MAX_ROWS
+        ));
+    }
+    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -4479,5 +5133,523 @@ mod tests {
         assert_eq!(beats.len(), 2, "no clicks in a headless pass");
         let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
         assert_eq!(times, vec![0.5, 2.0], "render sorts beats by time");
+    }
+
+    // -----------------------------------------------------------------
+    // Beat-sync planner (T2794): config, timing goldens ported from
+    // `audio-text-sync-engine.test.ts:13-44` into timeline-domain
+    // beats, refusals, empty/cleaning, preview text.
+    // -----------------------------------------------------------------
+
+    fn beat_sync_clip(id: &str, start: f64, duration: f64) -> BeatSyncClipInput {
+        BeatSyncClipInput::new(id, start, duration, 0.0)
+    }
+
+    fn timeline_beats(start: f64, step: f64, count: usize) -> Vec<f64> {
+        (0..count).map(|i| start + i as f64 * step).collect()
+    }
+
+    fn timing_rows(timings: &[SyncedTiming]) -> Vec<(String, f64, f64)> {
+        timings
+            .iter()
+            .map(|timing| {
+                (
+                    timing.clip_id.clone(),
+                    timing.new_start,
+                    timing.new_duration,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn beat_sync_config_web_defaults_spellings_and_sanitize() {
+        // Web DEFAULT_BEAT_SYNC_CONFIG (audio-text-sync-engine.ts:21-27).
+        let config = BeatSyncConfig::default();
+        assert_eq!(config.sync_mode, BeatSyncMode::CutToBeats);
+        assert_eq!(config.beats_per_clip, 4);
+        assert_eq!(config.beat_subdivision, 1);
+        assert_eq!(config.offset_sec, 0.0);
+        assert!(!config.downbeats_only);
+        assert_eq!(config.sanitize(), config, "defaults are already sanitized");
+
+        // Exact web SyncMode spellings, round-tripped; case matters.
+        for (mode, spelling) in [
+            (BeatSyncMode::CutToBeats, "cut-to-beats"),
+            (BeatSyncMode::Smart, "smart"),
+            (BeatSyncMode::OnePerBeat, "one-per-beat"),
+            (BeatSyncMode::PreserveDuration, "preserve-duration"),
+        ] {
+            assert_eq!(mode.web_spelling(), spelling);
+            assert_eq!(BeatSyncMode::from_web_spelling(spelling), Some(mode));
+        }
+        assert_eq!(BeatSyncMode::from_web_spelling("CUT-TO-BEATS"), None);
+        assert_eq!(BeatSyncMode::from_web_spelling(""), None);
+        assert_eq!(BeatSyncMode::ALL.len(), 4);
+
+        // `new` stores verbatim; `sanitize` restricts/clamps.
+        let raw = BeatSyncConfig::new(BeatSyncMode::Smart, 3, 3, 2.0, true);
+        assert_eq!(raw.offset_sec, 2.0, "new stores verbatim");
+        assert_eq!(
+            raw.sanitize(),
+            BeatSyncConfig {
+                sync_mode: BeatSyncMode::Smart,
+                beats_per_clip: 4,
+                beat_subdivision: 1,
+                offset_sec: 0.5,
+                downbeats_only: true,
+            }
+        );
+        for valid in [1_u8, 2, 4, 8] {
+            let cfg = BeatSyncConfig::new(BeatSyncMode::CutToBeats, valid, 1, 0.0, false);
+            assert_eq!(cfg.sanitize().beats_per_clip, valid);
+        }
+        for valid in [1_u8, 2, 4] {
+            let cfg = BeatSyncConfig::new(BeatSyncMode::Smart, 4, valid, 0.0, false);
+            assert_eq!(cfg.sanitize().beat_subdivision, valid);
+        }
+        assert_eq!(
+            BeatSyncConfig::new(BeatSyncMode::Smart, 0, 0, -2.0, false)
+                .sanitize()
+                .offset_sec,
+            -0.5
+        );
+        assert_eq!(
+            BeatSyncConfig::new(BeatSyncMode::Smart, 4, 1, f64::NAN, false)
+                .sanitize()
+                .offset_sec,
+            0.0
+        );
+        assert_eq!(
+            BeatSyncConfig::new(BeatSyncMode::Smart, 4, 1, f64::INFINITY, false)
+                .sanitize()
+                .offset_sec,
+            0.0
+        );
+    }
+
+    #[test]
+    fn beat_sync_cut_to_beats_goldens_1_2_4_and_8() {
+        // Web test (engine.test.ts:13-18) in timeline domain: the web
+        // beats 0.25+0.5i with audioStartTime 5 become 5.25+0.5i here;
+        // clips are given unsorted and come back in start order,
+        // contiguous 4-beat boundaries.
+        let beats = timeline_beats(5.25, 0.5, 20);
+        let clips = vec![beat_sync_clip("b", 8.0, 4.0), beat_sync_clip("a", 2.0, 4.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &BeatSyncConfig::default())
+            .expect("default cut plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 5.25, 2.0),
+                ("b".to_string(), 7.25, 2.0),
+            ]
+        );
+
+        // Stride 2: each clip spans 2 beats (1.0 s at 0.5 s spacing).
+        let config = BeatSyncConfig {
+            beats_per_clip: 2,
+            ..BeatSyncConfig::default()
+        };
+        let beats = timeline_beats(0.0, 0.5, 10);
+        let clips = vec![beat_sync_clip("a", 0.0, 4.0), beat_sync_clip("b", 3.0, 4.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("stride 2 plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 0.0, 1.0),
+                ("b".to_string(), 1.0, 1.0),
+            ]
+        );
+
+        // Stride 1 with offset (+0.25 s): the offset shifts every
+        // boundary once (starts 3.5 / 4.0) and cancelling in durations
+        // leaves the raw beat spans (0.5 s) — web test :27-35 shape
+        // with an exact-binary offset instead of 100 ms.
+        let config = BeatSyncConfig {
+            beats_per_clip: 1,
+            offset_sec: 0.25,
+            ..BeatSyncConfig::default()
+        };
+        let beats = vec![3.25, 3.75, 4.25, 4.75];
+        let clips = vec![beat_sync_clip("a", 0.0, 4.0), beat_sync_clip("b", 5.0, 4.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("stride 1 plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 3.5, 0.5),
+                ("b".to_string(), 4.0, 0.5),
+            ]
+        );
+
+        // Stride 8: one clip spans 8 beats (4.0 s).
+        let config = BeatSyncConfig {
+            beats_per_clip: 8,
+            ..BeatSyncConfig::default()
+        };
+        let beats = timeline_beats(0.0, 0.5, 9);
+        let clips = vec![beat_sync_clip("a", 0.0, 9.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("stride 8 plan");
+        assert_eq!(timing_rows(&timings), vec![("a".to_string(), 0.0, 4.0)]);
+
+        // Cut mode ignores subdivision/downbeats-only (web
+        // calculateBeatCuts never calls getSubdividedBeats): with both
+        // set the raw stride-1 boundaries still apply.
+        let config = BeatSyncConfig {
+            beats_per_clip: 1,
+            beat_subdivision: 4,
+            downbeats_only: true,
+            ..BeatSyncConfig::default()
+        };
+        let beats = vec![3.25, 3.75, 4.25];
+        let clips = vec![beat_sync_clip("a", 0.0, 4.0), beat_sync_clip("b", 5.0, 4.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("raw cut plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 3.25, 0.5),
+                ("b".to_string(), 3.75, 0.5),
+            ]
+        );
+    }
+
+    #[test]
+    fn beat_sync_cut_to_beats_too_short_and_not_enough_beats_are_errors() {
+        // Web test (engine.test.ts:23-26): whole-plan errors, no
+        // partial timings (the Err carries no timings by construction).
+        let beats = timeline_beats(0.25, 0.5, 20);
+        let short = vec![beat_sync_clip("a", 0.0, 1.0)];
+        let err = calculate_synced_timings(&short, &beats, &BeatSyncConfig::default())
+            .expect_err("1 s clip cannot hold a 4-beat (2 s) span");
+        assert!(err.contains("too short"), "{err}");
+
+        let many: Vec<BeatSyncClipInput> = (0..5)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 4.0))
+            .collect();
+        let err = calculate_synced_timings(&many, &beats, &BeatSyncConfig::default())
+            .expect_err("5 clips x 4 beats needs 21 boundaries, beats has 20");
+        assert!(err.contains("Not enough beats"), "{err}");
+    }
+
+    #[test]
+    fn beat_sync_cut_negative_offset_drops_beats_before_zero() {
+        // Web test (engine.test.ts:36-41): offset -500 ms against a
+        // first beat at 0.25 s drops that beat (0.25 - 0.5 < 0), so the
+        // first clip starts at 0.75 - 0.5 = 0.25 s.
+        let beats = timeline_beats(0.25, 0.5, 20);
+        let config = BeatSyncConfig {
+            offset_sec: -0.5,
+            ..BeatSyncConfig::default()
+        };
+        let clips = vec![beat_sync_clip("a", 0.0, 4.0)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("negative offset");
+        assert_eq!(timing_rows(&timings), vec![("a".to_string(), 0.25, 2.0)]);
+    }
+
+    #[test]
+    fn beat_sync_non_cut_modes_preserve_one_per_beat_and_smart() {
+        let beats = vec![1.0, 2.0, 3.0];
+
+        // Preserve-duration: start moves to the beat, duration kept;
+        // clips processed in start order (b before a here).
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            ..BeatSyncConfig::default()
+        };
+        let clips = vec![beat_sync_clip("a", 9.0, 3.0), beat_sync_clip("b", 0.0, 1.5)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("preserve plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("b".to_string(), 1.0, 1.5),
+                ("a".to_string(), 2.0, 3.0),
+            ]
+        );
+
+        // Preserve + negative offset: boundaries shift, durations do not.
+        let config = BeatSyncConfig {
+            offset_sec: -0.25,
+            ..config
+        };
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("preserve offset");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("b".to_string(), 0.75, 1.5),
+                ("a".to_string(), 1.75, 3.0),
+            ]
+        );
+
+        // One-per-beat: duration = span to the next boundary; the clip
+        // landing on the last boundary gets the web 0.1 s floor
+        // (Math.max(0.1, 0), engine :121).
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::OnePerBeat,
+            ..BeatSyncConfig::default()
+        };
+        let beats = vec![0.0, 0.5, 1.5, 2.0];
+        let clips: Vec<BeatSyncClipInput> =
+            ["a", "b", "c", "d"].iter().map(|&id| beat_sync_clip(id, 0.0, 9.0)).collect();
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("one-per-beat");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 0.0, 0.5),
+                ("b".to_string(), 0.5, 1.0),
+                ("c".to_string(), 1.5, 0.5),
+                ("d".to_string(), 2.0, 0.1),
+            ]
+        );
+
+        // Smart: avg interval 0.5 s; a 1.0 s clip spans round(1/0.5)=2
+        // beats, the next clip starts at the shared end boundary and
+        // its 0.4 s duration rounds to 1 beat (:127-143).
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::Smart,
+            ..BeatSyncConfig::default()
+        };
+        let beats = timeline_beats(0.0, 0.5, 5);
+        let clips = vec![beat_sync_clip("a", 0.0, 1.0), beat_sync_clip("b", 5.0, 0.4)];
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("smart plan");
+        assert_eq!(
+            timing_rows(&timings),
+            vec![
+                ("a".to_string(), 0.0, 1.0),
+                ("b".to_string(), 1.0, 0.5),
+            ]
+        );
+    }
+
+    #[test]
+    fn beat_sync_subdivision_and_downbeats_only_goldens() {
+        // Subdivision 2 divides each beat interval in half
+        // (getSubdividedBeats :200-211): [0,2,4] -> [0,1,2,3,4].
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            beat_subdivision: 2,
+            ..BeatSyncConfig::default()
+        };
+        let clips: Vec<BeatSyncClipInput> = (0..4)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 1.0))
+            .collect();
+        let timings =
+            calculate_synced_timings(&clips, &[0.0, 2.0, 4.0], &config).expect("subdivision 2");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.0, 1.0, 2.0, 3.0]);
+
+        // Subdivision 4 over one interval: [0,2] -> [0,.5,1,1.5,2].
+        let config = BeatSyncConfig {
+            beat_subdivision: 4,
+            ..config
+        };
+        let clips: Vec<BeatSyncClipInput> = (0..3)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 1.0))
+            .collect();
+        let timings =
+            calculate_synced_timings(&clips, &[0.0, 2.0], &config).expect("subdivision 4");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.0, 0.5, 1.0]);
+
+        // Downbeats-only keeps index%4==0 of the given slice (:192-194):
+        // 0,0.5,...,4.0 -> [0, 2, 4].
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            downbeats_only: true,
+            beat_subdivision: 1,
+            ..BeatSyncConfig::default()
+        };
+        let beats = timeline_beats(0.0, 0.5, 9);
+        let clips: Vec<BeatSyncClipInput> = (0..3)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 1.0))
+            .collect();
+        let timings = calculate_synced_timings(&clips, &beats, &config).expect("downbeats only");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.0, 2.0, 4.0]);
+
+        // Filter runs BEFORE subdivision (web order): downbeats
+        // [0,2,4] subdivided by 2 -> [0,1,2,3,4].
+        let config = BeatSyncConfig {
+            beat_subdivision: 2,
+            ..config
+        };
+        let clips: Vec<BeatSyncClipInput> = (0..4)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 1.0))
+            .collect();
+        let timings =
+            calculate_synced_timings(&clips, &beats, &config).expect("downbeats + subdivision");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.0, 1.0, 2.0, 3.0]);
+
+        // Negative offset in a non-cut mode drops boundaries shifted
+        // before 0 (documented deviation from the web non-cut path):
+        // [0.25,0.75,1.25] - 0.5 -> boundaries [0.25, 0.75].
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            offset_sec: -0.5,
+            beat_subdivision: 1,
+            downbeats_only: false,
+            ..BeatSyncConfig::default()
+        };
+        let clips = vec![beat_sync_clip("a", 0.0, 1.0), beat_sync_clip("b", 1.0, 1.0)];
+        let timings =
+            calculate_synced_timings(&clips, &[0.25, 0.75, 1.25], &config).expect("offset drop");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.25, 0.75]);
+    }
+
+    #[test]
+    fn beat_sync_refusals_name_each_rejected_clip_class() {
+        let beats = timeline_beats(0.0, 0.5, 10);
+        // Preserve-duration mode pins the all-modes refusal (the web
+        // bridge checks these classes in cut-to-beats only).
+        let config = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            ..BeatSyncConfig::default()
+        };
+
+        let mut speed = beat_sync_clip("speedy", 0.0, 4.0);
+        speed.speed = 2.0;
+        let mut reversed = beat_sync_clip("backwards", 0.0, 4.0);
+        reversed.reversed = true;
+        let mut frozen = beat_sync_clip("still", 0.0, 4.0);
+        frozen.frozen = true;
+        let mut grouped = beat_sync_clip("grouped", 0.0, 4.0);
+        grouped.grouped = true;
+        let mut transition = beat_sync_clip("fancy", 0.0, 4.0);
+        transition.has_transition = true;
+
+        for (clip, needle) in [
+            (speed, "speed"),
+            (reversed, "reversed"),
+            (frozen, "freeze"),
+            (grouped, "grouped"),
+            (transition, "transition"),
+        ] {
+            let id = clip.id.clone();
+            let err = calculate_synced_timings(&[clip], &beats, &config)
+                .expect_err("refused clip class must error whole-plan");
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(err.contains(&id), "error names the clip: {err}");
+        }
+
+        // NaN speed is `!= 1.0`, so it refuses as speed-retimed.
+        let mut nan_speed = beat_sync_clip("nan", 0.0, 4.0);
+        nan_speed.speed = f64::NAN;
+        let err = calculate_synced_timings(&[nan_speed], &beats, &config).expect_err("NaN speed");
+        assert!(err.contains("speed"), "{err}");
+
+        // The refusal also fires in cut-to-beats mode.
+        let mut fast = beat_sync_clip("fast", 0.0, 4.0);
+        fast.speed = 0.5;
+        let err = calculate_synced_timings(&[fast], &beats, &BeatSyncConfig::default())
+            .expect_err("speed refused in cut mode too");
+        assert!(err.contains("speed"), "{err}");
+
+        // A clean clip at exactly speed 1.0 plans fine (sanity).
+        let clean = vec![beat_sync_clip("ok", 0.0, 4.0)];
+        assert!(calculate_synced_timings(&clean, &beats, &config).is_ok());
+    }
+
+    #[test]
+    fn beat_sync_empty_and_cleaned_beats_and_invalid_geometry() {
+        let clips = vec![beat_sync_clip("a", 0.0, 4.0)];
+        // Empty beats -> Ok([]) in every mode (web :73-75, test :42-44);
+        // empty clips -> Ok([]) even with beats present.
+        for config in [
+            BeatSyncConfig::default(),
+            BeatSyncConfig {
+                sync_mode: BeatSyncMode::PreserveDuration,
+                ..BeatSyncConfig::default()
+            },
+        ] {
+            assert_eq!(
+                calculate_synced_timings(&clips, &[], &config).expect("empty beats"),
+                Vec::<SyncedTiming>::new()
+            );
+            assert_eq!(
+                calculate_synced_timings(&[], &timeline_beats(0.0, 0.5, 4), &config)
+                    .expect("empty clips"),
+                Vec::<SyncedTiming>::new()
+            );
+        }
+
+        // A single beat (or downbeats-only leaving one) is < 2
+        // subdivided boundaries -> Ok([]) in non-cut modes (:86-88).
+        let preserve = BeatSyncConfig {
+            sync_mode: BeatSyncMode::PreserveDuration,
+            ..BeatSyncConfig::default()
+        };
+        assert!(
+            calculate_synced_timings(&clips, &[1.0], &preserve)
+                .expect("single beat")
+                .is_empty()
+        );
+        let downbeats = BeatSyncConfig {
+            downbeats_only: true,
+            ..preserve
+        };
+        assert!(
+            calculate_synced_timings(&clips, &timeline_beats(0.0, 0.5, 4), &downbeats)
+                .expect("one downbeat")
+                .is_empty()
+        );
+
+        // Unsorted / duplicate / invalid beats are cleaned (sorted,
+        // deduped) before indexing (audit R7; web cut path :159-161).
+        let clips: Vec<BeatSyncClipInput> = (0..3)
+            .map(|i| beat_sync_clip(&i.to_string(), i as f64, 1.0))
+            .collect();
+        let timings = calculate_synced_timings(
+            &clips,
+            &[1.0, 0.5, 0.5, f64::NAN, -1.0, 0.0],
+            &preserve,
+        )
+        .expect("cleaned beats");
+        let starts: Vec<f64> = timings.iter().map(|t| t.new_start).collect();
+        assert_eq!(starts, vec![0.0, 0.5, 1.0]);
+
+        // Invalid geometry is a named whole-plan error.
+        for mut clip in [
+            beat_sync_clip("bad-start", f64::NAN, 4.0),
+            beat_sync_clip("bad-duration", 0.0, f64::NAN),
+            beat_sync_clip("bad-in", 0.0, 4.0),
+        ] {
+            if clip.id == "bad-in" {
+                clip.in_point = -1.0;
+            }
+            let err = calculate_synced_timings(&[clip], &timeline_beats(0.0, 0.5, 10), &preserve)
+                .expect_err("invalid geometry must error");
+            assert!(err.contains("invalid"), "{err}");
+        }
+    }
+
+    #[test]
+    fn beat_sync_preview_formatter_web_parity() {
+        assert_eq!(format_beat_sync_preview(&[]), "");
+
+        let timings: Vec<SyncedTiming> = (0..7)
+            .map(|i| SyncedTiming {
+                clip_id: format!("c{i}"),
+                new_start: i as f64,
+                new_duration: 1.5,
+            })
+            .collect();
+        // First 5 as `Clip {n}: {start:.2}s – {end:.2}s` (en dash),
+        // then the web's `...and {remaining} more` line.
+        assert_eq!(
+            format_beat_sync_preview(&timings),
+            "Clip 1: 0.00s – 1.50s\n\
+             Clip 2: 1.00s – 2.50s\n\
+             Clip 3: 2.00s – 3.50s\n\
+             Clip 4: 3.00s – 4.50s\n\
+             Clip 5: 4.00s – 5.50s\n\
+             ...and 2 more"
+        );
+        // Exactly 5 -> no "more" line; fewer -> just those lines.
+        assert!(!format_beat_sync_preview(&timings[..5]).contains("more"));
+        assert_eq!(
+            format_beat_sync_preview(&timings[..2]),
+            "Clip 1: 0.00s – 1.50s\nClip 2: 1.00s – 2.50s"
+        );
     }
 }
