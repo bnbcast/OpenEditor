@@ -3925,20 +3925,34 @@ pub struct NativeEditorApp {
     /// default, so adoption is behaviour-neutral until touched.
     /// T2542 (MIGRATION 3.5.4): applied to the retained preview frame
     /// in `central_preview_ui` (CPU, identity-gated) — see the three
-    /// `wb_applied_*` fields below. Not persisted to the model: no
-    /// kelvin/tint model fields exist and the web
-    /// `colorGrading.temperature/tint` offsets have no lib conversion
-    /// to kelvin (see `color_window` docs).
+    /// `wb_applied_*` fields below. T2550/T2552: seeded per selected
+    /// clip in `reconcile_inspector` from its typed `color_grading`
+    /// carrier (`color_panel_state_from_color_grading`); panel edits
+    /// write back via `write_back_color_grading_if_changed`.
     color_wb: crate::color::ColorPanelState,
     /// Partial colour-grade panel state (T2542, MIGRATION 3.5.4):
     /// wheels/HSL/curves edited by `color::render_color_grade_section`
     /// in `color_window`. Per-clip view like `effect_state`: seeded
-    /// (identity default — no model carrier/conversion exists yet)
-    /// and reset on no-selection in `reconcile_inspector`, reset on
-    /// project rebuild. Not applied to preview/export yet (the lib
-    /// builders are export-filter only; see the honest label in
-    /// `color_window`).
+    /// per selected clip in `reconcile_inspector` from its typed
+    /// `color_grading` carrier (T2550,
+    /// `color_grade_state_from_color_grading`), reset on
+    /// no-selection there and on project rebuild. Not applied to
+    /// preview/export yet (the lib builders are export-filter only;
+    /// see the honest label in `color_window`).
     color_grade_state: crate::color::ColorGradeState,
+    /// Last-seeded white-balance snapshot `(kelvin, tint)` for the
+    /// T2552 write-back diff (sanitized panel values captured at
+    /// seed time in `reconcile_inspector`; identity in `blank`,
+    /// project rebuild, multi-clip and no-selection resets).
+    /// `write_back_color_grading_if_changed` compares the panel
+    /// against this so WB-only edits never lossily rewrite the
+    /// grade wheels through the carrier conversion.
+    color_seed_wb: (f64, f64),
+    /// Last-seeded colour-grade snapshot for the T2552 write-back
+    /// diff (the seeded `color_grade_state` clone at seed time;
+    /// identity wherever the panel itself resets to identity —
+    /// see `color_seed_wb`).
+    color_seed_grade: crate::color::ColorGradeState,
     /// User-picked `.cube` 3D LUT state (T1978 mount of T1744):
     /// hosted in `color_window` via
     /// `crate::color::render_lut_picker_section`, fed by that
@@ -4342,6 +4356,10 @@ impl NativeEditorApp {
             speed_state: crate::speed::SpeedState::default(),
             color_wb: crate::color::ColorPanelState::default(),
             color_grade_state: crate::color::ColorGradeState::default(),
+            // T2552: seed snapshots start identity, matching the
+            // neutral panels above (they reseed per selected clip).
+            color_seed_wb: (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0),
+            color_seed_grade: crate::color::ColorGradeState::default(),
             lut_picker: crate::color::LutPickerState::default(),
             lut_applied_source_fp: None,
             lut_applied_graded_fp: None,
@@ -8390,13 +8408,13 @@ impl NativeEditorApp {
     /// `central_preview_ui` (`color::apply_white_balance_rgba` on a
     /// clone, installed via `PreviewPane::set_program_frame_rgba`
     /// under the T2051 fingerprint guard mirrored for WB). WB is
-    /// still not threaded into export, and neither WB nor the grade
-    /// section below is persisted to the model clip: `model::Clip`
-    /// has no kelvin/tint/grade fields, and the web
-    /// `colorGrading.temperature/tint` offsets (neutral `0`, not
-    /// kelvin) have no conversion in `color.rs` — writing kelvin
-    /// into them would corrupt web rendering, so seeding/write-back
-    /// await a lib-level carrier.
+    /// still not threaded into export (nor is the grade section
+    /// below applied to preview/export), but both now persist to
+    /// the model clip's typed `color_grading` carrier (T2550
+    /// conversions + T2552 write-back): panel kelvin/tint convert
+    /// to the web `temperature`/`tint` offsets via
+    /// `color::with_white_balance` and the grade via
+    /// `color::with_color_grade_state` — never raw kelvin.
     ///
     /// Colour grade section (T2542): hosted below via
     /// `color::render_color_grade_section` over `color_grade_state`.
@@ -8739,6 +8757,119 @@ impl NativeEditorApp {
                 }
             }
         }
+        self.mark_dirty();
+        true
+    }
+
+    /// Per-clip colour-grading write-back (T2552, T2550 Hunk B):
+    /// persist the white-balance (`color_wb`) and grade
+    /// (`color_grade_state`) panel states into the selected typed
+    /// clip's `color_grading` carrier, returning whether a write
+    /// landed.
+    ///
+    /// Change detection is against the last-seeded snapshots
+    /// (`color_seed_wb` / `color_seed_grade`, captured in
+    /// `reconcile_inspector` at seed time), not against a fresh
+    /// carrier re-conversion: `update()` snapshot-diffs the panels
+    /// around `color_window` (the T2155 pattern) and calls this
+    /// only on a panel diff, and this helper then compares the
+    /// sanitized panel values against the seeds. The two halves
+    /// are gated SEPARATELY — WB-only edits merge via
+    /// `color::with_white_balance` (temperature/tint only, every
+    /// other carrier key preserved verbatim) and grade-only edits
+    /// merge via `color::with_color_grade_state` (wheels/HSL/
+    /// curves only) — so a WB-only edit never lossily rewrites the
+    /// wheels through the grade conversion, and vice versa. Both
+    /// `with_*` helpers clone-and-merge (T2550), preserving LUT
+    /// tables, tone, vignette, hue curves, pipeline version and
+    /// every `extra` key. A clip with no carrier yet starts from
+    /// `ClipColorGrading::default()`. If the merged result equals
+    /// the stored carrier (a representation-only diff, e.g. panel
+    /// kelvin outside the web-authorable band clamping to the
+    /// stored offset), nothing writes or dirties. On a real write
+    /// the seeds advance to the current sanitized panel values
+    /// (so a second run is a no-op) and only then `mark_dirty`
+    /// (the T1248 §0.2 autosave-snapshot ordering).
+    ///
+    /// Identity resolution mirrors the T2098 seed exactly
+    /// (`selected_model_clip_id`, then the same track-then-clip
+    /// `id` find over `project_file`). `false` — nothing written,
+    /// no dirty — when multi-clip mode is active (the panels are
+    /// unseeded placeholders there; the T2540 speed/effects
+    /// guard), when there is no selection, no `model_clip_id`,
+    /// no typed project, or no matching track clip.
+    pub(crate) fn write_back_color_grading_if_changed(&mut self) -> bool {
+        // T2540: in active multi-clip mode the colour panels are
+        // unseeded placeholders — never persist their edits to the
+        // primary clip alone.
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            return false;
+        }
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            return false;
+        };
+        // Sanitized panel snapshots (the renderers sanitize in
+        // place, but direct field writes get the same clamp) vs
+        // the last-seeded snapshots, gated separately per half.
+        let mut panel_wb = self.color_wb.clone();
+        panel_wb.sanitize();
+        let panel_wb = (panel_wb.kelvin, f64::from(panel_wb.tint));
+        let wb_changed = panel_wb != self.color_seed_wb;
+        let mut panel_grade = self.color_grade_state.clone();
+        panel_grade.sanitize();
+        let grade_changed = panel_grade != self.color_seed_grade;
+        if !wb_changed && !grade_changed {
+            return false;
+        }
+        let existing = match self.project_file.as_ref() {
+            Some(file) => file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == clip_id)
+                .map(|clip| clip.color_grading.clone()),
+            None => None,
+        };
+        let Some(existing) = existing else {
+            return false;
+        };
+        let mut next = existing.clone().unwrap_or_default();
+        if wb_changed {
+            next = crate::color::with_white_balance(&next, panel_wb.0, panel_wb.1);
+        }
+        if grade_changed {
+            next = crate::color::with_color_grade_state(&next, &panel_grade);
+        }
+        if existing.as_ref() == Some(&next) {
+            return false;
+        }
+        let Some(file) = self.project_file.as_mut() else {
+            return false;
+        };
+        let mut written = false;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.color_grading = Some(next);
+                    written = true;
+                    break;
+                }
+            }
+            if written {
+                break;
+            }
+        }
+        if !written {
+            return false;
+        }
+        // Advance the seeds to the current panel values so the
+        // next run (and the per-frame `update()` gate) sees this
+        // edit as already persisted, then dirty (T1248 §0.2: the
+        // model write above already landed).
+        self.color_seed_wb = panel_wb;
+        self.color_seed_grade = panel_grade;
         self.mark_dirty();
         true
     }
@@ -15128,6 +15259,10 @@ impl NativeEditorApp {
         // project switch (it reseeds per selected clip in
         // `reconcile_inspector`).
         self.color_grade_state = crate::color::ColorGradeState::default();
+        // T2552: the write-back seed snapshots reset to identity
+        // with the panels above (they reseed per selected clip).
+        self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
+        self.color_seed_grade = crate::color::ColorGradeState::default();
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
         // T1727: a project rebuild closes any template preview (its
@@ -17746,10 +17881,12 @@ impl NativeEditorApp {
     /// (`speed_state`) from the selected clip's stored
     /// `speed` / `reversed` / `pitch_correction` fields; no selection
     /// (or an out-of-range one) resets it to the neutral default.
-    /// T2542: the same gate also resets the colour-grade panel state
-    /// (`color_grade_state`) to identity under all three outcomes
-    /// (no model carrier/conversion to seed from yet — see the
-    /// seeding-branch assignment).
+    /// T2542/T2550: the same gate also seeds the colour panels
+    /// (`color_wb` / `color_grade_state`) from the selected clip's
+    /// typed `color_grading` carrier (see the seeding-branch
+    /// assignment) and captures the T2552 write-back seed snapshots
+    /// (`color_seed_wb` / `color_seed_grade`); no selection (or an
+    /// out-of-range one) resets all four to identity.
     fn reconcile_inspector(&mut self) {
         let Some(idx) = self.selected_clip else {
             self.inspector_props = None;
@@ -17758,7 +17895,12 @@ impl NativeEditorApp {
             self.inspector_multi_seed = None;
             self.effect_state = crate::effects::EffectState::default();
             self.speed_state = crate::speed::SpeedState::default();
+            self.color_wb = crate::color::ColorPanelState::default();
             self.color_grade_state = crate::color::ColorGradeState::default();
+            // T2552: seed snapshots reset to identity with the
+            // panels (no clip, no carrier to diff against).
+            self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
+            self.color_seed_grade = crate::color::ColorGradeState::default();
             return;
         };
         if idx >= self.timeline_clips.len() {
@@ -17769,7 +17911,10 @@ impl NativeEditorApp {
             self.inspector_multi_seed = None;
             self.effect_state = crate::effects::EffectState::default();
             self.speed_state = crate::speed::SpeedState::default();
+            self.color_wb = crate::color::ColorPanelState::default();
             self.color_grade_state = crate::color::ColorGradeState::default();
+            self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
+            self.color_seed_grade = crate::color::ColorGradeState::default();
             return;
         }
         let identity = self.inspector_seed_identity(idx);
@@ -18055,6 +18200,17 @@ impl NativeEditorApp {
             } else {
                 crate::color::color_grade_state_from_color_grading(&seeded_grading)
             };
+            // T2552: capture the write-back seed snapshots from the
+            // just-seeded panels (sanitized clones, so the diff in
+            // `write_back_color_grading_if_changed` compares panel
+            // values against exactly what was seeded — identity in
+            // multi mode, matching the panels above).
+            let mut seeded_wb = self.color_wb.clone();
+            seeded_wb.sanitize();
+            self.color_seed_wb = (seeded_wb.kelvin, f64::from(seeded_wb.tint));
+            let mut seeded_grade = self.color_grade_state.clone();
+            seeded_grade.sanitize();
+            self.color_seed_grade = seeded_grade;
             return;
         }
         if self.inspector_seeded_for.is_none() {
@@ -20174,10 +20330,24 @@ impl NativeEditorApp {
         // selection, so an edit always lands on the clip it was
         // made on.
         let effect_state_before = self.effect_state.clone();
+        // T2552 per-clip colour-grading write-back: `color_window`
+        // mutates `color_wb` / `color_grade_state` through the
+        // same `()`-returning renderers, so snapshot both before
+        // it and diff after (the WB `PartialEq` ignores the scope
+        // cache, so placeholder-scope rendering alone never diffs).
+        // On a diff, persist to the selected typed clip's
+        // `color_grading` carrier (seed-compare + merge + dirty
+        // inside the helper; same identity-resolution ordering
+        // guarantee as the effects block).
+        let color_wb_before = self.color_wb.clone();
+        let color_grade_before = self.color_grade_state.clone();
         self.effects_window(ctx);
         self.color_window(ctx);
         if effect_state_before != self.effect_state {
             self.write_back_effects_if_changed();
+        }
+        if color_wb_before != self.color_wb || color_grade_before != self.color_grade_state {
+            self.write_back_color_grading_if_changed();
         }
         // T2244 per-clip speed write-back: `speed_window` mutates
         // `speed_state` through the `()`-returning
@@ -25994,6 +26164,298 @@ mod tests {
         assert!(
             app.speed_state.keyframes.is_empty(),
             "panel ramp stays empty (None seeds empty)"
+        );
+    }
+
+    /// T2552 rich web carrier fixture for clip A: non-neutral WB
+    /// offsets, wheels whose web->native conversion is lossy
+    /// (per-sector HSL, per-channel curves, carrier-only midtones),
+    /// a LUT table and an unknown future key — so a write-back that
+    /// lossily rewrites untouched halves is observable.
+    fn color_grading_carrier_a() -> model::ClipColorGrading {
+        serde_json::from_value(serde_json::json!({
+            "temperature": -50, "tint": 25,
+            "colorWheels": {
+                "shadows": {"r": 0.1, "g": -0.1, "b": 0.0},
+                "midtones": {"r": 0.05, "g": -0.05, "b": 0.02},
+                "highlights": {"r": 0.1, "g": 0.0, "b": -0.2},
+                "shadowsLift": 0.2, "midtonesGamma": 1.5, "highlightsGain": 1.2
+            },
+            "hsl": {
+                "hue": [16, 8, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.4, 0.2, 0, 0, 0, 0, 0, 0],
+                "luminance": [-0.2, 0, 0, 0, 0, 0, 0, 0]
+            },
+            "curves": {
+                "rgb": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.25}, {"x": 1, "y": 1}],
+                "red": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.9}, {"x": 1, "y": 1}],
+                "green": [{"x": 0, "y": 0.1}, {"x": 1, "y": 1}],
+                "blue": [{"x": 0, "y": 0}, {"x": 1, "y": 1}]
+            },
+            "lut": {"data": [1, 2], "size": 1, "intensity": 0.5},
+            "futureGradingField": {"keep": true}
+        }))
+        .expect("web grading fixture must parse")
+    }
+
+    /// T2552 simple carrier for clip B (warm WB offsets only).
+    fn color_grading_carrier_b() -> model::ClipColorGrading {
+        serde_json::from_value(serde_json::json!({"temperature": 50, "tint": -50}))
+            .expect("web grading fixture must parse")
+    }
+
+    /// Blank app rebuilt from a typed project with three track
+    /// clips (T2552 fixture, T2244 pattern): `clip-mg-a` carries
+    /// the rich carrier above, `clip-mg-b` the simple one,
+    /// `clip-mg-c` none (`None`).
+    fn app_with_color_grading_model_clips() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip_a = model_clip_for_pool(
+            "clip-mg-a".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "MgA".to_string(),
+            0.0,
+            3.0,
+        );
+        clip_a.color_grading = Some(color_grading_carrier_a());
+        let mut clip_b = model_clip_for_pool(
+            "clip-mg-b".to_string(),
+            "media-1".to_string(),
+            track_id.clone(),
+            "MgB".to_string(),
+            3.0,
+            3.0,
+        );
+        clip_b.color_grading = Some(color_grading_carrier_b());
+        let clip_c = model_clip_for_pool(
+            "clip-mg-c".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "MgC".to_string(),
+            6.0,
+            3.0,
+        );
+        file.project.timeline.tracks[0].clips.push(clip_a);
+        file.project.timeline.tracks[0].clips.push(clip_b);
+        file.project.timeline.tracks[0].clips.push(clip_c);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    fn color_grading_of(app: &NativeEditorApp, clip_id: &str) -> Option<model::ClipColorGrading> {
+        app.project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == clip_id)
+            .expect("clip present")
+            .color_grading
+            .clone()
+    }
+
+    #[test]
+    fn color_grading_write_back_wb_only_preserves_wheels_verbatim() {
+        // T2552: seeding captures the WB/grade snapshots; a WB-only
+        // panel edit merges temperature/tint into the carrier and
+        // leaves wheels/HSL/curves (and LUT/extra keys) verbatim —
+        // the grade conversion must not run. Dirty once, second
+        // run a no-op, clip B untouched.
+        let mut app = app_with_color_grading_model_clips();
+        let original_a = color_grading_carrier_a();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.color_wb.kelvin, 8750.0, "offset -50 seeds 8750 K");
+        assert_eq!(app.color_wb.tint, 0.25, "offset 25 seeds tint 0.25");
+        assert_eq!(
+            app.color_seed_wb,
+            (8750.0, 0.25),
+            "seed snapshot captures the seeded WB"
+        );
+        assert!(!app.dirty);
+
+        app.color_wb.kelvin = 3200.0;
+        app.color_wb.tint = -0.5;
+        assert!(app.write_back_color_grading_if_changed());
+        assert!(app.dirty, "write-back must dirty");
+        assert_eq!(
+            app.color_seed_wb,
+            (3200.0, -0.5),
+            "seeds advance to the current panel WB"
+        );
+
+        let carrier = color_grading_of(&app, "clip-mg-a").expect("carrier written");
+        // (6500 - 3200) / 4500 * 100 = 73.333... (warm, positive).
+        let temperature = carrier.temperature.expect("temperature written");
+        assert!((temperature - 73.333_333_333_333_33).abs() < 1e-9, "{temperature}");
+        assert_eq!(carrier.tint, Some(-50.0));
+        // Untouched halves verbatim (no lossy grade rewrite).
+        assert_eq!(carrier.color_wheels, original_a.color_wheels);
+        assert_eq!(carrier.hsl, original_a.hsl);
+        assert_eq!(carrier.curves, original_a.curves);
+        assert_eq!(carrier.lut, original_a.lut);
+        assert_eq!(carrier.extra, original_a.extra);
+        assert_eq!(carrier.pipeline_version, original_a.pipeline_version);
+
+        assert_eq!(
+            color_grading_of(&app, "clip-mg-b"),
+            Some(color_grading_carrier_b()),
+            "clip B untouched"
+        );
+        assert!(
+            !app.write_back_color_grading_if_changed(),
+            "second run is a no-op"
+        );
+    }
+
+    #[test]
+    fn color_grading_write_back_grade_only_keeps_wb_untouched() {
+        // T2552: a grade-only panel edit merges wheels/HSL/curves
+        // into the carrier and leaves temperature/tint (and the WB
+        // panel/seed) untouched; carrier-only keys (wheel
+        // midtones, per-channel curves, LUT, extra) survive.
+        let mut app = app_with_color_grading_model_clips();
+        let original_a = color_grading_carrier_a();
+        let original_wheels = original_a
+            .color_wheels
+            .clone()
+            .expect("fixture wheels present");
+        let original_curves = original_a.curves.clone().expect("fixture curves present");
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert!(!app.dirty);
+
+        app.color_grade_state.hsl.saturation = 0.5;
+        app.color_grade_state.curves_points =
+            vec![(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)];
+        app.color_grade_state.wheels.gain = [1.1, 1.0, 0.9];
+        assert!(app.write_back_color_grading_if_changed());
+        assert!(app.dirty, "write-back must dirty");
+
+        let carrier = color_grading_of(&app, "clip-mg-a").expect("carrier written");
+        // White balance untouched by a grade merge.
+        assert_eq!(carrier.temperature, Some(-50.0));
+        assert_eq!(carrier.tint, Some(25.0));
+        assert_eq!(app.color_wb.kelvin, 8750.0, "WB panel untouched");
+        assert_eq!(app.color_seed_wb, (8750.0, 0.25), "WB seed untouched");
+        // HSL broadcast to all 8 sectors (hue keeps the seeded mean).
+        let hsl = carrier.hsl.as_ref().expect("hsl written");
+        assert_eq!(hsl.saturation, vec![0.5; 8]);
+        assert_eq!(hsl.hue, vec![3.0; 8]);
+        assert!(
+            hsl.luminance.iter().all(|v| (v + 0.025).abs() < 1e-12),
+            "seeded lightness mean broadcast: {:?}",
+            hsl.luminance
+        );
+        // Curves: master channel rewritten, per-channel preserved.
+        let curves = carrier.curves.as_ref().expect("curves written");
+        let rgb: Vec<(f64, f64)> = curves.rgb.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(rgb, vec![(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)]);
+        assert_eq!(curves.red, original_curves.red);
+        assert_eq!(curves.green, original_curves.green);
+        assert_eq!(curves.blue, original_curves.blue);
+        // Wheels: scalars from the panel means, midtones preserved.
+        let wheels = carrier.color_wheels.as_ref().expect("wheels written");
+        assert!(
+            (wheels.highlights_gain - 1.0).abs() < 1e-6,
+            "mean gain: {}",
+            wheels.highlights_gain
+        );
+        assert!(
+            (wheels.highlights.r - 0.1).abs() < 1e-6,
+            "gain residual: {}",
+            wheels.highlights.r
+        );
+        assert_eq!(wheels.midtones, original_wheels.midtones);
+        assert_eq!(carrier.lut, original_a.lut);
+        assert_eq!(carrier.extra, original_a.extra);
+
+        assert!(
+            !app.write_back_color_grading_if_changed(),
+            "second run is a no-op"
+        );
+    }
+
+    #[test]
+    fn color_grading_write_back_no_change_is_false_and_clean() {
+        // T2552: panel exactly as seeded -> false, clean, carrier
+        // untouched — including the carrier-less clip (identity
+        // seed vs identity panel), which must stay `None` (no
+        // explicit-neutral carrier forced onto it). A deselected
+        // panel edit likewise never writes.
+        let mut app = app_with_color_grading_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert!(!app.write_back_color_grading_if_changed());
+        assert!(!app.dirty, "no-change write-back must not dirty");
+        assert_eq!(
+            color_grading_of(&app, "clip-mg-a"),
+            Some(color_grading_carrier_a())
+        );
+
+        app.selected_clip = Some(2);
+        app.reconcile_inspector();
+        assert_eq!(app.color_wb, crate::color::ColorPanelState::default());
+        assert_eq!(
+            app.color_grade_state,
+            crate::color::ColorGradeState::default()
+        );
+        assert!(!app.write_back_color_grading_if_changed());
+        assert!(!app.dirty);
+        assert_eq!(color_grading_of(&app, "clip-mg-c"), None);
+
+        app.selected_clip = None;
+        app.color_wb.kelvin = 3200.0;
+        assert!(!app.write_back_color_grading_if_changed());
+        assert!(!app.dirty);
+        assert_eq!(color_grading_of(&app, "clip-mg-c"), None);
+    }
+
+    #[test]
+    fn color_grading_write_back_multi_guard_writes_nothing() {
+        // T2552/T2540: in active multi-clip mode the colour panels
+        // are unseeded placeholders — edits write to NO clip (not
+        // even the primary), mirroring the speed/effects guards.
+        let mut app = app_with_color_grading_model_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        assert!(
+            app.inspector_multi_seed.is_some(),
+            "setup: multi-clip mode active"
+        );
+        assert_eq!(app.color_wb, crate::color::ColorPanelState::default());
+        assert_eq!(
+            app.color_grade_state,
+            crate::color::ColorGradeState::default()
+        );
+
+        app.color_wb.kelvin = 3200.0;
+        app.color_wb.tint = 0.5;
+        app.color_grade_state.hsl.saturation = 0.5;
+        assert!(!app.write_back_color_grading_if_changed());
+        assert!(!app.dirty, "multi-guard write-back must not dirty");
+        assert_eq!(
+            color_grading_of(&app, "clip-mg-a"),
+            Some(color_grading_carrier_a()),
+            "primary clip untouched in multi mode"
+        );
+        assert_eq!(
+            color_grading_of(&app, "clip-mg-b"),
+            Some(color_grading_carrier_b()),
+            "second clip untouched in multi mode"
         );
     }
 
