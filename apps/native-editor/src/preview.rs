@@ -748,33 +748,15 @@ fn chroma_channel_u8(value: f64) -> u32 {
 /// applies first), so identity/disabled leaves grab/pump argv
 /// byte-identical to the baseline. Pure.
 ///
-/// This is the single preview-side copy of the segment mapping:
-/// `export.rs` had no `chroma_key_filter_segment` /
-/// `chroma_filter_segment` builder when this landed (checked by
-/// grep, T2617), so export should reuse this function
-/// (`crate::preview::chroma_filter_segment`) rather than carry a
-/// second spelling — the parent reconciles to one copy.
+/// Delegates to the export mapping
+/// (`crate::export::chroma_key_filter_segment`, T2616) — the
+/// single source of truth, so preview and export segments can
+/// never diverge.
 pub fn chroma_filter_segment(settings: &crate::model::ChromaKeySettings) -> Option<String> {
-    let clean = effective_chroma_key(Some(settings.clone()))?;
-    let key = &clean.key_color;
-    let hex = format!(
-        "0x{:02X}{:02X}{:02X}",
-        chroma_channel_u8(key.r),
-        chroma_channel_u8(key.g),
-        chroma_channel_u8(key.b)
-    );
-    let mut segment = format!(
-        "colorkey={hex}:{}:{}",
-        clean.tolerance, clean.edge_softness
-    );
-    if clean.spill_suppression > 0.0 {
-        let spill_type = if key.b > key.g { "blue" } else { "green" };
-        segment.push_str(&format!(
-            ",despill=type={spill_type}:mix={}",
-            clean.spill_suppression
-        ));
-    }
-    Some(segment)
+    // T2616 dedupe: the export mapping is the single source of
+    // truth (similarity/blend ramp math + despill); preview
+    // delegates so grab/pump/export can never diverge.
+    crate::export::chroma_key_filter_segment(settings)
 }
 
 /// argv for a one-frame raw-RGBA grab at `time_sec` (negative/non-finite
@@ -7160,30 +7142,30 @@ mod tests {
         let green = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0);
         assert_eq!(
             chroma_filter_segment(&green),
-            Some("colorkey=0x00FF00:0.3:0.1".to_string())
+            Some("colorkey=0x00FF00:similarity=0.2:blend=0.2".to_string())
         );
         // Spill > 0 appends despill (green-dominant key).
         let green_spill = test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5);
         assert_eq!(
             chroma_filter_segment(&green_spill),
-            Some("colorkey=0x00FF00:0.3:0.1,despill=type=green:mix=0.5".to_string())
+            Some("colorkey=0x00FF00:similarity=0.2:blend=0.2,despill=type=green:mix=0.5".to_string())
         );
         // Blue-dominant key despills blue; custom colour rounds to bytes.
         let blue = test_chroma(true, 0.0, 0.0, 1.0, 0.2, 0.25, 1.0);
         assert_eq!(
             chroma_filter_segment(&blue),
-            Some("colorkey=0x0000FF:0.2:0.25,despill=type=blue:mix=1".to_string())
+            Some("colorkey=0x0000FF:similarity=0.00001:blend=0.45,despill=type=blue:mix=1".to_string())
         );
         let custom = test_chroma(true, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0);
         assert_eq!(
             chroma_filter_segment(&custom),
-            Some("colorkey=0xFF8000:0:0".to_string())
+            Some("colorkey=0xFF8000:similarity=0.00001:blend=0".to_string())
         );
         // Out-of-range spellings clamp into the segment.
         let clamped = test_chroma(true, 2.0, 1.0, -1.0, 2.0, -1.0, 4.0);
         assert_eq!(
             chroma_filter_segment(&clamped),
-            Some("colorkey=0xFFFF00:1:0,despill=type=green:mix=1".to_string())
+            Some("colorkey=0xFFFF00:similarity=1:blend=0,despill=type=green:mix=1".to_string())
         );
         // Disabled and malformed keys yield no segment.
         let disabled = test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5);
@@ -7227,7 +7209,7 @@ mod tests {
         let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
         assert_eq!(
             args[vf + 1].to_str(),
-            Some("colorkey=0x00FF00:0.3:0.1,scale=1280:720"),
+            Some("colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=1280:720"),
             "{args:?}"
         );
         // Crop -> chroma -> scale -> effects, mirroring export.
@@ -7254,7 +7236,7 @@ mod tests {
             args[vf + 1].to_str(),
             Some(
                 "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
-                 colorkey=0x00FF00:0.3:0.1,scale=768:540,\
+                 colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=768:540,\
                  eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
             ),
             "{args:?}"
@@ -7378,14 +7360,14 @@ mod tests {
         assert_eq!((config.width, config.height), (1280, 720));
         assert_eq!(
             config.vf_chain.as_deref(),
-            Some("colorkey=0x00FF00:0.3:0.1,scale=1280:720")
+            Some("colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=1280:720")
         );
         let args = crate::playback::build_decode_args(&config);
         let vf = args.iter().position(|a| a.to_str() == Some("-vf")).expect("-vf present");
         assert_eq!(args.iter().filter(|a| a.to_str() == Some("-vf")).count(), 1);
         assert_eq!(
             args[vf + 1].to_str(),
-            Some("scale=1280:720,colorkey=0x00FF00:0.3:0.1,scale=1280:720"),
+            Some("scale=1280:720,colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=1280:720"),
             "{args:?}"
         );
 
@@ -7411,7 +7393,7 @@ mod tests {
             config.vf_chain.as_deref(),
             Some(
                 "crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,\
-                 colorkey=0x00FF00:0.3:0.1,scale=768:540,\
+                 colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=768:540,\
                  eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"
             )
         );

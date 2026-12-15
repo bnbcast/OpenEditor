@@ -2698,6 +2698,7 @@ pub fn black_gap_export_spec(
         stabilization: None,
         color_grading: None,
         crop: None,
+        chroma_key: None,
         role: ClipRole::Base,
     }
 }
@@ -7809,6 +7810,91 @@ fn extractor_effect_is_supported(effect: &model::Effect) -> bool {
     crate::effects::effect_state_from_model(effect).is_some()
 }
 
+/// Synthesise enabled [`model::ChromaKeySettings`] from one
+/// `"chromaKey"` effect's `params` (T2616): the web effect-param
+/// spelling `keyColor{r,g,b}` / `tolerance` / `edgeSoftness` /
+/// `spillSuppression` (web `video-effects-engine.ts` reads exactly
+/// these keys, with fallbacks `0.3` / `0.1` / `0` and the pure-green
+/// key colour). Effect params are loose `Value`s, so this mirrors
+/// the inspector's seeding sanitize
+/// (`crate::inspector::greenscreen_props_from_model_clip`, in f64):
+/// a finite numeric channel/threshold clamps into `0..=1`, and a
+/// missing/wrong-typed/non-finite one falls back per field to the
+/// web defaults (`{0, 1, 0}` / `0.3` / `0.1` / `0.0` -- the effect
+/// path's spill fallback, not `chroma-key-engine.ts`'s `0.5`
+/// settings-object default). `extra` maps start empty (a
+/// synthesised record has no stored unknown keys to preserve).
+/// The caller has already checked `effect.enabled`. Pure.
+fn extractor_chroma_key_from_effect(
+    effect: &model::Effect,
+) -> model::ChromaKeySettings {
+    let clamp_unit = |value: f64| {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    };
+    let channel = |name: &str, fallback: f64| -> f64 {
+        match effect
+            .params
+            .get("keyColor")
+            .and_then(|color| color.get(name))
+            .and_then(|value| value.as_f64())
+        {
+            Some(value) if value.is_finite() => clamp_unit(value),
+            _ => fallback,
+        }
+    };
+    let unit = |key: &str, fallback: f64| -> f64 {
+        match effect.params.get(key).and_then(|value| value.as_f64()) {
+            Some(value) if value.is_finite() => clamp_unit(value),
+            _ => fallback,
+        }
+    };
+    model::ChromaKeySettings {
+        enabled: true,
+        key_color: model::Rgb {
+            r: channel("r", 0.0),
+            g: channel("g", 1.0),
+            b: channel("b", 0.0),
+            extra: std::collections::BTreeMap::new(),
+        },
+        tolerance: unit("tolerance", 0.3),
+        edge_softness: unit("edgeSoftness", 0.1),
+        spill_suppression: unit("spillSuppression", 0.0),
+        extra: std::collections::BTreeMap::new(),
+    }
+}
+
+/// The effective chroma key one clip exports with (T2616), resolved
+/// with the web seed precedence (`crate::inspector`'s
+/// `greenscreen_props_from_model_clip`): the FIRST `"chromaKey"`
+/// entry in `clip.effects` (exact spelling, any enabled state;
+/// `audio_effects` are never searched) wins over the typed
+/// `clip.chroma_key` -- synthesised from its params while enabled,
+/// and shadowing the typed settings (resolving to `None`) while
+/// disabled. With no such effect, the typed settings carry while
+/// enabled and resolve to `None` while disabled/absent (the
+/// inspector writes `None` on disable; a web clip may still carry
+/// a disabled record, which likewise keys nothing and never
+/// rejects). Later `"chromaKey"` effects are ignored (the seed's
+/// first-match rule; the per-clip carrier holds one key). Pure.
+fn extractor_chroma_key(clip: &model::Clip) -> Option<model::ChromaKeySettings> {
+    if let Some(effect) = clip
+        .effects
+        .iter()
+        .find(|effect| effect.effect_type == "chromaKey")
+    {
+        return if effect.enabled {
+            Some(extractor_chroma_key_from_effect(effect))
+        } else {
+            None
+        };
+    }
+    clip.chroma_key
+        .as_ref()
+        .filter(|settings| settings.enabled)
+        .cloned()
+}
+
 /// Web SpeedEngine speed bounds (`speed-engine.ts` `SPEED_MIN` /
 /// `SPEED_MAX`): sanitized rates clamp into `0.1..=20.0` after the
 /// reject check below.
@@ -9150,6 +9236,7 @@ fn transform_nested_video_specs(
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role,
             });
         } else {
@@ -9167,6 +9254,7 @@ fn transform_nested_video_specs(
                 stabilization: spec.stabilization,
                 color_grading: spec.color_grading,
                 crop: spec.crop,
+                chroma_key: spec.chroma_key,
                 role,
             });
         }
@@ -9679,7 +9767,7 @@ pub fn export_specs_from_project_gapfilled(
 /// rejects, mirroring disabled effects),
 /// non-identity transform (a crop is carried, see below),
 /// non-`normal` blend mode,
-/// chroma key / time interpolation /
+/// time interpolation /
 /// object removal, image media, visible
 /// text/shape/svg/sticker clip collections,
 /// a source range (`in_point + source span`) exceeding the
@@ -9702,7 +9790,15 @@ pub fn export_specs_from_project_gapfilled(
 /// spec of the clip ([`ExportClipSpec::crop`]) and rendered per
 /// input before `scale=` by the builders; only malformed stored
 /// crops (non-finite or out-of-frame fractions -- see
-/// `crop_malformed_reason`) reject by name.
+/// `crop_malformed_reason`) reject by name. The effective chroma
+/// key (T2616: first `"chromaKey"` effect synthesised from its
+/// params, else the typed settings, enabled only -- see
+/// `extractor_chroma_key`) is likewise carried on every spec
+/// ([`ExportClipSpec::chroma_key`]) and rendered per input after
+/// crop, before `scale=`; only a malformed enabled key
+/// (non-finite or out-of-`0..=1` fields -- see
+/// `chroma_key_malformed_reason`) rejects by name, and a disabled
+/// or absent key resolves to `None` and never rejects.
 /// Audio clips are deliberately not past-end-guarded here (§8's
 /// sketch covers the video [`ExportClipSpec`]s only; the delegated
 /// mixdown extractor handles audio spans separately).
@@ -10098,12 +10194,17 @@ fn export_specs_from_project_core(
         // its derivation). Supported enabled effects do not change
         // the per-clip spec: the runner threads them globally
         // (`with_effects` -> `ffmpeg_filter_chain` at encode time).
-        // Disabled effects never reject, whatever their kind.
-        if let Some(effect) = clip
-            .effects
-            .iter()
-            .find(|effect| effect.enabled && !extractor_effect_is_supported(effect))
-        {
+        // Disabled effects never reject, whatever their kind. The
+        // one exemption: an enabled `"chromaKey"` effect does not
+        // reject here -- it is not part of the global effects chain
+        // (`effect_state_from_model` has no chroma kind, so it can
+        // never double-render), and instead synthesises the
+        // per-clip chroma carrier below (`extractor_chroma_key`).
+        if let Some(effect) = clip.effects.iter().find(|effect| {
+            effect.enabled
+                && effect.effect_type != "chromaKey"
+                && !extractor_effect_is_supported(effect)
+        }) {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: effects are not supported yet \
                  (cuts-only P0; enabled effect {})",
@@ -10132,11 +10233,28 @@ fn export_specs_from_project_core(
                 ));
             }
         }
-        if clip.chroma_key.is_some() {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: chroma_key is not supported yet \
-                 (cuts-only P0)"
-            ));
+        // Chroma key (T2616): no longer a blanket reject. The
+        // resolved key (first `"chromaKey"` effect synthesised, else
+        // the typed settings; disabled/absent resolves to `None`
+        // and never rejects) clones onto every spec below and
+        // renders per input after crop, before `scale=`; only a
+        // malformed enabled key rejects, by name -- never a silent
+        // clamp/drop of the matte settings.
+        let chroma_key = extractor_chroma_key(clip);
+        if let Some(settings) = &chroma_key {
+            if let Some(reason) = chroma_key_malformed_reason(settings) {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: chroma_key: {reason} \
+                     (got key_color=({}, {}, {}), tolerance={}, \
+                     edge_softness={}, spill_suppression={})",
+                    settings.key_color.r,
+                    settings.key_color.g,
+                    settings.key_color.b,
+                    settings.tolerance,
+                    settings.edge_softness,
+                    settings.spill_suppression
+                ));
+            }
         }
         // Stabilization: accepted when ENABLED (the inspector
         // bridge's legacy `{enabled, strength}` subset is the one
@@ -10197,7 +10315,7 @@ fn export_specs_from_project_core(
         // the ordinary validations above (finite times, constant
         // speed, no reversed/keyframes/freeze, supported effects,
         // normal blend, identity transform) already ran verbatim.
-        // The nest clip's own ramp/grading/crop/stabilization have
+        // The nest clip's own ramp/grading/crop/chroma/stabilization have
         // no per-spec carrier across an expansion (the inner specs
         // carry their own clips' values), so they reject by name
         // here rather than dropping silently.
@@ -10227,6 +10345,14 @@ fn export_specs_from_project_core(
                      transform.crop on a nest clip is not supported yet (cuts-only \
                      P0 nested expansion carries each inner clip's own crop); remove \
                      the crop or un-nest the sequence, then export again"
+                ));
+            }
+            if chroma_key.is_some() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     chroma_key on a nest clip is not supported yet (cuts-only P0 \
+                     nested expansion carries each inner clip's own chroma key); \
+                     remove the key or un-nest the sequence, then export again"
                 ));
             }
             if stabilization.is_some() {
@@ -10381,6 +10507,7 @@ fn export_specs_from_project_core(
                         stabilization,
                         color_grading: clip.color_grading.clone(),
                         crop: clip.transform.crop.clone(),
+                        chroma_key: chroma_key.clone(),
                         role: selected_role,
                     },
                 ));
@@ -10549,6 +10676,7 @@ fn export_specs_from_project_core(
                     stabilization: spec.stabilization,
                     color_grading: spec.color_grading.clone(),
                     crop: spec.crop.clone(),
+                    chroma_key: spec.chroma_key.clone(),
                     role: spec.role,
                 },
             ));
@@ -15376,6 +15504,7 @@ mod tests {
             stabilization: None,
             color_grading: None,
             crop: None,
+            chroma_key: None,
             role: ClipRole::Base,
         }
     }
@@ -16468,6 +16597,196 @@ mod tests {
             .expect_err("gap crop must reject at the builder");
         assert!(
             err.contains("black gap segment") && err.contains("crop is requested"),
+            "{err}"
+        );
+    }
+
+    // --- per-clip chroma key (T2616) -----------------------------------
+
+    fn export_test_chroma(
+        enabled: bool,
+        r: f64,
+        g: f64,
+        b: f64,
+        tolerance: f64,
+        edge_softness: f64,
+        spill_suppression: f64,
+    ) -> model::ChromaKeySettings {
+        model::ChromaKeySettings {
+            enabled,
+            key_color: model::Rgb {
+                r,
+                g,
+                b,
+                extra: std::collections::BTreeMap::new(),
+            },
+            tolerance,
+            edge_softness,
+            spill_suppression,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn chroma_key_filter_segment_exact_strings_and_mapping() {
+        // Green default settings (web defaults): the web CPU ramp
+        // tolerance +/- edge = 0.3 +/- 0.1 maps onto ffmpeg's
+        // one-sided ramp as similarity=0.2, blend=0.2, with despill
+        // mix at the spill amount.
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5)),
+            Some(
+                "colorkey=0x00FF00:similarity=0.2:blend=0.2,despill=type=green:mix=0.5"
+                    .to_string()
+            )
+        );
+        // Custom colour, spill off: channels round to bytes
+        // (0.25 -> 0x40, 0.5 -> 0x80, 1 -> 0xFF); ramp 0.5 +/- 0.25.
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(
+                true, 0.25, 0.5, 1.0, 0.5, 0.25, 0.0
+            )),
+            Some("colorkey=0x4080FF:similarity=0.25:blend=0.5".to_string())
+        );
+        // Blue-dominant key despills as blue; a zero-width ramp at
+        // tolerance 0 floors similarity at ffmpeg's 1e-05 minimum
+        // (similarity=0 is out of range for the filter).
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(
+                true, 0.0, 0.25, 1.0, 0.25, 0.25, 0.75
+            )),
+            Some(
+                "colorkey=0x0040FF:similarity=0.00001:blend=0.5,despill=type=blue:mix=0.75"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(true, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)),
+            Some("colorkey=0x00FF00:similarity=0.00001:blend=0".to_string())
+        );
+        // Disabled (whatever the values) and non-finite enabled
+        // settings emit no segment.
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(false, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5)),
+            None
+        );
+        assert_eq!(
+            chroma_key_filter_segment(&export_test_chroma(
+                true,
+                0.0,
+                1.0,
+                0.0,
+                f64::NAN,
+                0.1,
+                0.5
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn concat_chroma_after_crop_before_scale_golden_and_disabled_byte_identical() {
+        let plain_clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let plain = build_concat_export_args(&plain_clips, Path::new("joined.mp4"))
+            .expect("plain build");
+
+        // Absent and disabled (even with junk values) keys are
+        // byte-identical to the plain argv.
+        for (label, chroma) in [
+            ("absent", None),
+            (
+                "disabled",
+                Some(export_test_chroma(false, 2.0, 1.0, 0.0, f64::NAN, 0.1, 0.5)),
+            ),
+        ] {
+            let mut clips: Vec<ExportClipSpec> = plain_clips.iter().cloned().collect();
+            clips[0].chroma_key = chroma.clone();
+            clips[1].chroma_key = chroma;
+            assert_eq!(
+                build_concat_export_args(&clips, Path::new("joined.mp4"))
+                    .expect("unkeyed build"),
+                plain,
+                "{label} chroma key must not change argv"
+            );
+        }
+
+        // Keyed golden: chroma splices after speed and crop and
+        // before `scale=` on clip 0 only (clip 0 also carries the
+        // T2593 crop and a speed-2 segment, pinning
+        // trim -> setpts -> speed -> crop -> chroma -> scale).
+        let mut clips: Vec<ExportClipSpec> = plain_clips.iter().cloned().collect();
+        clips[0].crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        clips[0].speed = 2.0;
+        clips[0].chroma_key = Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5));
+        let args = build_concat_export_args(&clips, Path::new("joined.mp4")).expect("build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,setpts=PTS/2,fps=30,crop=iw*(1-0.125-0.375):ih*(1-0.25-0.125):iw*0.125:ih*0.25,colorkey=0x00FF00:similarity=0.2:blend=0.2,despill=type=green:mix=0.5,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+        );
+
+        // Overlay arm: the key splices into the overlay's own
+        // chain before `scale=`, so the matte reaches the
+        // `format=yuva420p` overlay composite.
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        overlay.chroma_key = Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.0));
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("overlay builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,colorkey=0x00FF00:similarity=0.2:blend=0.2,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout]"
+        );
+    }
+
+    #[test]
+    fn concat_malformed_chroma_and_gap_chroma_rejected_named() {
+        for (settings, needle) in [
+            (
+                export_test_chroma(true, f64::NAN, 1.0, 0.0, 0.3, 0.1, 0.5),
+                "key_color.r must be finite",
+            ),
+            (
+                export_test_chroma(true, 0.0, 1.5, 0.0, 0.3, 0.1, 0.5),
+                "key_color.g must be finite and within 0..=1",
+            ),
+            (
+                export_test_chroma(true, 0.0, 1.0, 0.0, -0.1, 0.1, 0.5),
+                "tolerance must be finite and within 0..=1",
+            ),
+            (
+                export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, f64::INFINITY, 0.5),
+                "edge_softness must be finite and within 0..=1",
+            ),
+            (
+                export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 2.0),
+                "spill_suppression must be finite and within 0..=1",
+            ),
+        ] {
+            let mut clips = vec![concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720)];
+            clips[0].chroma_key = Some(settings);
+            let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect_err("malformed chroma key must reject at the builder");
+            assert!(
+                err.starts_with("clips[0].chroma_key:") && err.contains(needle),
+                "{err}"
+            );
+        }
+
+        // A chroma key on a black gap segment has no source to key.
+        let mut gap = black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0);
+        gap.chroma_key = Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5));
+        let err = build_concat_export_args(&[gap], Path::new("joined.mp4"))
+            .expect_err("gap chroma key must reject at the builder");
+        assert!(
+            err.contains("black gap segment") && err.contains("chroma_key is requested"),
             "{err}"
         );
     }
@@ -18189,6 +18508,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -18203,6 +18523,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -18399,6 +18720,228 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    // --- per-clip chroma key extraction (T2616) ------------------------
+
+    fn set_fixture_clip_chroma_key(
+        project: &mut model::Project,
+        clip_id: &str,
+        chroma_key: Option<model::ChromaKeySettings>,
+    ) {
+        for track in &mut project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.chroma_key = chroma_key.clone();
+                }
+            }
+        }
+    }
+
+    fn set_fixture_clip_chroma_effect(
+        project: &mut model::Project,
+        clip_id: &str,
+        enabled: bool,
+        params: serde_json::Value,
+    ) {
+        let serde_json::Value::Object(params) = params else {
+            panic!("chroma effect params fixture must be an object");
+        };
+        for track in &mut project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.effects.push(model::Effect {
+                        id: "fx-chroma".to_string(),
+                        effect_type: "chromaKey".to_string(),
+                        params,
+                        enabled,
+                        metadata: None,
+                        extra: std::collections::BTreeMap::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_specs_chroma_typed_carried_disabled_none_and_ranged_preserves() {
+        // Typed enabled key on clip-a (unknown extra key included):
+        // carried verbatim, clip-b unkeyed, exactly one segment.
+        let expected = model::ChromaKeySettings {
+            extra: std::collections::BTreeMap::from([(
+                "futureChromaField".to_string(),
+                serde_json::json!("keepsake"),
+            )]),
+            ..export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5)
+        };
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_key(&mut project, "clip-a", Some(expected.clone()));
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("keyed clip extracts (T2616)");
+        assert_eq!(video[0].chroma_key, Some(expected.clone()));
+        assert_eq!(video[1].chroma_key, None);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("build");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains(
+                "colorkey=0x00FF00:similarity=0.2:blend=0.2,despill=type=green:mix=0.5,scale=1280:720:flags=lanczos[v0]"
+            ),
+            "{graph}"
+        );
+        assert_eq!(graph.matches("colorkey=").count(), 1, "{graph}");
+
+        // Ranged trim copies the key onto the retained specs.
+        let (ranged, _, _, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("ranged keyed slice extracts");
+        assert_eq!(ranged[0].chroma_key, Some(expected));
+        assert_eq!(ranged[1].chroma_key, None);
+
+        // Disabled typed record (even with out-of-domain values):
+        // resolves to None, extracts, and builds byte-identical to
+        // the absent-key argv.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_key(
+            &mut project,
+            "clip-a",
+            Some(export_test_chroma(false, 0.0, 1.0, 0.0, 5.0, 0.1, 0.5)),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("disabled key extracts");
+        assert_eq!(video[0].chroma_key, None);
+        let present = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("disabled key builds");
+        let absent_project = export_spec_fx_parse(export_spec_fx_base());
+        let (absent_video, _, _, _) =
+            export_specs_from_project(&absent_project, &export_spec_fx_paths, 1280, 720)
+                .expect("absent key extracts");
+        assert_eq!(
+            present,
+            build_concat_export_args(&absent_video, Path::new("joined.mp4"))
+                .expect("absent key builds")
+        );
+    }
+
+    #[test]
+    fn export_specs_malformed_chroma_rejected_named() {
+        for (settings, needle) in [
+            (
+                export_test_chroma(true, f64::NAN, 1.0, 0.0, 0.3, 0.1, 0.5),
+                "key_color.r must be finite",
+            ),
+            (
+                export_test_chroma(true, 0.0, 1.0, 0.0, 1.5, 0.1, 0.5),
+                "tolerance must be finite and within 0..=1",
+            ),
+        ] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            set_fixture_clip_chroma_key(&mut project, "clip-a", Some(settings));
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("malformed stored chroma key must reject at extract");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a: chroma_key:")
+                    && err.contains(needle),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_specs_chroma_effect_synthesised_with_seed_precedence() {
+        // Effect-only clip: the enabled `"chromaKey"` effect's
+        // params synthesise the spec carrier (no typed record);
+        // segments render from the synthesised settings.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_effect(
+            &mut project,
+            "clip-a",
+            true,
+            serde_json::json!({
+                "keyColor": {"r": 0.25, "g": 0.5, "b": 1.0},
+                "tolerance": 0.5,
+                "edgeSoftness": 0.25,
+                "spillSuppression": 0.75
+            }),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("effect-keyed clip extracts (T2616)");
+        assert_eq!(
+            video[0].chroma_key,
+            Some(export_test_chroma(true, 0.25, 0.5, 1.0, 0.5, 0.25, 0.75))
+        );
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("build");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains(
+                "colorkey=0x4080FF:similarity=0.25:blend=0.5,despill=type=blue:mix=0.75"
+            ),
+            "{graph}"
+        );
+
+        // Empty params: web defaults (green, 0.3 / 0.1 / 0) -- and a
+        // finite out-of-range param clamps (effect-param sanitize).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_effect(
+            &mut project,
+            "clip-a",
+            true,
+            serde_json::json!({"tolerance": 2.0}),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("default-param effect extracts");
+        assert_eq!(
+            video[0].chroma_key,
+            Some(export_test_chroma(true, 0.0, 1.0, 0.0, 1.0, 0.1, 0.0))
+        );
+
+        // Precedence (web seed): an effect present beats the typed
+        // record -- synthesised while enabled, shadowing to None
+        // while disabled.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_key(
+            &mut project,
+            "clip-a",
+            Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5)),
+        );
+        set_fixture_clip_chroma_effect(
+            &mut project,
+            "clip-a",
+            true,
+            serde_json::json!({
+                "keyColor": {"r": 0.25, "g": 0.5, "b": 1.0},
+                "tolerance": 0.5,
+                "edgeSoftness": 0.25,
+                "spillSuppression": 0.75
+            }),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("effect-over-typed extracts");
+        assert_eq!(
+            video[0].chroma_key,
+            Some(export_test_chroma(true, 0.25, 0.5, 1.0, 0.5, 0.25, 0.75))
+        );
+
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_chroma_key(
+            &mut project,
+            "clip-a",
+            Some(export_test_chroma(true, 0.0, 1.0, 0.0, 0.3, 0.1, 0.5)),
+        );
+        set_fixture_clip_chroma_effect(&mut project, "clip-a", false, serde_json::json!({}));
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("disabled effect shadows typed and extracts");
+        assert_eq!(video[0].chroma_key, None);
     }
 
     // --- xfade transition extraction: Model-B source handles (T2462) --
@@ -20426,6 +20969,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -20440,6 +20984,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -20486,6 +21031,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }]
         );
@@ -20519,6 +21065,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }]
         );
@@ -20553,6 +21100,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }]
         );
@@ -20818,6 +21366,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -20832,6 +21381,7 @@ mod tests {
                     stabilization: None,
                     color_grading: None,
                     crop: None,
+                    chroma_key: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -20976,6 +21526,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }]
         );
@@ -21031,6 +21582,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }]
         );
@@ -21872,6 +22424,7 @@ mod tests {
                 stabilization: None,
                 color_grading: None,
                 crop: None,
+                chroma_key: None,
                 role: ClipRole::Base,
             }
         );
