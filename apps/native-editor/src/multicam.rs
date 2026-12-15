@@ -2976,7 +2976,7 @@ mod tests {
                 &record_options(&[(17.0, "a2")], 18.0, Some("mcsrc_1")),
             )
             .unwrap_err(),
-            "Cam 2 has no footage for this part of the shot.".to_string()
+            "cam2 has no footage for this part of the shot.".to_string()
         );
     }
 
