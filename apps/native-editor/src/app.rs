@@ -33148,7 +33148,7 @@ mod tests {
                 observations: Vec::new(),
             }
         }
-        fn source() -> crate::multicam::MulticamSource {
+        fn drift_source() -> crate::multicam::MulticamSource {
             let angle = |id: &str, offset: f64| crate::multicam::MulticamAngle {
                 id: id.to_string(),
                 name: format!("Angle {id}"),
@@ -33172,7 +33172,7 @@ mod tests {
             }
         }
 
-        let mut source = source();
+        let mut source = drift_source();
         let applied = apply_drift_models(
             &mut source,
             &[
@@ -33203,7 +33203,7 @@ mod tests {
         // Zero-confidence and non-finite models are refused by
         // `apply_drift_analysis` and skipped without counting or
         // writing anything.
-        let mut source = source();
+        let mut source = drift_source();
         let applied = apply_drift_models(
             &mut source,
             &[
