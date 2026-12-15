@@ -7784,6 +7784,7 @@ mod tests {
             stabilization: None,
             color_grading: None,
             role: crate::export::ClipRole::Base,
+            crop: None,
         }
     }
 

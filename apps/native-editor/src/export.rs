@@ -206,6 +206,27 @@
 //! hue curves) still reject by name at extract (and in the builders,
 //! for hand-built specs) -- see `color_grading_unsupported_reason`.
 //!
+//! Per-clip crop (T2593, MIGRATION 3.3.3 remainder): the project
+//! extractor carries each clip's persisted `transform.crop` verbatim
+//! on its [`ExportClipSpec::crop`] (every speed segment /
+//! range-trimmed / overlay spec of the clip carries the same value),
+//! and the shared per-input chains in the concat/xfade and overlay
+//! builders splice the preview crop segment
+//! (`crate::preview::crop_filter_string` over
+//! `crate::crop::CropRect::from_model_crop`) BEFORE `scale=` --
+//! trim -> setpts -> speed -> crop -> scale -> fps/format ->
+//! grading -- so the cropped region is then scaled to the canvas
+//! (the builder's scale target, the first spec's dimensions),
+//! mirroring the web renderer (crop the source rect, then fit it to
+//! the canvas; the builder's stretch-to-target behaviour applies
+//! regardless of `fit_mode`, as it always has) and the preview grab
+//! order (crop before scale; the preview scales to the cropped
+//! dims for its texture instead). Absent/identity crops emit no
+//! segment, so uncropped argv stays byte-identical. Malformed
+//! stored crops (non-finite or out-of-frame fractions) reject by
+//! name at extract and in the builders -- see
+//! `crop_malformed_reason`.
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2485,6 +2506,22 @@ pub struct ExportClipSpec {
     /// `color_grading_unsupported_reason`); black gap segments
     /// always carry `None`.
     pub color_grading: Option<model::ClipColorGrading>,
+    /// Persisted per-clip crop (T2593), cloned verbatim from
+    /// `Clip.transform.crop` by the project extractor (every speed
+    /// segment / range-trimmed / overlay spec of the clip carries
+    /// the same value); `None` is the uncropped majority and the
+    /// legacy shape. The concat/xfade and overlay builders render
+    /// it per input BEFORE `scale=` -- the preview segment
+    /// (`crate::preview::crop_filter_string` over
+    /// `crate::crop::CropRect::from_model_crop`) -- so the cropped
+    /// region scales to the canvas scale target. An absent or
+    /// identity/full-frame crop emits no filter segment
+    /// (byte-identical argv). Malformed stored values (non-finite
+    /// or out-of-frame fractions) reject by name at extract and in
+    /// `validate_concat_export_clips` (see
+    /// `crop_malformed_reason`); black gap segments always carry
+    /// `None`.
+    pub crop: Option<model::Crop>,
     /// Track role (T2576): [`ClipRole::Base`] for the bottom /
     /// first-rendered track's specs, [`ClipRole::Overlay`] for the
     /// upper track's. In a mixed vec every base spec precedes every
@@ -2502,7 +2539,8 @@ pub struct ExportClipSpec {
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
 /// `fps` is the project frame rate, `stabilization` is `None`,
-/// `color_grading` is `None`, and `role` is [`ClipRole::Base`]
+/// `color_grading` is `None`, `crop` is `None`, and `role` is
+/// [`ClipRole::Base`]
 /// (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
 /// [`ExportClipSpec`]; the
 /// concat builders key on it: [`build_concat_export_args`] renders
@@ -2518,12 +2556,12 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization`/`color_grading` `None`. Pure
-/// constructor: nothing is
+/// `speed` 1.0, `stabilization`/`color_grading`/`crop` `None`.
+/// Pure constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
 /// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
-/// speed, stabilization or colour grading requested) by name before
-/// building argv.
+/// speed, stabilization, colour grading or a crop requested) by name
+/// before building argv.
 pub fn black_gap_export_spec(
     duration_sec: f64,
     timeline_start: f64,
@@ -2542,6 +2580,7 @@ pub fn black_gap_export_spec(
         fps,
         stabilization: None,
         color_grading: None,
+        crop: None,
         role: ClipRole::Base,
     }
 }
@@ -2980,6 +3019,63 @@ fn color_grading_filter_segment(grading: &model::ClipColorGrading) -> Option<Str
     }
 }
 
+/// The first malformed field of a stored [`model::Crop`] (T2593), as
+/// a short reason phrase, or `None` when the crop is well-formed.
+///
+/// A well-formed crop is a rect in normalised frame fractions:
+/// `x`/`y` finite and within `0..=1`, `width`/`height` finite and
+/// within `(0, 1]`, with `x + width` and `y + height` within `1`
+/// (a `1e-6` tolerance absorbs the f32/f64 storage round-trip of a
+/// rect written at the frame edge). Anything else is rejected by
+/// name at extract and in `validate_concat_export_clips` rather
+/// than silently sanitised away:
+/// `CropRect::from_model_crop` maps non-finite `x`/`y` to `0.0` and
+/// non-finite `width`/`height` to `1.0` (full frame) and clamps
+/// out-of-range edges, so rendering an unvalidated crop through
+/// it could drop or move the crop without a trace. Crops passing
+/// this check still render through that same conversion (and
+/// `crate::preview::crop_filter_string`'s sanitising), exactly as
+/// the preview renders them. Pure.
+fn crop_malformed_reason(crop: &model::Crop) -> Option<&'static str> {
+    if !crop.x.is_finite() || !(0.0..=1.0).contains(&crop.x) {
+        return Some("x must be finite and within 0..=1");
+    }
+    if !crop.y.is_finite() || !(0.0..=1.0).contains(&crop.y) {
+        return Some("y must be finite and within 0..=1");
+    }
+    if !crop.width.is_finite() || crop.width <= 0.0 || crop.width > 1.0 {
+        return Some("width must be finite and within (0, 1]");
+    }
+    if !crop.height.is_finite() || crop.height <= 0.0 || crop.height > 1.0 {
+        return Some("height must be finite and within (0, 1]");
+    }
+    if crop.x + crop.width > 1.0 + 1e-6 {
+        return Some("x + width must be <= 1");
+    }
+    if crop.y + crop.height > 1.0 + 1e-6 {
+        return Some("y + height must be <= 1");
+    }
+    None
+}
+
+/// The per-input crop filter segment for one spec (T2593): the
+/// preview's [`crate::preview::crop_filter_string`] over
+/// `CropRect::from_model_crop`, spliced BEFORE `scale=` by the
+/// per-input chain builders. In edge spelling the segment is
+/// `crop=iw*(1-l-r):ih*(1-t-b):iw*l:ih*t` for the sanitised rect
+/// edges -- algebraically `crop=iw*width:ih*height:iw*x:ih*y` of
+/// the stored model crop -- exactly the segment the preview grab
+/// and decode pump put before their `scale=`. `None` (absent crop,
+/// or one sanitising to the identity/full frame) splices nothing,
+/// so uncropped argv stays byte-identical. Assumes the crop
+/// already passed [`crop_malformed_reason`] (via
+/// `validate_concat_export_clips` or the extractor). Pure.
+fn crop_filter_segment(crop: Option<&model::Crop>) -> Option<String> {
+    let crop = crop?;
+    let rect = crate::crop::CropRect::from_model_crop(crop);
+    crate::preview::crop_filter_string(Some(&rect))
+}
+
 /// The first colour-grading sub-shape the export filter chain cannot
 /// express, by short field name (T2565), or `None` when the whole
 /// grading renders through white balance + the grade chain.
@@ -3110,6 +3206,12 @@ fn validate_concat_export_clips(
                      color_grading is requested: there is no source to grade"
                 ));
             }
+            if clip.crop.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     crop is requested: there is no source to crop"
+                ));
+            }
             if !clip.fps.is_finite() || clip.fps <= 0.0 {
                 return Err(format!(
                     "clips[{index}].fps must be finite and > 0 for a black gap \
@@ -3183,6 +3285,20 @@ fn validate_concat_export_clips(
                 ));
             }
         }
+        // Crop (T2593): rendered per input before `scale=`; a
+        // malformed stored crop rejects here (the extractor names
+        // the same shapes at stage 'extract') rather than being
+        // sanitised away by the preview conversion. An absent or
+        // identity/full-frame crop emits no segment.
+        if let Some(crop) = &clip.crop {
+            if let Some(reason) = crop_malformed_reason(crop) {
+                return Err(format!(
+                    "clips[{index}].crop: {reason} \
+                     (got x={}, y={}, width={}, height={})",
+                    crop.x, crop.y, crop.width, crop.height
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3190,7 +3306,7 @@ fn validate_concat_export_clips(
 /// One per-input filter chain for the concat/xfade builders (T2462
 /// extraction of the chain `build_concat_export_args` used to inline,
 /// so both builders emit byte-identical per-input segments):
-/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[,<grading chain>][<label>]`,
+/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>],scale=<W>:<H>:flags=lanczos[,<grading chain>][<label>]`,
 /// where `i` is the ffmpeg input index (T2559: counted over file
 /// inputs only, so black gap segments -- which have no `-i` -- do not
 /// shift later inputs; with no gaps it equals the spec index).
@@ -3204,6 +3320,10 @@ fn validate_concat_export_clips(
 /// `color_grading_filter_segment` -- so in the xfade builder the
 /// graded per-input labels still feed the joins exactly as the
 /// speed segments do; a `None`/neutral grading splices nothing.
+/// The spec's crop (T2593, see [`ExportClipSpec::crop`]) splices
+/// BEFORE `scale=` (after the speed segment, via
+/// `crop_filter_segment`), so the cropped region is what scales
+/// to the canvas target; absent/identity crops splice nothing.
 /// Assumes the clip already passed [`validate_concat_export_clips`].
 fn concat_export_clip_chain(
     input_index: usize,
@@ -3248,8 +3368,16 @@ fn concat_export_clip_chain(
         },
         None => String::new(),
     };
+    // Crop (T2593): after the speed segment and BEFORE `scale=` --
+    // the preview grab order -- so the cropped region scales to
+    // the canvas target. Absent/identity crops splice nothing,
+    // keeping legacy argv byte-identical.
+    let crop_chain = match crop_filter_segment(clip.crop.as_ref()) {
+        Some(segment) => format!(",{segment}"),
+        None => String::new(),
+    };
     format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec)
     )
@@ -3279,7 +3407,7 @@ fn black_gap_chain(
 }
 
 /// One overlay-input filter chain for the two-track concat builder
-/// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]`.
+/// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>][,<crop segment>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]` (the crop segment is T2593's, spliced before `scale=` exactly as in [`concat_export_clip_chain`]).
 /// Deliberately a sibling of [`concat_export_clip_chain`] rather
 /// than a flag on it, so the legacy per-input bytes cannot move:
 /// the speed segment is the shared chain's (same emission rule),
@@ -3318,8 +3446,15 @@ fn overlay_export_clip_chain(
         },
         None => String::new(),
     };
+    // Crop (T2593): same splice as the base chain -- after the
+    // speed segment, before `scale=` -- so an overlay's cropped
+    // region scales to the canvas target before compositing.
+    let crop_chain = match crop_filter_segment(clip.crop.as_ref()) {
+        Some(segment) => format!(",{segment}"),
+        None => String::new(),
+    };
     format!(
-        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec),
         format_concat_sec(clip.fps),
@@ -3541,6 +3676,13 @@ fn build_overlay_concat_export_args(
 ///   nothing, so ungraded argv is byte-identical to before. The
 ///   queue-level LUT/burn-in segments still append after the
 ///   concat, so the full order is WB -> grade -> LUT -> burn-in.
+/// - Per-clip crop (T2593): a spec's `crop` renders BEFORE its
+///   `scale=` (after trim/setpts and any speed segment) as the
+///   preview crop segment (see `crop_filter_segment`), so the
+///   cropped region scales to the canvas target (the first spec's
+///   dimensions); absent/identity crops emit nothing, so uncropped
+///   argv is byte-identical to before. Malformed crops and crops
+///   on black gap segments are named `Err`s.
 /// - Black gap segments (T2559, see [`export_spec_is_black_gap`]):
 ///   a spec with an empty `source` contributes no `-i` input and
 ///   renders as `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[v{i}]`
@@ -7217,8 +7359,10 @@ fn embed_sei_into_mp4_file_inner(
 /// accepted for the centre-relative fields -- `position`/`anchor` at
 /// `(0, 0)` (per-clip identity fixtures) or `(0.5, 0.5)` (the centred
 /// default transform) -- while `scale` must be `(1, 1)`, `rotation` 0 and
-/// `opacity` 1. `crop` is checked by the caller (it gets its own named
-/// error); `fit_mode` is deliberately not consulted (the concat builder
+/// `opacity` 1. `crop` is deliberately not consulted here: it is
+/// carried separately on the spec (T2593 -- malformed values reject
+/// by name in the caller, an identity/full-frame crop emits no
+/// filter segment); `fit_mode` is deliberately not consulted (the concat builder
 /// always stretches to its scale target -- the documented P0 aspect
 /// behaviour -- so no `fit_mode` value is rendered more faithfully than
 /// another here). Non-finite components are non-identity.
@@ -8768,7 +8912,8 @@ pub fn export_specs_from_project_gapfilled(
 /// stage `'stabilize'` runner, which probe-gates the ffmpeg
 /// build; disabled/absent stabilization maps to `None` and never
 /// rejects, mirroring disabled effects),
-/// non-identity transform or a crop, non-`normal` blend mode,
+/// non-identity transform (a crop is carried, see below),
+/// non-`normal` blend mode,
 /// chroma key / time interpolation /
 /// object removal, image media, visible
 /// text/shape/svg/sticker clip collections,
@@ -8787,7 +8932,12 @@ pub fn export_specs_from_project_gapfilled(
 /// per input by the builders (white balance then grade chain); only
 /// its sub-shapes with no filter-chain mapping (clip LUT tables,
 /// tone, vignette, non-flat hue curves -- see
-/// `color_grading_unsupported_reason`) reject by name.
+/// `color_grading_unsupported_reason`) reject by name. A present
+/// `transform.crop` (T2593) is likewise carried verbatim on every
+/// spec of the clip ([`ExportClipSpec::crop`]) and rendered per
+/// input before `scale=` by the builders; only malformed stored
+/// crops (non-finite or out-of-frame fractions -- see
+/// `crop_malformed_reason`) reject by name.
 /// Audio clips are deliberately not past-end-guarded here (§8's
 /// sketch covers the video [`ExportClipSpec`]s only; the delegated
 /// mixdown extractor handles audio spans separately).
@@ -9187,11 +9337,19 @@ fn export_specs_from_project_core(
                  (cuts-only P0)"
             ));
         }
-        if clip.transform.crop.is_some() {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: transform.crop is not supported yet \
-                 (cuts-only P0)"
-            ));
+        // Crop (T2593): carried verbatim on every spec below and
+        // rendered per input before `scale=` by the builders (the
+        // preview segment). Only a malformed stored crop rejects
+        // by name -- never a silent sanitize-drop through
+        // `CropRect::from_model_crop`'s full-frame fallback.
+        if let Some(crop) = &clip.transform.crop {
+            if let Some(reason) = crop_malformed_reason(crop) {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: transform.crop: {reason} \
+                     (got x={}, y={}, width={}, height={})",
+                    crop.x, crop.y, crop.width, crop.height
+                ));
+            }
         }
         if !extractor_transform_is_identity(&clip.transform) {
             return Err(format!(
@@ -9297,6 +9455,7 @@ fn export_specs_from_project_core(
                         fps: project.settings.frame_rate,
                         stabilization,
                         color_grading: clip.color_grading.clone(),
+                        crop: clip.transform.crop.clone(),
                         role: selected_role,
                     },
                 ));
@@ -9429,6 +9588,7 @@ fn export_specs_from_project_core(
                     fps: spec.fps,
                     stabilization: spec.stabilization,
                     color_grading: spec.color_grading.clone(),
+                    crop: spec.crop.clone(),
                     role: spec.role,
                 },
             ));
@@ -14244,6 +14404,7 @@ mod tests {
             fps: 30.0,
             stabilization: None,
             color_grading: None,
+            crop: None,
             role: ClipRole::Base,
         }
     }
@@ -15129,6 +15290,152 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(a, expected);
+    }
+
+    // --- per-clip crop (T2593) ----------------------------------------
+
+    fn export_test_crop(x: f64, y: f64, width: f64, height: f64) -> model::Crop {
+        model::Crop {
+            x,
+            y,
+            width,
+            height,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn concat_crop_before_scale_golden_and_identity_byte_identical() {
+        // Exact binary fractions: x=0.125, y=0.25, w=0.5, h=0.625 is
+        // per-edge shaves l=0.125, t=0.25, r=0.375, b=0.125.
+        let plain_clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let plain = build_concat_export_args(&plain_clips, Path::new("joined.mp4"))
+            .expect("plain build");
+
+        // Absent and identity/full-frame crops are byte-identical.
+        for (label, crop) in [
+            ("absent", None),
+            ("identity", Some(export_test_crop(0.0, 0.0, 1.0, 1.0))),
+        ] {
+            let mut clips: Vec<ExportClipSpec> = plain_clips.iter().cloned().collect();
+            clips[0].crop = crop.clone();
+            clips[1].crop = crop;
+            assert_eq!(
+                build_concat_export_args(&clips, Path::new("joined.mp4"))
+                    .expect("identity crop build"),
+                plain,
+                "{label} crop must not change argv"
+            );
+        }
+
+        // Cropped golden: crop splices after the speed segment and
+        // before `scale=` on clip 0 only (clip 0 also carries a
+        // speed-2 segment, pinning trim -> setpts -> speed -> crop
+        // -> scale).
+        let mut clips: Vec<ExportClipSpec> = plain_clips.iter().cloned().collect();
+        clips[0].crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        clips[0].speed = 2.0;
+        let args = build_concat_export_args(&clips, Path::new("joined.mp4")).expect("build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,setpts=PTS/2,fps=30,crop=iw*(1-0.125-0.375):ih*(1-0.25-0.125):iw*0.125:ih*0.25,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+        );
+
+        // Xfade path: the same crop-before-scale splice, with the
+        // fps/format normalisation still after `scale=`.
+        use crate::transitions::TransitionAlignment;
+        let mut xfade_clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1280, 720),
+        ];
+        xfade_clips[0].crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        let joins = [Some(XfadeJoin::at_cut(
+            5.0,
+            1.0,
+            TransitionAlignment::Center,
+            "fade",
+        ))];
+        let args = build_xfade_export_args(&xfade_clips, &joins, Path::new("joined.mp4"))
+            .expect("xfade crop build");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains(
+                "crop=iw*(1-0.125-0.375):ih*(1-0.25-0.125):iw*0.125:ih*0.25,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0]"
+            ),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn overlay_crop_before_scale_golden() {
+        // T2593 overlay arm: the overlay spec's crop splices into
+        // its own chain before `scale=`, exactly as on the base.
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        overlay.crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("overlay builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,crop=iw*(1-0.125-0.375):ih*(1-0.25-0.125):iw*0.125:ih*0.25,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout]"
+        );
+    }
+
+    #[test]
+    fn concat_malformed_crop_and_gap_crop_rejected_named() {
+        for (crop, needle) in [
+            (
+                export_test_crop(f64::NAN, 0.0, 1.0, 1.0),
+                "x must be finite",
+            ),
+            (
+                export_test_crop(0.0, 0.0, f64::INFINITY, 1.0),
+                "width must be finite",
+            ),
+            (
+                export_test_crop(-0.25, 0.0, 0.5, 1.0),
+                "x must be finite and within 0..=1",
+            ),
+            (
+                export_test_crop(0.0, 0.0, 0.0, 1.0),
+                "width must be finite and within (0, 1]",
+            ),
+            (
+                export_test_crop(0.75, 0.0, 0.5, 1.0),
+                "x + width must be <= 1",
+            ),
+            (
+                export_test_crop(0.0, 0.9, 0.5, 0.5),
+                "y + height must be <= 1",
+            ),
+        ] {
+            let mut clips = vec![concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720)];
+            clips[0].crop = Some(crop);
+            let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect_err("malformed crop must reject at the builder");
+            assert!(
+                err.starts_with("clips[0].crop:") && err.contains(needle),
+                "{err}"
+            );
+        }
+
+        // A crop on a black gap segment has no source to crop.
+        let mut gap = black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0);
+        gap.crop = Some(export_test_crop(0.125, 0.25, 0.5, 0.625));
+        let err = build_concat_export_args(&[gap], Path::new("joined.mp4"))
+            .expect_err("gap crop must reject at the builder");
+        assert!(
+            err.contains("black gap segment") && err.contains("crop is requested"),
+            "{err}"
+        );
     }
 
     // --- per-clip colour grading (T2565) -------------------------------
@@ -16847,6 +17154,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -16860,6 +17168,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -16948,6 +17257,114 @@ mod tests {
         let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
             .expect_err("tone must reject");
         assert!(err.contains("clip clip-a: color_grading.tone"), "{err}");
+    }
+
+    // --- per-clip crop extraction (T2593) ------------------------------
+
+    fn set_fixture_clip_crop(project: &mut model::Project, clip_id: &str, crop: model::Crop) {
+        for track in &mut project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.transform.crop = Some(crop.clone());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_specs_crop_carried_verbatim_and_ranged_copy_preserves() {
+        // Stored crop on clip-a (spec 0), extra key included: the
+        // clone is verbatim, and clip-b (spec 1) stays uncropped.
+        let expected = model::Crop {
+            x: 0.125,
+            y: 0.25,
+            width: 0.5,
+            height: 0.625,
+            extra: std::collections::BTreeMap::from([(
+                "futureCropField".to_string(),
+                serde_json::json!("feather"),
+            )]),
+        };
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_crop(&mut project, "clip-a", expected.clone());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("cropped clip extracts (T2593)");
+        assert_eq!(video[0].crop, Some(expected.clone()));
+        assert_eq!(video[1].crop, None);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("build");
+        let graph = str_args(&args).join(" ");
+        assert!(
+            graph.contains(
+                "setpts=PTS-STARTPTS,crop=iw*(1-0.125-0.375):ih*(1-0.25-0.125):iw*0.125:ih*0.25,scale=1280:720:flags=lanczos[v0]"
+            ),
+            "{graph}"
+        );
+        assert_eq!(graph.matches("crop=").count(), 1, "{graph}");
+
+        // Ranged trim copies the crop onto the retained specs.
+        let (ranged, _, _, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("ranged cropped slice extracts");
+        assert_eq!(ranged[0].crop, Some(expected));
+        assert_eq!(ranged[1].crop, None);
+
+        // Identity/full-frame stored crop: carried verbatim on the
+        // spec, but the builder emits no segment (byte-identical
+        // to the absent-crop argv).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        set_fixture_clip_crop(
+            &mut project,
+            "clip-a",
+            export_test_crop(0.0, 0.0, 1.0, 1.0),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("identity crop extracts");
+        assert_eq!(video[0].crop, Some(export_test_crop(0.0, 0.0, 1.0, 1.0)));
+        let mut absent = video.clone();
+        absent[0].crop = None;
+        assert_eq!(
+            build_concat_export_args(&video, Path::new("joined.mp4")).expect("identity build"),
+            build_concat_export_args(&absent, Path::new("joined.mp4")).expect("absent build")
+        );
+    }
+
+    #[test]
+    fn export_specs_malformed_crop_rejected_named() {
+        for (crop, needle) in [
+            (
+                export_test_crop(f64::NAN, 0.0, 1.0, 1.0),
+                "x must be finite",
+            ),
+            (
+                export_test_crop(0.0, 0.0, 0.0, 1.0),
+                "width must be finite and within (0, 1]",
+            ),
+            (
+                export_test_crop(0.0, -0.5, 1.0, 0.5),
+                "y must be finite and within 0..=1",
+            ),
+            (
+                export_test_crop(0.75, 0.0, 0.5, 1.0),
+                "x + width must be <= 1",
+            ),
+        ] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            set_fixture_clip_crop(&mut project, "clip-a", crop);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("malformed stored crop must reject at extract");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a: transform.crop:")
+                    && err.contains(needle),
+                "{err}"
+            );
+        }
     }
 
     // --- xfade transition extraction: Model-B source handles (T2462) --
@@ -18687,6 +19104,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -18700,6 +19118,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -18745,6 +19164,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                crop: None,
                 role: ClipRole::Base,
             }]
         );
@@ -18777,6 +19197,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                crop: None,
                 role: ClipRole::Base,
             }]
         );
@@ -18810,6 +19231,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                crop: None,
                 role: ClipRole::Base,
             }]
         );
@@ -19074,6 +19496,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
                 ExportClipSpec {
@@ -19087,6 +19510,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    crop: None,
                     role: ClipRole::Base,
                 },
             ]
@@ -19230,6 +19654,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                crop: None,
                 role: ClipRole::Base,
             }]
         );
@@ -19284,6 +19709,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                crop: None,
                 role: ClipRole::Base,
             }]
         );
