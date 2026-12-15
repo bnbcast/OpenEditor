@@ -468,12 +468,28 @@
 //! splice the baked affine beside the transform segment in the
 //! shared per-input chains (stage `'video'`; no new stage), so
 //! plain/masked/HSL/LUT/burn-in and xfade/overlay argv all carry
-//! it; an identity bake emits no segment. Known subset
-//! divergences from the web plan (documented, matching the
-//! preview subset it samples): crop framings render as
-//! `stabilizeOnly` (no crop solve / zoom / `cropFraction`),
-//! borders are black (opaque on overlay specs, the T2677
-//! precedent), and ffmpeg integer rounding shifts by <= 1 px.
+//! it; an identity bake emits no segment. Crop framings
+//! (`stabilizeCrop` / `stabilizeCropAutoScale`, T2795) reach
+//! parity with preview: export samples the plan function
+//! above verbatim, so they crop-solve (budget
+//! `1.05 + 0.45*cropLessSmoothMore/100`; full strength when
+//! the closed-form required zoom fits, else strength traded
+//! for coverage) rather than rendering as `stabilizeOnly` --
+//! the solved zoom is intrinsic to each baked segment's
+//! affine scale, with its centre displacement zoom-magnified
+//! exactly as web `rowMatrix`. Remaining divergences from
+//! the web plan (documented, matching the preview subset it
+//! samples): the solve is per-segment (each piece's midpoint
+//! delta only), not web's plan-global constant
+//! `(strength, zoom, cropFraction)` for the whole clip, so
+//! zoom/strength can drift segment-to-segment where web's
+//! are constant ("never pulses"); `stabilizeCrop`'s web
+//! `cropFraction` clear outside the centred crop rect is
+//! zoom-approximated (the solved zoom is applied for both
+//! crop framings, with no crop-rect/clear channel, as
+//! preview); borders are black (opaque on overlay specs, the
+//! T2677 precedent), and ffmpeg integer rounding shifts by
+//! <= 1 px.
 //!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
@@ -4769,6 +4785,17 @@ fn keyframed_transform_filter_segment(
 ///   frame after ffmpeg's integer truncation of the pad size),
 ///   then `crop=<W>:<H>` at window offset `-tau`.
 ///
+/// Zoom-inclusive bake (T2795): for crop framings the preview
+/// crop solve folds the solved zoom into the plan affine's
+/// linear scale and magnifies the centre displacement by it
+/// (web `rowMatrix`), and [`warp_affine_to_baked`] decomposes
+/// that affine's `scale`/`centre_*` verbatim -- so a
+/// crop-solved bake arrives here with `scale` already carrying
+/// the zoom (`zoom * exp(logScale)`) and a zoom-magnified
+/// centre displacement. This segment renders the bake
+/// verbatim and needs no framing/budget knowledge of its
+/// own; `stabilizeOnly` bakes simply carry zoom `1`.
+///
 /// Derivation (continuous coordinates, centre `c`): scale about
 /// the origin then rotate about the scaled centre gives
 /// `p -> s*c + s*R*(p-c)`; the centred pad + crop window adds
@@ -5088,9 +5115,13 @@ type WarpSegmentation = (Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>
 /// window starts/ends, `start_time - 1.5/fps` and
 /// `start_time + (n-1)/fps + 1.5/fps`), and each piece samples
 /// [`crate::preview::warp_preview_transform`] at its midpoint
-/// at the spec's own width/height (the extractor canvas). A
-/// midpoint outside coverage leaves the piece unwarped
-/// (`warp` `None`, the web behaviour); inside coverage a plan
+/// at the spec's own width/height (the extractor canvas). For
+/// crop framings that sample is the T2795 crop solve, so each
+/// bake's scale is zoom-inclusive for that piece alone
+/// (per-segment solve, not web's plan-global constant zoom --
+/// see the module docs). A midpoint outside coverage leaves
+/// the piece unwarped (`warp` `None`, the web behaviour);
+/// inside coverage a plan
 /// `None` (or a non-similarity decomposition) rejects by name
 /// -- never a silent unwarped piece. Adjacent pieces with
 /// exactly equal bakes (or both unwarped) merge back into one
@@ -25248,6 +25279,97 @@ mod tests {
             "pad=w='max(in_w,1280)+12':h='max(in_h,720)+2'",
             "crop=1280:720:x='(in_w-1280)/2-5':y='(in_h-720)/2+0'",
             "trim=start=1:end=2.5,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v3]",
+        ] {
+            assert!(graph.contains(needle), "{needle} in {graph}");
+        }
+    }
+
+    #[test]
+    fn export_specs_warp_crop_framing_bakes_solved_zoom_per_segment() {
+        // Crop-framing golden (T2795 parity), variant of
+        // `export_specs_warp_segments_at_analysis_frames_and_supersedes_vidstab`
+        // above: same analysis, framing `stabilizeCropAutoScale`
+        // instead of `stabilizeOnly`. The helper pins
+        // `cropLessSmoothMore: 50`, so the crop budget is
+        // `1.05 + 0.45 * 0.50 = 1.275`. Analysis == canvas
+        // (1280x720), so the analysis->shown rescale sx=sy=1.
+        //
+        // Derivation (replicated from preview
+        // `warp_required_zoom` / `warp_crop_solve`, NOT by
+        // calling the preview fn here): raw cumulated dx is
+        // [0, 10, 20, 20, 20] and the noMotion target is the
+        // midrange 10, so the piece-midpoint deltas are +5,
+        // -5, then -10 (constant over the last three raw
+        // pieces, which merge into [1.5, 3.0)). For a pure dx
+        // translation at W=1280: half_w = 640,
+        // offset_x = dx, denom_x = 640 - |dx|, zoom_y = 1, so
+        // required zoom = 640 / (640 - |dx|).
+        // - delta -10: zoom = 640/630 = 64/63
+        //   ~= 1.0158730158730158, inside the 1.275 budget, so
+        //   strength stays 1 (cf. preview's 100px golden:
+        //   dx=-5 -> 50/45 = 10/9). Baked scale = zoom;
+        //   centre_dx = zoom * delta = -10 * 640/630
+        //   = -640/63 ~= -10.158730158730159
+        //   (zoom-magnified, NOT the stabilizeOnly -10).
+        // - deltas +/-5: zoom = 640/635 = 128/127, centre_dx
+        //   = +/-640/127 ~= +/-5.039370078740157.
+        // Zoom differing per piece is the documented
+        // per-segment (vs web plan-global) solve deviation.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "position",
+                "off",
+                "stabilizeCropAutoScale",
+                true,
+                export_test_warp_analysis(2.0, 0.5, 1280.0, 720.0, &[0.0, 10.0, 10.0, 0.0, 0.0]),
+            ),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("crop-framing warp clip extracts segmented (T2795/T2775)");
+        // Equal-bake merge still collapses the constant -10
+        // tail pieces (and clip-b is untouched), as above.
+        assert_eq!(video.len(), 4, "{video:?}");
+        let expected: [(f64, f64, f64, f64, f64); 3] = [
+            (0.5, 1.0, 0.0, 640.0 / 127.0, 640.0 / 635.0),
+            (1.0, 1.5, 0.5, -640.0 / 127.0, 640.0 / 635.0),
+            (1.5, 3.0, 1.0, -640.0 / 63.0, 640.0 / 630.0),
+        ];
+        for (piece, &(in_sec, out_sec, timeline_start, centre_dx, scale)) in
+            video[..3].iter().zip(expected.iter())
+        {
+            assert_eq!(
+                (piece.in_sec, piece.out_sec, piece.timeline_start),
+                (in_sec, out_sec, timeline_start),
+                "{piece:?}"
+            );
+            assert!(
+                piece.stabilization.is_none(),
+                "warp supersedes legacy vidstab: {piece:?}"
+            );
+            let baked = match &piece.warp {
+                Some(WarpExport::Baked(baked)) => baked,
+                other => panic!("piece carries a baked warp: {other:?}"),
+            };
+            assert!((baked.centre_dx - centre_dx).abs() < 1e-9, "{baked:?}");
+            assert!((baked.scale - scale).abs() < 1e-9, "{baked:?}");
+            assert!(baked.scale > 1.0, "zoom-inclusive bake: {baked:?}");
+            assert_eq!(baked.centre_dy, 0.0, "{baked:?}");
+            assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
+        }
+        assert!(video[3].warp.is_none() && video[3].stabilization.is_none());
+        // The builder renders the merged -10 piece's
+        // zoom-inclusive bake (scale 640/630 -> 1.015873 at
+        // the segment's 6-decimal formatting; pad slack
+        // ceil(2*10.15873)+2 = 23; crop offset -centre_dx).
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("crop-framing warp specs build");
+        let graph = str_args(&args).join(" ");
+        for needle in [
+            "scale=iw*1.015873:ih*1.015873:flags=lanczos",
+            "pad=w='max(in_w,1280)+23':h='max(in_h,720)+2'",
+            "crop=1280:720:x='(in_w-1280)/2+10.15873':y='(in_h-720)/2+0'",
         ] {
             assert!(graph.contains(needle), "{needle} in {graph}");
         }
