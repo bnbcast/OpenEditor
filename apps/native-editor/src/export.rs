@@ -469,27 +469,37 @@
 //! shared per-input chains (stage `'video'`; no new stage), so
 //! plain/masked/HSL/LUT/burn-in and xfade/overlay argv all carry
 //! it; an identity bake emits no segment. Crop framings
-//! (`stabilizeCrop` / `stabilizeCropAutoScale`, T2795) reach
-//! parity with preview: export samples the plan function
-//! above verbatim, so they crop-solve (budget
+//! (`stabilizeCrop` / `stabilizeCropAutoScale`, T2795/T2835)
+//! reach parity with preview/web: [`segment_warp_specs`]
+//! solves ONE plan-global `(strength, zoom)` per pending spec
+//! (per clip at extractor shape: its specs share the pending
+//! analysis and canvas) via
+//! `crate::preview::warp_plan_global_solve` at the spec's
+//! target canvas (`spec.width`/`spec.height`, the clip frame
+//! dims on [`ExportClipSpec`]) and bakes every piece through
+//! `crate::preview::warp_preview_transform_global` with that
+//! constant pair, so zoom/strength cannot step piece-to-piece
+//! ("never pulses", as web). A `None`/invalid solve (non-finite
+//! fields or negative strength) falls back per piece to the
+//! per-frame `warp_preview_transform` (pre-T2835 behaviour;
+//! with current preview gates the solve declines only on
+//! inputs the per-frame fn also declines on, so the existing
+//! reject-by-name below is preserved, never a silent unwarped
+//! piece). The crop solve is web's budget solve (budget
 //! `1.05 + 0.45*cropLessSmoothMore/100`; full strength when
-//! the closed-form required zoom fits, else strength traded
-//!  for coverage) rather than rendering as `stabilizeOnly` --
-//!  the solved zoom is intrinsic to each baked segment's
-//!  affine scale, with its centre displacement zoom-magnified
-//!  exactly as web `rowMatrix`. Remaining divergences from
-//!  the web plan (documented, matching the preview subset it
-//!  samples): the solve is per-segment (each piece's midpoint
-//!  delta only), not web's plan-global constant
-//!  `(strength, zoom, cropFraction)` for the whole clip, so
-//!  zoom/strength can drift segment-to-segment where web's
-//!  are constant ("never pulses"); `stabilizeCrop`'s web
-//!  `cropFraction` clear outside the centred crop rect is
-//!  zoom-approximated (the solved zoom is applied for both
-//!  crop framings, with no crop-rect/clear channel, as
-//!  preview); borders are black (opaque on overlay specs, the
-//!  T2677 precedent), and ffmpeg integer rounding shifts by
-//!  <= 1 px.
+//! the closed-form required zoom max over all analysed frames
+//! fits, else strength traded for coverage) rather than
+//! rendering as `stabilizeOnly` -- the solved zoom is
+//! intrinsic to each baked segment's affine scale, with its
+//! centre displacement zoom-magnified exactly as web
+//! `rowMatrix`. Remaining divergences from the web plan
+//! (documented, matching the preview subset it samples):
+//! `stabilizeCrop`'s web `cropFraction` clear outside the
+//! centred crop rect is zoom-approximated (the solved zoom is
+//! applied for both crop framings, with no crop-rect/clear
+//! channel, as preview); borders are black (opaque on overlay
+//! specs, the T2677 precedent), and ffmpeg integer rounding
+//! shifts by <= 1 px.
 //!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
@@ -5106,6 +5116,59 @@ fn warp_affine_to_baked(
 /// to each spec.
 type WarpSegmentation = (Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>>);
 
+/// One piece's plan affine (T2835): the plan-global sibling
+/// when `solved` is present and valid (finite fields,
+/// `strength >= 0` -- the validity
+/// `warp_preview_transform_global` itself enforces), otherwise
+/// the per-frame [`crate::preview::warp_preview_transform`]
+/// (pre-T2835 behaviour). [`segment_warp_specs`] computes
+/// `solved` once per pending spec via
+/// `crate::preview::warp_plan_global_solve` at the spec canvas
+/// and passes it here for every piece, so the crop zoom is
+/// constant across pieces. A `None` from the chosen path is
+/// returned as-is (the caller rejects by name inside coverage):
+/// the other path is not retried, so a declining global plan
+/// cannot silently step to a per-frame zoom for one piece.
+/// With current preview gates the solve declines (`None`) only
+/// on inputs the per-frame fn also declines on (empty or
+/// non-finite motion, bad fps/times/sizes, out-of-subset
+/// settings), so the fallback preserves the existing reject
+/// rather than unwarping; it also guards a future stricter
+/// solve gate. Pure.
+fn warp_piece_affine(
+    data: &crate::preview::WarpAnalysisData,
+    spec_width: u32,
+    spec_height: u32,
+    midpoint: f64,
+    solved: Option<crate::preview::WarpPlanGlobal>,
+) -> Option<crate::preview::WarpAffine2d> {
+    match solved.filter(|solved| solved.is_finite() && solved.strength >= 0.0) {
+        Some(solved) => crate::preview::warp_preview_transform_global(
+            &data.motion,
+            &data.settings,
+            data.fps,
+            data.start_time,
+            data.width,
+            data.height,
+            spec_width,
+            spec_height,
+            midpoint,
+            solved,
+        ),
+        None => crate::preview::warp_preview_transform(
+            &data.motion,
+            &data.settings,
+            data.fps,
+            data.start_time,
+            data.width,
+            data.height,
+            spec_width,
+            spec_height,
+            midpoint,
+        ),
+    }
+}
+
 /// Segment the extractor's final specs at warp-analysis frame
 /// boundaries and bake each piece's static affine (T2775):
 /// every spec whose carrier is [`WarpExport::Pending`] is split
@@ -5114,16 +5177,21 @@ type WarpSegmentation = (Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>
 /// (plus the two coverage edges where the plan's `frameAt`
 /// window starts/ends, `start_time - 1.5/fps` and
 /// `start_time + (n-1)/fps + 1.5/fps`), and each piece samples
-/// [`crate::preview::warp_preview_transform`] at its midpoint
-/// at the spec's own width/height (the extractor canvas). For
-/// crop framings that sample is the T2795 crop solve, so each
-/// bake's scale is zoom-inclusive for that piece alone
-/// (per-segment solve, not web's plan-global constant zoom --
-/// see the module docs). A midpoint outside coverage leaves
-/// the piece unwarped (`warp` `None`, the web behaviour);
-/// inside coverage a plan
-/// `None` (or a non-similarity decomposition) rejects by name
-/// -- never a silent unwarped piece. Adjacent pieces with
+/// the plan at its midpoint at the spec's own width/height
+/// (the extractor canvas). For crop framings that sample is
+/// T2835 plan-global (see the module docs): one
+/// [`crate::preview::warp_plan_global_solve`] per pending spec,
+/// computed once before the piece loop at `spec.width`/
+/// `spec.height`, baked per piece through
+/// [`warp_piece_affine`] -> `warp_preview_transform_global`,
+/// so every bake's scale/strength is the same constant zoom
+/// (only the per-piece delta varies). A `None`/invalid solve
+/// falls back per piece to the per-frame
+/// `warp_preview_transform` (see module docs). A midpoint
+/// outside coverage leaves the piece unwarped (`warp` `None`,
+/// the web behaviour); inside coverage a plan `None` (of the
+/// chosen path) or a non-similarity decomposition rejects by
+/// name -- never a silent unwarped piece. Adjacent pieces with
 /// exactly equal bakes (or both unwarped) merge back into one
 /// span, so a zero-motion analysis collapses to the legacy
 /// single spec. Raw (pre-merge) pieces summed per clip id must
@@ -5218,6 +5286,28 @@ fn segment_warp_specs(
                      or disable warp stabilization, then export again"
                 ));
             }
+            // T2835 plan-global parity: solve ONCE per pending
+            // spec here (outside the piece loop), at the spec's
+            // target canvas -- `spec.width`/`spec.height` are
+            // the clip frame dims the per-piece sampling used as
+            // source_width/source_height pre-T2835. Extractor
+            // specs of one clip share motion/settings/canvas, so
+            // this is the per-clip constant pair preview/web
+            // hold; every piece bakes through it (constant zoom,
+            // no piece-to-piece step). `None` (malformed /
+            // out-of-subset per the solve's gates) falls back
+            // per piece to the per-frame solve in
+            // `warp_piece_affine` (see its docs).
+            let solved_global = crate::preview::warp_plan_global_solve(
+                &data.motion,
+                &data.settings,
+                data.fps,
+                data.start_time,
+                data.width,
+                data.height,
+                spec.width,
+                spec.height,
+            );
             let mut pieces: Vec<ExportClipSpec> = Vec::with_capacity(edges.len() - 1);
             for pair in edges.windows(2) {
                 let (piece_start, piece_end) = (pair[0], pair[1]);
@@ -5229,16 +5319,12 @@ fn segment_warp_specs(
                     if midpoint < coverage_start || midpoint > coverage_end {
                         None
                     } else {
-                        let affine = crate::preview::warp_preview_transform(
-                            &data.motion,
-                            &data.settings,
-                            data.fps,
-                            data.start_time,
-                            data.width,
-                            data.height,
+                        let affine = warp_piece_affine(
+                            &data,
                             spec.width,
                             spec.height,
                             midpoint,
+                            solved_global,
                         )
                         .ok_or_else(|| {
                             format!(
@@ -25269,6 +25355,22 @@ mod tests {
             assert_eq!(baked.scale, 1.0, "{baked:?}");
             assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
         }
+        // T2835: `stabilizeOnly` is byte-identical under the
+        // global path (the solve short-circuits to `(1, 1)` and
+        // the global fn draws `(1, 1)` regardless of the pair):
+        // argv matches hand-built specs carrying the pre-T2835
+        // per-frame bakes (+5/-5/-10 at scale 1) verbatim.
+        let mut legacy = video.clone();
+        for (piece, &(_, _, _, centre_dx)) in legacy[..3].iter_mut().zip(expected.iter()) {
+            piece.warp = Some(export_test_warp_baked(centre_dx, 0.0, 1.0, 0.0));
+        }
+        assert_eq!(
+            build_concat_export_args(&video, Path::new("joined.mp4"))
+                .expect("global-path warp specs build"),
+            build_concat_export_args(&legacy, Path::new("joined.mp4"))
+                .expect("legacy-bake specs build"),
+            "stabilizeOnly argv byte-identical under global solve"
+        );
         // The warp-free clip is untouched.
         assert!(video[3].warp.is_none() && video[3].stabilization.is_none());
         // The first piece renders its affine segment after scale=.
@@ -25285,8 +25387,9 @@ mod tests {
     }
 
     #[test]
-    fn export_specs_warp_crop_framing_bakes_solved_zoom_per_segment() {
-        // Crop-framing golden (T2795 parity), variant of
+    fn export_specs_warp_crop_framing_bakes_global_constant_zoom_across_pieces() {
+        // Crop-framing golden (T2795 parity, T2835 plan-global),
+        // variant of
         // `export_specs_warp_segments_at_analysis_frames_and_supersedes_vidstab`
         // above: same analysis, framing `stabilizeCropAutoScale`
         // instead of `stabilizeOnly`. The helper pins
@@ -25295,26 +25398,30 @@ mod tests {
         // (1280x720), so the analysis->shown rescale sx=sy=1.
         //
         // Derivation (replicated from preview
-        // `warp_required_zoom` / `warp_crop_solve`, NOT by
+        // `warp_required_zoom` / `warp_plan_global_solve`, NOT by
         // calling the preview fn here): raw cumulated dx is
         // [0, 10, 20, 20, 20] and the noMotion target is the
         // midrange 10, so the piece-midpoint deltas are +5,
         // -5, then -10 (constant over the last three raw
-        // pieces, which merge into [1.5, 3.0)). For a pure dx
+        // pieces, which merge into [1.5, 3.0)). The GLOBAL solve
+        // instead samples deltas at the INTEGER analysed frames
+        // 0..4: [+10, 0, -10, -10, -10]. For a pure dx
         // translation at W=1280: half_w = 640,
         // offset_x = dx, denom_x = 640 - |dx|, zoom_y = 1, so
-        // required zoom = 640 / (640 - |dx|).
-        // - delta -10: zoom = 640/630 = 64/63
-        //   ~= 1.0158730158730158, inside the 1.275 budget, so
-        //   strength stays 1 (cf. preview's 100px golden:
-        //   dx=-5 -> 50/45 = 10/9). Baked scale = zoom;
-        //   centre_dx = zoom * delta = -10 * 640/630
-        //   = -640/63 ~= -10.158730158730159
-        //   (zoom-magnified, NOT the stabilizeOnly -10).
-        // - deltas +/-5: zoom = 640/635 = 128/127, centre_dx
-        //   = +/-640/127 ~= +/-5.039370078740157.
-        // Zoom differing per piece is the documented
-        // per-segment (vs web plan-global) solve deviation.
+        // required zoom = 640 / (640 - |dx|). Max over all
+        // frames is at |dx| = 10: zoom = 640/630 = 64/63
+        // ~= 1.0158730158730158, inside the 1.275 budget, so
+        // strength stays 1 and that ONE zoom is constant for
+        // the whole clip (T2835; the pre-T2835 per-segment solve
+        // gave 640/635 for the +/-5 pieces). Every bake's
+        // scale = 640/630, and centre_dx = zoom * strength *
+        // delta (zoom-magnified, NOT the stabilizeOnly deltas):
+        // +5 -> +320/63 ~= +5.079365079365079,
+        // -5 -> -320/63, -10 -> -640/63
+        // ~= -10.158730158730159 (the -10 piece is unchanged:
+        // its per-frame zoom already was the global max).
+        // Pieces still differ by centre_dx (their deltas
+        // differ), so adjacent-equal merging is unchanged.
         let mut project = export_spec_fx_parse(export_spec_fx_base());
         export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
             export_test_warp_stabilization(
@@ -25329,11 +25436,12 @@ mod tests {
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("crop-framing warp clip extracts segmented (T2795/T2775)");
         // Equal-bake merge still collapses the constant -10
-        // tail pieces (and clip-b is untouched), as above.
+        // tail pieces (and clip-b is untouched), as above: the
+        // pieces differ only by centre_dx, never by zoom.
         assert_eq!(video.len(), 4, "{video:?}");
         let expected: [(f64, f64, f64, f64, f64); 3] = [
-            (0.5, 1.0, 0.0, 640.0 / 127.0, 640.0 / 635.0),
-            (1.0, 1.5, 0.5, -640.0 / 127.0, 640.0 / 635.0),
+            (0.5, 1.0, 0.0, 320.0 / 63.0, 640.0 / 630.0),
+            (1.0, 1.5, 0.5, -320.0 / 63.0, 640.0 / 630.0),
             (1.5, 3.0, 1.0, -640.0 / 63.0, 640.0 / 630.0),
         ];
         for (piece, &(in_sec, out_sec, timeline_start, centre_dx, scale)) in
@@ -25363,6 +25471,8 @@ mod tests {
         // zoom-inclusive bake (scale 640/630 -> 1.015873 at
         // the segment's 6-decimal formatting; pad slack
         // ceil(2*10.15873)+2 = 23; crop offset -centre_dx).
+        // Unchanged under the global solve: this piece's
+        // per-frame zoom already was the global max (above).
         let args = build_concat_export_args(&video, Path::new("joined.mp4"))
             .expect("crop-framing warp specs build");
         let graph = str_args(&args).join(" ");
@@ -25373,6 +25483,97 @@ mod tests {
         ] {
             assert!(graph.contains(needle), "{needle} in {graph}");
         }
+    }
+
+    #[test]
+    fn warp_piece_affine_solve_none_or_invalid_falls_back_to_per_frame() {
+        // T2835 fallback, at the helper `segment_warp_specs` calls
+        // per piece with its once-solved pair: `solved` None or
+        // invalid (non-finite / negative strength) -> per-frame
+        // `warp_preview_transform` (pre-T2835 values: for the +5
+        // midpoint delta below, zoom 640/635, centre_dx 640/127);
+        // a valid pair -> the constant global zoom (640/630,
+        // centre_dx 320/63) for the SAME midpoint. Integration
+        // through `segment_warp_specs` cannot reach a divergent
+        // fallback today (the solve declines only where the
+        // per-frame fn also declines -- see `warp_piece_affine`
+        // docs); the empty-motion reject at the end pins that
+        // preservation through the segmentation pass itself.
+        let settings = crate::preview::WarpPreviewSettings {
+            result: crate::preview::WarpPreviewResult::NoMotion,
+            smoothness: 50.0,
+            method: crate::preview::WarpPreviewMethod::Position,
+            framing: crate::preview::WarpPreviewFraming::StabilizeCropAutoScale,
+            rolling_shutter: crate::preview::WarpPreviewRollingShutter::Off,
+            crop_less_smooth_more: 50.0,
+        };
+        let data = crate::preview::WarpAnalysisData::new(
+            vec![
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            ],
+            2.0,
+            0.5,
+            1280.0,
+            720.0,
+            settings,
+        );
+        // Source 0.75 = midpoint of the crop golden's first piece:
+        // analysed frame 0.5, interpolated raw dx 5, target 10,
+        // delta +5 (see that golden's derivation).
+        let fallbacks = [
+            None,
+            Some(crate::preview::WarpPlanGlobal { strength: f64::NAN, zoom: 1.0 }),
+            Some(crate::preview::WarpPlanGlobal { strength: 1.0, zoom: f64::INFINITY }),
+            Some(crate::preview::WarpPlanGlobal { strength: -0.5, zoom: 1.0 }),
+        ];
+        for solved in fallbacks {
+            let affine = warp_piece_affine(&data, 1280, 720, 0.75, solved)
+                .expect("fallback per-frame affine computes");
+            let baked = warp_affine_to_baked(&affine, 1280, 720).expect("similarity bake");
+            assert!((baked.scale - 640.0 / 635.0).abs() < 1e-9, "{solved:?} -> {baked:?}");
+            assert!((baked.centre_dx - 640.0 / 127.0).abs() < 1e-9, "{solved:?} -> {baked:?}");
+            assert_eq!(baked.centre_dy, 0.0, "{baked:?}");
+            assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
+        }
+        // The valid global pair for this analysis (see the golden
+        // derivation: integer-frame max |dx| = 10 -> 640/630 at
+        // strength 1) draws the constant zoom instead.
+        let global = warp_piece_affine(
+            &data,
+            1280,
+            720,
+            0.75,
+            Some(crate::preview::WarpPlanGlobal { strength: 1.0, zoom: 640.0 / 630.0 }),
+        )
+        .expect("global affine computes");
+        let baked = warp_affine_to_baked(&global, 1280, 720).expect("similarity bake");
+        assert!((baked.scale - 640.0 / 630.0).abs() < 1e-9, "{baked:?}");
+        assert!((baked.centre_dx - 320.0 / 63.0).abs() < 1e-9, "{baked:?}");
+        // Through segmentation: an empty-motion pending spec solves
+        // to None, takes the fallback (per-frame also declines),
+        // and rejects by name -- never a silent unwarped piece.
+        let mut spec = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        spec.warp = Some(WarpExport::Pending(crate::preview::WarpAnalysisData::new(
+            vec![],
+            2.0,
+            0.0,
+            1280.0,
+            720.0,
+            settings,
+        )));
+        let err = segment_warp_specs(vec![spec], &["clip-a".to_string()], vec![])
+            .expect_err("solve-None fallback must preserve the reject");
+        assert!(
+            err.starts_with("stage 'extract': clip clip-a:")
+                && err.contains("warp transform")
+                && err.contains("could not be computed")
+                && err.contains("segmented-affine subset"),
+            "{err}"
+        );
     }
 
     #[test]
