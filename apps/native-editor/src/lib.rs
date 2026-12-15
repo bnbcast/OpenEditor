@@ -6,6 +6,9 @@
 //! declared exactly once. Keep it that way when adding modules.
 
 #![deny(unsafe_code)]
+// T2721: model.rs web-fixture `json!` literals nest past the
+// default recursion limit in lib-test expansion.
+#![recursion_limit = "256"]
 
 pub mod about;
 pub mod ai_chat;
@@ -43,6 +46,7 @@ pub mod onboarding;
 pub mod playback;
 pub mod preview;
 pub mod project_io;
+pub mod reframe;
 pub mod render_cache_panel;
 pub mod settings;
 pub mod shapes;
