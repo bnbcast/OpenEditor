@@ -695,6 +695,7 @@ pub fn detect_skin_regions(rgba: &[u8], width: u32, height: u32) -> Vec<SubjectB
 /// a centre-distance falloff, `area * (1 - 0.6 * min(1, dist /
 /// 0.7071))` with `dist` from the frame centre. Ties keep the
 /// earlier (scan-order) region, as web's strict `>` does.
+#[allow(clippy::approx_constant)] // web literal 0.7071 verbatim (score parity)
 fn dominant_skin_box(regions: &[SubjectBox]) -> Option<SubjectBox> {
     let mut best: Option<SubjectBox> = None;
     let mut best_score = f64::NEG_INFINITY;

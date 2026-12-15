@@ -657,8 +657,10 @@ pub const STABILIZATION_UNAVAILABLE_NOTE: &str =
     "Stabilization applies at export (vidstab detect + transform) — requires ffmpeg vidstab filters; if unavailable, export fails at the stabilize stage";
 /// Honest preview caveat shown under the stabilization controls
 /// (see [`stabilization_stub_notice`]): preview does not apply
-/// stabilization live — export does (see
-/// [`STABILIZATION_UNAVAILABLE_NOTE`]). The controls themselves are
+/// the legacy vidstab stabilization live — export does (see
+/// [`STABILIZATION_UNAVAILABLE_NOTE`]); the separate Warp
+/// Stabilizer analysis subset DOES preview live (T2752, see
+/// [`WARP_APPLY_NOTE`]). The controls themselves are
 /// view state only in this section — it applies and analyses
 /// nothing and saves nothing (persistence is the adapter
 /// write-back, T2057). The const name is retained from the Phase-0
@@ -924,7 +926,7 @@ pub const WARP_FRAME_STRIDE: usize = 8;
 /// persistence is the app host's apply-time merge (see
 /// [`ClipPropsView::warp`]).
 pub const WARP_APPLY_NOTE: &str =
-    "Warp settings live inside this clip's stabilization value — edits save via the app's inspector apply, and no native analysis, preview or export path consumes them yet (export stabilization runs vidstab from the legacy settings above)";
+    "Warp settings live inside this clip's stabilization value - edits save via the app's inspector apply. Preview applies the translation/rotation/scale subset when a valid warp analysis is stored (no crop solve; perspective/rolling-shutter/synthesize-edges unwarped); no native analysis worker or warp export path yet (export stabilization runs vidstab from the legacy settings above)";
 /// Honest disabled-editors note shown in the Warp Stabilizer
 /// section when [`warp_editors_enabled`] is false (T2710): web
 /// only shows the warp settings while the stabilizer is enabled

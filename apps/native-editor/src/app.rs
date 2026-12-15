@@ -13752,6 +13752,102 @@ impl NativeEditorApp {
         }
     }
 
+    /// Warp analysis the preview should apply right now (T2752
+    /// feed, option B): the current clip's stored
+    /// `stabilization.warpAnalysis` (playhead clip else selected),
+    /// gated on the web `enabled` toggle + the strict
+    /// [`inspector::warp_analysis_is_valid`] shape verdict, with
+    /// settings mapped from the seeded [`inspector::WarpProps`]
+    /// snapshot of the same clip. Motion tuples are chunked from
+    /// the model JSON here (the view carrier deliberately drops
+    /// the array). `None` = unwarped baseline — never a legacy
+    /// vidstab fallback. Subset limits (perspective / rolling /
+    /// synthesizeEdges / crop solve) return `None` inside the
+    /// pane plan, documented at `PreviewPane::set_warp_analysis`.
+    fn current_preview_warp_analysis(&self) -> Option<crate::preview::WarpAnalysisData> {
+        let clip = self
+            .model_clip_under_playhead()
+            .or_else(|| self.selected_model_clip())?;
+        let stab = clip.stabilization.as_ref()?;
+        if stab.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+            return None;
+        }
+        let analysis = stab.get("warpAnalysis")?;
+        if !inspector::warp_analysis_is_valid(analysis) {
+            return None;
+        }
+        let flat = analysis.get("motion")?.as_array()?;
+        let mut motion = Vec::with_capacity(flat.len() / 8);
+        for window in flat.chunks_exact(8) {
+            let mut tuple = [0.0f64; 8];
+            for (slot, value) in tuple.iter_mut().zip(window.iter()) {
+                *slot = value.as_f64()?;
+            }
+            motion.push((
+                tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+            ));
+        }
+        let props = inspector::warp_props_from_model_clip(clip)?;
+        let num = |key: &str| analysis.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        Some(crate::preview::WarpAnalysisData {
+            motion,
+            fps: num("fps"),
+            frame_count: props
+                .analysis
+                .as_ref()
+                .map(|a| a.frame_count as usize)
+                .unwrap_or(0),
+            start_time: num("startTime"),
+            width: num("width"),
+            height: num("height"),
+            settings: crate::preview::WarpPreviewSettings {
+                result: match props.result {
+                    inspector::WarpResultKind::SmoothMotion => {
+                        crate::preview::WarpPreviewResult::SmoothMotion
+                    }
+                    inspector::WarpResultKind::NoMotion => {
+                        crate::preview::WarpPreviewResult::NoMotion
+                    }
+                },
+                smoothness: f64::from(props.smoothness),
+                method: match props.method {
+                    inspector::WarpMethodKind::Position => crate::preview::WarpPreviewMethod::Position,
+                    inspector::WarpMethodKind::PositionScaleRotation => {
+                        crate::preview::WarpPreviewMethod::PositionScaleRotation
+                    }
+                    inspector::WarpMethodKind::Perspective => {
+                        crate::preview::WarpPreviewMethod::Perspective
+                    }
+                },
+                framing: match props.framing {
+                    inspector::WarpFramingKind::StabilizeOnly => {
+                        crate::preview::WarpPreviewFraming::StabilizeOnly
+                    }
+                    inspector::WarpFramingKind::StabilizeCrop => {
+                        crate::preview::WarpPreviewFraming::StabilizeCrop
+                    }
+                    inspector::WarpFramingKind::StabilizeCropAutoScale => {
+                        crate::preview::WarpPreviewFraming::StabilizeCropAutoScale
+                    }
+                    inspector::WarpFramingKind::SynthesizeEdges => {
+                        crate::preview::WarpPreviewFraming::SynthesizeEdges
+                    }
+                },
+                rolling_shutter: match props.rolling_shutter {
+                    inspector::RollingShutterKind::Off => {
+                        crate::preview::WarpPreviewRollingShutter::Off
+                    }
+                    inspector::RollingShutterKind::Automatic => {
+                        crate::preview::WarpPreviewRollingShutter::Automatic
+                    }
+                    inspector::RollingShutterKind::Enhanced => {
+                        crate::preview::WarpPreviewRollingShutter::Enhanced
+                    }
+                },
+            },
+        })
+    }
+
     /// Masks the preview should matte right now (T2621 feed,
     /// T2654 remap): the current clip's stored masks
     /// (`model_clip_under_playhead` else `selected_model_clip`,
@@ -30386,6 +30482,11 @@ impl NativeEditorApp {
         // double-apply over the sector-graded retained frame).
         self.preview
             .set_hsl_sectors(self.current_preview_hsl_sectors());
+        // T2752: feed warp analysis (pane applies the
+        // translation/rotation/scale subset at decode; subset
+        // boundaries leave the frame unwarped, never vidstab).
+        self.preview
+            .set_warp_analysis(self.current_preview_warp_analysis());
         // T2621: feed the current clip's typed masks (preview
         // rasterizer applies them on grab/pump frames). T2654:
         // `current_preview_masks` remaps keyframe times
