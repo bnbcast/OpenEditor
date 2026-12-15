@@ -8718,6 +8718,7 @@ impl NativeEditorApp {
         };
         let source_name = source.name.clone();
         let source_id = source.id.clone();
+        let created_audio = source.audio.clone();
         let tags: Vec<(String, String)> = picks
             .iter()
             .zip(source.angles.iter())
@@ -8746,6 +8747,30 @@ impl NativeEditorApp {
                     );
                     clip.metadata = Some(metadata);
                 }
+            }
+        }
+        // T2487: derive fixed audio at creation ONLY when the
+        // created source's mode is Fixed. This dialog-less flow
+        // passes no `options.audio`, so `create_multicam_source`
+        // stores Follow and this branch is inert today; a future
+        // fixed-audio choice at creation lands here. (Follow at
+        // creation would also run rebuild's volume-1 restore over
+        // the tagged representatives — creation must not rewrite
+        // their volumes; that restore is switch-path behaviour.)
+        // A locked-derivation refusal here keeps the created
+        // source + tags (already committed above) and surfaces
+        // honestly instead of the success line.
+        if matches!(
+            created_audio,
+            crate::multicam::MulticamAudioMode::Fixed { .. }
+        ) {
+            if let Err(message) =
+                self.rebuild_multicam_audio_for_source(&source_id, &created_audio, None)
+            {
+                self.status_line = message;
+                self.sync_undo_clips_from_timeline();
+                self.mark_dirty();
+                return true;
             }
         }
         self.sync_undo_clips_from_timeline();
@@ -25721,6 +25746,257 @@ mod tests {
         assert_eq!(app.preview.transport.playhead_sec, 3.25);
         assert!(app.preview.transport.playing);
         assert!(!app.dirty, "refusals never dirty");
+    }
+
+    /// T2487 helper for the audio-rebuild tests: give the T2444
+    /// fixture a `"Multicam Audio"` track holding one stale
+    /// derived clip tagged to `mcsrc_1`, and set the picture
+    /// clip's volume so silence/restore is observable.
+    fn add_stale_multicam_audio_track(app: &mut NativeEditorApp, locked: bool) {
+        let file = app.project_file.as_mut().expect("typed project");
+        file.project.timeline.tracks[0].clips[0].volume = 0.7;
+        let mut audio_track = empty_track(
+            "track-mc-audio".to_string(),
+            model::TrackType::Audio,
+            crate::multicam::MULTICAM_AUDIO_TRACK_NAME.to_string(),
+        );
+        audio_track.locked = locked;
+        let mut stale = model_clip_for_pool(
+            "derived-stale".to_string(),
+            "media-cam2".to_string(),
+            "track-mc-audio".to_string(),
+            "Cam 2".to_string(),
+            2.0,
+            4.0,
+        );
+        stale.in_point = 1.0;
+        stale.out_point = 5.0;
+        stale.metadata = Some(serde_json::json!({ "multicamAudio": "mcsrc_1" }));
+        audio_track.clips.push(stale);
+        file.project.timeline.tracks.push(audio_track);
+    }
+
+    #[test]
+    fn switch_angle_fixed_audio_derives_replaces_stale_and_silences_picture() {
+        // T2487: a Fixed{a1} source rebuilt on switch derives one
+        // a1-media clip on the "Multicam Audio" track (shared
+        // 1.5..5.5 at a1 offset 0), replaces the stale derived
+        // clip, silences the picture to 0, re-mirrors, and keeps
+        // the pane playhead/playing across the rebuild.
+        let mut app = app_with_multicam_clip();
+        app.preview.load_source(crate::preview::PreviewSource {
+            path: PathBuf::from("cam1.mov"),
+            width: 1920,
+            height: 1080,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        app.preview.transport.seek(3.25);
+        app.preview.transport.play();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .multicam_sources[0]
+            .audio = crate::multicam::MulticamAudioMode::Fixed {
+            angle_id: "a1".to_string(),
+        };
+        add_stale_multicam_audio_track(&mut app, false);
+
+        assert!(app.switch_selected_clip_angle("a2"));
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let video = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(video.media_id, "media-cam2");
+        assert!((video.in_point - 1.0).abs() < 1e-9);
+        assert_eq!(video.volume, 0.0, "Fixed silences the picture clips");
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        assert_eq!(audio_track.track_type, model::TrackType::Audio);
+        assert_eq!(audio_track.clips.len(), 1);
+        let derived = &audio_track.clips[0];
+        assert_eq!(derived.id, crate::multicam::fixed_audio_clip_id("mcsrc_1", 0));
+        assert_eq!(derived.media_id, "media-cam1", "fixed a1 media");
+        assert_eq!(derived.track_id, "track-mc-audio");
+        assert_eq!(derived.start_time, 2.0);
+        assert_eq!(derived.duration, 4.0);
+        assert!((derived.in_point - 1.5).abs() < 1e-9);
+        assert!((derived.out_point - 5.5).abs() < 1e-9);
+        assert_eq!(derived.volume, 1.0);
+        assert_eq!(
+            crate::multicam::clip_multicam_audio_tag(
+                derived.metadata.as_ref().expect("derived tag")
+            )
+            .as_deref(),
+            Some("mcsrc_1")
+        );
+        assert!(
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .all(|c| c.id != "derived-stale"),
+            "stale derived clip replaced"
+        );
+        assert_eq!(app.timeline_clips.len(), 2, "mirror re-synced by rebuild");
+        assert_eq!(app.clip_media.len(), 2);
+        assert_eq!(app.clip_media[0].model_clip_id.as_deref(), Some("clip-mc1"));
+        assert_eq!(
+            app.clip_media[1].model_clip_id.as_deref(),
+            Some(derived.id.as_str())
+        );
+        assert_eq!(
+            app.clip_media[1].model_media_id.as_deref(),
+            Some("media-cam1")
+        );
+        assert_eq!(app.clip_media[1].path, Some(PathBuf::from("cam1.mov")));
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov"))
+        );
+        assert_eq!(app.preview.transport.playhead_sec, 3.25);
+        assert!(app.preview.transport.playing);
+        assert!(app.dirty);
+        assert_eq!(app.status_line, "Switched angle to Cam 2");
+    }
+
+    #[test]
+    fn switch_angle_follow_audio_drops_derived_and_restores_volume() {
+        // T2487: the T2444 Follow fixture rebuilt on switch drops
+        // the stale derived clip (no derived clips remain) and
+        // restores the picture volume from 0.7 to exactly 1.0.
+        let mut app = app_with_multicam_clip();
+        app.preview.load_source(crate::preview::PreviewSource {
+            path: PathBuf::from("cam1.mov"),
+            width: 1920,
+            height: 1080,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        app.preview.transport.seek(3.25);
+        app.preview.transport.play();
+        add_stale_multicam_audio_track(&mut app, false);
+
+        assert!(app.switch_selected_clip_angle("a2"));
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let video = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(video.media_id, "media-cam2");
+        assert_eq!(video.volume, 1.0, "Follow restores picture volume");
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("Multicam Audio track");
+        assert!(audio_track.clips.is_empty(), "no derived clips in Follow");
+        assert!(
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .all(|c| c.id != "derived-stale")
+        );
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.clip_media.len(), 1);
+        assert_eq!(app.clip_media[0].model_clip_id.as_deref(), Some("clip-mc1"));
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov"))
+        );
+        assert_eq!(app.preview.transport.playhead_sec, 3.25);
+        assert!(app.preview.transport.playing);
+        assert_eq!(app.status_line, "Switched angle to Cam 2");
+    }
+
+    #[test]
+    fn switch_angle_refuses_locked_multicam_audio_track_atomically() {
+        // T2487 §4: a stale derived clip on the locked
+        // "Multicam Audio" track refuses the switch before any
+        // write — picture, stale clip, volume, mirror and dirty
+        // all untouched, with the honest unlock status.
+        let mut app = app_with_multicam_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .multicam_sources[0]
+            .audio = crate::multicam::MulticamAudioMode::Fixed {
+            angle_id: "a1".to_string(),
+        };
+        add_stale_multicam_audio_track(&mut app, true);
+
+        assert!(!app.switch_selected_clip_angle("a2"));
+        assert_eq!(app.status_line, "Unlock the Multicam Audio track first.");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let video = &file.project.timeline.tracks[0].clips[0];
+        assert_eq!(video.media_id, "media-cam1");
+        assert_eq!(video.in_point, 1.5);
+        assert_eq!(video.out_point, 5.5);
+        assert_eq!(video.volume, 0.7);
+        let audio_track = &file.project.timeline.tracks[1];
+        assert_eq!(audio_track.clips.len(), 1);
+        assert_eq!(audio_track.clips[0].id, "derived-stale");
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam1")
+        );
+        assert!(!app.dirty, "locked refusal is atomic");
+    }
+
+    #[test]
+    fn rebuild_multicam_audio_helper_creates_missing_audio_track() {
+        // T2487 §1 fallback: with no "Multicam Audio" track in the
+        // model, the helper's caller-minted fallback id becomes a
+        // real audio track holding the derived clip (Fixed{a2}:
+        // shared 1.5..5.5 maps to cam2 media 1.0..5.0), and the
+        // picture is silenced.
+        let mut app = app_with_multicam_clip();
+
+        let structural = app
+            .rebuild_multicam_audio_for_source(
+                "mcsrc_1",
+                &crate::multicam::MulticamAudioMode::Fixed {
+                    angle_id: "a2".to_string(),
+                },
+                None,
+            )
+            .expect("rebuild applies");
+        assert!(structural, "derived clip is new structure");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks[0].clips[0].volume, 0.0);
+        assert!(matches!(
+            file.project.multicam_sources[0].audio,
+            crate::multicam::MulticamAudioMode::Fixed { .. }
+        ));
+        let audio_track = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.name == crate::multicam::MULTICAM_AUDIO_TRACK_NAME)
+            .expect("created Multicam Audio track");
+        assert_eq!(audio_track.track_type, model::TrackType::Audio);
+        assert!(!audio_track.id.is_empty());
+        assert_eq!(audio_track.clips.len(), 1);
+        let derived = &audio_track.clips[0];
+        assert_eq!(derived.id, crate::multicam::fixed_audio_clip_id("mcsrc_1", 0));
+        assert_eq!(derived.media_id, "media-cam2");
+        assert_eq!(derived.track_id, audio_track.id);
+        assert!((derived.in_point - 1.0).abs() < 1e-9);
+        assert!((derived.out_point - 5.0).abs() < 1e-9);
     }
 
     #[test]
