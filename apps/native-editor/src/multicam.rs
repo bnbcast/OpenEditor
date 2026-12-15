@@ -1115,7 +1115,7 @@ pub fn create_multicam_source(
                 index + 1
             ));
         }
-        if !(media.duration > 0.0) {
+        if media.duration.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(format!("{} has no known duration.", media.name));
         }
         seen.insert(media.id.clone());
@@ -1293,7 +1293,7 @@ pub fn insert_multicam_clip(
     let shared_start = js_max(range.start, options.shared_start.unwrap_or(range.start));
     let shared_end = js_min(range.end, options.shared_end.unwrap_or(range.end));
     let duration = ((shared_end - shared_start) * fps + 1e-6).floor() / fps;
-    if !(duration > 0.0) {
+    if duration.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err("There is no footage shared by every angle in that range.".to_string());
     }
     if !options.start_time.is_finite() {
