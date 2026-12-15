@@ -5381,7 +5381,7 @@ mod tests {
         let expected = CutTransition::new(TransitionKind::Wipe, 0.75);
         assert_eq!(state.len(), 3);
         for index in 0..3 {
-            assert_eq!(state.get(index), Some(expected), "cut {index}");
+            assert_eq!(state.get(index), Some(expected.clone()), "cut {index}");
         }
     }
 
@@ -5400,7 +5400,7 @@ mod tests {
         let expected = CutTransition::new(TransitionKind::Slide, 0.25);
         assert_eq!(state.len(), 4);
         for index in 0..4 {
-            assert_eq!(state.get(index), Some(expected), "cut {index}");
+            assert_eq!(state.get(index), Some(expected.clone()), "cut {index}");
         }
         assert_eq!(state.get(5), None, "stale cut pruned");
 
@@ -6093,7 +6093,7 @@ mod tests {
         );
         assert_eq!(
             transition_for_clip("a", &transitions, TransitionEdge::Out, 10.0),
-            Some(wipe)
+            Some(wipe.clone())
         );
         assert_eq!(transition_for_clip("a", &transitions, TransitionEdge::In, 10.0), None);
         assert_eq!(transition_for_clip("b", &transitions, TransitionEdge::Out, 10.0), None);
@@ -7364,7 +7364,7 @@ mod tests {
         // rest have no following clip (to_models skipping inherited).
         let mut track = track_with_clip_ids(&["a", "b"], Vec::new());
         assert_eq!(sync_track_transitions(&mut track, &cuts), 1);
-        assert_eq!(transitions_from_track(&track), vec![cuts[0]]);
+        assert_eq!(transitions_from_track(&track), vec![cuts[0].clone()]);
 
         // Fewer than two clips: nothing writable, and replace-all still
         // clears whatever was stored (incl. edge transitions).
@@ -7681,7 +7681,7 @@ mod tests {
         // index (BTreeMap order), not the first input entry.
         let state = seed_transitions_state(&[(5, zoom.clone()), (2, wipe.clone())]);
         assert_eq!(state.len(), 2);
-        assert_eq!(state.get(2), Some(wipe));
+        assert_eq!(state.get(2), Some(wipe.clone()));
         assert_eq!(state.get(5), Some(zoom));
         assert_eq!(state.get(0), None, "no materialised defaults");
         assert_eq!(state.selected_cut, 2, "first (smallest) key selected");

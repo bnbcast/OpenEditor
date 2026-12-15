@@ -3202,7 +3202,7 @@ pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipProp
     let selected_cut = view.transition_cut_index.unwrap_or(0);
     let mut state = crate::transitions::TransitionsState::default();
     state.selected_cut = selected_cut;
-    if let Some(cut) = view.transition {
+    if let Some(cut) = view.transition.clone() {
         state.set_cut(selected_cut, cut);
     }
     crate::transitions::render_transition_section(ui, &mut state);
@@ -3975,7 +3975,7 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 ///    [`render_stabilization_section`] uses the same title.
 /// 9. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
 /// 10. `"Audio effects"` — audio-carrying kinds, via
-///    [`render_audio_effects_section`].
+///     [`render_audio_effects_section`].
 /// 11. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
@@ -8934,7 +8934,7 @@ mod tests {
             ClipKind::Text,
         ] {
             let mut view = ClipPropsView::from_model_clip_with_kind(&clip, kind);
-            view.transition = Some(seeded);
+            view.transition = Some(seeded.clone());
             view.transition_cut_index = Some(2);
             let mut selected = Some(view);
             let ctx = egui::Context::default();
@@ -8944,7 +8944,7 @@ mod tests {
                 });
             });
             let view = selected.expect("selection survives render");
-            assert_eq!(view.transition, Some(seeded), "kind = {kind:?}");
+            assert_eq!(view.transition, Some(seeded.clone()), "kind = {kind:?}");
             assert_eq!(view.transition_cut_index, Some(2), "kind = {kind:?}");
 
             let view = ClipPropsView::from_model_clip_with_kind(&clip, kind);

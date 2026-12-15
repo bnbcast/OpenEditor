@@ -230,7 +230,7 @@ fn transcription_supported(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0);
     (speed - 1.0).abs() <= f64::EPSILON
-        && !((mirror_speed - 1.0).abs() > 1e-6)
+        && (mirror_speed - 1.0).abs().partial_cmp(&1e-6) != Some(std::cmp::Ordering::Greater)
         && !reversed
         && !frozen
 }
@@ -2583,6 +2583,16 @@ pub(crate) struct MulticamTileTarget {
     pub source: Option<crate::preview::PreviewSource>,
 }
 
+/// One indexed multiview grid tile: `(position, target, texture
+/// info)` rows painted by the Multicam grid, where texture info is
+/// `Some((texture id, texture size))` once a frame has landed for
+/// the tile's pane, else `None`.
+type IndexedMulticamTile<'a> = (
+    usize,
+    &'a MulticamTileTarget,
+    &'a Option<(egui::TextureId, egui::Vec2)>,
+);
+
 /// In-flight live multicam cut recording (T2504): the native twin of
 /// the web multicam monitor store's recording state
 /// (`multicam-monitor-store.ts`: `recording`/`passStart`/`pending`;
@@ -2658,6 +2668,117 @@ pub(crate) fn selection_media_ids<'a>(media_ids: &[Option<&'a str>]) -> Vec<&'a 
         }
     }
     distinct
+}
+
+/// Web's audio-sync confidence floor (T2521; `multicam-workflow.ts:247`
+/// refuses `confidence < 0.2`, so exactly 0.2 passes — the shorthand
+/// ">0.2" differs only at that boundary).
+const MULTICAM_AUDIO_SYNC_MIN_CONFIDENCE: f64 = 0.2;
+
+/// Common decode rate for every angle's audio-sync decode (T2521):
+/// mono 8 kHz, the `waveform.rs:2405-2421` `decode_args` precedent.
+/// One rate for all angles, well above the 4000 Hz analysis rate
+/// `find_audio_offset_with_options` decimates to internally.
+const MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ: u32 = 8000;
+
+/// Audio-sync analysis window (T2521): web's `findAudioOffset`
+/// default window (`audio-sync.ts:21,65`; 180 s), also the
+/// `ffmpeg -t` cap in [`decode_mono_f32`].
+const MULTICAM_AUDIO_SYNC_WINDOW_SECONDS: f64 = 180.0;
+
+/// Pure audio-sync acceptance gate for create-from-selection (T2521):
+/// `results` is `(offset_seconds, confidence)` per angle in pick
+/// order, reference first as `(0.0, 1.0)` (web seeds the reference
+/// exactly so, `multicam-workflow.ts:173`). Returns the offsets
+/// (reference included, still a-b per angle) only when there are at
+/// least two angles and every offset/confidence is finite with
+/// confidence >= 0.2 — web's exact refusal at `multicam-workflow.ts:247`
+/// (`!isFinite(offset) || confidence < 0.2`; its `method !== "audio"`
+/// clause is subsumed because method is `"audio"` iff confidence > 0
+/// at `:214`). Empty/single-angle, any confidence below the gate
+/// (0.0 included), or any non-finite value yields `None`, and the
+/// caller falls back to manual placement offsets.
+pub(crate) fn audio_sync_offsets_or_fallback(results: &[(f64, f64)]) -> Option<Vec<f64>> {
+    if results.len() < 2 {
+        return None;
+    }
+    if results.iter().all(|(offset, confidence)| {
+        offset.is_finite()
+            && confidence.is_finite()
+            && *confidence >= MULTICAM_AUDIO_SYNC_MIN_CONFIDENCE
+    }) {
+        Some(results.iter().map(|(offset, _)| *offset).collect())
+    } else {
+        None
+    }
+}
+
+/// Collecting mono `f32le` decode for audio sync (T2521): decodes
+/// the first `max_seconds` of `path` at `rate` Hz into a `Vec`, or
+/// `None` on a missing/non-file path, bad parameters, spawn failure
+/// (ffmpeg absent), or a non-zero ffmpeg exit. A trailing partial
+/// sample is dropped, like waveform's `chunks_exact(4)` path.
+///
+/// argv mirrors `waveform::decode_args` (`waveform.rs:2405-2421`):
+/// `-v error -protocol_whitelist file,pipe -i <path> -ac 1 -ar <rate>
+/// -f f32le -`, with one addition — an output-side `-t <max_seconds>`
+/// before `-f` — because this helper collects the whole decode
+/// (bounded by that cap) where waveform streams an unbounded file
+/// through a sink. `waveform::stream_decoded_samples`
+/// (`waveform.rs:2550`) takes such a sink but is private to that
+/// module, so the collecting spawn is replicated here (this slice
+/// is confined to `app.rs`); the ffmpeg program is the shared
+/// `waveform::decode_program()` (`waveform.rs:2524-2526`, the
+/// `export::ffmpeg_program` chain with its bare `"ffmpeg"` fallback).
+///
+/// Honest cost (T2521): this runs synchronously on the caller's
+/// thread — create-from-selection calls it on the UI thread, where
+/// web instead uses a Worker (`multicam-workflow.ts:179-208`). No
+/// fake async: the 180 s / 8 kHz cap bounds it to ~5.8 MB of raw
+/// samples per angle, and any failure degrades to manual offsets.
+fn decode_mono_f32(path: &std::path::Path, max_seconds: f64, rate: u32) -> Option<Vec<f32>> {
+    use std::process::{Command, Stdio};
+
+    if !path.is_file() || !max_seconds.is_finite() || max_seconds <= 0.0 || rate == 0 {
+        return None;
+    }
+    let mut command = Command::new(waveform::decode_program());
+    command
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-ac", "1", "-ar"])
+        .arg(rate.to_string())
+        .args(["-t"])
+        .arg(max_seconds.to_string())
+        .args(["-f", "f32le", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like waveform's spawn: a console-less
+        // GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let cap = (max_seconds * rate as f64) as usize;
+    Some(
+        output
+            .stdout
+            .chunks_exact(4)
+            .take(cap)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect(),
+    )
 }
 
 /// Waveform-strip source for the preview tab (T2459, closing the
@@ -10017,14 +10138,33 @@ impl NativeEditorApp {
     /// audio/timecode/in-points/markers sync, then creates the
     /// source and *places a new clip* at the playhead
     /// (`multicam-controller.ts:156-167`) — it never tags the
-    /// selected clips. This slice has no dialog: offsets are
-    /// `manual`, derived from each representative clip's current
-    /// placement (`start_time - in_point`, the shared time its
-    /// media time 0 plays), so tagging preserves every clip's
-    /// existing media mapping and a later switch lands on the
-    /// placement-implied sync; the stored `sync_method` is
-    /// `"manual"` accordingly. Known limit: no audio correlation,
-    /// timecode entry, or offset nudging until a dialog lands.
+    /// selected clips. This slice has no dialog, so it tries audio
+    /// sync first (T2521, wiring T2515's GCC-PHAT core): decode the
+    /// first pick's media and each other pick's media from media
+    /// time 0 (180 s cap, mono 8 kHz — see [`decode_mono_f32`]), run
+    /// `find_audio_offset_with_options` with web's defaults
+    /// (4000 Hz analysis / 180 s window / 120 s search) against the
+    /// first angle, and accept only if every confidence clears web's
+    /// exact gate (`multicam-workflow.ts:247` refuses `< 0.2`, so
+    /// 0.2 itself passes; see [`audio_sync_offsets_or_fallback`]).
+    /// Accepted offsets feed `AngleSyncInput::audio_offset` directly
+    /// — GCC-PHAT returns `a - b` (reference media time minus target
+    /// media time, `audio-sync.ts:11-14`), exactly the
+    /// `MulticamAngle::offset` convention, with NO negation and NO
+    /// in-point shift (decode starts at media 0; the legacy
+    /// workflow's `interceptSeconds` at `multicam-workflow.ts:211-215`
+    /// is a different, drift-estimator sign, and its `:255` in-point
+    /// translation belongs to the legacy `MultiCamGroup`, not this
+    /// `MulticamSource` creation) — stored `sync_method` is then
+    /// `"audio"` with per-angle confidence. Any decode failure or
+    /// low confidence falls back to `manual` offsets derived from
+    /// each representative clip's current placement
+    /// (`start_time - in_point`), and the status line says so.
+    /// Honest async note: decode + correlation run synchronously on
+    /// the UI thread here (web uses a Worker,
+    /// `multicam-workflow.ts:179-208`); the 180 s cap bounds them.
+    /// Known limit: still no timecode entry or offset nudging until
+    /// a dialog lands.
     ///
     /// Media rows follow the switch/pane-target resolution order
     /// (typed library first, then pool by stringified id / mirror
@@ -10075,9 +10215,13 @@ impl NativeEditorApp {
         let mut media: Vec<crate::multicam::PlainMedia> = Vec::with_capacity(picks.len());
         let mut inputs: Vec<crate::multicam::AngleSyncInput> = Vec::with_capacity(picks.len());
         let mut angle_ids: Vec<String> = Vec::with_capacity(picks.len());
+        // Filesystem path per pick for the T2521 audio decode,
+        // resolved typed-library first (`media_path`), then pool,
+        // then the mirror clip path (see the push below).
+        let mut pick_paths: Vec<Option<PathBuf>> = Vec::with_capacity(picks.len());
         for pick in &picks {
             let angle_id = project_io::fresh_id("angle");
-            let (typed_name, typed_is_video, typed_duration) = match file
+            let (typed_name, typed_is_video, typed_duration, typed_path) = match file
                 .project
                 .media_library
                 .items
@@ -10089,10 +10233,11 @@ impl NativeEditorApp {
                     Some(item.media_type == model::MediaType::Video),
                     (item.metadata.duration.is_finite() && item.metadata.duration > 0.0)
                         .then_some(item.metadata.duration),
+                    media_path(item),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             };
-            let (pool_name, pool_is_video, pool_duration) = {
+            let (pool_name, pool_is_video, pool_duration, pool_path) = {
                 let pooled = self
                     .media_pool
                     .items()
@@ -10112,8 +10257,9 @@ impl NativeEditorApp {
                         Some(item.kind == media_pool::MediaKind::Video),
                         item.duration_sec
                             .filter(|duration| duration.is_finite() && *duration > 0.0),
+                        Some(item.path.clone()),
                     ),
-                    None => (None, None, None),
+                    None => (None, None, None, None),
                 }
             };
             let mut name = typed_name
@@ -10150,9 +10296,74 @@ impl NativeEditorApp {
             input.audio_offset = Some(pick.start_time - pick.in_point);
             inputs.push(input);
             angle_ids.push(angle_id);
+            pick_paths.push(
+                typed_path
+                    .or(pool_path)
+                    .or_else(|| pick.clip_path.clone()),
+            );
+        }
+        // T2521: try audio sync against the first pick before falling
+        // back to the placement-derived manual inputs above. Any
+        // missing path, failed decode (ffmpeg absent included), or
+        // sub-gate confidence leaves `accepted_audio_offsets` None
+        // and the manual inputs untouched. Accepted GCC-PHAT offsets
+        // are a-b (`audio-sync.ts:11-14`) — the `MulticamAngle::offset`
+        // convention — so they replace `audio_offset` verbatim, no
+        // negation (negation belongs to the legacy drift intercept,
+        // not this estimator; see the doc comment).
+        let mut accepted_audio_offsets: Option<Vec<f64>> = None;
+        let mut audio_confidences: Option<Vec<f64>> = None;
+        if let Some(reference_path) = pick_paths.first().and_then(|path| path.as_ref()) {
+            if let Some(reference_samples) = decode_mono_f32(
+                reference_path,
+                MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
+                MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
+            ) {
+                let mut results: Vec<(f64, f64)> = vec![(0.0, 1.0)];
+                let mut decode_ok = true;
+                for path in pick_paths.iter().skip(1) {
+                    let Some(path) = path.as_ref() else {
+                        decode_ok = false;
+                        break;
+                    };
+                    let Some(samples) = decode_mono_f32(
+                        path,
+                        MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
+                        MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
+                    ) else {
+                        decode_ok = false;
+                        break;
+                    };
+                    let result = crate::multicam::find_audio_offset_with_options(
+                        &reference_samples,
+                        f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
+                        &samples,
+                        f64::from(MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ),
+                        &crate::multicam::AudioOffsetOptions::default(),
+                    );
+                    results.push((result.offset_seconds, result.confidence));
+                }
+                if decode_ok {
+                    if let Some(audio_offsets) = audio_sync_offsets_or_fallback(&results) {
+                        audio_confidences =
+                            Some(results.iter().map(|(_, confidence)| *confidence).collect());
+                        accepted_audio_offsets = Some(audio_offsets);
+                    }
+                }
+            }
+        }
+        let use_audio_sync = accepted_audio_offsets.is_some();
+        if let Some(audio_offsets) = &accepted_audio_offsets {
+            for (input, offset) in inputs.iter_mut().zip(audio_offsets.iter()) {
+                input.audio_offset = Some(*offset);
+            }
         }
         let offsets = match crate::multicam::compute_angle_offsets(
-            crate::multicam::MulticamSyncMethod::Manual,
+            if use_audio_sync {
+                crate::multicam::MulticamSyncMethod::Audio
+            } else {
+                crate::multicam::MulticamSyncMethod::Manual
+            },
             &inputs,
         ) {
             Ok(offsets) => offsets,
@@ -10178,7 +10389,15 @@ impl NativeEditorApp {
                 extra: BTreeMap::new(),
             })
             .collect();
-        let options = crate::multicam::CreateMulticamSourceOptions::new("manual", angles);
+        // `confidence` is per-angle index order (reference 1.0 first);
+        // `create_multicam_source` keys it by the created angle ids.
+        let mut options = crate::multicam::CreateMulticamSourceOptions::new(
+            if use_audio_sync { "audio" } else { "manual" },
+            angles,
+        );
+        if use_audio_sync {
+            options.confidence = audio_confidences;
+        }
         let source = match crate::multicam::create_multicam_source(
             &media,
             &existing_sources,
@@ -10251,7 +10470,14 @@ impl NativeEditorApp {
         }
         self.sync_undo_clips_from_timeline();
         self.mark_dirty();
-        self.status_line = format!("Created multicam source {source_name}");
+        self.status_line = if use_audio_sync {
+            format!("Created multicam source {source_name}")
+        } else {
+            format!(
+                "Created multicam source {source_name} \
+                 (audio sync unavailable — manual offsets used)"
+            )
+        };
         true
     }
 
@@ -16484,14 +16710,18 @@ impl NativeEditorApp {
         // never removes one (the panel has no remove-cut UI
         // either; upsert-only).
         let transition_snapshot = self.transition_snapshot_for_model_clip(&cid);
-        let view_transition = view.transition.map(|mut cut| {
+        let view_transition = view.transition.clone().map(|mut cut| {
             cut.sanitize_per_kind();
             cut
         });
         let transition_changed = matches!(
-            (transition_snapshot, view_transition, view.transition_cut_index),
+            (
+                transition_snapshot.clone(),
+                view_transition.clone(),
+                view.transition_cut_index
+            ),
             (Some((_, pos, stored)), Some(cut), Some(cut_index))
-                if cut_index == pos && Some(cut) != stored
+                if cut_index == pos && stored.as_ref() != Some(&cut)
         );
         // T2505: Multicam section snapshot diffed against its tagged
         // source (project-level, like the Transition cut above — the
@@ -19289,17 +19519,13 @@ impl NativeEditorApp {
                     // stroke.
                     let spacing = ui.ctx().style().spacing.item_spacing;
                     let cols = multicam_grid_cols.max(1);
-                    let rows = (multicam_grid_targets.len() + cols - 1) / cols;
+                    let rows = multicam_grid_targets.len().div_ceil(cols);
                     let avail_size = ui.available_size();
                     let cell_w =
                         ((avail_size.x - spacing.x * (cols - 1) as f32) / cols as f32).max(1.0);
                     let cell_h =
                         ((avail_size.y - spacing.y * (rows - 1) as f32) / rows as f32).max(1.0);
-                    let indexed: Vec<(
-                        usize,
-                        &MulticamTileTarget,
-                        &Option<(egui::TextureId, egui::Vec2)>,
-                    )> = multicam_grid_targets
+                    let indexed: Vec<IndexedMulticamTile<'_>> = multicam_grid_targets
                         .iter()
                         .zip(texture_infos.iter())
                         .enumerate()
@@ -19706,7 +19932,7 @@ impl NativeEditorApp {
                 if let Some(rect) = picture_rect {
                     if rect.width() > 0.0 && rect.height() > 0.0 {
                         let painter = ui.painter();
-                        let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(170));
+                        let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(170));
                         for fraction in [1.0f32 / 3.0, 2.0 / 3.0] {
                             painter.line_segment(
                                 [
@@ -29687,6 +29913,63 @@ mod tests {
     }
 
     #[test]
+    fn audio_sync_offsets_or_fallback_table() {
+        // T2521 pure gate: first entry is the reference `(0.0, 1.0)`
+        // web seeds at `multicam-workflow.ts:173`.
+        // Empty and single-angle results cannot sync.
+        assert_eq!(audio_sync_offsets_or_fallback(&[]), None);
+        assert_eq!(audio_sync_offsets_or_fallback(&[(0.0, 1.0)]), None);
+        // All confidences at/above web's floor: offsets pass through
+        // verbatim (a-b per angle, reference 0 first).
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (-1.5, 0.9), (2.0, 0.5)]),
+            Some(vec![0.0, -1.5, 2.0])
+        );
+        // Boundary, verified against web rather than the ">0.2"
+        // shorthand: `multicam-workflow.ts:247` refuses
+        // `confidence < 0.2`, so exactly 0.2 passes and 0.0 fails.
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (1.0, 0.2)]),
+            Some(vec![0.0, 1.0])
+        );
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (1.0, 0.199)]),
+            None
+        );
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (1.0, 0.0)]),
+            None
+        );
+        // Any one low angle refuses the whole audio sync (manual
+        // fallback), and non-finite values refuse too (web's
+        // `!Number.isFinite(result.offset)` clause at :247).
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (1.0, 0.9), (2.0, 0.1)]),
+            None
+        );
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (f64::NAN, 0.9)]),
+            None
+        );
+        assert_eq!(
+            audio_sync_offsets_or_fallback(&[(0.0, 1.0), (1.0, f64::NAN)]),
+            None
+        );
+        // The collecting decode itself is ffmpeg-dependent and, like
+        // waveform's decode tests (fake-programme seams in
+        // `waveform.rs`), is not exercised against a real ffmpeg
+        // here; only its no-spawn missing-file refusal is pinned.
+        assert_eq!(
+            decode_mono_f32(
+                std::path::Path::new("cam1-does-not-exist-t2521.mov"),
+                MULTICAM_AUDIO_SYNC_WINDOW_SECONDS,
+                MULTICAM_AUDIO_SYNC_DECODE_RATE_HZ,
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn create_multicam_source_from_selection_creates_source_and_tags_clips() {
         // T2472: two selected clips over distinct media create a
         // two-angle source; both clips are tagged with their own
@@ -29704,7 +29987,11 @@ mod tests {
             source.id
         );
         assert_eq!(source.name, "Multicam 1");
+        // T2521: the fixture's media files do not exist on disk, so
+        // the audio decode refuses and creation falls back to manual
+        // placement offsets with no confidence map (asserted below).
         assert_eq!(source.sync_method, "manual");
+        assert!(source.confidence.is_none());
         assert!(source.created_at > 0);
         assert_eq!(source.angles.len(), 2);
         assert_eq!(source.angles[0].media_id, "media-cam1");
@@ -29750,7 +30037,10 @@ mod tests {
         assert_eq!(kept.get("keep"), Some(&serde_json::json!(true)));
 
         assert!(app.dirty, "a landed creation is an edit");
-        assert_eq!(app.status_line, "Created multicam source Multicam 1");
+        assert_eq!(
+            app.status_line,
+            "Created multicam source Multicam 1 (audio sync unavailable — manual offsets used)"
+        );
         assert_eq!(
             app.clip_media[0].model_media_id.as_deref(),
             Some("media-cam1")
