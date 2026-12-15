@@ -5765,6 +5765,22 @@ pub struct NativeEditorApp {
     /// every write-back, so a clip undo (which never touches this
     /// handle) leaves the panel exactly as it was.
     undo_markers: undo::SharedClips<crate::markers::MarkerView>,
+    /// Shared-handle mirror of the timeline automation lanes derived
+    /// from the typed model (`timeline::automation_lanes_from_model_tracks`;
+    /// T2640, the `undo_markers` pattern): one discrete final
+    /// automation-point change/delete executes one
+    /// `undo::SnapshotCommand` over this handle (all lanes, like the
+    /// whole markers vec), and `do_undo`/`do_redo`/history jumps copy
+    /// it back onto `Track.automation` (then refresh the mixer volume
+    /// lane). Synced from the model on seed (`rebuild_from_project`)
+    /// and after every applied change, so a clip-only undo leaves it
+    /// equal to the model and restores as a no-op. Mirror limit: the
+    /// timeline lanes are the `f32` narrowing of the model points and
+    /// carry no per-point `extra`, so an undo/redo restore rewrites
+    /// only the lanes that actually differ, with `f32`-derived times/
+    /// values and empty `extra` (forward applies preserve the
+    /// replaced point's `extra`; untouched lanes are never rewritten).
+    undo_automation_lanes: undo::SharedClips<timeline::TimelineAutomationLane>,
     /// Transitions panel state (T757): per-cut transitions for the
     /// selected clip's track. T2303 (MIGRATION 3.6.4): seeded from the
     /// typed tracks in `rebuild_from_project` (first track) and on
@@ -6171,6 +6187,163 @@ fn marker_change_is_label_only(
         })
 }
 
+/// Mutable model automation lane for `kind` on `track`, creating the
+/// `TrackAutomation` and/or lane when absent (T2640): the write side
+/// of the timeline widget's `AutomationPointChanged` protocol (see
+/// `timeline::AutomationPointChanged`). Pure.
+fn track_automation_lane_mut(
+    track: &mut model::Track,
+    kind: timeline::AutomationLaneKind,
+) -> &mut Vec<model::AutomationPoint> {
+    let automation = track.automation.get_or_insert_with(|| model::TrackAutomation {
+        volume: None,
+        pan: None,
+        extra: BTreeMap::new(),
+    });
+    match kind {
+        timeline::AutomationLaneKind::Volume => automation.volume.get_or_insert_with(Vec::new),
+        timeline::AutomationLaneKind::Pan => automation.pan.get_or_insert_with(Vec::new),
+    }
+}
+
+/// Apply one final timeline automation-point change to the model
+/// tracks (T2640): replace the point nearest `previous.time_sec`
+/// (within `timeline::AUTOMATION_POINT_EPS_SEC`) with `current`, or
+/// insert `current` keeping the lane sorted by time — a point
+/// already within the epsilon of `current` is replaced instead of
+/// duplicated (the `crate::mixer::add_automation_point` protocol).
+/// A replaced point keeps its model `extra`; an inserted point gets
+/// an empty one. `current` is sanitized like
+/// `TimelineAutomationPoint::new` (value via the kind's
+/// `clamp_value`, `-0.0` time normalised) but a non-finite/negative
+/// time is refused (`false`, nothing created or changed). Returns
+/// whether the model lane changed. Pure.
+fn apply_automation_point_changed_to_tracks(
+    tracks: &mut [model::Track],
+    changed: timeline::AutomationPointChanged,
+) -> bool {
+    if !changed.current.time_sec.is_finite() || changed.current.time_sec < 0.0 {
+        return false;
+    }
+    let Some(track) = tracks.get_mut(changed.track) else {
+        return false;
+    };
+    let current_time = f64::from(changed.current.time_sec);
+    let current_time = if current_time == 0.0 {
+        0.0
+    } else {
+        current_time
+    };
+    let current_value = f64::from(changed.kind.clamp_value(changed.current.value));
+    let eps = f64::from(timeline::AUTOMATION_POINT_EPS_SEC);
+    let lane = track_automation_lane_mut(track, changed.kind);
+    if let Some(previous) = changed.previous {
+        let previous_time = f64::from(previous.time_sec);
+        let nearest = lane.iter().enumerate().min_by(|left, right| {
+            (left.1.time - previous_time)
+                .abs()
+                .total_cmp(&(right.1.time - previous_time).abs())
+        });
+        if let Some((index, point)) = nearest {
+            if (point.time - previous_time).abs() <= eps {
+                lane[index].time = current_time;
+                lane[index].value = current_value;
+                lane.sort_by(|a, b| a.time.total_cmp(&b.time));
+                return true;
+            }
+        }
+    }
+    // Added point (or the grabbed point is gone from the model):
+    // replace any point within the epsilon of the new time, else
+    // insert keeping the lane sorted by time.
+    let nearest = lane.iter().enumerate().min_by(|left, right| {
+        (left.1.time - current_time)
+            .abs()
+            .total_cmp(&(right.1.time - current_time).abs())
+    });
+    if let Some((index, point)) = nearest {
+        if (point.time - current_time).abs() <= eps {
+            lane[index].time = current_time;
+            lane[index].value = current_value;
+            lane.sort_by(|a, b| a.time.total_cmp(&b.time));
+            return true;
+        }
+    }
+    let index = lane.partition_point(|point| point.time < current_time);
+    lane.insert(
+        index,
+        model::AutomationPoint {
+            time: current_time,
+            value: current_value,
+            extra: BTreeMap::new(),
+        },
+    );
+    true
+}
+
+/// Apply one timeline automation-point deletion to the model tracks
+/// (T2640): remove the point nearest `removed.point.time_sec`
+/// (within `timeline::AUTOMATION_POINT_EPS_SEC`, the
+/// `crate::mixer::remove_automation_point` protocol). Never creates
+/// an automation object/lane just to delete from one; a non-finite
+/// query time is refused. Returns whether a point was removed.
+/// Pure.
+fn apply_automation_point_removed_from_tracks(
+    tracks: &mut [model::Track],
+    removed: timeline::AutomationPointRemoved,
+) -> bool {
+    if !removed.point.time_sec.is_finite() {
+        return false;
+    }
+    let Some(track) = tracks.get_mut(removed.track) else {
+        return false;
+    };
+    let lane = match removed.kind {
+        timeline::AutomationLaneKind::Volume => track
+            .automation
+            .as_mut()
+            .and_then(|automation| automation.volume.as_mut()),
+        timeline::AutomationLaneKind::Pan => track
+            .automation
+            .as_mut()
+            .and_then(|automation| automation.pan.as_mut()),
+    };
+    let Some(lane) = lane else {
+        return false;
+    };
+    let target = f64::from(removed.point.time_sec).max(0.0);
+    let eps = f64::from(timeline::AUTOMATION_POINT_EPS_SEC);
+    let nearest = lane.iter().enumerate().min_by(|left, right| {
+        (left.1.time - target)
+            .abs()
+            .total_cmp(&(right.1.time - target).abs())
+    });
+    match nearest {
+        Some((index, point)) if (point.time - target).abs() <= eps => {
+            lane.remove(index);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Model points for one restored timeline lane (T2640): the inverse
+/// narrowing of `timeline::automation_lanes_from_model_tracks`
+/// (`f32 -> f64`, empty per-point `extra` — the undo-mirror limit
+/// documented on `undo_automation_lanes`). Pure.
+fn model_automation_points_from_timeline(
+    points: &[timeline::TimelineAutomationPoint],
+) -> Vec<model::AutomationPoint> {
+    points
+        .iter()
+        .map(|point| model::AutomationPoint {
+            time: f64::from(point.time_sec),
+            value: f64::from(point.value),
+            extra: BTreeMap::new(),
+        })
+        .collect()
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -6358,6 +6531,7 @@ impl NativeEditorApp {
             markers_open: false,
             markers_last_snapshot: Vec::new(),
             undo_markers: Rc::new(RefCell::new(Vec::new())),
+            undo_automation_lanes: Rc::new(RefCell::new(Vec::new())),
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_track: None,
             transitions_open: false,
@@ -9099,6 +9273,8 @@ impl NativeEditorApp {
                 self.timeline_clips = self.undo_clips.borrow().clone();
                 // T2625: same marker-mirror restore as `do_undo`.
                 self.restore_markers_from_undo_mirror();
+                // T2640: same automation-lane-mirror restore.
+                self.restore_automation_lanes_from_undo_mirror();
                 // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
@@ -10156,6 +10332,255 @@ impl NativeEditorApp {
                 "Marker edits cannot be saved: no typed project open".to_string();
         }
         applied
+    }
+
+    /// Feed the timeline widget this frame's automation lanes from
+    /// the typed model (T2640): `timeline::TimelineState::
+    /// feed_automation_lanes_from_model` over the active project's
+    /// tracks, or an empty slice with no typed project (mirror-only
+    /// `blank()`), beside the peer/beat-marker feeds in `editor_ui`.
+    /// Expanded state (`TimelineState::automation_expanded`) is not
+    /// touched, so expanded lanes keep painting across feeds.
+    fn feed_timeline_automation_lanes(&mut self) {
+        let tracks: &[model::Track] = self
+            .project_file
+            .as_ref()
+            .map(|f| f.project.timeline.tracks.as_slice())
+            .unwrap_or(&[]);
+        self.timeline.feed_automation_lanes_from_model(tracks);
+    }
+
+    /// Sync the shared automation undo mirror from the typed model
+    /// (the `sync_undo_markers_from_panel` pattern; T2640): the
+    /// timeline lanes derived from the current tracks (empty with
+    /// no typed project). Seeded on rebuild and after every applied
+    /// final change, so clip-only undos restore as a no-op.
+    fn sync_undo_automation_lanes_from_model(&mut self) {
+        let lanes = self
+            .project_file
+            .as_ref()
+            .map(|f| timeline::automation_lanes_from_model_tracks(&f.project.timeline.tracks))
+            .unwrap_or_default();
+        *self.undo_automation_lanes.borrow_mut() = lanes;
+    }
+
+    /// Refresh the mixer volume lane for model `track` from the
+    /// model (T2640): translate through `mixer_bindings` to the
+    /// audio-only mixer row and replace its points with
+    /// `crate::mixer::model_volume_to_automation_offsets_with_base`
+    /// over the model volume lane, using the row's live fader gain
+    /// (`mixer_state.tracks[row].gain_db`) as the base the absolute
+    /// linear model values are offset against. Volume only: pan has
+    /// no mixer lane, and a track with no binding (non-audio, or no
+    /// mixer seeded) is skipped. Final changes only — the widget's
+    /// preview intents never reach this (see `editor_ui`).
+    fn refresh_mixer_automation_lane_from_model(&mut self, track: usize) {
+        let Some(row) = self
+            .mixer_bindings
+            .iter()
+            .position(|binding| binding.track_index == track)
+        else {
+            return;
+        };
+        let base_db = self
+            .mixer_state
+            .tracks
+            .get(row)
+            .map(|state| state.gain_db)
+            .unwrap_or_else(|| self.mixer_bindings[row].state.gain_db);
+        let points: Vec<model::AutomationPoint> = self
+            .project_file
+            .as_ref()
+            .and_then(|f| f.project.timeline.tracks.get(track))
+            .and_then(|t| t.automation.as_ref())
+            .and_then(|automation| automation.volume.clone())
+            .unwrap_or_default();
+        let offsets =
+            crate::mixer::model_volume_to_automation_offsets_with_base(&points, base_db);
+        *self.mixer_state.automation_for_mut(row) = offsets;
+    }
+
+    /// Copy the shared automation undo mirror back onto the typed
+    /// model after an undo/redo/history jump touched it (T2640, the
+    /// `restore_markers_from_undo_mirror` pattern): a no-op when the
+    /// mirror already equals the lanes derived from the model
+    /// (every clip-only undo). Only lanes that actually differ are
+    /// rewritten (see the mirror-limit docs on
+    /// `undo_automation_lanes`); an emptied automation object with
+    /// no `extra` collapses back to `None`. Differing volume lanes
+    /// refresh their mixer row, and the active sequence is flushed
+    /// to the store. Dirty is the caller's (`do_undo`/`do_redo`/
+    /// history jump already mark dirty).
+    fn restore_automation_lanes_from_undo_mirror(&mut self) {
+        let restored = self.undo_automation_lanes.borrow().clone();
+        let mut volume_tracks_changed: Vec<usize> = Vec::new();
+        let mut touched_any = false;
+        {
+            let Some(f) = self.project_file.as_mut() else {
+                return;
+            };
+            let current =
+                timeline::automation_lanes_from_model_tracks(&f.project.timeline.tracks);
+            if restored == current {
+                return;
+            }
+            for (track_index, track) in f.project.timeline.tracks.iter_mut().enumerate() {
+                let mut touched = false;
+                for kind in timeline::AutomationLaneKind::ALL {
+                    let now = timeline::automation_lane_for(&current, track_index, kind).cloned();
+                    let then =
+                        timeline::automation_lane_for(&restored, track_index, kind).cloned();
+                    if now == then {
+                        continue;
+                    }
+                    touched = true;
+                    if kind == timeline::AutomationLaneKind::Volume {
+                        volume_tracks_changed.push(track_index);
+                    }
+                    match kind {
+                        timeline::AutomationLaneKind::Volume => {
+                            let automation =
+                                track.automation.get_or_insert_with(|| {
+                                    model::TrackAutomation {
+                                        volume: None,
+                                        pan: None,
+                                        extra: BTreeMap::new(),
+                                    }
+                                });
+                            automation.volume =
+                                then.map(|lane| model_automation_points_from_timeline(&lane.points));
+                        }
+                        timeline::AutomationLaneKind::Pan => {
+                            let automation =
+                                track.automation.get_or_insert_with(|| {
+                                    model::TrackAutomation {
+                                        volume: None,
+                                        pan: None,
+                                        extra: BTreeMap::new(),
+                                    }
+                                });
+                            automation.pan =
+                                then.map(|lane| model_automation_points_from_timeline(&lane.points));
+                        }
+                    }
+                }
+                if touched {
+                    touched_any = true;
+                    let collapse = track.automation.as_ref().is_some_and(|automation| {
+                        automation.volume.is_none()
+                            && automation.pan.is_none()
+                            && automation.extra.is_empty()
+                    });
+                    if collapse {
+                        track.automation = None;
+                    }
+                }
+            }
+        }
+        if !touched_any {
+            return;
+        }
+        for track in volume_tracks_changed {
+            self.refresh_mixer_automation_lane_from_model(track);
+        }
+        self.sync_active_sequence_to_store();
+    }
+
+    /// Apply one final timeline automation-point change (T2640):
+    /// write it onto `Track.automation` (creating the
+    /// `TrackAutomation`/lane when absent, replacing the point near
+    /// `previous.time` or inserting `current` sorted — see
+    /// `apply_automation_point_changed_to_tracks`) BEFORE
+    /// `sync_active_sequence_to_store`/`mark_dirty` (the §0.2
+    /// order), push ONE `undo::SnapshotCommand` over the whole
+    /// derived lanes vec (`undo_automation_lanes`, the markers
+    /// pattern), and refresh the mixer lane for a volume change.
+    /// Returns `false` (no undo, no dirty) with no typed project, an
+    /// out-of-range track, or a change that leaves the derived
+    /// lanes identical. Previews never call this.
+    fn apply_timeline_automation_point_changed(
+        &mut self,
+        changed: timeline::AutomationPointChanged,
+    ) -> bool {
+        let (before, after) = {
+            let Some(f) = self.project_file.as_mut() else {
+                return false;
+            };
+            let tracks = &mut f.project.timeline.tracks;
+            if changed.track >= tracks.len() {
+                return false;
+            }
+            let before = timeline::automation_lanes_from_model_tracks(tracks);
+            if !apply_automation_point_changed_to_tracks(tracks, changed) {
+                return false;
+            }
+            let after = timeline::automation_lanes_from_model_tracks(tracks);
+            if before == after {
+                return false;
+            }
+            (before, after)
+        };
+        let label = match changed.previous {
+            None => format!("Add {} automation point", changed.kind.label()),
+            Some(_) => format!("Edit {} automation point", changed.kind.label()),
+        };
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_automation_lanes.clone(),
+            label,
+            &before,
+            &after,
+        )));
+        self.sync_undo_automation_lanes_from_model();
+        if changed.kind == timeline::AutomationLaneKind::Volume {
+            self.refresh_mixer_automation_lane_from_model(changed.track);
+        }
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        true
+    }
+
+    /// Apply one timeline automation-point deletion (T2640): remove
+    /// the point nearest the reported time from `Track.automation`
+    /// (see `apply_automation_point_removed_from_tracks`), then the
+    /// same one-snapshot undo + mixer refresh + store flush +
+    /// dirty sequence as `apply_timeline_automation_point_changed`.
+    /// Returns `false` (no undo, no dirty) with no typed project, an
+    /// out-of-range track, or no point inside the epsilon.
+    fn apply_timeline_automation_point_removed(
+        &mut self,
+        removed: timeline::AutomationPointRemoved,
+    ) -> bool {
+        let (before, after) = {
+            let Some(f) = self.project_file.as_mut() else {
+                return false;
+            };
+            let tracks = &mut f.project.timeline.tracks;
+            if removed.track >= tracks.len() {
+                return false;
+            }
+            let before = timeline::automation_lanes_from_model_tracks(tracks);
+            if !apply_automation_point_removed_from_tracks(tracks, removed) {
+                return false;
+            }
+            let after = timeline::automation_lanes_from_model_tracks(tracks);
+            if before == after {
+                return false;
+            }
+            (before, after)
+        };
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_automation_lanes.clone(),
+            format!("Delete {} automation point", removed.kind.label()),
+            &before,
+            &after,
+        )));
+        self.sync_undo_automation_lanes_from_model();
+        if removed.kind == timeline::AutomationLaneKind::Volume {
+            self.refresh_mixer_automation_lane_from_model(removed.track);
+        }
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        true
     }
 
     /// Markers panel (T757): toggled window hosting
@@ -18554,6 +18979,10 @@ impl NativeEditorApp {
         // T2625: the markers undo mirror resets with the panel (the
         // typed seed below re-syncs it in `rebuild_from_project`).
         *self.undo_markers.borrow_mut() = Vec::new();
+        // T2640: the automation undo mirror resets with the timeline
+        // state below (the typed seed re-syncs it in
+        // `rebuild_from_project`).
+        *self.undo_automation_lanes.borrow_mut() = Vec::new();
         // T1263 §A8.1: a collab session belongs to one project room,
         // and cloud share provenance is `None` there — drop both on
         // every project switch (rebuild is the single funnel).
@@ -18781,6 +19210,11 @@ impl NativeEditorApp {
         // panel (the `restore_markers_from_undo_mirror` no-op
         // guard). Outside the project borrow above (E0502).
         self.sync_undo_markers_from_panel();
+        // T2640: seed the automation undo mirror from the model the
+        // same way, so a clip-only undo leaves the mirror equal to
+        // the model (the `restore_automation_lanes_from_undo_mirror`
+        // no-op guard).
+        self.sync_undo_automation_lanes_from_model();
 
         let max_end = self
             .timeline_clips
@@ -23008,6 +23442,9 @@ impl NativeEditorApp {
             // T2625: a marker snapshot restores through its own
             // mirror (no-op for clip-only undos).
             self.restore_markers_from_undo_mirror();
+            // T2640: an automation snapshot restores through its
+            // own mirror the same way.
+            self.restore_automation_lanes_from_undo_mirror();
             // T1261 T4b: undo restores only the mirror; re-sync text
             // timings into the view + model so they cannot diverge.
             for idx in 0..self.timeline_clips.len() {
@@ -23028,6 +23465,8 @@ impl NativeEditorApp {
             self.timeline_clips = self.undo_clips.borrow().clone();
             // T2625: see `do_undo`.
             self.restore_markers_from_undo_mirror();
+            // T2640: see `do_undo`.
+            self.restore_automation_lanes_from_undo_mirror();
             // T1261 T4b: see `do_undo`.
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
@@ -24647,6 +25086,45 @@ impl NativeEditorApp {
                     {
                         self.add_track_from_header();
                     }
+                    // T2640: per-track automation-lane expand toggles
+                    // (`A<n>` chips), the app-side home until the
+                    // widget paints one itself: track headers paint
+                    // INSIDE `timeline.rs` (fixed M/S/Lock/Eye set —
+                    // `TimelineState::automation_expanded` docs: "this
+                    // widget paints no expand toggle of its own"), and
+                    // `timeline.rs` is outside this change's
+                    // confinement, so the toggles live here in the
+                    // timeline toolbar instead, calling
+                    // `toggle_automation_expanded` per model track.
+                    // Gated while any widget drag is in progress
+                    // (clip/transition/fade/automation point, read
+                    // from last frame's state before `timeline_ui`
+                    // consumes this frame's release), so a release
+                    // landing over a chip can never toggle mid-drag.
+                    // No typed project reads 0 tracks (no chips).
+                    let automation_toggle_gated = self.timeline.is_dragging()
+                        || self.timeline.is_dragging_automation_point()
+                        || self.timeline.is_dragging_transition_handle()
+                        || self.timeline.is_dragging_fade_handle();
+                    let automation_track_count = self
+                        .project_file
+                        .as_ref()
+                        .map(|p| p.project.timeline.tracks.len())
+                        .unwrap_or(0);
+                    for track in 0..automation_track_count {
+                        let expanded = self.timeline.automation_expanded_for(track);
+                        if ui
+                            .selectable_label(expanded, format!("A{}", track + 1))
+                            .on_hover_text(format!(
+                                "Show/hide automation lanes on track {}",
+                                track + 1
+                            ))
+                            .clicked()
+                            && !automation_toggle_gated
+                        {
+                            self.timeline.toggle_automation_expanded(track);
+                        }
+                    }
                 });
                 // T2318: floor the painted row count at the typed
                 // model's track count so a just-added clip-less track
@@ -24692,6 +25170,10 @@ impl NativeEditorApp {
                         .as_ref()
                         .and_then(|f| f.project.timeline.beat_markers.as_deref()),
                 );
+                // T2640: automation lanes paint from the typed
+                // carrier (empty slice with no typed project), beside
+                // the peer/beat feeds above.
+                self.feed_timeline_automation_lanes();
                 // T2329 (MIGRATION 3.6.4): pass the seeded track's
                 // transition zones into the widget so they paint on
                 // the timeline instead of being invisible between
@@ -24809,6 +25291,29 @@ impl NativeEditorApp {
                     &cuts_before,
                     Some(changed.track),
                 );
+            }
+        }
+        // T2640: a finished automation-point drag (or a discrete
+        // lane click) lands its final point on the typed track;
+        // a deletion removes its point. Previews
+        // (`preview_automation_point_changed`) are intentionally
+        // ignored here — the widget already repaints the live point
+        // from its sanitized lane copy, and the mixer lane refreshes
+        // on this final form only (both in the apply fns).
+        if let Some(changed) = outcome.automation_point_changed {
+            if !self.apply_timeline_automation_point_changed(changed)
+                && self.project_file.is_none()
+            {
+                self.status_line =
+                    "Automation edits cannot be saved: no typed project open".to_string();
+            }
+        }
+        if let Some(removed) = outcome.automation_point_removed {
+            if !self.apply_timeline_automation_point_removed(removed)
+                && self.project_file.is_none()
+            {
+                self.status_line =
+                    "Automation edits cannot be saved: no typed project open".to_string();
             }
         }
         // The slice timeline widget reports Delete but leaves removal
@@ -44065,6 +44570,301 @@ mod tests {
         assert_eq!(app.markers_panel.markers.len(), 1, "redo re-deletes in the panel");
         let project = &app.project_file.as_ref().expect("typed").project;
         assert_eq!(project.timeline.markers.len(), 1, "redo re-deletes in the model");
+    }
+
+    /// Clone of one model automation lane for assertions (T2640).
+    fn t2640_model_automation_lane(
+        app: &NativeEditorApp,
+        track: usize,
+        volume: bool,
+    ) -> Option<Vec<model::AutomationPoint>> {
+        let automation = model_track(app, track).automation.as_ref()?;
+        if volume {
+            automation.volume.clone()
+        } else {
+            automation.pan.clone()
+        }
+    }
+
+    #[test]
+    fn timeline_automation_feed_populates_lanes_from_model_fixture() {
+        // T2640: the app feed (the exact call `editor_ui` makes
+        // beside the peer/beat feeds) populates the widget lanes
+        // from the typed tracks, keyed by model track index.
+        let mut app = app_with_header_tracks();
+        {
+            let track = &mut app.project_file.as_mut().expect("typed").project.timeline.tracks[1];
+            track.automation = Some(model::TrackAutomation {
+                volume: Some(vec![
+                    model::AutomationPoint {
+                        time: 0.5,
+                        value: 1.0,
+                        extra: Default::default(),
+                    },
+                    model::AutomationPoint {
+                        time: 2.0,
+                        value: 0.5,
+                        extra: Default::default(),
+                    },
+                ]),
+                pan: Some(vec![model::AutomationPoint {
+                    time: 1.0,
+                    value: -0.5,
+                    extra: Default::default(),
+                }]),
+                extra: Default::default(),
+            });
+        }
+        app.feed_timeline_automation_lanes();
+        assert_eq!(
+            app.timeline.automation_lanes,
+            vec![
+                timeline::TimelineAutomationLane {
+                    track: 1,
+                    kind: timeline::AutomationLaneKind::Volume,
+                    points: vec![
+                        timeline::TimelineAutomationPoint {
+                            time_sec: 0.5,
+                            value: 1.0,
+                        },
+                        timeline::TimelineAutomationPoint {
+                            time_sec: 2.0,
+                            value: 0.5,
+                        },
+                    ],
+                },
+                timeline::TimelineAutomationLane {
+                    track: 1,
+                    kind: timeline::AutomationLaneKind::Pan,
+                    points: vec![timeline::TimelineAutomationPoint {
+                        time_sec: 1.0,
+                        value: -0.5,
+                    }],
+                },
+            ]
+        );
+        assert!(!app.dirty, "feed + seed never dirty the project");
+    }
+
+    #[test]
+    fn timeline_automation_apply_writes_add_move_delete_and_undoes() {
+        // T2640: final intents write sorted model points (move
+        // replaces near `previous`, a lane click inserts), one undo
+        // snapshot per discrete change, undo/redo round-trips.
+        let mut app = app_with_header_tracks();
+        {
+            let track = &mut app.project_file.as_mut().expect("typed").project.timeline.tracks[1];
+            track.automation = Some(model::TrackAutomation {
+                volume: Some(vec![
+                    model::AutomationPoint {
+                        time: 0.5,
+                        value: 1.0,
+                        extra: Default::default(),
+                    },
+                    model::AutomationPoint {
+                        time: 2.0,
+                        value: 0.5,
+                        extra: Default::default(),
+                    },
+                ]),
+                pan: None,
+                extra: Default::default(),
+            });
+        }
+        app.sync_undo_automation_lanes_from_model();
+
+        // Move (0.5, 1.0) -> (3.0, 1.5): the lane re-sorts.
+        assert!(app.apply_timeline_automation_point_changed(
+            timeline::AutomationPointChanged {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Volume,
+                previous: Some(timeline::TimelineAutomationPoint {
+                    time_sec: 0.5,
+                    value: 1.0,
+                }),
+                current: timeline::TimelineAutomationPoint {
+                    time_sec: 3.0,
+                    value: 1.5,
+                },
+            }
+        ));
+        assert!(app.dirty, "final apply dirties after the model write");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Edit Volume automation point")
+        );
+        let points = t2640_model_automation_lane(&app, 1, true).expect("volume lane");
+        assert_eq!(points.len(), 2);
+        assert_eq!((points[0].time, points[0].value), (2.0, 0.5));
+        assert_eq!((points[1].time, points[1].value), (3.0, 1.5));
+
+        // Add a pan point by discrete click (`previous: None`)
+        // creates the lane; the volume lane is untouched.
+        assert!(app.apply_timeline_automation_point_changed(
+            timeline::AutomationPointChanged {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Pan,
+                previous: None,
+                current: timeline::TimelineAutomationPoint {
+                    time_sec: 1.0,
+                    value: -0.5,
+                },
+            }
+        ));
+        let pan = t2640_model_automation_lane(&app, 1, false).expect("pan lane");
+        assert_eq!(pan.len(), 1);
+        assert_eq!((pan[0].time, pan[0].value), (1.0, -0.5));
+        assert_eq!(
+            t2640_model_automation_lane(&app, 1, true).expect("volume lane").len(),
+            2
+        );
+
+        // Delete the (2.0, 0.5) volume point, then undo/redo it.
+        assert!(app.apply_timeline_automation_point_removed(
+            timeline::AutomationPointRemoved {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Volume,
+                point: timeline::TimelineAutomationPoint {
+                    time_sec: 2.0,
+                    value: 0.5,
+                },
+            }
+        ));
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Delete Volume automation point")
+        );
+        let points = t2640_model_automation_lane(&app, 1, true).expect("volume lane");
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].time, points[0].value), (3.0, 1.5));
+
+        app.do_undo();
+        assert_eq!(
+            t2640_model_automation_lane(&app, 1, true)
+                .expect("volume lane")
+                .len(),
+            2,
+            "undo restores the deleted point in the model"
+        );
+        app.do_redo();
+        assert_eq!(
+            t2640_model_automation_lane(&app, 1, true)
+                .expect("volume lane")
+                .len(),
+            1,
+            "redo re-deletes it"
+        );
+
+        // A removal outside the 1e-3 epsilon refuses without
+        // pushing an undo step.
+        let undo_len = app.undo_stack.undo_len();
+        assert!(!app.apply_timeline_automation_point_removed(
+            timeline::AutomationPointRemoved {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Volume,
+                point: timeline::TimelineAutomationPoint {
+                    time_sec: 3.0015,
+                    value: 1.5,
+                },
+            }
+        ));
+        assert_eq!(app.undo_stack.undo_len(), undo_len);
+    }
+
+    #[test]
+    fn timeline_automation_mixer_refresh_converts_with_base_and_undoes() {
+        // T2640: with no typed project the feed clears and final
+        // intents refuse; a volume apply refreshes the bound mixer
+        // row's dB-offset lane against the row fader as base, a pan
+        // apply leaves it alone, and undo clears it again.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline.automation_lanes = vec![timeline::TimelineAutomationLane {
+            track: 0,
+            kind: timeline::AutomationLaneKind::Volume,
+            points: vec![timeline::TimelineAutomationPoint {
+                time_sec: 1.0,
+                value: 2.0,
+            }],
+        }];
+        app.feed_timeline_automation_lanes();
+        assert!(
+            app.timeline.automation_lanes.is_empty(),
+            "no typed project feeds an empty slice"
+        );
+        assert!(!app.apply_timeline_automation_point_changed(
+            timeline::AutomationPointChanged {
+                track: 0,
+                kind: timeline::AutomationLaneKind::Volume,
+                previous: None,
+                current: timeline::TimelineAutomationPoint {
+                    time_sec: 1.0,
+                    value: 2.0,
+                },
+            }
+        ));
+
+        // Model track 1 is the sole audio track -> mixer row 0.
+        let mut app = app_with_header_tracks();
+        app.mixer_state.tracks[0].gain_db = -6.0206;
+        assert!(app.apply_timeline_automation_point_changed(
+            timeline::AutomationPointChanged {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Volume,
+                previous: None,
+                current: timeline::TimelineAutomationPoint {
+                    time_sec: 1.0,
+                    value: 2.0,
+                },
+            }
+        ));
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Add Volume automation point")
+        );
+        // Base -6.0206 dB: absolute 20*log10(2) = ~+6.0206 dB reads
+        // as a ~+12.0412 dB offset, clamped to the +12 dB ceiling
+        // (the plain unity-base conversion would read ~+6.02).
+        let lane = app.mixer_state.automation_for(0);
+        assert_eq!(lane.len(), 1);
+        assert_eq!(lane[0].time_sec, 1.0);
+        assert!(
+            (lane[0].value_db - 12.0).abs() < 1e-6,
+            "offset clamped at +12 dB, got {}",
+            lane[0].value_db
+        );
+
+        // Pan has no mixer lane: applying one changes no mixer row.
+        assert!(app.apply_timeline_automation_point_changed(
+            timeline::AutomationPointChanged {
+                track: 1,
+                kind: timeline::AutomationLaneKind::Pan,
+                previous: None,
+                current: timeline::TimelineAutomationPoint {
+                    time_sec: 1.0,
+                    value: -0.5,
+                },
+            }
+        ));
+        assert_eq!(app.mixer_state.automation_for(0).len(), 1);
+
+        app.do_undo();
+        assert!(
+            t2640_model_automation_lane(&app, 1, false).is_none(),
+            "undo removes the pan lane"
+        );
+        assert!(
+            t2640_model_automation_lane(&app, 1, true).is_some(),
+            "the volume lane survives the pan undo"
+        );
+        app.do_undo();
+        assert!(
+            app.mixer_state.automation_for(0).is_empty(),
+            "undo refreshes the emptied mixer lane"
+        );
+        assert!(
+            model_track(&app, 1).automation.is_none(),
+            "undo collapses the emptied automation object"
+        );
     }
 
     #[test]
