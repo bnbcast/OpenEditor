@@ -29,6 +29,7 @@ pub mod multicam;
 pub mod color;
 pub mod crash;
 pub mod crop;
+pub mod ducking;
 pub mod effects;
 pub mod export;
 pub mod export_dialog;
