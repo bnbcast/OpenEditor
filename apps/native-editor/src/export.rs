@@ -183,7 +183,11 @@
 //! NOT threaded through [`NativeExportStages`] or
 //! [`run_native_export_with_options`] (their `burn_in_ass` plain
 //! path is unchanged); the export-queue path resolves the segment
-//! itself and selects these runners directly.
+//! itself and selects these runners directly. With overlay specs
+//! present the same composition splices onto the overlay graph's
+//! terminal `[vout]` instead, producing `[vfinal]` (T2587; see
+//! the two-track overlay paragraph below), while all-base argv
+//! stays byte-identical.
 //!
 //! Per-clip colour grading (T2565, MIGRATION 3.5.4 remainder): the
 //! project extractor carries each clip's persisted
@@ -233,10 +237,16 @@
 //! all-base argv stays byte-identical. Xfade joins combined with
 //! overlay specs, and transitions on either track of a two-track
 //! project, reject by name at extract (and in
-//! [`build_xfade_export_args`]); overlay specs combined with the
-//! LUT / caption-burn-in terminal segments likewise reject by name
-//! (those builders splice onto the concat `[v]` label, which the
-//! overlay graph does not emit). Three or more visible visual
+//! [`build_xfade_export_args`]) -- that reject is unchanged, so an
+//! active-join xfade builder never reaches the terminal segments.
+//! Overlay specs combined with the LUT / caption-burn-in terminal
+//! segments compose on the overlay terminal (T2587): the segments
+//! splice onto `[vout]` (the fold's output) producing `[vfinal]`
+//! (`[vout]<lut>[vlut];[vlut]subtitles=...[vfinal]`, or the
+//! single-segment shapes onto `[vfinal]`) with `-map [vfinal]`,
+//! LUT before subtitles exactly as on the `[v]` path; the
+//! xfade-delegated builders reach this through their inactive-joins
+//! concat delegation. Three or more visible visual
 //! tracks still reject with the legacy multi-track error, as do
 //! two-track projects through the base/ranged entries. Audio is
 //! unchanged: the same delegated mixdown extraction as the
@@ -3844,7 +3854,11 @@ pub fn build_xfade_export_args(
 /// verbatim, before any argv is built) and a single
 /// `;[v]subtitles=<escaped>[vout]` segment is appended LAST to the
 /// one `-filter_complex` element, with the output map switched
-/// from `[v]` to `[vout]`, e.g. for two clips:
+/// from `[v]` to `[vout]`, e.g. for two clips. With overlay specs
+/// present the graph instead terminates at the overlay fold's
+/// `[vout]`, so the segment splices onto `[vout]` producing
+/// `[vfinal]` (`;[vout]subtitles=<escaped>[vfinal]`, `-map
+/// [vfinal]`; T2587) -- see [`terminal_segment_labels`].
 ///
 /// ```text
 /// ...;[v0][v1]concat=n=2:v=1:a=0[v];[v]subtitles='/tmp/captions.ass'[vout]
@@ -3879,41 +3893,39 @@ pub fn build_concat_export_args_with_burnin(
     let Some(burn_in_ass) = burn_in_ass else {
         return build_concat_export_args(clips, output);
     };
-    // T2576: the surgery splices onto `[v]`, which an overlay graph
-    // does not emit -- reject by name instead of misbuilding it.
-    reject_overlay_for_terminal_segment(clips, "caption burn-in")?;
     // Escape before building any argv: an unrepresentable path is a
     // named Err here, never a corrupt filtergraph at spawn time.
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
     let mut args = build_concat_export_args(clips, output)?;
-    apply_burnin_to_export_args(&mut args, &escaped)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
     Ok(args)
 }
 
-/// Named reject for overlay specs reaching a terminal-segment
-/// builder (T2576): the LUT/burn-in surgery below splices onto the
-/// `[v]` label, but an overlay graph terminates at `[vout]` (its
-/// `[vbase]` base is consumed by the overlay fold), so splicing
-/// would reference a label that does not exist. `what` names the
-/// segment family for the error. `None`/identity compositions never
-/// call this (they delegate to the plain builders, overlay specs
-/// included).
-fn reject_overlay_for_terminal_segment(
-    clips: &[ExportClipSpec],
-    what: &str,
-) -> Result<(), String> {
-    if let Some(index) = clips
-        .iter()
-        .position(|clip| clip.role == ClipRole::Overlay)
-    {
-        return Err(format!(
-            "clips[{index}] is an overlay spec: overlay compositing cannot be \
-             combined with {what} yet (the overlay graph terminates at [vout], \
-             not the [v] those segments splice onto; remove the second track \
-             or the segment)"
-        ));
+/// Terminal `(input, output)` labels for the LUT/burn-in surgery
+/// below, keyed on overlay presence (T2587): an all-base graph
+/// ends at `[v]` -- the concat node, a single clip's scale chain,
+/// or the xfade fold's final join -- and the legacy composition
+/// produces `[vout]`, byte-identical to before. An overlay graph
+/// never emits `[v]`: its base ends at `[vbase]` and the overlay
+/// fold (`[vbase][ov0]overlay=...[tmp0];[tmp0][ov1]overlay=...`
+/// with one overlay the fold is the single segment) ends at
+/// `[vout]`, the plain builder's `-map` target. `[vout]` is
+/// therefore already taken, so the terminal composition splices
+/// onto `[vout]` and produces `[vfinal]` (`-map [vfinal]`), LUT
+/// then subtitles in the same order as the legacy shapes. The
+/// `[vlut]` intermediate of the both-present composition collides
+/// with neither shape's labels (`v{index}`/`x{index}`/`vbase`/
+/// `ov{index}`/`tmp{index}`). Invalid spec shapes (overlay-first,
+/// interleaved roles, active-xfade overlay) never reach the
+/// splice: the plain builders reject them first and callers
+/// discard `args` on `Err`.
+fn terminal_segment_labels(clips: &[ExportClipSpec]) -> (&'static str, &'static str) {
+    if clips.iter().any(|clip| clip.role == ClipRole::Overlay) {
+        ("vout", "vfinal")
+    } else {
+        ("v", "vout")
     }
-    Ok(())
 }
 
 /// Append one post-terminal filter segment to a built concat/xfade
@@ -3966,62 +3978,83 @@ fn apply_segment_to_export_args(
     Ok(())
 }
 
-/// Append the post-`[v]` `subtitles` burn-in segment to a built
+/// Append the post-terminal `subtitles` burn-in segment to a built
 /// concat/xfade argv (T2462 extraction of the surgery
 /// [`build_concat_export_args_with_burnin`] used to inline, shared
 /// with [`build_xfade_export_args_with_burnin`]): the
-/// `-filter_complex` value gains `;[v]subtitles=<escaped>[vout]`
-/// LAST and the single `-map` switches from `[v]` to `[vout]`.
+/// `-filter_complex` value gains
+/// `;[{terminal_label}]subtitles=<escaped>[{final_label}]` LAST
+/// and the single `-map` switches to `[{final_label}]`.
 /// `escaped` is the already-escaped sidecar path. Thin
-/// specialization of [`apply_segment_to_export_args`] (`v` ->
-/// `subtitles=<escaped>` -> `vout`), so its argv -- graph suffix
-/// and `-map` value alike -- is byte-identical to the pre-T2551
-/// inline surgery the golden tests pin.
-fn apply_burnin_to_export_args(args: &mut Vec<OsString>, escaped: &str) -> Result<(), String> {
-    apply_segment_to_export_args(args, "v", &format!("subtitles={escaped}"), "vout")
+/// specialization of [`apply_segment_to_export_args`], so with the
+/// legacy labels (`v` -> `vout`, see [`terminal_segment_labels`])
+/// its argv -- graph suffix and `-map` value alike -- is
+/// byte-identical to the pre-T2551 inline surgery the golden
+/// tests pin; with overlay specs the labels are `vout` ->
+/// `vfinal` (T2587).
+fn apply_burnin_to_export_args(
+    args: &mut Vec<OsString>,
+    escaped: &str,
+    terminal_label: &str,
+    final_label: &str,
+) -> Result<(), String> {
+    apply_segment_to_export_args(
+        args,
+        terminal_label,
+        &format!("subtitles={escaped}"),
+        final_label,
+    )
 }
 
 /// Splice the optional LUT and burn-in segments onto a built
-/// concat/xfade argv's terminal `[v]` label, LUT first (T2551;
-/// shared by [`build_concat_export_args_with_lut_burnin`] and
-/// [`build_xfade_export_args_with_lut_burnin`], whose terminal
-/// label is `[v]` in every shape -- concat node, single-clip
-/// scale chain, or the xfade fold's final join). `lut_segment`
-/// is the pre-escaped segment verbatim (`None` is the identity
-/// case and splices nothing); `escaped_burn_in` is the
-/// already-escaped sidecar path. Compositions: neither ->
-/// untouched (builders delegate before calling, so this arm is
-/// only a defensive no-op); LUT only ->
+/// concat/xfade argv's terminal label, LUT first (T2551; shared
+/// by [`build_concat_export_args_with_lut_burnin`] and
+/// [`build_xfade_export_args_with_lut_burnin`]). The terminal
+/// label is a parameter (T2587): `[v]` in every all-base shape --
+/// concat node, single-clip scale chain, or the xfade fold's
+/// final join -- producing `[vout]`; `[vout]` when overlay specs
+/// are present -- the overlay fold's output, reached directly or
+/// through the xfade builders' inactive-joins concat delegation
+/// -- producing `[vfinal]` (see [`terminal_segment_labels`]).
+/// `lut_segment` is the pre-escaped segment verbatim (`None` is
+/// the identity case and splices nothing); `escaped_burn_in` is
+/// the already-escaped sidecar path. Compositions (legacy labels
+/// shown): neither -> untouched (builders delegate before
+/// calling, so this arm is only a defensive no-op); LUT only ->
 /// `;[v]<lut>[vout]`; burn-in only -> the exact
 /// [`apply_burnin_to_export_args`] segment; both ->
 /// `;[v]<lut>[vlut];[vlut]subtitles=<escaped>[vout]` (the
 /// intermediate `[vlut]` label collides with nothing: per-input
 /// labels are `[v{i}]`/`[x{i}]`, the fold terminal is `[v]`, and
-/// `[vout]` is reserved for the map target). Each splice also
-/// rewrites `-map`, so the both-present case ends mapped to
-/// `[vout]` with `subtitles` LAST.
+/// `[vout]` is reserved for the map target; on the overlay shape
+/// the same `[vlut]` intermediate sits between `[vout]` and
+/// `[vfinal]`). Each splice also rewrites `-map`, so the
+/// both-present case ends mapped to the final label with
+/// `subtitles` LAST.
 fn apply_lut_burnin_segments(
     args: &mut Vec<OsString>,
     lut_segment: Option<&str>,
     escaped_burn_in: Option<&str>,
+    terminal_label: &str,
+    final_label: &str,
 ) -> Result<(), String> {
     match (lut_segment, escaped_burn_in) {
         (None, None) => Ok(()),
         (Some(lut_segment), None) => {
-            apply_segment_to_export_args(args, "v", lut_segment, "vout")
+            apply_segment_to_export_args(args, terminal_label, lut_segment, final_label)
         }
         (None, Some(escaped_burn_in)) => {
-            apply_burnin_to_export_args(args, escaped_burn_in)
+            apply_burnin_to_export_args(args, escaped_burn_in, terminal_label, final_label)
         }
         (Some(lut_segment), Some(escaped_burn_in)) => {
-            apply_segment_to_export_args(args, "v", lut_segment, "vlut")?;
+            apply_segment_to_export_args(args, terminal_label, lut_segment, "vlut")?;
             // Burn-in surgery retargeted at the LUT output: the
-            // `subtitles` segment reads `[vlut]`, not `[v]`.
+            // `subtitles` segment reads `[vlut]`, not the terminal.
             apply_segment_to_export_args(
                 args,
                 "vlut",
                 &format!("subtitles={escaped_burn_in}"),
-                "vout",
+                final_label,
             )
         }
     }
@@ -4035,8 +4068,13 @@ fn apply_lut_burnin_segments(
 /// built) and a single `;[v]subtitles=<escaped>[vout]` segment is
 /// appended LAST to the xfade graph, with `-map [vout]` — the
 /// `[v]` label is the fold's final join output, exactly as the
-/// concat builder's `[v]` is its concat output. Clip/join/output
-/// validation errors are exactly [`build_xfade_export_args`]'s.
+/// concat builder's `[v]` is its concat output. With overlay
+/// specs present and joins inactive the plain builder delegates
+/// to the overlay concat graph, so the segment splices onto its
+/// `[vout]` producing `[vfinal]` (T2587); with joins active the
+/// plain builder's overlay reject fires first (unchanged) and no
+/// splice happens. Clip/join/output validation errors are exactly
+/// [`build_xfade_export_args`]'s.
 pub fn build_xfade_export_args_with_burnin(
     clips: &[ExportClipSpec],
     joins: &[Option<XfadeJoin>],
@@ -4046,14 +4084,11 @@ pub fn build_xfade_export_args_with_burnin(
     let Some(burn_in_ass) = burn_in_ass else {
         return build_xfade_export_args(clips, joins, output);
     };
-    // T2576: same `[v]`-terminal limitation as the concat variant
-    // (an inactive-joins delegation would land on the overlay
-    // graph's `[vout]` terminal here).
-    reject_overlay_for_terminal_segment(clips, "caption burn-in")?;
     // Escape before building any argv, as in the concat variant.
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
     let mut args = build_xfade_export_args(clips, joins, output)?;
-    apply_burnin_to_export_args(&mut args, &escaped)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
     Ok(args)
 }
 
@@ -4063,7 +4098,7 @@ pub fn build_xfade_export_args_with_burnin(
 /// [`build_concat_export_args_with_burnin`]).
 ///
 /// `lut_segment` is a complete, already-escaped filter segment
-/// spliced VERBATIM onto the post-concat `[v]` label -- in
+/// spliced VERBATIM onto the post-concat terminal label -- in
 /// practice the `lut3d=<escaped>` string from
 /// `crate::color::lut_export_filter_chain_for_path` at full
 /// strength; this builder never re-escapes, probes, or validates
@@ -4082,6 +4117,15 @@ pub fn build_xfade_export_args_with_burnin(
 ///   -- LUT BEFORE burn-in (matching preview order and burn-in's
 ///   subtitles-LAST rule), the intermediate `[vlut]` label
 ///   colliding with nothing, `-map [vout]`.
+///
+/// With overlay specs present the graph terminates at the overlay
+/// fold's `[vout]` instead (see [`terminal_segment_labels`]), and
+/// the same compositions splice onto `[vout]` producing
+/// `[vfinal]` (`-map [vfinal]`): LUT only
+/// `;[vout]<lut_segment>[vfinal]`, burn-in only
+/// `;[vout]subtitles=<escaped>[vfinal]`, both
+/// `;[vout]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vfinal]`
+/// (T2587).
 ///
 /// A single clip has no concat node (its scale chain labels `[v]`
 /// directly, as in the burn-in builder) and gets the same trailing
@@ -4114,11 +4158,15 @@ pub fn build_concat_export_args_with_lut_burnin(
     if lut_segment.is_none() && escaped_burn_in.is_none() {
         return build_concat_export_args(clips, output);
     }
-    // T2576: a real segment would splice onto `[v]`; see
-    // `reject_overlay_for_terminal_segment`.
-    reject_overlay_for_terminal_segment(clips, "the lut3d/burn-in terminal segments")?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
     let mut args = build_concat_export_args(clips, output)?;
-    apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
+    apply_lut_burnin_segments(
+        &mut args,
+        lut_segment,
+        escaped_burn_in.as_deref(),
+        terminal_label,
+        final_label,
+    )?;
     Ok(args)
 }
 
@@ -4135,7 +4183,13 @@ pub fn build_concat_export_args_with_lut_burnin(
 /// burn-in only is exactly
 /// [`build_xfade_export_args_with_burnin`]; both appends
 /// `;[v]<lut_segment>[vlut];[vlut]subtitles=<escaped>[vout]`
-/// (LUT before subtitles, `-map [vout]`). The segment contract,
+/// (LUT before subtitles, `-map [vout]`). With overlay specs
+/// present and joins inactive the plain builder delegates to the
+/// overlay concat graph, so the compositions splice onto its
+/// `[vout]` producing `[vfinal]` (`-map [vfinal]`, T2587) --
+/// exactly the concat builder's overlay argv; with joins active
+/// the plain builder's overlay reject fires first (unchanged) and
+/// no splice happens. The segment contract,
 /// escape-first `Err` precedence, and purity/probe assumptions
 /// are [`build_concat_export_args_with_lut_burnin`]'s; otherwise
 /// clip/join/output validation errors are exactly
@@ -4152,10 +4206,15 @@ pub fn build_xfade_export_args_with_lut_burnin(
     if lut_segment.is_none() && escaped_burn_in.is_none() {
         return build_xfade_export_args(clips, joins, output);
     }
-    // T2576: same `[v]`-terminal limitation as the concat variant.
-    reject_overlay_for_terminal_segment(clips, "the lut3d/burn-in terminal segments")?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
     let mut args = build_xfade_export_args(clips, joins, output)?;
-    apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
+    apply_lut_burnin_segments(
+        &mut args,
+        lut_segment,
+        escaped_burn_in.as_deref(),
+        terminal_label,
+        final_label,
+    )?;
     Ok(args)
 }
 
@@ -14219,32 +14278,219 @@ mod tests {
     }
 
     #[test]
-    fn build_concat_burnin_and_lut_terminal_builders_reject_overlay_named() {
+    fn build_concat_export_args_with_lut_burnin_overlay_lut_only_golden() {
+        // T2587 golden: the plain overlay graph (base `[vbase]`,
+        // fold into `[vout]`) plus `;[vout]<lut>[vfinal]` LAST --
+        // the LUT splices onto the fold output, never onto a
+        // `[v]` the overlay graph does not emit -- with
+        // `-map [vfinal]`.
         let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
         overlay.role = ClipRole::Overlay;
         let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
-
-        let err = build_concat_export_args_with_burnin(
+        let args = build_concat_export_args_with_lut_burnin(
             &clips,
-            Path::new("o.mp4"),
-            Some(Path::new("captions.ass")),
-        )
-        .expect_err("burn-in + overlay must fail");
-        assert!(err.contains("overlay") && err.contains("burn-in"), "{err}");
-
-        let err = build_concat_export_args_with_lut_burnin(
-            &clips,
-            Path::new("o.mp4"),
-            Some("lut3d=/tmp/grade.cube"),
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/grade.cube'"),
             None,
         )
-        .expect_err("LUT + overlay must fail");
-        assert!(err.contains("overlay"), "{err}");
+        .expect("overlay + LUT builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "ov.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout];[vout]lut3d='/tmp/grade.cube'[vfinal]",
+            "-map",
+            "[vfinal]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(str_args(&args), expected);
 
-        // Identity compositions still delegate and build the overlay graph.
-        assert!(build_concat_export_args_with_burnin(&clips, Path::new("o.mp4"), None).is_ok());
-        assert!(build_concat_export_args_with_lut_burnin(&clips, Path::new("o.mp4"), None, None)
-            .is_ok());
+        // Identity compositions still delegate and build the plain
+        // overlay graph byte-identically.
+        assert_eq!(
+            build_concat_export_args_with_lut_burnin(&clips, Path::new("joined.mp4"), None, None)
+                .expect("identity overlay builds"),
+            build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect("plain overlay builds")
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_with_lut_burnin_overlay_burnin_only_golden() {
+        // T2587 golden: burn-in only over an overlay graph splices
+        // `;[vout]subtitles=...[vfinal]` after the fold, `-map
+        // [vfinal]`. The burn-in-only builder reaches the exact
+        // same argv (the queue's burn-in-only arm selects it, so
+        // overlay burn-in does not depend on the LUT path).
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let args = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            None,
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("overlay + burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout];[vout]subtitles='/tmp/captions.ass'[vfinal]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vfinal]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert_eq!(
+            args,
+            build_concat_export_args_with_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("burn-in builder overlay builds")
+        );
+        // Identity burn-in still delegates to the plain overlay graph.
+        assert_eq!(
+            build_concat_export_args_with_burnin(&clips, Path::new("joined.mp4"), None)
+                .expect("identity burn-in overlay builds"),
+            build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect("plain overlay builds")
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_with_lut_burnin_overlay_both_orders_lut_before_subtitles() {
+        // T2587: both segments over an overlay graph compose as
+        // `[vout]<lut>[vlut]` then `[vlut]subtitles=...[vfinal]` --
+        // LUT after the overlay fold, subtitles LAST, `-map
+        // [vfinal]` (never `[vlut]`).
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let args = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Some("lut3d='/tmp/grade.cube'"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("overlay + LUT + burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout];[vout]lut3d='/tmp/grade.cube'[vlut];[vlut]subtitles='/tmp/captions.ass'[vfinal]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vfinal]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[vlut]"), "{}", a.join(" "));
+        let graph_pos = a
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .expect("-filter_complex present");
+        let graph = &a[graph_pos + 1];
+        let fold_pos = graph.find("[vout]").expect("overlay fold output present");
+        let lut_pos = graph.find("lut3d=").expect("LUT segment present");
+        let subtitles_pos = graph.find("subtitles=").expect("subtitles segment present");
+        assert!(
+            fold_pos < lut_pos && lut_pos < subtitles_pos,
+            "LUT must follow the overlay fold and precede subtitles: {graph}"
+        );
+    }
+
+    #[test]
+    fn build_xfade_export_args_with_lut_burnin_overlay_inactive_delegates_active_rejects() {
+        // T2587: with joins inactive (the padded all-`None` shape a
+        // two-track project carries) the xfade LUT/burn-in builders
+        // delegate through the concat overlay graph, so their argv
+        // is exactly the concat builders' `[vout] -> [vfinal]`
+        // composition. With a join active the plain builder's
+        // overlay reject still fires (unchanged) before any splice.
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let lut_segment = "lut3d='/tmp/grade.cube'";
+
+        assert_eq!(
+            build_xfade_export_args_with_lut_burnin(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("inactive joins + overlay + LUT/burn-in builds"),
+            build_concat_export_args_with_lut_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Some(lut_segment),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("concat overlay + LUT/burn-in builds")
+        );
+        assert_eq!(
+            build_xfade_export_args_with_burnin(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("inactive joins + overlay + burn-in builds"),
+            build_concat_export_args_with_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Some(Path::new("/tmp/captions.ass")),
+            )
+            .expect("concat overlay + burn-in builds")
+        );
+
+        let joins = [Some(XfadeJoin::at_cut(
+            1.0,
+            0.5,
+            crate::transitions::TransitionAlignment::Center,
+            "fade",
+        ))];
+        let err = build_xfade_export_args_with_lut_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(lut_segment),
+            None,
+        )
+        .expect_err("active joins + overlay + LUT must fail");
+        assert!(err.contains("overlay") && err.contains("xfade"), "{err}");
+        let err = build_xfade_export_args_with_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect_err("active joins + overlay + burn-in must fail");
+        assert!(err.contains("overlay") && err.contains("xfade"), "{err}");
     }
 
     #[test]
@@ -15225,11 +15471,14 @@ mod tests {
     }
 
     // --- LUT+burn-in builders: *_with_lut_burnin (T2551) ----------------
-    // The terminal label is `[v]` in every concat/xfade shape, so
-    // LUT splices there BEFORE any `subtitles` segment (which is
-    // retargeted at `[vlut]` when both are present); neither-argument
-    // calls delegate to the plain builders byte-identically and
-    // burn-in-only calls reproduce the burn-in builders' argv.
+    // The terminal label is `[v]` in every all-base concat/xfade
+    // shape, so LUT splices there BEFORE any `subtitles` segment
+    // (which is retargeted at `[vlut]` when both are present);
+    // neither-argument calls delegate to the plain builders
+    // byte-identically and burn-in-only calls reproduce the
+    // burn-in builders' argv. The overlay `[vout] -> [vfinal]`
+    // shapes are golden-tested with the overlay builders above
+    // (T2587).
 
     #[test]
     fn build_concat_export_args_with_lut_burnin_neither_delegates_and_burnin_only_matches() {

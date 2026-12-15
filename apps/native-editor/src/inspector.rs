@@ -4362,6 +4362,11 @@ pub struct LoudnessProps {
     /// itself beyond the button click, and preserved by
     /// [`sanitize_loudness_props`] / [`ClipPropsView::sanitize`].
     pub measure_requested: bool,
+    /// One-shot normalize request set by the section's Normalize
+    /// button: the app host clears it and applies the planned gain
+    /// to the selected clip (T2586). Same lifecycle as
+    /// [`measure_requested`](Self::measure_requested).
+    pub normalize_requested: bool,
 }
 
 impl Default for LoudnessProps {
@@ -4378,6 +4383,7 @@ impl Default for LoudnessProps {
             target_lufs: DEFAULT_TARGET_LUFS,
             custom_target: false,
             measure_requested: false,
+            normalize_requested: false,
         }
     }
 }
@@ -4411,6 +4417,7 @@ impl LoudnessProps {
             target_lufs,
             custom_target: false,
             measure_requested: false,
+            normalize_requested: false,
         };
         props.sanitize();
         props
@@ -4578,6 +4585,9 @@ fn show_loudness_controls(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
 
     if ui.button("Measure loudness").clicked() {
         loudness.measure_requested = true;
+    }
+    if ui.button("Normalize loudness").clicked() {
+        loudness.normalize_requested = true;
     }
     ui.label(egui::RichText::new(LOUDNESS_APPLY_NOTE).small().weak());
 }
@@ -11469,6 +11479,7 @@ mod tests {
             target_lufs: 42.0,
             custom_target: true,
             measure_requested: true,
+            normalize_requested: false,
         });
         view.sanitize();
         let props = view.loudness.expect("snapshot stays Some");
@@ -11504,6 +11515,7 @@ mod tests {
             target_lufs: -23.0,
             custom_target: false,
             measure_requested: true,
+            normalize_requested: false,
         });
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
         assert!(!has_unsynced_changes(&view, &clip));

@@ -1059,6 +1059,25 @@ fn version_row_summary(created_unix_secs: i64, clip_count: usize) -> String {
     )
 }
 
+/// Sidecar path for a project's named versions (T2588): appends
+/// `.versions.json` to the full project path —
+/// `<project>.versions.json`, e.g. `movie.oreel` ->
+/// `movie.oreel.versions.json`. Append semantics (the final
+/// extension is NOT replaced, unlike
+/// [`project_io::autosave_path_for`]): an extensionless `movie`
+/// becomes `movie.versions.json` and a dotted
+/// `archive.tar.oreel` becomes `archive.tar.oreel.versions.json`.
+/// This mirrors web `sidecarPathFor` (`${projectPath}.versions.json`,
+/// `apps/web/src/services/project-versions.ts`). App-local for this
+/// wave (confined to `app.rs`); the canonical sibling of
+/// `autosave_path_for` in `project_io.rs` is the follow-up home.
+/// Pure.
+fn versions_path_for(project_path: &std::path::Path) -> PathBuf {
+    let mut sidecar = project_path.as_os_str().to_owned();
+    sidecar.push(".versions.json");
+    PathBuf::from(sidecar)
+}
+
 /// One stable `c-…` clientId per app run (T1263 §A3; web parity
 /// `c-${uuid}`). Not a secret; time^pid entropy, std-only.
 fn collab_client_id() -> String {
@@ -2971,6 +2990,200 @@ fn decode_mono_f32(path: &std::path::Path, max_seconds: f64, rate: u32) -> Optio
     )
 }
 
+/// True-peak ceiling for native loudness normalization (T2586): the
+/// projected true peak after the planned gain is capped at `-1.0`
+/// dBTP. Native divergence from web (see [`plan_normalize_gain`]).
+const LOUDNESS_NORMALIZE_TP_CEILING_DBTP: f64 = -1.0;
+
+/// Web clip-volume ceiling (T2586): `MAX_CLIP_VOLUME = 4` in
+/// `packages/core/src/audio/loudness/clip-normalize.ts:4` (+12.04 dB
+/// over unity), enforced by the action validator on web and applied
+/// by `normalize_selected_clip_loudness` here.
+const LOUDNESS_NORMALIZE_MAX_CLIP_VOLUME: f64 = 4.0;
+
+/// Pure loudness-normalization gain plan (T2586): the gain in dB
+/// that lands a clip measured at `integrated_lufs` on `target_lufs`,
+/// capped so the projected true peak stays at or below
+/// [`LOUDNESS_NORMALIZE_TP_CEILING_DBTP`] (`-1.0` dBTP).
+///
+/// Web math (read-first): `normalizeClipLoudness`
+/// (`apps/web/src/services/loudness.ts:84-108`) measures the clip
+/// as it sounds, then `planClipNormalization`
+/// (`packages/core/src/audio/loudness/clip-normalize.ts:40-84`)
+/// plans `requestedGainDb = targetLufs - integrated` (`:55`),
+/// scales by `10^(requested/20)`, and clamps only against the
+/// +12 dB clip-volume ceiling `MAX_CLIP_VOLUME = 4` (`:61-64`,
+/// needs the current base volume, so that clamp lives in
+/// `normalize_selected_clip_loudness`, not here). Silence (a
+/// non-finite integrated reading) plans no action (`:45-54`) —
+/// mirrored here by returning `0.0`.
+///
+/// Divergence (deliberate): the web clip plan does NOT clamp by
+/// true peak — it reports `resultingTruePeakDb` and the inspector
+/// merely warns when it exceeds `-1` dBTP
+/// (`PrimaryAudioProperties.tsx:188`). This fn additionally caps
+/// the gain at the `-1.0` dBTP headroom (the export
+/// `planNormalization` ceiling convention), so a hot clip can land
+/// below target instead of overshooting 0 dBTP. A non-finite
+/// `true_peak_dbtp` (unmeasured) applies no cap. `target_lufs` is
+/// clamped via [`inspector::clamp_target_lufs`] (`-40..=-5` LUFS,
+/// non-finite -> `-14`), matching the section's sanitize.
+pub(crate) fn plan_normalize_gain(
+    integrated_lufs: f64,
+    true_peak_dbtp: f64,
+    target_lufs: f64,
+) -> f64 {
+    if !integrated_lufs.is_finite() {
+        return 0.0;
+    }
+    let requested = inspector::clamp_target_lufs(target_lufs) - integrated_lufs;
+    if !true_peak_dbtp.is_finite() {
+        return requested;
+    }
+    let tp_headroom = LOUDNESS_NORMALIZE_TP_CEILING_DBTP - true_peak_dbtp;
+    requested.min(tp_headroom)
+}
+
+/// One loudness-measure job snapshot (T2586), cloned by value into
+/// the worker thread (the `TranscribeSource` precedent, T1293): the
+/// selected clip's source span `[start_sec, start_sec + span_sec]`
+/// in source-media seconds (`model::Clip` `in_point`/`out_point`,
+/// falling back to in-point + mirror duration), plus the scalar
+/// clip volume to bake into the decode when set.
+#[derive(Debug, Clone, PartialEq)]
+struct LoudnessMeasureJob {
+    path: PathBuf,
+    start_sec: f64,
+    span_sec: f64,
+    /// Scalar gain for the decode's `volume` filter: `Some(v)` only
+    /// when the clip has no volume-automation lane (the lane would
+    /// replace the scalar in playback, web `clip-normalize.ts:56-58`)
+    /// and `v` is finite, `>= 0` and `!= 1.0`. `None` decodes raw.
+    volume: Option<f64>,
+}
+
+/// Result of one loudness-measure worker (T2586): the clip identity
+/// captured at spawn (mirror index + typed model id, so the poll
+/// can drop a result whose selection/clip moved on — web's
+/// changed-while-measuring guard, `loudness.ts:93-98`) and the
+/// measured summary (`None` on any decode/measure failure).
+#[derive(Debug, Clone, PartialEq)]
+struct LoudnessMeasureOutcome {
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    stats: Option<editor_core::audio_probe::LoudnormStats>,
+}
+
+static LOUDNESS_WAV_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Unique temp WAV path for one loudness-measure job (T2586):
+/// `openreel-loudness-<pid>-<counter>.wav` under the OS temp dir,
+/// mirroring [`unique_whisper_wav_path`].
+fn unique_loudness_wav_path() -> PathBuf {
+    let n = LOUDNESS_WAV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "openreel-loudness-{}-{n}.wav",
+        std::process::id()
+    ))
+}
+
+/// Decode one clip span to a 48 kHz stereo temp WAV (T2586 worker
+/// leg): argv mirrors `waveform::decode_args` / [`decode_mono_f32`]
+/// (`-v error -protocol_whitelist file,pipe`, stdin/stderr nulled,
+/// `CREATE_NO_WINDOW` on Windows) with input-side `-ss <start>` and
+/// output-side `-t <span>` bounding the clip's source span, `-vn`
+/// (audio only), `-ac 2 -ar 48000`, and the scalar `volume` filter
+/// when the job carries one. Returns `true` only on a zero exit
+/// with a non-empty temp file. No timeout here (like
+/// [`decode_mono_f32`]'s collecting spawn): the `-t` cap bounds the
+/// decode to the clip span.
+fn decode_loudness_span_wav(
+    program: &std::path::Path,
+    job: &LoudnessMeasureJob,
+    temp_wav: &std::path::Path,
+) -> bool {
+    use std::process::{Command, Stdio};
+
+    if !job.path.is_file() || !job.span_sec.is_finite() || job.span_sec <= 0.0 {
+        return false;
+    }
+    let mut command = Command::new(program);
+    command
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-ss"])
+        .arg(job.start_sec.to_string())
+        .args(["-i"])
+        .arg(&job.path)
+        .args(["-t"])
+        .arg(job.span_sec.to_string())
+        .args(["-vn", "-ac", "2", "-ar", "48000"]);
+    if let Some(volume) = job.volume {
+        command.args(["-af"]).arg(format!("volume={volume}"));
+    }
+    command
+        .args(["-y"])
+        .arg(temp_wav)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like waveform's spawn: a console-less
+        // GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let decoded = matches!(command.output(), Ok(output) if output.status.success());
+    decoded
+        && temp_wav.is_file()
+        && std::fs::metadata(temp_wav).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// One loudness-measure job, run entirely off the UI thread
+/// (T2586): resolve ffmpeg via editor-core's
+/// `resolve_ffmpeg_program(None)` (the `media_pool::attach_loudness`
+/// fallback, `media_pool.rs:2936` — its timed loudnorm runner
+/// rejects a bare `"ffmpeg"` that only `PATH` could find, so a real
+/// path is resolved first), decode the clip span to `temp_wav`
+/// ([`decode_loudness_span_wav`]), then measure it with
+/// `measure_loudnorm_timed` under the duration-scaled loudnorm
+/// budget `attach_loudness` uses (`media_pool.rs:2847-2857`: 30 s +
+/// 6 s/media-minute clamped to the cap, env override applied). The
+/// temp WAV is deleted on EVERY path before returning; any failure
+/// yields `None` (the poll then leaves the readouts untouched).
+///
+/// Honest scope vs web `measureClipLoudness`
+/// (`project-loudness.ts:122-131`, an isolated offline mixdown of
+/// the clip as it sounds): this decodes the raw source span with
+/// only the scalar clip volume baked in — no fades, volume
+/// automation lane, clip/track/master effects, racks, speed retime
+/// or reversal are rendered. Integrated loudness of untouched
+/// content is tempo/reversal-invariant to first order, but fades
+/// and automation can move the reading.
+fn run_loudness_measure_job(
+    job: LoudnessMeasureJob,
+    temp_wav: PathBuf,
+) -> Option<editor_core::audio_probe::LoudnormStats> {
+    let result = (|| {
+        let program = editor_core::audio_probe::resolve_ffmpeg_program(None).ok()?;
+        if !decode_loudness_span_wav(&program, &job, &temp_wav) {
+            return None;
+        }
+        let timeout = editor_core::ffmpeg::effective_timeout(
+            editor_core::ffmpeg::scaled_timeout(
+                editor_core::ffmpeg::LOUDNORM_BASE_TIMEOUT,
+                editor_core::ffmpeg::LOUDNORM_PER_MEDIA_MINUTE,
+                Some(job.span_sec),
+                editor_core::ffmpeg::LOUDNORM_TIMEOUT_CAP,
+            ),
+            editor_core::ffmpeg::runner_timeout_override(),
+        );
+        editor_core::audio_probe::measure_loudnorm_timed(&program, &temp_wav, timeout).ok()
+    })();
+    let _ = std::fs::remove_file(&temp_wav);
+    result
+}
+
 /// One angle row of the multicam create-source dialog (T2525):
 /// the chosen media id (`None` until picked) plus the per-method
 /// sync evidence. `offset_sec` (manual offsets, shared time of
@@ -3961,9 +4174,14 @@ pub struct NativeEditorApp {
     /// NOT per-clip data: `model::Clip` has no versions field and
     /// the web `VersionsPanel`/`version-commands.ts` restore is
     /// project-level, so the section hosts in `history_window`,
-    /// not the inspector. Session-only: `TimelineClip` derives no
-    /// `Serialize`, so `NamedVersions::to_json` persistence is
-    /// unavailable for this clip type (`undo.rs` persistence docs).
+    /// not the inspector. Persisted (T2588): `TimelineClip` serde
+    /// (T2585) satisfies the `NamedVersions` bounds, so versions
+    /// live in the `<project>.versions.json` sidecar
+    /// (`versions_path_for`) — loaded on open, saved best-effort on
+    /// take/restore-safety/delete and on project save. A pathless
+    /// (never-saved) project keeps its versions in memory only
+    /// until the first save writes the sidecar beside the new
+    /// target.
     named_versions: undo::NamedVersions<timeline::TimelineClip>,
     /// Draft text of the Versions section's name input (blank =
     /// `default_version_name` on save, mirroring web
@@ -3976,6 +4194,16 @@ pub struct NativeEditorApp {
     waveform_peaks: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
     waveform_for: Option<PathBuf>,
+    /// Result channel of the in-flight loudness-measure worker
+    /// (T2586): `Some` while a job runs (single-flight), spawned by
+    /// `consume_loudness_measure_request` when the inspector
+    /// Loudness section's Measure button latches
+    /// `LoudnessProps::measure_requested`, drained by
+    /// `poll_loudness_measure` in `update()` (the `transcribe_rx`
+    /// pattern, T1293). The worker is detached; dropping this
+    /// receiver on a project rebuild makes its send fail silently
+    /// after it has deleted its temp WAV.
+    loudness_measure_rx: Option<std::sync::mpsc::Receiver<LoudnessMeasureOutcome>>,
     /// Async system-font loader receiver (T1651, MIGRATION 3.17.5):
     /// `Some` from [`Self::new`] until [`Self::poll_font`] consumes
     /// the single arrival in `update()` — registration, `None`, and
@@ -4631,6 +4859,8 @@ impl NativeEditorApp {
             waveform_peaks: Vec::new(),
             waveform_rx: None,
             waveform_for: None,
+            // T2586: no loudness measure in flight at construction.
+            loudness_measure_rx: None,
             font_rx: None,
             // T2323: disk-free seeds (see the field docs); `new`
             // overwrites the snapshot with the real stamp list.
@@ -7431,6 +7661,53 @@ impl NativeEditorApp {
         }
     }
 
+    /// Best-effort sidecar write for the named versions (T2588):
+    /// persist to the current project's `<project>.versions.json`
+    /// sidecar (`versions_path_for`) after a take/restore-safety/
+    /// delete mutation. Skipped when there is no non-empty current
+    /// project path (same extraction as `save_project_inner`'s
+    /// `existing`) or while the project is open read-only elsewhere
+    /// (`project_lock_readonly`). Failures land on `status_line`
+    /// only (via [`Self::persist_named_versions_to`]) — a sidecar
+    /// write error never blocks or undoes the edit itself.
+    fn persist_named_versions_best_effort(&mut self) {
+        if self.project_lock_readonly.is_some() {
+            return;
+        }
+        let Some(project_path) = self.project.as_ref().and_then(|p| {
+            if p.path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(p.path.clone())
+            }
+        }) else {
+            return;
+        };
+        self.persist_named_versions_to(&project_path);
+    }
+
+    /// Write the named versions to `project_path`'s sidecar,
+    /// best-effort (T2588): on error the failure is appended to
+    /// `status_line` and swallowed (returns nothing), so callers
+    /// never block on it. Ungated — callers own the gate (the
+    /// read-only/pathless checks for the take/restore/delete
+    /// triggers live in [`Self::persist_named_versions_best_effort`];
+    /// `save_project_inner` calls this only after its own lock gate
+    /// passed and the project write landed).
+    fn persist_named_versions_to(&mut self, project_path: &std::path::Path) {
+        if let Err(e) = self
+            .named_versions
+            .save_to_path(&versions_path_for(project_path))
+        {
+            if self.status_line.is_empty() {
+                self.status_line = format!("Could not save versions file: {e}");
+            } else {
+                self.status_line =
+                    format!("{} (could not save versions file: {e})", self.status_line);
+            }
+        }
+    }
+
     /// Save the live timeline as a named version (T2580, MIGRATION
     /// 3.4.15): web `saveNamedVersion` parity — a blank name falls
     /// back to `default_version_name(now_unix)`, the snapshot is
@@ -7462,6 +7739,9 @@ impl NativeEditorApp {
             .map(|version| version.name.clone())
             .unwrap_or_else(|| effective.to_string());
         self.status_line = format!("Version saved: {stored}");
+        // T2588: best-effort sidecar persist after the take (gated
+        // inside; failures only touch `status_line`).
+        self.persist_named_versions_best_effort();
         Ok(index)
     }
 
@@ -7527,6 +7807,12 @@ impl NativeEditorApp {
         }
         self.mark_dirty();
         self.status_line = format!("Version restored: {label}. Use Undo to go back.");
+        // T2588: best-effort sidecar persist for the safety take
+        // above (the restore itself does not mutate the version
+        // store). Placed after the status assignment so a failure
+        // appends to it instead of being overwritten; gated inside
+        // and never blocks the restore.
+        self.persist_named_versions_best_effort();
         true
     }
 
@@ -7546,6 +7832,9 @@ impl NativeEditorApp {
         }
         self.version_delete_confirm = None;
         self.status_line = format!("Version deleted: {label}");
+        // T2588: best-effort sidecar persist after the remove
+        // (gated inside; failures only touch `status_line`).
+        self.persist_named_versions_best_effort();
         true
     }
 
@@ -15824,6 +16113,10 @@ impl NativeEditorApp {
             value,
         ));
         self.rebuild_from_project();
+        // T2588: a brand-new (pathless) project starts with no named
+        // versions — drop the replaced project's store instead of
+        // leaking its versions into the new project.
+        self.named_versions = undo::NamedVersions::default();
         // T619/T1250 §5: a brand-new project exists only in memory (no
         // path on disk yet), so it counts as unsaved until the first
         // save. Routed through `mark_dirty` (the single funnel; no
@@ -15885,6 +16178,16 @@ impl NativeEditorApp {
                     }
                 }
                 self.rebuild_from_project();
+                // T2588: load this project's named versions from
+                // its `<project>.versions.json` sidecar. A missing
+                // sidecar loads as empty (`load_from_path`), and any
+                // load error falls back to empty via
+                // `unwrap_or_default` — either way the previous
+                // project's versions are cleared rather than leaked
+                // into the newly opened project.
+                self.named_versions =
+                    undo::NamedVersions::load_from_path(&versions_path_for(&path))
+                        .unwrap_or_default();
                 if !already_held {
                     // Assignment releases the old guard (design §7:
                     // after the new acquire outcome is known).
@@ -16032,6 +16335,10 @@ impl NativeEditorApp {
         // generated captions, whose panel was just reset above.
         self.transcribe_rx = None;
         self.captions_translate_rx = None;
+        // T2586: likewise drop any in-flight loudness measure (the
+        // detached worker still deletes its temp WAV; its send then
+        // fails silently).
+        self.loudness_measure_rx = None;
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -16586,6 +16893,16 @@ impl NativeEditorApp {
                     h.mark_saved();
                 }
                 self.status_line = format!("Saved {}", written.display());
+                // T2588: the project write landed, so write the
+                // named versions to the NEW target's sidecar (this
+                // is what carries versions taken while pathless —
+                // or under the old path on Save As — to the saved
+                // file). The lock gate above already passed (and
+                // adopted any probe guard), so no read-only gate
+                // applies here; a sidecar failure only appends to
+                // `status_line` and never turns this successful
+                // save into a failure.
+                self.persist_named_versions_to(&written);
                 true
             }
             Err(e) => {
@@ -17937,6 +18254,424 @@ impl NativeEditorApp {
         }
     }
 
+    /// Consume the Loudness section's Measure request (T2586):
+    /// when `inspector_props.loudness.measure_requested` is set
+    /// (the section's Measure button, `inspector.rs`), clear the
+    /// flag and spawn the single-flight loudness worker
+    /// ([`run_loudness_measure_job`]) over a by-value snapshot of
+    /// the selected clip's source span — the `start_transcribe_worker`
+    /// pattern (T1293). Called post-render at the inspector host,
+    /// beside the snapshot-compare write-back (the effects-site
+    /// ordering), so identity resolves on the clip the button was
+    /// clicked on. Returns whether a request was consumed.
+    ///
+    /// The flag is cleared in every consuming path (never re-armed
+    /// here): no selection / stale index is a silent no-op (the
+    /// section only exists on a seeded selection, so this is the
+    /// headless/test shape); a second request while one is in
+    /// flight reports so; a missing media file or a degenerate
+    /// span reports failure without spending a thread. The span
+    /// follows `transcribe_source` (T1293): model `in_point`
+    /// (finite, `>= 0`, else `0`) to model `out_point` (finite,
+    /// past the in-point, else in-point + mirror duration). The
+    /// scalar volume filter is baked in only with no
+    /// volume-automation lane (see [`LoudnessMeasureJob::volume`]),
+    /// so a measured readout is the clip segment as it sounds
+    /// w.r.t. that scalar gain — not web's full isolated mixdown
+    /// (see [`run_loudness_measure_job`] for the divergence list).
+    fn consume_loudness_measure_request(&mut self) -> bool {
+        let mut requested = false;
+        if let Some(loud) = self
+            .inspector_props
+            .as_mut()
+            .and_then(|props| props.loudness.as_mut())
+        {
+            requested = loud.measure_requested;
+            loud.measure_requested = false;
+        }
+        if !requested {
+            return false;
+        }
+        if self.loudness_measure_rx.is_some() {
+            self.status_line = "Loudness measure already in progress".to_string();
+            return true;
+        }
+        let Some(idx) = self.selected_clip else {
+            return true;
+        };
+        if idx >= self.timeline_clips.len() {
+            return true;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line =
+                "Loudness measure failed: clip media file not found".to_string();
+            return true;
+        };
+        let model_clip = self.selected_model_clip().cloned();
+        let in_point_sec = model_clip
+            .as_ref()
+            .map(|clip| clip.in_point)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0);
+        let mirror_duration = f64::from(self.timeline_clips[idx].duration_sec);
+        let source_out_sec = model_clip
+            .as_ref()
+            .map(|clip| clip.out_point)
+            .filter(|value| value.is_finite() && *value > in_point_sec)
+            .unwrap_or(in_point_sec + mirror_duration);
+        let span_sec = source_out_sec - in_point_sec;
+        if !(span_sec.is_finite() && span_sec > 0.0) {
+            self.status_line =
+                "Loudness measure failed: clip has no measurable span".to_string();
+            return true;
+        }
+        let volume = model_clip
+            .as_ref()
+            .and_then(|clip| {
+                let has_lane = clip
+                    .automation
+                    .as_ref()
+                    .and_then(|lane| lane.volume.as_ref())
+                    .map(|points| !points.is_empty())
+                    .unwrap_or(false);
+                if has_lane {
+                    None
+                } else {
+                    Some(clip.volume)
+                }
+            })
+            .filter(|value| value.is_finite() && *value >= 0.0 && *value != 1.0);
+        let job = LoudnessMeasureJob {
+            path,
+            start_sec: in_point_sec,
+            span_sec,
+            volume,
+        };
+        let model_clip_id = self.selected_model_clip_id();
+        let temp_wav = unique_loudness_wav_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("loudness-measure".to_string())
+            .spawn(move || {
+                let stats = run_loudness_measure_job(job, temp_wav);
+                let _ = tx.send(LoudnessMeasureOutcome {
+                    clip_index: idx,
+                    model_clip_id,
+                    stats,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.loudness_measure_rx = Some(rx); // handle dropped, pool-style
+                self.status_line = "Measuring loudness…".to_string();
+            }
+            Err(error) => {
+                self.status_line = format!(
+                    "Loudness measure failed: could not start worker thread: {error}"
+                );
+            }
+        }
+        true
+    }
+
+    /// Drain the loudness-measure worker (T2586), following the
+    /// `poll_transcribe` pattern: `Empty` keeps the receiver and
+    /// schedules a repaint; a terminal arrival clears it. A success
+    /// re-seeds the current view's readouts via
+    /// [`inspector::LoudnessProps::from_loudnorm_stats`] preserving
+    /// the view's target/custom selection (the constructor resets
+    /// both flags), but only when the selection still resolves to
+    /// the very clip measured — web's changed-while-measuring
+    /// refusal (`loudness.ts:93-98`), adapted to the measure-only
+    /// message. A failed measure leaves the readouts untouched and
+    /// reports web's `"Loudness could not be measured"` (the
+    /// `PrimaryAudioProperties.tsx` toast title).
+    fn poll_loudness_measure(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.loudness_measure_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let still_current = self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                if !still_current {
+                    self.status_line =
+                        "The clip changed while it was being measured. Run Measure loudness again."
+                            .to_string();
+                    return;
+                }
+                match outcome.stats {
+                    Some(stats) => {
+                        let mut status = None;
+                        if let Some(loud) = self
+                            .inspector_props
+                            .as_mut()
+                            .and_then(|props| props.loudness.as_mut())
+                        {
+                            let target = loud.target_lufs;
+                            let custom_target = loud.custom_target;
+                            *loud = inspector::LoudnessProps::from_loudnorm_stats(
+                                &stats, target,
+                            );
+                            loud.custom_target = custom_target;
+                            status = Some(format!(
+                                "Measured {:.1} LUFS (true peak {:.1} dBTP)",
+                                stats.input_i, stats.input_tp
+                            ));
+                        }
+                        if let Some(status) = status {
+                            self.status_line = status;
+                        }
+                    }
+                    None => {
+                        self.status_line = "Loudness could not be measured".to_string();
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.loudness_measure_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_line = "Loudness measure failed".to_string();
+            }
+        }
+    }
+
+    /// Normalize the selected clip's loudness to the Loudness
+    /// section's target (T2586): plan with [`plan_normalize_gain`]
+    /// from the view's measured readouts and apply the gain to the
+    /// typed clip as ONE undo step — web's `normalizeClipLoudness`
+    /// (measure-as-it-sounds, plan, single `audio/setVolume` /
+    /// automation action, `loudness.ts:84-108`). The inspector
+    /// Normalize button that invokes this is the STOP-reported
+    /// `inspector.rs` hunk (out of this slice's file confinement);
+    /// until it lands this helper is exercised by tests.
+    ///
+    /// Locked guard first, verbatim web: a locked owning track
+    /// (model `Track.locked` or the timeline widget lock mirror)
+    /// refuses with `The track "{name}" is locked. Unlock it to
+    /// normalize loudness.` (`loudness.ts:47`) — no write, no
+    /// dirty, no undo entry. Unmeasured (`integrated_lufs: None`)
+    /// and silent (non-finite integrated) refuse honestly
+    /// (web's `"Silent clip: nothing to normalize"`,
+    /// `PrimaryAudioProperties.tsx:180`); an identity plan (gain
+    /// already lands on target) is a no-op with no fake undo step.
+    ///
+    /// Application mirrors `planClipNormalization`
+    /// (`clip-normalize.ts:56-74`): a volume-automation lane is
+    /// scaled point-wise (each clamped to 4.0) instead of the
+    /// scalar volume; otherwise `clip.volume` becomes
+    /// `min(4.0, volume * scale)`. The base for the ceiling clamp
+    /// is the lane maximum / scalar volume. The inspector view's
+    /// scalar `volume` mirrors the scalar result (the lane case
+    /// leaves it, as web leaves `clip.volume`).
+    ///
+    /// Undo: one [`undo::SnapshotCommand`] over the timeline
+    /// mirror is executed (the multicam-cuts pattern) and the
+    /// project marked dirty after the model write (T1248 §0.2).
+    /// Honest limitation, same as `apply_inspector_to_model_clip`
+    /// (T1817): `timeline::TimelineClip` carries no volume field,
+    /// so that mirror snapshot records one history step but
+    /// undo/redo of it restores the mirror list only — it does not
+    /// itself revert the model gain. The measured readouts are
+    /// likewise left untouched (they describe the last measure;
+    /// the resulting loudness is reported in `status_line` in
+    /// web's format, `PrimaryAudioProperties.tsx:185-189`).
+    ///
+    /// Provenance assumption: the readouts must describe the clip
+    /// as it sounds. The Measure path guarantees that for the
+    /// scalar gain (see [`consume_loudness_measure_request`]); the
+    /// reconcile-time pool seed is whole-source-file raw stats
+    /// (no trim, no clip volume — see the T2582 seed in
+    /// `reconcile_inspector`), so normalizing straight from that
+    /// seed can land off target by the clip-volume/trim delta.
+    /// Returns `false` (no-op) with no selection, a stale index, an
+    /// ACTIVE multi-selection, no loudness snapshot, or no typed
+    /// model clip behind the selection.
+    pub(crate) fn normalize_selected_clip_loudness(&mut self) -> bool {
+        let Some(idx) = self.selected_clip else {
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            return false;
+        }
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            return false;
+        }
+        let (integrated_opt, true_peak_opt, target) = match self
+            .inspector_props
+            .as_ref()
+            .and_then(|props| props.loudness.as_ref())
+        {
+            Some(loud) => (loud.integrated_lufs, loud.true_peak_dbtp, loud.target_lufs),
+            None => return false,
+        };
+        let Some(integrated) = integrated_opt else {
+            self.status_line =
+                "Not measured: run Measure loudness first".to_string();
+            return false;
+        };
+        if !integrated.is_finite() {
+            self.status_line = "Silent clip: nothing to normalize".to_string();
+            return false;
+        }
+        let true_peak = true_peak_opt
+            .filter(|value| value.is_finite())
+            .unwrap_or(f64::NAN);
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            self.status_line =
+                "Loudness normalize: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Locked guard (web `loudness.ts:47` verbatim): the owning
+        // typed track, by the clip it contains; the timeline widget
+        // lock mirror for the same track index refuses too.
+        let owning_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == clip_id))
+                .map(|(track_idx, track)| (track_idx, track.name.clone(), track.locked))
+        });
+        let Some((track_idx, track_name, track_locked)) = owning_track else {
+            return false;
+        };
+        if track_locked || self.timeline.track_locked(track_idx) {
+            self.status_line = format!(
+                "The track \"{track_name}\" is locked. Unlock it to normalize loudness."
+            );
+            return false;
+        }
+        let gain_db = plan_normalize_gain(integrated, true_peak, target);
+        let before_timeline = self.timeline_clips.clone();
+        let mut applied_gain_db = 0.0;
+        let mut clamped = false;
+        let mut scalar_volume_after: Option<f64> = None;
+        let mut changed = false;
+        {
+            let Some(file) = self.project_file.as_mut() else {
+                return false;
+            };
+            let Some(clip) = file
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|track| track.clips.iter_mut())
+                .find(|clip| clip.id == clip_id)
+            else {
+                return false;
+            };
+            let has_lane = clip
+                .automation
+                .as_ref()
+                .and_then(|lane| lane.volume.as_ref())
+                .map(|points| !points.is_empty())
+                .unwrap_or(false);
+            let base = if has_lane {
+                clip.automation
+                    .as_ref()
+                    .and_then(|lane| lane.volume.as_ref())
+                    .map(|points| {
+                        points
+                            .iter()
+                            .map(|point| point.value)
+                            .filter(|value| value.is_finite())
+                            .fold(0.0_f64, f64::max)
+                    })
+                    .unwrap_or(0.0)
+            } else if clip.volume.is_finite() {
+                clip.volume
+            } else {
+                0.0
+            };
+            // Web ceiling (`clip-normalize.ts:61-64`): only a
+            // positive base can be clamped to `MAX_CLIP_VOLUME`.
+            let mut scale = 10f64.powf(gain_db / 20.0);
+            if base > 0.0 && base * scale > LOUDNESS_NORMALIZE_MAX_CLIP_VOLUME {
+                scale = LOUDNESS_NORMALIZE_MAX_CLIP_VOLUME / base;
+                clamped = true;
+            }
+            applied_gain_db = 20.0 * scale.log10();
+            if has_lane {
+                let points = clip
+                    .automation
+                    .as_mut()
+                    .and_then(|lane| lane.volume.as_mut());
+                if let Some(points) = points {
+                    for point in points.iter_mut() {
+                        if point.value.is_finite() {
+                            let scaled =
+                                (point.value * scale).min(LOUDNESS_NORMALIZE_MAX_CLIP_VOLUME);
+                            if scaled != point.value {
+                                point.value = scaled;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let old_volume = if clip.volume.is_finite() {
+                    clip.volume
+                } else {
+                    0.0
+                };
+                let new_volume =
+                    (old_volume * scale).min(LOUDNESS_NORMALIZE_MAX_CLIP_VOLUME);
+                scalar_volume_after = Some(new_volume);
+                if new_volume != old_volume {
+                    clip.volume = new_volume;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            self.status_line = format!(
+                "Already at {:.1} LUFS target",
+                inspector::clamp_target_lufs(target)
+            );
+            return false;
+        }
+        if let Some(volume) = scalar_volume_after {
+            if let Some(props) = self.inspector_props.as_mut() {
+                props.volume = volume as f32;
+            }
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Normalize loudness",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        let resulting_lufs = integrated + applied_gain_db;
+        let sign = if applied_gain_db >= 0.0 { "+" } else { "−" };
+        let mut status = format!(
+            "{integrated:.1} → {resulting_lufs:.1} LUFS ({sign}{:.1} dB)",
+            applied_gain_db.abs()
+        );
+        if clamped {
+            status.push_str(" · limited by +12 dB max");
+        }
+        if true_peak.is_finite() {
+            let resulting_true_peak = true_peak + applied_gain_db;
+            if resulting_true_peak > -1.0 {
+                status.push_str(&format!(" · peaks {resulting_true_peak:.1} dBTP"));
+            }
+        }
+        self.status_line = status;
+        true
+    }
+
     /// Drain the async font loader (T1651, MIGRATION 3.17.5),
     /// following the `poll_waveform` pattern: take the receiver out
     /// of `font_rx`, `try_recv` once, and restore it only while the
@@ -18980,6 +19715,7 @@ impl NativeEditorApp {
                     .and_then(|p| {
                         self.media_pool
                             .items()
+                            .iter()
                             .find(|it| it.path == p)
                             .map(|it| it.loudness.clone())
                     })
@@ -21227,6 +21963,29 @@ impl NativeEditorApp {
             }
             if inspector_before != self.inspector_props {
                 self.apply_inspector_to_model_clip();
+            }
+            // T2586: Loudness Measure-button request, consumed
+            // post-render at this snapshot-compare site (the
+            // effects write-back ordering): clears
+            // `measure_requested` and spawns the clip-segment
+            // loudnorm worker; the result re-seeds the readouts in
+            // `poll_loudness_measure` (update-top drain). No-op
+            // until the flag is latched.
+            self.consume_loudness_measure_request();
+            // T2586 follow-up: Normalize button request, consumed
+            // at the same post-render site (flag always cleared).
+            let normalize_requested = self
+                .inspector_props
+                .as_mut()
+                .and_then(|props| props.loudness.as_mut())
+                .map(|loud| {
+                    let requested = loud.normalize_requested;
+                    loud.normalize_requested = false;
+                    requested
+                })
+                .unwrap_or(false);
+            if normalize_requested {
+                self.normalize_selected_clip_loudness();
             }
         }
 
@@ -23971,6 +24730,11 @@ impl eframe::App for NativeEditorApp {
         // fallback too; a no-op once `font_rx` is consumed.
         self.poll_font(ctx);
         self.poll_waveform(ctx);
+        // T2586: loudness-measure results poll beside the waveform
+        // drain (re-seed the inspector readouts; lands while the
+        // inspector is closed too). The worker itself starts at
+        // the inspector host's post-render consume site.
+        self.poll_loudness_measure(ctx);
         // T1293: transcription results poll here (not inside
         // `transcript_window`) so they land while that window is
         // closed; the worker itself starts after the panel render.
@@ -25748,6 +26512,440 @@ mod tests {
             !app.apply_inspector_to_model_clip(),
             "in-sync view must not re-apply"
         );
+    }
+
+    /// Seed the fixture clip's loudness readouts (T2586): select
+    /// clip 0, reconcile (seeds the loudness snapshot), then stamp
+    /// the measured values onto the view.
+    fn seed_loudness_readouts(
+        app: &mut NativeEditorApp,
+        integrated: Option<f64>,
+        true_peak: Option<f64>,
+        target: f64,
+    ) {
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let loud = app
+            .inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .loudness
+            .as_mut()
+            .expect("loudness snapshot");
+        loud.integrated_lufs = integrated;
+        loud.true_peak_dbtp = true_peak;
+        loud.target_lufs = target;
+    }
+
+    #[test]
+    fn plan_normalize_gain_table() {
+        // T2586 pure plan: web requested gain (target - integrated),
+        // native -1.0 dBTP headroom cap (web clip plan has no TP
+        // clamp — see plan_normalize_gain docs), silent -> 0.
+        let near = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "gain {actual} != expected {expected}"
+            );
+        };
+        // Below target, headroom loose: full +12 dB.
+        near(plan_normalize_gain(-26.0, -20.0, -14.0), 12.0);
+        // Below target, TP clamp binds: headroom -1 - (-12) = 11
+        // (web's planClipNormalization would apply the full 12 and
+        // land at 0.0 dBTP — `loudness-meter.test.ts:225`).
+        near(plan_normalize_gain(-26.0, -12.0, -14.0), 11.0);
+        // Above target: turn down by the exact delta.
+        near(plan_normalize_gain(-10.0, -4.0, -14.0), -4.0);
+        // Above target with a hot true peak: the requested cut wins
+        // over the (smaller) headroom.
+        near(plan_normalize_gain(-8.0, 0.0, -14.0), -6.0);
+        // Identity at target with TP headroom to spare.
+        near(plan_normalize_gain(-14.0, -3.0, -14.0), 0.0);
+        // Identity integrated but TP already over the ceiling:
+        // the cap turns the clip down to -1.0 dBTP.
+        near(plan_normalize_gain(-14.0, 0.0, -14.0), -1.0);
+        // Silence / non-finite integrated: no gain (web silent).
+        near(plan_normalize_gain(f64::NEG_INFINITY, f64::NEG_INFINITY, -14.0), 0.0);
+        near(plan_normalize_gain(f64::NAN, -3.0, -14.0), 0.0);
+        // Unmeasured true peak: no TP cap.
+        near(plan_normalize_gain(-26.0, f64::NAN, -14.0), 12.0);
+        // Target clamped to the -40..=-5 band (inspector sanitize).
+        near(plan_normalize_gain(-26.0, -30.0, -100.0), -14.0);
+        near(plan_normalize_gain(-26.0, -30.0, f64::NAN), 12.0);
+    }
+
+    #[test]
+    fn loudness_measure_request_without_selection_clears_flag_only() {
+        // T2586: consuming with no selection is a no-op apart from
+        // clearing the latched flag — no worker, no status rewrite
+        // beyond construction defaults.
+        let mut app = app_with_inspector_model_clip();
+        let mut props = inspector::ClipProps::new(inspector::ClipKind::Video, "x".to_string());
+        props.loudness = Some(inspector::LoudnessProps {
+            measure_requested: true,
+            ..Default::default()
+        });
+        app.inspector_props = Some(props);
+        app.selected_clip = None;
+        assert!(app.consume_loudness_measure_request(), "request consumed");
+        let loud = app
+            .inspector_props
+            .as_ref()
+            .expect("view")
+            .loudness
+            .as_ref()
+            .expect("loudness snapshot");
+        assert!(!loud.measure_requested, "flag cleared");
+        assert!(app.loudness_measure_rx.is_none(), "no worker spawned");
+        assert!(
+            !app.consume_loudness_measure_request(),
+            "second consume finds no request"
+        );
+    }
+
+    #[test]
+    fn loudness_measure_request_without_media_spawns_nothing() {
+        // T2586: the fixture clip's media has no on-disk file, so
+        // the request is consumed (flag cleared) with an honest
+        // failure status and no worker thread.
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, None, None, -14.0);
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .loudness
+            .as_mut()
+            .expect("loudness snapshot")
+            .measure_requested = true;
+        assert!(app.consume_loudness_measure_request());
+        let loud = app
+            .inspector_props
+            .as_ref()
+            .expect("view")
+            .loudness
+            .as_ref()
+            .expect("loudness snapshot");
+        assert!(!loud.measure_requested, "flag cleared");
+        assert!(app.loudness_measure_rx.is_none(), "no worker spawned");
+        assert!(
+            app.status_line.contains("media file not found"),
+            "honest failure status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn poll_loudness_measure_applies_stats_and_drops_stale() {
+        // T2586: a worker arrival re-seeds readouts preserving
+        // target/custom; an arrival for a clip no longer selected
+        // is dropped (web changed-while-measuring guard).
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, Some(-30.0), Some(-9.0), -16.0);
+        {
+            let loud = app
+                .inspector_props
+                .as_mut()
+                .expect("seeded view")
+                .loudness
+                .as_mut()
+                .expect("loudness snapshot");
+            loud.custom_target = true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(LoudnessMeasureOutcome {
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            stats: Some(editor_core::audio_probe::LoudnormStats {
+                input_i: -18.5,
+                input_tp: -4.25,
+                input_lra: 7.0,
+                input_thresh: -28.0,
+                target_offset: 1.0,
+            }),
+        })
+        .expect("send outcome");
+        app.loudness_measure_rx = Some(rx);
+        app.poll_loudness_measure(&egui::Context::default());
+        let loud = app
+            .inspector_props
+            .as_ref()
+            .expect("view")
+            .loudness
+            .as_ref()
+            .expect("loudness snapshot");
+        assert_eq!(loud.integrated_lufs, Some(-18.5));
+        assert_eq!(loud.true_peak_dbtp, Some(-4.25));
+        assert_eq!(loud.loudness_range_lu, Some(7.0));
+        assert_eq!(loud.target_lufs, -16.0, "target preserved");
+        assert!(loud.custom_target, "custom selection preserved");
+        assert!(!loud.measure_requested);
+        assert!(app.loudness_measure_rx.is_none(), "receiver drained");
+        assert!(
+            app.status_line.contains("Measured -18.5 LUFS"),
+            "measure status: {}",
+            app.status_line
+        );
+        // Stale arrival: selection moved away while measuring.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(LoudnessMeasureOutcome {
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            stats: Some(editor_core::audio_probe::LoudnormStats {
+                input_i: -10.0,
+                input_tp: -1.0,
+                input_lra: 3.0,
+                input_thresh: -20.0,
+                target_offset: 0.0,
+            }),
+        })
+        .expect("send stale outcome");
+        app.loudness_measure_rx = Some(rx);
+        app.selected_clip = None;
+        app.poll_loudness_measure(&egui::Context::default());
+        let loud = app
+            .inspector_props
+            .as_ref()
+            .expect("view")
+            .loudness
+            .as_ref()
+            .expect("loudness snapshot");
+        assert_eq!(loud.integrated_lufs, Some(-18.5), "stale result dropped");
+        assert!(
+            app.status_line
+                .contains("changed while it was being measured"),
+            "stale status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn normalize_loudness_applies_gain_as_one_undo_step() {
+        // T2586: fixture volume 0.3, measured -26 LUFS / -20 dBTP,
+        // target -14 -> +12 dB -> 0.3 * 10^(12/20) ~= 1.1943, one
+        // undo step, dirty, inspector scalar mirrors the model.
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, Some(-26.0), Some(-20.0), -14.0);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(app.normalize_selected_clip_loudness());
+        let expected = 0.3 * 10f64.powf(12.0 / 20.0);
+        let model_volume = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume;
+        assert!(
+            (model_volume - expected).abs() < 1e-9,
+            "model volume {model_volume} != {expected}"
+        );
+        let view_volume = app.inspector_props.as_ref().expect("view").volume;
+        assert!(
+            (f64::from(view_volume) - expected).abs() < 1e-6,
+            "view volume {view_volume} mirrors model"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
+        assert!(app.dirty, "normalize dirties");
+        assert!(
+            app.status_line.contains("-26.0 → -14.0 LUFS (+12.0 dB)"),
+            "web-format status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn normalize_loudness_true_peak_cap_and_volume_ceiling() {
+        // T2586: TP cap binds (-26/-12 -> -14 plans +11, not web's
+        // +12); the +12 dB volume ceiling then clamps a huge ask.
+        let mut app = app_with_inspector_model_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume = 1.0;
+        seed_loudness_readouts(&mut app, Some(-26.0), Some(-12.0), -14.0);
+        assert!(app.normalize_selected_clip_loudness());
+        let volume = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume;
+        let expected = 10f64.powf(11.0 / 20.0);
+        assert!(
+            (volume - expected).abs() < 1e-9,
+            "TP-capped volume {volume} != {expected}"
+        );
+        assert!(
+            app.status_line.contains("-15.0 LUFS (+11.0 dB)"),
+            "TP-capped status: {}",
+            app.status_line
+        );
+        // Volume ceiling: -40 -> -14 asks +26 dB; 4.0x caps it.
+        let mut app = app_with_inspector_model_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume = 1.0;
+        seed_loudness_readouts(&mut app, Some(-40.0), Some(-30.0), -14.0);
+        assert!(app.normalize_selected_clip_loudness());
+        let volume = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume;
+        assert!((volume - 4.0).abs() < 1e-9, "ceiling volume {volume}");
+        assert!(
+            app.status_line.contains("limited by +12 dB max"),
+            "ceiling status: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1);
+    }
+
+    #[test]
+    fn normalize_loudness_refuses_locked_track_verbatim() {
+        // T2586 / web `loudness.ts:47`: locked owning track refuses
+        // with the exact message; nothing written, no undo step.
+        let mut app = app_with_inspector_model_clip();
+        {
+            let track = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0];
+            track.name = "Dialogue".to_string();
+            track.locked = true;
+        }
+        seed_loudness_readouts(&mut app, Some(-26.0), Some(-20.0), -14.0);
+        assert!(!app.normalize_selected_clip_loudness());
+        assert_eq!(
+            app.status_line,
+            "The track \"Dialogue\" is locked. Unlock it to normalize loudness."
+        );
+        let volume = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume;
+        assert_eq!(volume, 0.3, "locked clip volume untouched");
+        assert_eq!(app.undo_stack.undo_len(), 0, "no undo step recorded");
+    }
+
+    #[test]
+    fn normalize_loudness_refusals_unmeasured_silent_identity() {
+        // T2586: unmeasured, silent and already-on-target all
+        // refuse without a write or an undo step.
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, None, None, -14.0);
+        assert!(!app.normalize_selected_clip_loudness());
+        assert_eq!(app.status_line, "Not measured: run Measure loudness first");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, Some(f64::NEG_INFINITY), None, -14.0);
+        assert!(!app.normalize_selected_clip_loudness());
+        assert_eq!(app.status_line, "Silent clip: nothing to normalize");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        let mut app = app_with_inspector_model_clip();
+        seed_loudness_readouts(&mut app, Some(-14.0), Some(-3.0), -14.0);
+        assert!(!app.normalize_selected_clip_loudness());
+        assert!(
+            app.status_line.contains("Already at -14.0 LUFS target"),
+            "identity status: {}",
+            app.status_line
+        );
+        let volume = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .volume;
+        assert_eq!(volume, 0.3, "identity volume untouched");
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(!app.dirty, "identity normalize does not dirty");
+    }
+
+    #[test]
+    fn normalize_loudness_scales_automation_lane() {
+        // T2586 / web `clip-normalize.ts:66-73`: with a volume lane
+        // the lane scales (scalar volume untouched), one undo step.
+        let mut app = app_with_inspector_model_clip();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .automation = Some(model::ClipAutomation {
+            volume: Some(vec![
+                model::AutomationPoint {
+                    time: 0.0,
+                    value: 0.5,
+                    extra: Default::default(),
+                },
+                model::AutomationPoint {
+                    time: 2.0,
+                    value: 1.0,
+                    extra: Default::default(),
+                },
+            ]),
+            pan: None,
+            extra: Default::default(),
+        });
+        seed_loudness_readouts(&mut app, Some(-20.0), Some(-8.0), -23.0);
+        assert!(app.normalize_selected_clip_loudness());
+        let clip = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0]
+            .clone();
+        let scale = 10f64.powf(-3.0 / 20.0);
+        let points = clip
+            .automation
+            .as_ref()
+            .and_then(|lane| lane.volume.as_ref())
+            .expect("lane");
+        assert!((points[0].value - 0.5 * scale).abs() < 1e-9);
+        assert!((points[1].value - scale).abs() < 1e-9);
+        assert_eq!(clip.volume, 0.3, "scalar volume untouched with lane");
+        assert_eq!(
+            app.inspector_props.as_ref().expect("view").volume,
+            0.3,
+            "view scalar untouched with lane"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "one undo step");
     }
 
     /// Blank app rebuilt from a typed project with two clips on
@@ -36854,6 +38052,136 @@ mod tests {
         assert_eq!(app.version_delete_confirm, None);
         assert_eq!(app.status_line, "Version deleted: A");
         assert!(!app.dirty, "deleting a version is not a project edit");
+    }
+
+    #[test]
+    fn versions_path_for_appends_versions_json() {
+        // T2588: append semantics — the full project path gains
+        // `.versions.json` (extension NOT replaced, unlike
+        // `autosave_path_for`): plain, extensionless, and dotted
+        // names all keep their existing components verbatim.
+        assert_eq!(
+            versions_path_for(std::path::Path::new("movie.oreel")),
+            PathBuf::from("movie.oreel.versions.json")
+        );
+        assert_eq!(
+            versions_path_for(std::path::Path::new("dir/movie.oreel")),
+            PathBuf::from("dir/movie.oreel.versions.json")
+        );
+        assert_eq!(
+            versions_path_for(std::path::Path::new("movie")),
+            PathBuf::from("movie.versions.json")
+        );
+        assert_eq!(
+            versions_path_for(std::path::Path::new("dir/archive.tar.oreel")),
+            PathBuf::from("dir/archive.tar.oreel.versions.json")
+        );
+    }
+
+    #[test]
+    fn named_version_save_persists_sidecar_and_loads_back() {
+        // T2588: with a current project path, `save_named_version`
+        // best-effort persists the sidecar, and the real
+        // `NamedVersions::load_from_path` (the `undo.rs` T2075
+        // pattern) reads the `TimelineClip` versions back; a
+        // delete re-persists too, so the sidecar tracks storage.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2588-roundtrip-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("movie.oreel");
+        let sidecar = versions_path_for(&project_path);
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project = Some(project_io::ProjectModel::from_value(
+            project_path.clone(),
+            Value::Null,
+        ));
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            2.0,
+            3.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.save_named_version("Rough cut", 1_700_000_000)
+            .expect("named save succeeds");
+        assert!(sidecar.is_file(), "sidecar written at {}", sidecar.display());
+        assert_eq!(
+            app.status_line, "Version saved: Rough cut",
+            "a landed sidecar write leaves the success status alone"
+        );
+
+        let loaded =
+            undo::NamedVersions::<timeline::TimelineClip>::load_from_path(&sidecar)
+                .expect("sidecar loads");
+        assert_eq!(loaded.list_names(), ["Rough cut"]);
+        let stored = loaded.get(0).expect("loaded version 0");
+        assert_eq!(stored.created_unix_secs, 1_700_000_000);
+        assert_eq!(stored.clips, app.timeline_clips, "clips round-trip exactly");
+
+        assert!(app.delete_named_version(0));
+        let reloaded =
+            undo::NamedVersions::<timeline::TimelineClip>::load_from_path(&sidecar)
+                .expect("sidecar reloads after delete");
+        assert!(reloaded.is_empty(), "delete trigger re-persists the store");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_project_clears_previous_named_versions_when_sidecar_missing() {
+        // T2588: opening a project with no `<project>.versions.json`
+        // sidecar clears the previous project's versions (a missing
+        // sidecar loads as empty) instead of leaking them across.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2588-open-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("movie.oreel");
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        project_io::save_project_as(&file, &project_path).expect("seed project file");
+        assert!(
+            !versions_path_for(&project_path).exists(),
+            "fixture project has no versions sidecar"
+        );
+
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
+        let mut app = NativeEditorApp::blank(test_settings);
+        app.timeline_clips = vec![timeline::TimelineClip::new(
+            0,
+            0.0,
+            1.0,
+            "A",
+            egui::Color32::GRAY,
+        )];
+        app.save_named_version("Previous project", 1).unwrap();
+        assert_eq!(app.named_versions.list_names(), ["Previous project"]);
+
+        assert!(app.open_project_path(project_path));
+        assert!(
+            app.named_versions.is_empty(),
+            "missing sidecar clears the previous project's versions"
+        );
+
+        app.shutdown_autosave_worker();
+        app.project_lock = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

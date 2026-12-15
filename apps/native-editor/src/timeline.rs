@@ -387,6 +387,7 @@ use egui::{
     TextureId, Ui, Vec2, Visuals,
 };
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -462,6 +463,31 @@ const SPEED_RATE_EPSILON: f32 = 1e-6;
 // Clip model
 // ---------------------------------------------------------------------------
 
+/// Serialize a [`Color32`] as its premultiplied `[r, g, b, a]` byte
+/// array (the `color` field of [`TimelineClip`]): `Color32` has no
+/// serde impls in this build because egui's `serde` feature is off
+/// (the resolved `ecolor`/`epaint` crates carry no `serde`
+/// dependency), so the derive cannot go through the type itself.
+/// `to_array` / `from_rgba_premultiplied` are exact inverses —
+/// including alpha `0`, the additive colour — so the round-trip is
+/// lossless.
+fn serialize_timeline_clip_color<S>(color: &Color32, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    color.to_array().serialize(serializer)
+}
+
+/// Inverse of [`serialize_timeline_clip_color`]: read a
+/// premultiplied `[r, g, b, a]` byte array back into a [`Color32`].
+fn deserialize_timeline_clip_color<'de, D>(deserializer: D) -> Result<Color32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let [r, g, b, a] = <[u8; 4]>::deserialize(deserializer)?;
+    Ok(Color32::from_rgba_premultiplied(r, g, b, a))
+}
+
 /// One clip on the timeline: a coloured block on one track row.
 ///
 /// Times are `f32` seconds (see the module docs for the `f64` transport
@@ -475,10 +501,35 @@ const SPEED_RATE_EPSILON: f32 = 1e-6;
 /// `speed_rate` starts at `1.0`
 /// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]).
 ///
-/// This is a UI-side value type: it derives neither `Serialize` nor
-/// `Deserialize` (unlike the project model in `model.rs`), so the
-/// `peaks` field needs no serde skip/default handling.
-#[derive(Debug, Clone, PartialEq)]
+/// Serde (T2585): derives `Serialize`/`Deserialize` so
+/// `undo::NamedVersions<TimelineClip>` persistence
+/// (`to_json`/`from_json`/`save_to_path`/`load_from_path`, which
+/// need `C: Clone + Serialize + DeserializeOwned`) is available for
+/// the History window's named versions. There is no pre-existing
+/// wire format for this mirror type (it is not the `model.rs`
+/// project model, and its `keyframe_secs` are plain clip-local
+/// `f32` times — no keyframe enum types are stored here), so the
+/// JSON shape is simply the field names and values below, with two
+/// exceptions:
+///
+/// - `color` goes through `serialize_timeline_clip_color` /
+///   `deserialize_timeline_clip_color` as a premultiplied
+///   `[r, g, b, a]` byte array (see those fns for why the derive
+///   cannot go through `Color32` itself in this build).
+/// - `thumb` is `#[serde(skip)]` (see the field): a texture id is
+///   session/GPU state and does not round-trip across a restart.
+///   Round-trip equality therefore applies to clips whose `thumb`
+///   is `None`; a clip *with* a thumb deserializes with `thumb:
+///   None` (the caller re-attaches a live handle's id when
+///   painting).
+///
+/// Caveat: the `f32` fields serialize verbatim, and `serde_json`
+/// writes non-finite floats as `null`, which does not deserialize
+/// back into `f32`. Clips built via [`TimelineClip::new`] and the
+/// sanitizing builders are finite; `peaks`/`keyframe_secs` attached
+/// verbatim via `with_peaks`/`with_keyframes` round-trip only when
+/// their values are finite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineClip {
     /// Track row index (0-based from the top row under the ruler).
     pub track: usize,
@@ -488,7 +539,13 @@ pub struct TimelineClip {
     pub duration_sec: f32,
     /// Text painted inside the clip when it is wide enough.
     pub label: String,
-    /// Fill colour of the clip block.
+    /// Fill colour of the clip block. Serialized as a
+    /// premultiplied `[r, g, b, a]` byte array (see
+    /// `serialize_timeline_clip_color`); round-trips exactly.
+    #[serde(
+        serialize_with = "serialize_timeline_clip_color",
+        deserialize_with = "deserialize_timeline_clip_color"
+    )]
     pub color: Color32,
     /// Precomputed waveform peaks for the whole clip, at full-clip
     /// resolution (one amplitude per bucket, e.g. produced by
@@ -519,6 +576,20 @@ pub struct TimelineClip {
     /// strip then paints nothing. A [`TimelineClip`] also stores no
     /// per-frame filmstrip frames: the same texture repeats in every
     /// cell, like the whole-clip peaks approximation.
+    ///
+    /// Serde: `#[serde(skip)]` — omitted from any serialized form
+    /// and restored as `None` (the `Option` default). A
+    /// `TextureId` names a texture allocated in *this* session
+    /// (`Managed` ids are handed out by the running texture
+    /// manager; `User` ids are the caller's own), so persisting it
+    /// in a named version would restore a dangling or wrong
+    /// texture after a restart; the caller re-attaches a live
+    /// handle's id after a restore when it wants the filmstrip
+    /// back. (In this build it also has no serde impl — egui's
+    /// `serde` feature is off — but semantics, not availability,
+    /// is the reason for skipping: unlike `color`, there is no
+    /// lossless adapter worth having.)
+    #[serde(skip)]
     pub thumb: Option<TextureId>,
     /// Keyframe times for this clip, in **clip-local** seconds
     /// (`0.0` is the clip's first instant, `duration_sec` its end —
@@ -13060,6 +13131,66 @@ mod tests {
         let mut cleared = clip(0, 0.0, 1.0).with_peaks(vec![0.5]);
         cleared.peaks = None;
         assert_eq!(cleared.peaks, None);
+    }
+
+    // -- serde round-trip (T2585) ------------------------------------------
+
+    #[test]
+    fn timeline_clip_serde_round_trip_preserves_all_persisted_fields() {
+        // Every persisted field populated (peaks, keyframe times,
+        // link group, speed rate), with a non-opaque premultiplied
+        // colour so the alpha channel of the `[r, g, b, a]` colour
+        // adapter is exercised, not just `from_rgb`'s opaque 255.
+        let clip = TimelineClip::new(
+            2,
+            1.5,
+            4.25,
+            "Intro",
+            Color32::from_rgba_premultiplied(80, 140, 220, 200),
+        )
+        .with_peaks(vec![0.25, 0.5, 1.0])
+        .with_keyframes(vec![0.0, 1.5, 4.25])
+        .with_group_id("av-1")
+        .with_speed_rate(2.0);
+        assert_eq!(clip.thumb, None);
+
+        let json = serde_json::to_string(&clip).expect("serialize TimelineClip");
+        // Wire shape: colour as a byte array, `thumb` absent (skip).
+        assert!(
+            json.contains("\"color\":[80,140,220,200]"),
+            "colour wire shape: {json}"
+        );
+        assert!(!json.contains("\"thumb\""), "thumb must be skipped: {json}");
+
+        let restored: TimelineClip =
+            serde_json::from_str(&json).expect("deserialize TimelineClip");
+        assert_eq!(restored, clip);
+    }
+
+    #[test]
+    fn timeline_clip_serde_skips_thumb_and_round_trips_plain_clip() {
+        // The one lossy field: a clip carrying a filmstrip texture
+        // id serializes without it and deserializes with `None`
+        // (the `#[serde(skip)]` default) — the caller re-attaches
+        // a live handle's id after a restore. Everything else is
+        // untouched.
+        let with_thumb = clip(0, 0.0, 1.0).with_thumb(TextureId::User(7));
+        let json = serde_json::to_string(&with_thumb).expect("serialize clip with thumb");
+        assert!(!json.contains("\"thumb\""), "thumb must be skipped: {json}");
+        let restored: TimelineClip =
+            serde_json::from_str(&json).expect("deserialize clip with thumb");
+        assert_eq!(restored.thumb, None);
+        let mut expected = with_thumb.clone();
+        expected.thumb = None;
+        assert_eq!(restored, expected);
+
+        // A plain `new` clip (peaks/group `None`, keyframes empty,
+        // normal speed) also round-trips exactly.
+        let plain = clip(1, 2.0, 3.0);
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain clip");
+        let restored_plain: TimelineClip =
+            serde_json::from_str(&plain_json).expect("deserialize plain clip");
+        assert_eq!(restored_plain, plain);
     }
 
     #[test]

@@ -442,7 +442,9 @@ impl<C: Clone + Serialize + DeserializeOwned> NamedVersions<C> {
     /// note this propagation is by clip type, so e.g.
     /// `NamedVersions<TimelineClip>` gains persistence only once
     /// `TimelineClip` itself derives `Serialize`/`Deserialize`
-    /// (it does not yet — see `timeline.rs`).
+    /// — the bounds are satisfied since T2585 (`TimelineClip` in
+    /// `timeline.rs` now derives both, with a custom color adapter
+    /// and `thumb` skipped).
     pub fn to_json(&self) -> Result<String, String> {
         let file = NamedVersionsFile {
             versions: self.versions.clone(),
