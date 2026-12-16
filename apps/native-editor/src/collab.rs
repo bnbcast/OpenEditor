@@ -89,6 +89,22 @@
 //! and bounded auto-reconnect with exponential backoff (P2 partial,
 //! design §7); `wss://` and rename handling are still P2 (design §12).
 //!
+//! Outbound ops transport plumbing (T2865, T2817 slice 0): the
+//! session-level pending queue ([`CollabSession::submit_op`] /
+//! [`PendingOp`]), [`op_frame`] + [`CollabTransport::send_op`] over
+//! `WsCmd::Op` (non-coalesced, retained by the worker until joined,
+//! exactly like presence but FIFO), own-echo-as-ack classification
+//! ([`CollabEvent::OwnAck`], T2817 C1: never re-applied to the live
+//! doc by the session; the app applies it to its base in the next
+//! slice), `reject` parsing ([`parse_wire_message`] `Reject` ->
+//! [`CollabEvent::OpRejected`], C2: pending spliced, confirmed seq
+//! NOT advanced, resync flagged), and same-`opId` resend of pending
+//! ops on (re)join once a confirmed seq is known (C5; the server
+//! dedupes `opId+clientId`, `room-core.ts` submit). The app-side
+//! emitter (baseline/diff tick in `poll_collab`) is a later slice:
+//! nothing in `app.rs` submits ops yet, so this plumbing is
+//! shadow-only in production today.
+//!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
 //! ```ignore
@@ -119,7 +135,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::collab_ops::{SequencedOp, WireSnapshot};
+use crate::collab_ops::{seq_decision, SeqDecision, SequencedOp, WireOp, WireSnapshot};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -953,6 +969,45 @@ pub enum CollabEvent {
         /// The room has no project yet: wait, never send `init`.
         needs_init: bool,
     },
+    /// Our own submitted op came back sequenced (T2817 C1: the
+    /// server has no ack frame -- the broadcast echo IS the ack).
+    /// Produced by [`CollabSession::pump`] INSTEAD of a
+    /// [`CollabEvent::RemoteOp`] for the same frame (the session
+    /// splices the pending entry and advances the confirmed seq
+    /// on the contiguous case first; see
+    /// [`CollabSession::apply_event`]), so the app must never
+    /// apply it to the live document -- the next slice applies
+    /// `op` to its confirmed base only. `op_id`/`seq` duplicate
+    /// `op.op.op_id`/`op.seq` for convenience.
+    OwnAck {
+        /// The submitted op's id (`op.op_id`).
+        op_id: String,
+        /// Server-assigned sequence (`op.seq`).
+        seq: u64,
+        /// The full sequenced op, for the app's base application.
+        op: SequencedOp,
+    },
+    /// The server rejected one of our submitted ops (`reject`
+    /// frame, C2): the session has spliced it from the pending
+    /// queue WITHOUT advancing the confirmed seq and flagged
+    /// resync ([`CollabSession::resync_needed`]); the app rebuilds
+    /// its live doc from base + remaining pending and surfaces the
+    /// notice (next slice). `reason` is the wire `RejectReason`
+    /// (`conflict|locked|stale|readonly|invalid|not-ready`;
+    /// `""` when the frame carried none) and `detail` its text.
+    OpRejected {
+        /// The rejected op's id.
+        op_id: String,
+        /// Wire reject reason, sanitized (`""` when absent).
+        reason: String,
+        /// Wire reject detail, sanitized (`""` when absent).
+        detail: String,
+        /// `conflictSeq` when the server sent one.
+        conflict_seq: Option<u64>,
+        /// Raw `lockedBy` user object when sent (kept unflattened:
+        /// this module has no `CollabUser` type).
+        locked_by: Option<Value>,
+    },
 }
 
 /// The collaboration transport seam: connect/disconnect, poll for
@@ -965,6 +1020,36 @@ pub trait CollabTransport: Send {
     fn disconnect(&mut self);
     fn poll_events(&mut self) -> Vec<CollabEvent>;
     fn send_presence(&mut self, p: &PresenceUpdate);
+    /// Queue one outbound room op for the wire (`op_frame` shape).
+    ///
+    /// Unlike presence, ops are never coalesced: every call is
+    /// delivered in call order once the transport is joined (the
+    /// websocket worker retains queued ops across reconnect
+    /// attempts until its `welcome`; see [`WebSocketTransport`]).
+    /// The default implementation drops the op: the stub and the
+    /// loopback buses have no server to sequence ops (loopback
+    /// rooms stay presence-only), and [`CollabSession`]'s pending
+    /// queue -- not the transport -- is the resend authority for
+    /// ack-lost ops. Implementations hand the op to their worker
+    /// unconditionally; gating (connected / editor / confirmed
+    /// base known) is the session's job in
+    /// [`CollabSession::submit_op`].
+    fn send_op(&mut self, op: &WireOp) {
+        let _ = op; // default: dropped (see docs)
+    }
+    /// Ask the server to re-send from `last_seq` (mid-session
+    /// `hello{lastSeq}` resync, T2817 C4: the gap recovery the web
+    /// `client-engine` uses on the same socket; the cloud room
+    /// intercepts `hello` before its joined-check, so a re-hello
+    /// on a live socket re-welcomes with the ops tail/snapshot).
+    /// `None` asks from scratch. The default is a no-op (stub /
+    /// loopback: resync rides their next `connect` hello instead).
+    /// [`WebSocketTransport`] posts `WsCmd::Hello`; a request made
+    /// while disconnected or pre-join is dropped there (the
+    /// (re)connect hello already carries the applied-seq hint).
+    fn request_resync(&mut self, last_seq: Option<u64>) {
+        let _ = last_seq; // default: no-op (see docs)
+    }
     fn is_connected(&self) -> bool;
 }
 
@@ -1058,6 +1143,12 @@ fn loopback_bus_for_url(url: &str) -> Arc<Mutex<BusState>> {
 ///   endpoint had announced a name). Dropping a connected transport
 ///   does the same. The transport keeps its bus/URL binding, so it
 ///   can reconnect to the same room.
+/// * `send_op` is NOT overridden: loopback rooms are presence-only
+///   test doubles with no sequencing server, so the trait default
+///   drops ops (a bridged peer can never receive a fabricated
+///   sequence). Op delivery is exercised over
+///   [`WebSocketTransport`] against a fake server and through
+///   recording transports at the session layer.
 pub struct LoopbackTransport {
     bus: Option<Arc<Mutex<BusState>>>,
     url: Option<String>,
@@ -1530,6 +1621,21 @@ fn reconnect_backoff_delay_with_base(attempt: u32, base: Duration) -> Duration {
 enum WsCmd {
     /// Latest sanitized presence (coalesced; presence is ephemeral).
     Presence(PresenceUpdate),
+    /// One outbound room op (T2865): NOT coalesced -- the worker
+    /// queues these FIFO and flushes each exactly once per posting
+    /// once joined (`op_frame` on the socket), retaining unsent
+    /// ones across reconnect attempts like presence (queued-op
+    /// dedupe is by `op_id` within the retained queue only; the
+    /// session pending queue remains the ack-lost resend authority
+    /// and a resend after a successful flush re-posts, which the
+    /// server dedupes by `opId+clientId`).
+    Op(WireOp),
+    /// Mid-session resync request (T2817 C4): re-send `hello` with
+    /// `last_seq` (the session's confirmed seq) on the live socket
+    /// so the server re-welcomes with the missing tail/snapshot.
+    /// Dropped while pre-join or in backoff (the (re)connect hello
+    /// carries the worker's applied hint instead).
+    Hello { last_seq: Option<u64> },
     /// Stop: worker sends close 1000 `"left"` (best effort) and exits.
     Disconnect,
 }
@@ -1630,7 +1736,14 @@ struct WebSocketInner {
 /// `welcome`, then flushes it and dedupes identical consecutive
 /// frames per connection (the dedupe resets on reconnect, and
 /// the retained latest presence is re-published after re-join).
-/// Before any `connect` it goes nowhere (stub parity).
+/// Ops ([`CollabTransport::send_op`]): posted as `WsCmd::Op`,
+/// retained FIFO by the worker (including across backoff waits
+/// and reconnect attempts, never coalesced) and flushed with
+/// [`op_frame`] once joined; `reject` frames are forwarded as
+/// [`CollabEvent::OpRejected`]. Before any `connect` an op goes
+/// nowhere (the session queue retains it for resend).
+///
+/// Before any `connect` presence goes nowhere (stub parity).
 /// Name/colour are not in the wire presence frame (they live
 /// only in `hello`): changing them takes effect on the next
 /// connect via a new [`Self::with_identity`] -- the automatic
@@ -2096,19 +2209,35 @@ pub(crate) fn silence_watchdog_expired(last_rx: Instant, now: Instant, window: D
     now.saturating_duration_since(last_rx) > window
 }
 
+/// Queue one op in the worker's retained FIFO (see `WsCmd::Op`):
+/// an `op_id` already queued is not queued twice, so a session
+/// resend racing the first posting cannot double-send from the
+/// retained queue (a re-post after a successful flush is a new
+/// send the server dedupes).
+fn queue_retained_op(queue: &mut VecDeque<WireOp>, op: WireOp) {
+    if !queue.iter().any(|queued| queued.op_id == op.op_id) {
+        queue.push_back(op);
+    }
+}
+
 /// Wait out one reconnect backoff delay in `recv_timeout`
 /// slices (`WS_RECONNECT_CMD_POLL_INTERVAL`) so a `Disconnect`
 /// command queued during the wait aborts it promptly instead of
 /// after the full delay (design §7/§9). Presence commands
 /// arriving during the wait are coalesced into
 /// `latest_presence` (not lost) and the remaining delay is still
-/// honoured. Returns `true` when the delay elapsed, `false`
-/// when aborted (disconnect command, or the command channel
-/// closed because the transport is gone).
+/// honoured. Ops arriving during the wait are retained FIFO in
+/// `retained_ops` (not lost, not coalesced -- T2817 C5; an op
+/// submitted in backoff must survive to the next join), and
+/// `Hello` resync requests are dropped (the reconnect hello
+/// supersedes them). Returns `true` when the delay elapsed,
+/// `false` when aborted (disconnect command, or the command
+/// channel closed because the transport is gone).
 fn ws_wait_reconnect_backoff(
     cmd_rx: &mpsc::Receiver<WsCmd>,
     delay: Duration,
     latest_presence: &mut Option<PresenceUpdate>,
+    retained_ops: &mut VecDeque<WireOp>,
 ) -> bool {
     let deadline = Instant::now() + delay;
     loop {
@@ -2121,6 +2250,8 @@ fn ws_wait_reconnect_backoff(
             Ok(WsCmd::Presence(update)) => {
                 *latest_presence = Some(update.sanitized());
             }
+            Ok(WsCmd::Op(op)) => queue_retained_op(retained_ops, op),
+            Ok(WsCmd::Hello { .. }) => {} // reconnect hello supersedes
             Ok(WsCmd::Disconnect) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
@@ -2167,6 +2298,7 @@ fn ws_poll_loop(
     prev_peers: &mut Vec<WirePeer>,
     reconnects_used: &mut u32,
     applied_seq: &mut Option<u64>,
+    retained_ops: &mut VecDeque<WireOp>,
 ) -> Option<(String, bool)> {
     // Per-connection state: `joined`, the presence dedupe and the
     // watchdog clock all reset for every (re)connect, so a
@@ -2188,12 +2320,18 @@ fn ws_poll_loop(
     // (§2.6 sequencing).
     let mut last_rx: Option<Instant> = None;
 
+    // Pending mid-session hello resync (see `WsCmd::Hello`): the
+    // last request of this drain wins; sent once joined below.
+    let mut hello_resync: Option<Option<u64>> = None;
     loop {
-        // 1. Drain commands (latest presence wins; disconnect stops).
+        // 1. Drain commands (latest presence wins; ops queue FIFO
+        // in `retained_ops`; disconnect stops).
         let mut stop = false;
         loop {
             match cmd_rx.try_recv() {
                 Ok(WsCmd::Presence(update)) => *latest_presence = Some(update.sanitized()),
+                Ok(WsCmd::Op(op)) => queue_retained_op(retained_ops, op),
+                Ok(WsCmd::Hello { last_seq }) => hello_resync = Some(last_seq),
                 Ok(WsCmd::Disconnect) => {
                     stop = true;
                     break;
@@ -2229,6 +2367,30 @@ fn ws_poll_loop(
                     }
                     last_sent_presence = Some(frame);
                 }
+            }
+        }
+
+        // 2b. Mid-session hello resync (C4) once joined, then flush
+        // retained ops FIFO once joined (held from before
+        // `welcome`/during backoff, exactly like presence but never
+        // coalesced). Hello first: a gap-fill welcome replays the
+        // missing tail before our pending ops sequence after it. A
+        // failed op send leaves the op at the queue head for the
+        // next attempt (the session queue also retains it; the
+        // server dedupes any double-send by `opId+clientId`).
+        if joined {
+            if let Some(last_seq) = hello_resync.take() {
+                if let Err(error) =
+                    ws_send_text(socket, hello_frame_with_last_seq(identity, last_seq))
+                {
+                    return Some((format!("collaboration connection lost: {error}"), false));
+                }
+            }
+            while let Some(op) = retained_ops.front().cloned() {
+                if let Err(error) = ws_send_text(socket, op_frame(&op)) {
+                    return Some((format!("collaboration connection lost: {error}"), false));
+                }
+                retained_ops.pop_front();
             }
         }
 
@@ -2360,6 +2522,27 @@ fn ws_poll_loop(
                     return None;
                 }
             }
+            CollabWireEvent::Reject {
+                op_id,
+                reason,
+                detail,
+                conflict_seq,
+                locked_by,
+            } => {
+                // Forwarded for the session pending splice (C2);
+                // the session owns confirmed-seq bookkeeping.
+                let event = CollabEvent::OpRejected {
+                    op_id,
+                    reason,
+                    detail,
+                    conflict_seq,
+                    locked_by,
+                };
+                if event_tx.send(event).is_err() {
+                    live.store(false, Ordering::SeqCst);
+                    return None;
+                }
+            }
             CollabWireEvent::Peers { peers } => {
                 if !ws_emit_peers_diff(&peers, prev_peers, &own_ids, event_tx) {
                     live.store(false, Ordering::SeqCst);
@@ -2377,11 +2560,11 @@ fn ws_poll_loop(
             }
             // Pong/unknown frames need no handling here: a pong's
             // Text read already refreshed `last_rx` (the §2.6(iii)
-            // watchdog above), and unknown frames (`reject`,
-            // `locks`, malformed `op`, ...) are dropped here in
-            // slice 1 (the pure parser preserves them as Unknown
-            // for other callers; there is no pending-op queue for
-            // a reject to splice).
+            // watchdog above), and unknown frames (`locks`,
+            // malformed `op`, ...) are dropped here (the pure
+            // parser preserves them as Unknown for other callers).
+            // `reject` is handled above since T2865 (the session
+            // pending queue it splices now exists).
             CollabWireEvent::Pong | CollabWireEvent::Unknown(_) => {}
         }
     }
@@ -2439,6 +2622,12 @@ fn ws_worker(
     // welcome snapshot lands, so fresh joins still send
     // `lastSeq: null`.
     let mut applied_seq: Option<u64> = None;
+    // Unsent outbound ops (T2865): survive across attempts like
+    // `latest_presence`/`applied_seq`, flushed FIFO once joined on
+    // each attempt. Ops the socket already took are popped here;
+    // ack-lost resend is the session queue's job (it re-posts,
+    // and this queue dedupes re-posts of still-unsent op ids).
+    let mut retained_ops: VecDeque<WireOp> = VecDeque::new();
 
     loop {
         // Per-attempt peers-diff state: reset every (re)connect
@@ -2479,6 +2668,7 @@ fn ws_worker(
                         &mut prev_peers,
                         &mut reconnects_used,
                         &mut applied_seq,
+                        &mut retained_ops,
                     ),
                 }
             }
@@ -2513,7 +2703,7 @@ fn ws_worker(
 
         let delay = reconnect_backoff_delay_with_base(reconnects_used, reconnect_base);
         reconnects_used = reconnects_used.saturating_add(1);
-        if !ws_wait_reconnect_backoff(&cmd_rx, delay, &mut latest_presence) {
+        if !ws_wait_reconnect_backoff(&cmd_rx, delay, &mut latest_presence, &mut retained_ops) {
             // Disconnect during backoff: abort promptly, no
             // further attempt, no `Error` (a local disconnect).
             live.store(false, Ordering::SeqCst);
@@ -2611,6 +2801,23 @@ impl CollabTransport for WebSocketTransport {
             return; // never connected: goes nowhere (stub parity)
         };
         let _ = inner.cmd_tx.send(WsCmd::Presence(p.sanitized()));
+    }
+
+    fn send_op(&mut self, op: &WireOp) {
+        let Some(inner) = &self.inner else {
+            return; // never connected: goes nowhere (the session queue retains it)
+        };
+        // Unconditional posting (presence precedent): the worker
+        // retains the op FIFO until joined, even if `live` is not
+        // up yet, so a post racing `welcome` cannot be lost.
+        let _ = inner.cmd_tx.send(WsCmd::Op(op.clone()));
+    }
+
+    fn request_resync(&mut self, last_seq: Option<u64>) {
+        let Some(inner) = &self.inner else {
+            return; // never connected: the connect hello supersedes
+        };
+        let _ = inner.cmd_tx.send(WsCmd::Hello { last_seq });
     }
 
     fn is_connected(&self) -> bool {
@@ -2750,6 +2957,28 @@ impl SmoothedPlayheads {
     }
 }
 
+/// One submitted-but-unacked outbound op in a [`CollabSession`]'s
+/// pending queue (T2865, T2817 C1/C2/C5 -- the web
+/// `client-engine` `PendingOp` shape): the op exactly as submitted
+/// (resends reuse it verbatim, same `op_id`, so the server's
+/// `opId+clientId` dedupe makes a resend idempotent), plus when it
+/// was last handed to the transport (`None` = not yet sent, or a
+/// resend is owed after a drop/rejoin -- see
+/// [`CollabSession::flush_pending_ops`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingOp {
+    /// Server dedupe / ack / reject key (`op.op_id`, verbatim).
+    pub op_id: String,
+    /// The op as submitted (its `base_seq` stays the value stamped
+    /// at submit time; a resend after a rebase deliberately does
+    /// not rewrite it -- the server sequence/conflict/reject rules
+    /// judge it as authored).
+    pub op: WireOp,
+    /// When last handed to [`CollabTransport::send_op`]; `None`
+    /// while unsent/owed a resend.
+    pub sent_at: Option<Instant>,
+}
+
 // -- CollabSession: transport + PresenceState, kept in sync ---------
 
 /// Owns a [`CollabTransport`] and the [`PresenceState`] the panel
@@ -2824,6 +3053,35 @@ pub struct CollabSession {
     /// `crate::collab_ops`. Reset on [`Self::disconnect`]: a new
     /// room/connection must re-base from its welcome snapshot.
     remote_confirmed_seq: Option<u64>,
+    /// Our hello `clientId` (sanitized), for own-echo
+    /// classification (C1). The session had no client-id field
+    /// before T2865 (identity lived on the transport/app): the
+    /// owner sets it via [`Self::set_client_id`] (the app's
+    /// stable run id; next-slice wiring). `None` = unknown, so no
+    /// op classifies as own and pending never splices -- foreign
+    /// handling then applies verbatim (documented, not guessed).
+    /// Retained across disconnect (it is a run identity, not a
+    /// per-connection one).
+    client_id: Option<String>,
+    /// Our room role from the latest forwarded `welcome`
+    /// (`"editor"`/`"viewer"`, sanitized; `None` = unknown).
+    /// Stored by [`Self::apply_event`] on `RemoteWelcome` (a
+    /// presence-only welcome forwards no event, so the role can
+    /// stay unknown on a live session -- the reason the submit
+    /// gate defaults to allow below). Cleared on
+    /// [`Self::disconnect`].
+    role: Option<String>,
+    /// Submitted-but-unacked ops, FIFO (see [`PendingOp`]).
+    /// Retained across disconnect/reconnect for same-id resend
+    /// (C5); emptied only by own-ack splice or server reject.
+    pending_ops: VecDeque<PendingOp>,
+    /// A sequence gap / no-base op / spliced reject left this
+    /// session owing a resync (C2/C4): the app/transport should
+    /// [`Self::request_resync`] (or reconnect, whose hello carries
+    /// the confirmed seq) and clear it once caught up
+    /// ([`Self::clear_resync_needed`]; a snapshot welcome clears
+    /// it here, since the rebase payload has been delivered).
+    resync_needed: bool,
 }
 
 impl CollabSession {
@@ -2840,6 +3098,10 @@ impl CollabSession {
             peer_selections: BTreeMap::new(),
             smoothed: SmoothedPlayheads::new(),
             remote_confirmed_seq: None,
+            client_id: None,
+            role: None,
+            pending_ops: VecDeque::new(),
+            resync_needed: false,
         }
     }
 
