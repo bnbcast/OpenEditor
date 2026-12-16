@@ -86,8 +86,13 @@
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
-//! - MCP: [`mcp_server::NativeMcpState`] started in [`NativeEditorApp::new`]
-//!   and refreshed each frame (route / project name / playhead).
+//! - MCP: [`mcp_server::NativeMcpState`] started in
+//!   [`NativeEditorApp::new`] / [`NativeEditorApp::with_preview_source`]
+//!   via the idempotent `start_mcp` (`start_native_mcp`, T2963) and
+//!   refreshed each frame by `update_mcp` (route / project name /
+//!   playhead / clips), which also drains queued
+//!   [`mcp_server::NativeMcpState::take_pending_actions`] before the
+//!   per-frame snapshot re-mirror.
 //! - Panels (T757): the previously unhosted panel modules are mounted
 //!   as toggled `egui::Window`s from the View menu (mirroring the
 //!   voiceover window): keyframes (timeline `keyframe_secs` bridge),
@@ -11589,7 +11594,41 @@ impl NativeEditorApp {
         app
     }
 
+    /// T2963 pure snapshot projection (T1348): mirror clips ->
+    /// [`mcp_server::McpClipInfo`] rows, `index` the zero-based
+    /// mirror position, `start_sec` / `duration_sec` widened to
+    /// `f64`, `track_index: Some(clip.track)`. The single source
+    /// for both the pre-drain and post-drain mirrors in
+    /// [`Self::update_mcp`] (which previously spelled the mapping
+    /// out twice); pure, no I/O, no locks.
+    fn mcp_clips_from_timeline(
+        clips: &[timeline::TimelineClip],
+    ) -> Vec<mcp_server::McpClipInfo> {
+        clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| mcp_server::McpClipInfo {
+                label: clip.label.clone(),
+                index,
+                start_sec: clip.start_sec as f64,
+                duration_sec: clip.duration_sec as f64,
+                track_index: Some(clip.track),
+            })
+            .collect()
+    }
+
     fn start_mcp(&mut self) {
+        // T2963: startup is idempotent per app instance — a
+        // second call keeps the live state/listener installed by
+        // the first instead of binding a second listener and
+        // orphaning the first state (its accept thread would
+        // keep answering on the superseded endpoint). Production
+        // constructors (`new` / `with_preview_source`) call this
+        // exactly once on a fresh `blank` (`mcp_state: None`), so
+        // the guard changes no first-start behavior.
+        if self.mcp_state.is_some() {
+            return;
+        }
         // T2239: seed the path guard from Settings before the
         // server starts (empty settings roots = the deny-all
         // default guard, unchanged); live edits are copied in by
@@ -11680,18 +11719,7 @@ impl NativeEditorApp {
         // T1348: project the mirror clips to `McpClipInfo` rows BEFORE
         // taking the state lock, keeping lock hold time to the plain
         // assignments below. `index` is the zero-based mirror position.
-        let mcp_clips: Vec<mcp_server::McpClipInfo> = self
-            .timeline_clips
-            .iter()
-            .enumerate()
-            .map(|(index, clip)| mcp_server::McpClipInfo {
-                label: clip.label.clone(),
-                index,
-                start_sec: clip.start_sec as f64,
-                duration_sec: clip.duration_sec as f64,
-                track_index: Some(clip.track),
-            })
-            .collect();
+        let mcp_clips = Self::mcp_clips_from_timeline(&self.timeline_clips);
         // T1877 follow-up: timeline track count, following the
         // `project_name` precedence below — the typed `project_file`
         // project first (`project.timeline.tracks`), else the raw
@@ -12036,18 +12064,7 @@ impl NativeEditorApp {
             .selected_clip
             .and_then(|idx| self.timeline_clips.get(idx))
             .map(|clip| clip.label.clone());
-        guard.clips = self
-            .timeline_clips
-            .iter()
-            .enumerate()
-            .map(|(index, clip)| mcp_server::McpClipInfo {
-                label: clip.label.clone(),
-                index,
-                start_sec: clip.start_sec as f64,
-                duration_sec: clip.duration_sec as f64,
-                track_index: Some(clip.track),
-            })
-            .collect();
+        guard.clips = Self::mcp_clips_from_timeline(&self.timeline_clips);
     }
 
     fn sync_undo_clips_from_timeline(&mut self) {
@@ -58598,6 +58615,62 @@ mod tests {
             Some(2),
             "matches the typed project file's track count (video + audio)"
         );
+    }
+
+    #[test]
+    fn mcp_clips_from_timeline_is_the_pure_snapshot_projection() {
+        // T2963: `update_mcp`'s pre- and post-drain mirrors both
+        // delegate to this pure projection (T1348), so pin its
+        // mapping directly: zero-based `index`, label verbatim,
+        // start/duration widened, `track_index: Some(track)`.
+        let clips = vec![
+            timeline::TimelineClip::new(1, 1.5, 2.25, "first", egui::Color32::RED),
+            timeline::TimelineClip::new(0, 4.0, 0.5, "second", egui::Color32::BLUE),
+        ];
+        let projected = NativeEditorApp::mcp_clips_from_timeline(&clips);
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].index, 0);
+        assert_eq!(projected[0].label, "first");
+        assert!((projected[0].start_sec - 1.5).abs() < 1e-6);
+        assert!((projected[0].duration_sec - 2.25).abs() < 1e-6);
+        assert_eq!(projected[0].track_index, Some(1));
+        assert_eq!(projected[1].index, 1);
+        assert_eq!(projected[1].label, "second");
+        assert!((projected[1].start_sec - 4.0).abs() < 1e-6);
+        assert!((projected[1].duration_sec - 0.5).abs() < 1e-6);
+        assert_eq!(projected[1].track_index, Some(0));
+        // Empty timeline -> empty mirror (never invented clips).
+        assert!(NativeEditorApp::mcp_clips_from_timeline(&[]).is_empty());
+    }
+
+    #[test]
+    fn start_mcp_is_idempotent_once_started() {
+        // T2963: with a state already installed (the post-first-
+        // `start_mcp` shape), a second `start_mcp` must keep the
+        // very same `Arc` — no rebind, no reseed, no endpoint
+        // rewrite — instead of orphaning the first listener.
+        // The guard returns before any socket bind, so this test
+        // is hermetic (sentinel fields survive untouched).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        {
+            let mut guard = state.lock().expect("mcp state lock");
+            guard.route = "probe-route".to_string();
+            guard.token = "probe-token".to_string();
+        }
+        app.mcp_state = Some(Arc::clone(&state));
+        app.start_mcp();
+        let current = app
+            .mcp_state
+            .as_ref()
+            .expect("mcp state stays installed");
+        assert!(
+            Arc::ptr_eq(current, &state),
+            "second startup must not replace the live state"
+        );
+        let guard = state.lock().expect("mcp state lock");
+        assert_eq!(guard.route, "probe-route");
+        assert_eq!(guard.token, "probe-token");
     }
 
     #[test]

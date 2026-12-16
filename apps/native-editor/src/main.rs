@@ -49,7 +49,11 @@
 //! (the classifier reports them as inert `Editor { None }`). In
 //! `McpStdio` mode `main` serves JSON-RPC lines from stdin to
 //! stdout via `mcp_server::run_stdio_reader` and never launches
-//! the GUI.
+//! the GUI. T2963: that reader runs on a spawned
+//! `mcp-stdio-reader` thread fed the real stdin/stdout handles
+//! (the spawn wiring `run_stdio_reader` documents as its
+//! follow-up), joined by `main` so the exclusive no-GUI
+//! semantics above are unchanged.
 //!
 //! T2321: the stdio host seeds its path guard once at startup
 //! from the persisted settings (`settings.mcp_allowed_roots`,
@@ -88,6 +92,7 @@ use main::mcp_server::{run_stdio_reader, McpConfirmationPolicy, NativeMcpState};
 use main::settings::{settings_path, Settings};
 use std::env;
 use std::ffi::OsString;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Command-line arguments parsed from `argv` (T797 seam; see the
@@ -635,6 +640,55 @@ pub fn stdio_policy_from_settings(settings: &Settings) -> McpConfirmationPolicy 
     }
 }
 
+/// Spawn the MCP stdio reader on a named worker thread (T2963):
+/// `run_stdio_reader`'s documented follow-up wiring is a thread
+/// feeding it real stdin/stdout, so `main`'s `--mcp-stdio`
+/// branch spawns this thread and joins it (see
+/// [`join_stdio_reader`]) — the process serves stdio exclusively
+/// and never launches the GUI in this mode (the T1760 precedence
+/// is unchanged; a GUI-concurrent stdio thread would need an
+/// `Arc<Mutex<NativeMcpState>>` reader API, which
+/// `run_stdio_reader`'s borrowed-snapshot signature does not
+/// offer). Generic over the reader/writer so tests drive it
+/// with in-memory cursors; production passes
+/// `BufReader<Stdin>` / `Stdout`, the owned handle forms that
+/// can move into the thread (the `StdinLock` / `StdoutLock`
+/// guards borrow locals and cannot cross that boundary). A
+/// spawn failure is returned as `Err` (the caller reports it on
+/// stderr and exits nonzero, as for a reader I/O error).
+fn spawn_stdio_reader<R, W>(
+    reader: R,
+    writer: W,
+    state: NativeMcpState,
+) -> std::io::Result<std::thread::JoinHandle<std::io::Result<usize>>>
+where
+    R: BufRead + Send + 'static,
+    W: Write + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("mcp-stdio-reader".to_string())
+        .spawn(move || {
+            let mut writer = writer;
+            run_stdio_reader(reader, &mut writer, &state)
+        })
+}
+
+/// Join a thread from [`spawn_stdio_reader`]: a clean join
+/// surfaces the reader's own `io::Result`; a panicked reader
+/// thread surfaces as an `Err` (instead of a second panic on
+/// the joining thread), so `main` reports it on stderr and
+/// exits nonzero like any other stdio failure in this mode.
+fn join_stdio_reader(
+    handle: std::thread::JoinHandle<std::io::Result<usize>>,
+) -> std::io::Result<usize> {
+    match handle.join() {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::other(
+            "mcp-stdio reader thread panicked",
+        )),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     main::crash::install_crash_hook();
 
@@ -726,11 +780,21 @@ fn main() -> eframe::Result<()> {
         }
         state.set_allowed_roots(stdio_roots_from_settings(&report.settings));
         state.set_confirmation_policy(stdio_policy_from_settings(&report.settings));
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let reader = stdin.lock();
-        let mut writer = stdout.lock();
-        match run_stdio_reader(reader, &mut writer, &state) {
+        // T2963: serve on a spawned reader thread fed the real
+        // stdin/stdout handles and join it here, so this process
+        // stays exclusively in stdio mode (no GUI launch below)
+        // while matching `run_stdio_reader`'s documented
+        // follow-up wiring (spawn a thread feeding it real
+        // stdin/stdout). Owned handles move into the thread; the
+        // previous main-thread `stdin().lock()` / `stdout().lock()`
+        // guards borrow locals and cannot move across it.
+        let served = spawn_stdio_reader(
+            std::io::BufReader::new(std::io::stdin()),
+            std::io::stdout(),
+            state,
+        )
+        .and_then(join_stdio_reader);
+        match served {
             Ok(_) => return Ok(()),
             Err(e) => {
                 eprintln!("mcp-stdio: {e}");
@@ -2009,5 +2073,32 @@ mod tests {
             allowed.confirmation_policy,
             McpConfirmationPolicy::AllowAll
         );
+    }
+
+    // ---- T2963: stdio reader runs on a spawned, joined thread ----
+
+    #[test]
+    fn spawn_stdio_reader_runs_to_eof_on_worker_thread() {
+        // The production branch spawns this helper with the real
+        // stdin/stdout handles and joins it; here in-memory
+        // cursors pin the same spawn -> drain-to-EOF -> join
+        // shape (two non-empty lines processed: one ping, one
+        // malformed JSON line answered with a parse error; the
+        // blank line is skipped, exactly as `run_stdio_reader`
+        // specifies).
+        let input = std::io::Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\nnot-json\n".to_vec(),
+        );
+        let handle = spawn_stdio_reader(
+            input,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            NativeMcpState::default(),
+        )
+        .expect("spawn stdio reader thread");
+        assert_eq!(join_stdio_reader(handle).expect("reader thread joins"), 2);
+        // A panicked reader thread joins as `Err`, not a second panic.
+        let panicked =
+            std::thread::spawn(|| -> std::io::Result<usize> { panic!("probe") });
+        assert!(join_stdio_reader(panicked).is_err());
     }
 }

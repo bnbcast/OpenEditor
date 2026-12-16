@@ -108,14 +108,19 @@
 //! * **Copy slots** become real typed [`model::TextClip`] entries in
 //!   `project.text_clips`, carrying the web placeholder `defaultValue`
 //!   copy at the web clip's authored start time, duration and
-//!   transform position (see [`TemplateTextSlot`]).
+//!   transform position (see [`TemplateTextSlot`]), plus the slot's
+//!   fade animation ([`TemplateFadeSpec`]: the web
+//!   `materializeTemplateText` default `preset: "fade"` animation on
+//!   every built-in — T2964, T2903 audit S4).
 //!
 //! Everything else in the base file is preserved. Still *not*
 //! instantiated: the web timeline's separate per-slot text tracks and
 //! legacy timeline text clips, placeholder media *content* (media
 //! slots remain empty placeholders for the app shell to fill),
-//! effects / transitions / animations (the web `materializeTemplateText`
-//! default fade animation is not set), and any web `projectContent`
+//! effects / transitions / other animations, and any web
+//! `projectContent` (the one carried animation is the text fade
+//! above, plus a typed `model::Clip::fade` on a media placeholder
+//! whose slot authors a fade spec — none of the built-ins do)
 //! (saved styles, shapes/SVGs, ...). The spec's gradient colours are
 //! `TemplateThumb` thumbnail stops only — web template `settings`
 //! carry no colour palette, and [`model::ProjectSettings`] has no
@@ -276,12 +281,94 @@ pub fn gallery_category_for_source(source_category: &str) -> TemplateCategory {
 // Built-in template data
 // ---------------------------------------------------------------------------
 
+/// Fade durations authored on one template slot, in seconds: how
+/// long the slot's clip fades in from transparent and fades out to
+/// transparent. This is the native mirror of the two web fade
+/// spellings a template apply can produce:
+///
+/// * **Text slots** carry it as the web `TextAnimation`
+///   (`text/types.ts:188-200,205`: `preset: "fade"`, `inDuration`,
+///   `outDuration`) that `materializeTemplateText` stamps on every
+///   newly materialized text clip
+///   (`template-project-content.ts:170-175`, called from both web
+///   apply paths, `template-engine.ts:1318-1322` and `:1805-1810`):
+///   preset `"fade"`, `params.easing` `"ease-out"`, `inDuration`
+///   0.5, `outDuration` 0.3 — see [`Self::WEB_DEFAULT`]. Native
+///   stores that animation verbatim in `model::TextClip.animation`
+///   (`model.rs`, `Option<Value>`, "not yet ported").
+/// * **Media slots** carry it as the typed timeline fade
+///   `model::ClipFade { fade_in, fade_out }` (`model.rs`, the web
+///   `Clip.fade`), when a custom slot authors one. The nine web
+///   builtins' timeline clips carry no `fade` at all (zero `fade:`
+///   in `template-engine.ts`), so their media slots here are
+///   `None` and their placeholder clips stay fade-free.
+///
+/// `None` on a slot means *no fade*: the appliers leave the applied
+/// clip's fade/animation `None`, which serialises exactly like a
+/// template applied before fade carry existed (the keys are
+/// skipped). A present spec is carried verbatim only when both
+/// durations are finite and `>= 0.0`; a non-finite or negative
+/// duration drops the whole spec to the absent behaviour instead
+/// of emitting an invalid duration (see `carried_template_fade`).
+///
+/// Equality/hashing compare the `f64` fields by bit pattern, like
+/// [`TemplateTextSlot`].
+#[derive(Debug, Clone, Copy)]
+pub struct TemplateFadeSpec {
+    /// Fade-in duration in seconds (web `inDuration` /
+    /// `ClipFade.fadeIn`).
+    pub fade_in: f64,
+    /// Fade-out duration in seconds (web `outDuration` /
+    /// `ClipFade.fadeOut`).
+    pub fade_out: f64,
+}
+
+impl TemplateFadeSpec {
+    /// The web `materializeTemplateText` default fade for a newly
+    /// materialized template text clip (`preset: "fade"`,
+    /// `params.easing: "ease-out"`, in 0.5s / out 0.3s;
+    /// `template-project-content.ts:170-175`). Every built-in's
+    /// text slots carry this; the web sets it unconditionally on
+    /// materialization rather than per-template, so no builtin
+    /// template literal authors its own fade durations.
+    pub const WEB_DEFAULT: Self = Self { fade_in: 0.5, fade_out: 0.3 };
+
+    /// Whether this spec is carried onto an applied clip verbatim:
+    /// both durations finite and `>= 0.0`. Anything else (NaN,
+    /// infinite, negative) is dropped like an absent fade.
+    pub fn is_valid(self) -> bool {
+        self.fade_in.is_finite()
+            && self.fade_out.is_finite()
+            && self.fade_in >= 0.0
+            && self.fade_out >= 0.0
+    }
+}
+
+impl PartialEq for TemplateFadeSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.fade_in.to_bits() == other.fade_in.to_bits()
+            && self.fade_out.to_bits() == other.fade_out.to_bits()
+    }
+}
+
+impl Eq for TemplateFadeSpec {}
+
+impl std::hash::Hash for TemplateFadeSpec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.fade_in.to_bits().hash(state);
+        self.fade_out.to_bits().hash(state);
+    }
+}
+
 /// One text/copy slot of a template, mirroring one `type: "text"`
 /// entry of a web builtin's `placeholders` in `template-engine.ts`
 /// together with the timeline clip that carries it there: the
-/// placeholder default copy, its `required` flag, and that clip's
+/// placeholder default copy, its `required` flag, that clip's
 /// authored `startTime`, `duration` and transform `position` in the
-/// web template timeline.
+/// web template timeline, and its fade spec ([`TemplateFadeSpec`]:
+/// the web `materializeTemplateText` default fade animation every
+/// built-in text slot materializes with).
 ///
 /// The `f64` fields are seconds / normalised frame fractions. Equality
 /// and hashing compare their bit patterns, so the struct can stay
@@ -310,6 +397,12 @@ pub struct TemplateTextSlot {
     /// Web timeline clip transform position (normalised frame
     /// fractions, centre-origin `0.5, 0.5`).
     pub position: model::Point,
+    /// Fade animation this slot's text clip materializes with (see
+    /// [`TemplateFadeSpec`]): `Some(TemplateFadeSpec::WEB_DEFAULT)`
+    /// on every built-in (the web `materializeTemplateText` fade),
+    /// `None` for a custom spec that authors no fade — the applied
+    /// [`model::TextClip`]'s `animation` then stays `None`.
+    pub fade: Option<TemplateFadeSpec>,
 }
 
 impl PartialEq for TemplateTextSlot {
@@ -322,6 +415,7 @@ impl PartialEq for TemplateTextSlot {
             && self.duration.to_bits() == other.duration.to_bits()
             && self.position.x.to_bits() == other.position.x.to_bits()
             && self.position.y.to_bits() == other.position.y.to_bits()
+            && self.fade == other.fade
     }
 }
 
@@ -338,6 +432,7 @@ impl std::hash::Hash for TemplateTextSlot {
         self.duration.to_bits().hash(state);
         self.position.x.to_bits().hash(state);
         self.position.y.to_bits().hash(state);
+        self.fade.hash(state);
     }
 }
 
@@ -396,8 +491,11 @@ impl TemplateMediaKind {
 /// `type: "media"` entry of a web builtin's `placeholders` in
 /// `template-engine.ts` together with the timeline clip that carries
 /// it there: the placeholder id/label/`required` flag, the slot's
-/// [`TemplateMediaKind`] (from its timeline track's type) and that
-/// clip's authored `startTime`/`duration`.
+/// [`TemplateMediaKind`] (from its timeline track's type), that
+/// clip's authored `startTime`/`duration`, and its fade spec
+/// ([`TemplateFadeSpec`]: `None` on every built-in — the web
+/// timeline clips carry no `fade` — carried to the typed
+/// `model::Clip::fade` when a custom slot authors one).
 ///
 /// Only the slideshow builtin has media slots (five photos); every
 /// other builtin's `media_slots` is empty. Equality and hashing
@@ -419,6 +517,11 @@ pub struct TemplateMediaSlot {
     pub start_time: f64,
     /// Web timeline clip `duration`, in seconds.
     pub duration: f64,
+    /// Fade this slot's placeholder [`model::Clip`] materializes
+    /// with (see [`TemplateFadeSpec`]): `None` on every built-in
+    /// (web timeline clips carry no `fade`), so built-in
+    /// placeholder clips keep `fade: None` exactly as before.
+    pub fade: Option<TemplateFadeSpec>,
 }
 
 impl PartialEq for TemplateMediaSlot {
@@ -429,6 +532,7 @@ impl PartialEq for TemplateMediaSlot {
             && self.kind == other.kind
             && self.start_time.to_bits() == other.start_time.to_bits()
             && self.duration.to_bits() == other.duration.to_bits()
+            && self.fade == other.fade
     }
 }
 
@@ -443,6 +547,7 @@ impl std::hash::Hash for TemplateMediaSlot {
         self.kind.hash(state);
         self.start_time.to_bits().hash(state);
         self.duration.to_bits().hash(state);
+        self.fade.hash(state);
     }
 }
 
@@ -603,6 +708,17 @@ impl TemplateSpec {
             .unwrap_or_default()
     }
 
+    /// Fade spec authored on the `index`-th (0-based) media slot,
+    /// verbatim: the explicit [`TemplateMediaSlot::fade`] when
+    /// [`Self::media_slots`] carries the slot, else `None` (legacy
+    /// derived placeholders and every built-in carry no media
+    /// fade). The appliers carry it onto the placeholder
+    /// [`model::Clip::fade`] only when [`TemplateFadeSpec::is_valid`]
+    /// (see `carried_template_fade`); this accessor never sanitises.
+    pub fn media_fade_for(&self, index: usize) -> Option<TemplateFadeSpec> {
+        self.media_slots.get(index).and_then(|slot| slot.fade)
+    }
+
     /// Number of text/copy slots whose web `required` flag is set.
     pub fn required_text_slot_count(&self) -> usize {
         self.text_slots.iter().filter(|slot| slot.required).count()
@@ -731,6 +847,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             start_time: 1.0,
             duration: 8.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+            fade: Some(TemplateFadeSpec::WEB_DEFAULT),
         }],
         media_slots: &[],
         tags: &["youtube", "intro", "animated"],
@@ -759,6 +876,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             start_time: 10.0,
             duration: 5.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
+            fade: Some(TemplateFadeSpec::WEB_DEFAULT),
         }],
         media_slots: &[],
         tags: &["tiktok", "vertical", "promo"],
@@ -788,6 +906,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.82 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "title",
@@ -798,6 +917,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.7,
                 duration: 3.8,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.88 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -828,6 +948,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             start_time: 2.0,
             duration: 26.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
+            fade: Some(TemplateFadeSpec::WEB_DEFAULT),
         }],
         // Web: clip-image-1..5 on the image track `track-images`
         // (:334-417), 6s each from 0/6/12/18/24; placeholders
@@ -841,6 +962,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 kind: TemplateMediaKind::Image,
                 start_time: 0.0,
                 duration: 6.0,
+                fade: None,
             },
             TemplateMediaSlot {
                 placeholder_id: "image-2",
@@ -849,6 +971,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 kind: TemplateMediaKind::Image,
                 start_time: 6.0,
                 duration: 6.0,
+                fade: None,
             },
             TemplateMediaSlot {
                 placeholder_id: "image-3",
@@ -857,6 +980,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 kind: TemplateMediaKind::Image,
                 start_time: 12.0,
                 duration: 6.0,
+                fade: None,
             },
             TemplateMediaSlot {
                 placeholder_id: "image-4",
@@ -865,6 +989,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 kind: TemplateMediaKind::Image,
                 start_time: 18.0,
                 duration: 6.0,
+                fade: None,
             },
             TemplateMediaSlot {
                 placeholder_id: "image-5",
@@ -873,6 +998,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 kind: TemplateMediaKind::Image,
                 start_time: 24.0,
                 duration: 6.0,
+                fade: None,
             },
         ],
         tags: &["slideshow", "photos", "memories"],
@@ -902,6 +1028,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.15 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "cta-text",
@@ -912,6 +1039,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 25.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -942,6 +1070,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.1 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "subscribe-cta",
@@ -952,6 +1081,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 50.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -982,6 +1112,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.5,
                 duration: 9.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.45 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "author",
@@ -992,6 +1123,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 1.5,
                 duration: 8.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.7 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -1022,6 +1154,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.12 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "price",
@@ -1032,6 +1165,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 5.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.75 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "cta",
@@ -1042,6 +1176,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 10.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.88 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -1072,6 +1207,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 0.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.25 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "event-date",
@@ -1082,6 +1218,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 1.0,
                 duration: 9.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.6 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
             TemplateTextSlot {
                 placeholder_id: "swipe-cta",
@@ -1092,6 +1229,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 start_time: 5.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
+                fade: Some(TemplateFadeSpec::WEB_DEFAULT),
             },
         ],
         media_slots: &[],
@@ -1725,6 +1863,45 @@ fn template_text_font_size(label: &str) -> f64 {
     }
 }
 
+/// A slot's fade spec when the appliers carry it: present and
+/// [`TemplateFadeSpec::is_valid`] (both durations finite and
+/// `>= 0.0`). An absent or invalid spec drops to `None` — the
+/// pre-fade-carry behaviour, byte-identical on the applied clip.
+fn carried_template_fade(fade: Option<TemplateFadeSpec>) -> Option<TemplateFadeSpec> {
+    fade.filter(|spec| spec.is_valid())
+}
+
+/// The web `materializeTemplateText` fade animation for a text
+/// slot's fade spec, in the shape `model::TextClip.animation`
+/// stores verbatim (`Option<Value>`): `{preset: "fade",
+/// params: {easing: "ease-out"}, inDuration, outDuration}`
+/// (`template-project-content.ts:170-175`; the `TextAnimation`
+/// shape at `text/types.ts:188-200,205`, `easing` param at `:276`).
+/// `None` (absent/invalid fade) maps to `animation: None`.
+fn template_text_fade_animation(fade: Option<TemplateFadeSpec>) -> Option<serde_json::Value> {
+    carried_template_fade(fade).map(|fade| {
+        serde_json::json!({
+            "preset": "fade",
+            "params": { "easing": "ease-out" },
+            "inDuration": fade.fade_in,
+            "outDuration": fade.fade_out,
+        })
+    })
+}
+
+/// The typed timeline fade for a media placeholder clip's fade
+/// spec: `model::ClipFade { fade_in, fade_out }` (the web
+/// `Clip.fade`, `types/timeline.ts`), no `origin`. `None`
+/// (absent/invalid fade — every built-in) maps to `fade: None`.
+fn template_clip_fade(fade: Option<TemplateFadeSpec>) -> Option<model::ClipFade> {
+    carried_template_fade(fade).map(|fade| model::ClipFade {
+        fade_in: fade.fade_in,
+        fade_out: fade.fade_out,
+        origin: None,
+        extra: BTreeMap::new(),
+    })
+}
+
 /// Real [`model::TextClip`] entries for `spec`'s copy slots, anchored
 /// to `track_id` (the first video track — the track this application
 /// owns; the web's separate per-slot text tracks are not recreated).
@@ -1733,8 +1910,9 @@ fn template_text_font_size(label: &str) -> f64 {
 /// and ids are `"{spec.id}-text-{placeholder_id}"` so a re-application
 /// replaces exactly these clips. Style/transform/metadata mirror the
 /// web `materializeTemplateText` defaults (Inter, weight 600, white,
-/// centred, `wrapWidthRatio` 0.84); its default fade *animation* is
-/// deliberately not set (see [`apply_template`]).
+/// centred, `wrapWidthRatio` 0.84), including its default fade
+/// *animation* when the slot carries a fade spec (every built-in
+/// does; see [`template_text_fade_animation`]).
 fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextClip> {
     spec.text_slots
         .iter()
@@ -1770,7 +1948,9 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
                 extra: BTreeMap::new(),
             },
             transform: transform_at(slot.position.clone()),
-            animation: None,
+            // Web `materializeTemplateText` fade animation when the
+            // slot carries a fade spec; absent fade stays `None`.
+            animation: template_text_fade_animation(slot.fade),
             keyframes: Vec::new(),
             effects: None,
             blend_mode: None,
@@ -1826,7 +2006,8 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
 /// * replaces this template's own entries in `project.text_clips`
 ///   (creating the array when absent) with real
 ///   [`model::TextClip`]s built from `spec.text_slots` (see
-///   `template_text_clips`): the web copy, timing and positions.
+///   `template_text_clips`): the web copy, timing, positions and
+///   fade animation (when the slot carries a fade spec).
 ///   A spec with no (non-blank) copy slots leaves `text_clips`
 ///   completely untouched, and text clips from other sources —
 ///   including an earlier, different template — are preserved.
@@ -1838,7 +2019,10 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
 /// Still not instantiated: the web timeline's separate text tracks
 /// and legacy timeline text clips, media-slot *content* (media slots
 /// remain placeholders for the app shell to fill), effects,
-/// transitions and animations, and web `projectContent`.
+/// transitions and any animations other than the carried fades
+/// (text clips' fade animation and media placeholders' typed
+/// `fade`, both only when the slot authors a fade spec — see
+/// [`TemplateFadeSpec`]), and web `projectContent`.
 pub fn apply_template(
     spec: &TemplateSpec,
     mut base_project_file: model::ProjectFile,
@@ -1936,7 +2120,9 @@ pub fn apply_template(
             volume: 1.0,
             surround_pan: None,
             channel_map: None,
-            fade: None,
+            // Typed `Clip.fade` when this media slot authors a
+            // fade spec; absent (every built-in) stays `None`.
+            fade: template_clip_fade(spec.media_fade_for(index)),
             automation: None,
             keyframes: Vec::new(),
             speed: None,
@@ -2202,10 +2388,10 @@ fn unique_template_track_name(base: &str, project: &model::Project) -> String {
 /// |---|---|
 /// | `id` | Base of every reminted id: track `{id}-track-video-1`, media item `{id}-placeholder-media-{n}`, timeline clip `{id}-placeholder-{n}`, text clip via `template_text_clips` (`{id}-text-{placeholder_id}`); each then passed through the `-template` reminting. |
 /// | `name` | New track's base name (suffixed `" (2)"`, ... on collision); falls back to `id`, then `"Template"`, when blank. |
-/// | `media_slots` (explicit, else `placeholder_count` + `text_slots.len()` via [`TemplateSpec::media_placeholder_count`]) | Number of timeline placeholder clips (and matching media items), tiling `[0, duration_secs)` back to back like `apply_template`; each item's `media_type` is the slot's [`TemplateMediaKind`] (`Image` for the slideshow's photos). |
+/// | `media_slots` (explicit, else `placeholder_count` + `text_slots.len()` via [`TemplateSpec::media_placeholder_count`]) | Number of timeline placeholder clips (and matching media items), tiling `[0, duration_secs)` back to back like `apply_template`; each item's `media_type` is the slot's [`TemplateMediaKind`] (`Image` for the slideshow's photos), and each clip's typed `fade` is the slot's `fade` spec (absent/invalid stays `None`). |
 /// | `duration_secs` | Tiling span above, and `timeline.duration = max(existing, duration_secs)`. |
 /// | `description` | Placeholder clip `label` / media item `name` (via `placeholder_name`) and media item `description` (`None` when blank). |
-/// | `text_slots[].default_text` / `start_time` / `duration` / `position` / `placeholder_id` / `label` | [`model::TextClip`] `text` / `start_time` / `duration` / `transform.position` / id base / font-size rule, via `template_text_clips`; `track_id` is the new track's reminted id. |
+/// | `text_slots[].default_text` / `start_time` / `duration` / `position` / `placeholder_id` / `label` / `fade` | [`model::TextClip`] `text` / `start_time` / `duration` / `transform.position` / id base / font-size rule / fade `animation` (web `materializeTemplateText` shape; absent/invalid fade stays `None`), via `template_text_clips`; `track_id` is the new track's reminted id. |
 /// | `dimensions()` (aspect) + target `project.settings` | Placeholder media item `metadata`: width/height from the template, frame/sample rate and channels preserved from the target project (the append path deliberately does not overwrite project settings, so `fps` is not applied here — unlike [`apply_template`]). |
 /// | `category`, `source_category`, `tags`, `from_color`, `to_color`, `initials`, `fps` | Not applied: gallery/thumbnail metadata only (no model destination; `fps` see above). |
 pub fn apply_template_to_project(
@@ -2283,7 +2469,9 @@ pub fn apply_template_to_project(
             volume: 1.0,
             surround_pan: None,
             channel_map: None,
-            fade: None,
+            // Typed `Clip.fade` when this media slot authors a
+            // fade spec; absent (every built-in) stays `None`.
+            fade: template_clip_fade(template.media_fade_for(index)),
             automation: None,
             keyframes: Vec::new(),
             speed: None,
@@ -4762,6 +4950,7 @@ mod tests {
                     start_time: 2.5,
                     duration: 4.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
                 TemplateTextSlot {
                     placeholder_id: "early",
@@ -4771,6 +4960,7 @@ mod tests {
                     start_time: 0.0,
                     duration: 1.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
             ])
             .into_boxed_slice(),
@@ -4801,6 +4991,7 @@ mod tests {
                     start_time: f64::NAN,
                     duration: 2.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
                 TemplateTextSlot {
                     placeholder_id: "neg-start",
@@ -4810,6 +5001,7 @@ mod tests {
                     start_time: -3.0,
                     duration: 4.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
                 TemplateTextSlot {
                     placeholder_id: "neg-duration",
@@ -4819,6 +5011,7 @@ mod tests {
                     start_time: 3.0,
                     duration: -5.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
                 TemplateTextSlot {
                     placeholder_id: "inf-duration",
@@ -4828,6 +5021,7 @@ mod tests {
                     start_time: 2.0,
                     duration: f64::INFINITY,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                    fade: None,
                 },
             ])
             .into_boxed_slice(),
@@ -4862,6 +5056,7 @@ mod tests {
                 start_time: 2.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                fade: None,
             }])
             .into_boxed_slice(),
         );
@@ -5827,12 +6022,22 @@ mod tests {
         assert_eq!(title.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.88 });
 
         // Style mirrors the web `materializeTemplateText` defaults,
-        // including its title-label font-size rule (32 vs 48).
+        // including its title-label font-size rule (32 vs 48) and its
+        // default fade animation (preset "fade", ease-out, 0.5/0.3).
         for clip in clips {
             assert_eq!(clip.style.font_family, "Inter");
             assert_eq!(clip.style.font_weight, serde_json::json!(600));
             assert_eq!(clip.style.color, "#ffffff");
             assert_eq!(clip.style.text_align, "center");
+            assert_eq!(
+                clip.animation,
+                Some(serde_json::json!({
+                    "preset": "fade",
+                    "params": { "easing": "ease-out" },
+                    "inDuration": 0.5,
+                    "outDuration": 0.3,
+                }))
+            );
             assert_eq!(
                 clip.metadata,
                 Some(serde_json::json!({ "wrapWidthRatio": 0.84 }))
@@ -5840,6 +6045,192 @@ mod tests {
         }
         assert_eq!(name.style.font_size, 48.0);
         assert_eq!(title.style.font_size, 32.0);
+    }
+
+    #[test]
+    fn apply_template_builtin_text_clips_carry_web_default_fade() {
+        // Slot data (T2964, T2903 audit S4): every built-in text slot
+        // carries the web `materializeTemplateText` default fade
+        // (`template-project-content.ts:170-175`), and no built-in
+        // media slot carries a fade (web timeline clips have none).
+        assert!(TemplateFadeSpec::WEB_DEFAULT.is_valid());
+        assert_eq!(
+            TemplateFadeSpec::WEB_DEFAULT,
+            TemplateFadeSpec { fade_in: 0.5, fade_out: 0.3 }
+        );
+        for template in BUILTIN_TEMPLATES {
+            for slot in template.text_slots {
+                assert_eq!(
+                    slot.fade,
+                    Some(TemplateFadeSpec::WEB_DEFAULT),
+                    "{} slot {}",
+                    template.id,
+                    slot.placeholder_id
+                );
+            }
+            for slot in template.media_slots {
+                assert_eq!(slot.fade, None, "{} slot {}", template.id, slot.placeholder_id);
+            }
+            assert_eq!(template.media_fade_for(0), template.media_slots.first().and_then(|slot| slot.fade));
+        }
+
+        // The intro text clip materializes with the fade animation.
+        let applied = apply_template(spec("builtin-youtube-intro"), base_project_file());
+        let clips = text_clips(&applied);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, "builtin-youtube-intro-text-channel-name");
+        assert_eq!(
+            clips[0].animation,
+            Some(serde_json::json!({
+                "preset": "fade",
+                "params": { "easing": "ease-out" },
+                "inDuration": 0.5,
+                "outDuration": 0.3,
+            }))
+        );
+
+        // Built-in media placeholders stay fade-free (`Clip.fade`).
+        let applied = apply_template(spec("builtin-slideshow"), base_project_file());
+        assert_eq!(video_track(&applied).clips.len(), 5);
+        assert!(video_track(&applied).clips.iter().all(|clip| clip.fade.is_none()));
+    }
+
+    #[test]
+    fn apply_template_custom_fade_specs_carry_to_animation_and_clip_fade() {
+        // A custom spec authoring its own fade durations: text slots
+        // carry them to `TextClip.animation` in/out durations, media
+        // slots to the typed `Clip.fade`.
+        let mut custom = *spec("builtin-slideshow");
+        let mut caption = spec("builtin-slideshow").text_slots[0].clone();
+        caption.fade = Some(TemplateFadeSpec { fade_in: 1.25, fade_out: 0.75 });
+        custom.text_slots = Box::leak(vec![caption].into_boxed_slice());
+        let mut media: Vec<TemplateMediaSlot> = spec("builtin-slideshow").media_slots.to_vec();
+        media[0].fade = Some(TemplateFadeSpec { fade_in: 0.4, fade_out: 0.2 });
+        custom.media_slots = Box::leak(media.into_boxed_slice());
+
+        let expected_animation = Some(serde_json::json!({
+            "preset": "fade",
+            "params": { "easing": "ease-out" },
+            "inDuration": 1.25,
+            "outDuration": 0.75,
+        }));
+        let expected_clip_fade = Some(model::ClipFade {
+            fade_in: 0.4,
+            fade_out: 0.2,
+            origin: None,
+            extra: BTreeMap::new(),
+        });
+
+        // Replace-style applier.
+        let applied = apply_template(&custom, base_project_file());
+        assert_eq!(text_clips(&applied)[0].animation, expected_animation);
+        let clips = &video_track(&applied).clips;
+        assert_eq!(clips[0].fade, expected_clip_fade);
+        assert!(clips[1..].iter().all(|clip| clip.fade.is_none()));
+
+        // Append-style applier carries the same fades.
+        let mut project = base_project_file().project;
+        apply_template_to_project(&custom, &mut project).expect("apply custom fade spec");
+        let text = project.text_clips.as_deref().expect("appended text clips");
+        assert_eq!(text[0].animation, expected_animation);
+        let appended = project.timeline.tracks.last().expect("appended track");
+        assert_eq!(appended.clips.len(), 5);
+        assert_eq!(appended.clips[0].fade, expected_clip_fade);
+        assert!(appended.clips[1..].iter().all(|clip| clip.fade.is_none()));
+
+        // Customizing copy via the preview path keeps the fade spec
+        // (slots are cloned, not rebuilt).
+        let customized = apply_placeholder_values(
+            &custom,
+            &HashMap::from([("caption".to_string(), "New Caption".to_string())]),
+        );
+        assert_eq!(customized.text_slots[0].fade, custom.text_slots[0].fade);
+        assert_eq!(customized.text_slots[0].default_text, "New Caption");
+    }
+
+    #[test]
+    fn apply_template_absent_or_invalid_fade_leaves_clips_unchanged() {
+        // Absent fade (`None` on the slots): no animation/fade keys
+        // are emitted — exactly the pre-fade-carry output.
+        let mut custom = *spec("builtin-lower-third");
+        let slots: Vec<TemplateTextSlot> = custom
+            .text_slots
+            .iter()
+            .map(|slot| {
+                let mut slot = slot.clone();
+                slot.fade = None;
+                slot
+            })
+            .collect();
+        custom.text_slots = Box::leak(slots.into_boxed_slice());
+        let applied = apply_template(&custom, base_project_file());
+        assert_eq!(text_clips(&applied).len(), 2);
+        for clip in text_clips(&applied) {
+            assert_eq!(clip.animation, None);
+            let value = serde_json::to_value(clip).expect("serialize text clip");
+            assert!(value.get("animation").is_none(), "no animation key: {value}");
+        }
+
+        // Invalid fade specs (non-finite/negative durations) drop
+        // like absent ones, on both text and media clips.
+        let mut custom = *spec("builtin-slideshow");
+        let mut caption = spec("builtin-slideshow").text_slots[0].clone();
+        caption.fade = Some(TemplateFadeSpec { fade_in: f64::NAN, fade_out: 0.3 });
+        custom.text_slots = Box::leak(vec![caption].into_boxed_slice());
+        let mut media: Vec<TemplateMediaSlot> = spec("builtin-slideshow").media_slots.to_vec();
+        media[0].fade = Some(TemplateFadeSpec { fade_in: -0.5, fade_out: 0.2 });
+        media[1].fade = Some(TemplateFadeSpec { fade_in: 0.4, fade_out: f64::INFINITY });
+        custom.media_slots = Box::leak(media.into_boxed_slice());
+
+        let applied = apply_template(&custom, base_project_file());
+        assert_eq!(text_clips(&applied)[0].animation, None);
+        for clip in &video_track(&applied).clips {
+            assert_eq!(clip.fade, None);
+            let value = serde_json::to_value(clip).expect("serialize clip");
+            assert!(value.get("fade").is_none(), "no fade key: {value}");
+        }
+    }
+
+    #[test]
+    fn apply_template_fade_survives_json_round_trip() {
+        // Built-in text fade plus a custom media-slot fade, through
+        // `apply_template` -> serialize -> re-parse.
+        let mut custom = *spec("builtin-slideshow");
+        let mut media: Vec<TemplateMediaSlot> = spec("builtin-slideshow").media_slots.to_vec();
+        media[0].fade = Some(TemplateFadeSpec { fade_in: 0.4, fade_out: 0.2 });
+        custom.media_slots = Box::leak(media.into_boxed_slice());
+
+        let applied = apply_template(&custom, base_project_file());
+        let json = serde_json::to_string(&applied).expect("serialize applied file");
+        // Wire spellings: text `inDuration`/`outDuration`, timeline
+        // `fadeIn`/`fadeOut` (camelCase `ClipFade`).
+        assert!(json.contains("\"preset\":\"fade\""), "{json}");
+        assert!(json.contains("\"inDuration\":0.5"), "{json}");
+        assert!(json.contains("\"outDuration\":0.3"), "{json}");
+        assert!(json.contains("\"fadeIn\":0.4"), "{json}");
+        assert!(json.contains("\"fadeOut\":0.2"), "{json}");
+
+        let reparsed: model::ProjectFile =
+            serde_json::from_str(&json).expect("re-parse applied file");
+        assert_eq!(reparsed, applied);
+        assert_eq!(
+            text_clips(&reparsed)[0].animation,
+            Some(serde_json::json!({
+                "preset": "fade",
+                "params": { "easing": "ease-out" },
+                "inDuration": 0.5,
+                "outDuration": 0.3,
+            }))
+        );
+        assert_eq!(
+            video_track(&reparsed).clips[0].fade,
+            Some(model::ClipFade {
+                fade_in: 0.4,
+                fade_out: 0.2,
+                origin: None,
+                extra: BTreeMap::new(),
+            })
+        );
     }
 
     #[test]
@@ -5931,6 +6322,7 @@ mod tests {
             start_time: 0.0,
             duration: 1.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+            fade: None,
         }
     }
 
@@ -6483,6 +6875,7 @@ mod tests {
                 start_time: 0.0,
                 duration: 1.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                fade: None,
             }])
             .into_boxed_slice(),
         );
@@ -6584,6 +6977,7 @@ mod tests {
                 start_time: 0.0,
                 duration: 1.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                fade: None,
             }])
             .into_boxed_slice(),
         );
