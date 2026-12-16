@@ -355,12 +355,13 @@ impl CaptionCueView {
     /// `view.apply_to_model(original) == original` whenever the view came
     /// from `original` via [`Self::from_model`] and was not edited.
     pub fn apply_to_model(&self, base: &model::Subtitle) -> model::Subtitle {
-        let mut subtitle = base.clone();
-        subtitle.start_time = self.start_sec;
-        subtitle.end_time = self.end_sec;
-        subtitle.text = self.text.clone();
-        subtitle.speaker = self.speaker.clone();
-        subtitle
+        model::Subtitle {
+            start_time: self.start_sec,
+            end_time: self.end_sec,
+            text: self.text.clone(),
+            speaker: self.speaker.clone(),
+            ..base.clone()
+        }
     }
 
     /// Cue duration in seconds (`end_sec - start_sec`; may be negative for
@@ -2667,7 +2668,7 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
     let header_ok = header == "WEBVTT"
         || header
             .strip_prefix("WEBVTT")
-            .map_or(false, |rest| rest.starts_with(' ') || rest.starts_with('\t'));
+            .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'));
     if !header_ok {
         return Err(format!(
             "VTT: missing WEBVTT header (first line is {header:?})"
@@ -2693,7 +2694,7 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
             0
         } else if block
             .get(1)
-            .map_or(false, |line| line.contains("-->"))
+            .is_some_and(|line| line.contains("-->"))
         {
             1
         } else {
@@ -4071,6 +4072,9 @@ pub fn drop_labels_per_minute(rate: &CaptionFrameRate) -> u32 {
     }
 }
 
+/// `(hh, mm, ss, ff)` parts of a timecode such as `H:MM:SS<sep>FF`.
+type TimecodeParts = (u32, u32, u32, u32);
+
 /// Scan 1..=`max` ASCII digits starting at `start`, returning the
 /// value and the index just past them (the caller then checks the
 /// following byte, so over-long fields fail there, as the web regex
@@ -4095,7 +4099,7 @@ fn scan_timecode_digits(bytes: &[u8], start: usize, min: usize, max: usize) -> O
 /// rest exactly 2, separator one of `: ; . ,`) at the start of `s`,
 /// returning `((hh, mm, ss, ff), separator, byte index just past
 /// the frame digits)`. ASCII digits only, like JS `\d`. Pure.
-fn scan_timecode_prefix(s: &str) -> Option<((u32, u32, u32, u32), char, usize)> {
+fn scan_timecode_prefix(s: &str) -> Option<(TimecodeParts, char, usize)> {
     let bytes = s.as_bytes();
     let (hh, i) = scan_timecode_digits(bytes, 0, 1, 2)?;
     if bytes.get(i) != Some(&b':') {
@@ -4116,7 +4120,7 @@ fn scan_timecode_prefix(s: &str) -> Option<((u32, u32, u32, u32), char, usize)> 
 
 /// Parse a whole (trimmed) timecode string: the prefix scan plus
 /// end-of-string, mirroring the anchored web regex. Pure.
-fn parse_timecode_exact(s: &str) -> Option<((u32, u32, u32, u32), char)> {
+fn parse_timecode_exact(s: &str) -> Option<(TimecodeParts, char)> {
     let trimmed = s.trim();
     let (parts, sep, end) = scan_timecode_prefix(trimmed)?;
     if end != trimmed.len() {
@@ -4128,7 +4132,7 @@ fn parse_timecode_exact(s: &str) -> Option<((u32, u32, u32, u32), char)> {
 /// Convert `(hh, mm, ss, ff)` parts to a frame count at `rate`,
 /// mirroring the range/drop checks and drop-frame subtraction of
 /// web `timecodeToFrames` (`caption-timecode.ts:75-88`). Pure.
-fn timecode_parts_to_frames(parts: (u32, u32, u32, u32), rate: &CaptionFrameRate) -> Option<i64> {
+fn timecode_parts_to_frames(parts: TimecodeParts, rate: &CaptionFrameRate) -> Option<i64> {
     let (hh, mm, ss, ff) = parts;
     if mm > 59 || ss > 59 || ff >= rate.nominal {
         return None;
@@ -4802,7 +4806,7 @@ fn item_width(items: &[RowItem]) -> usize {
 /// underline flag (web `startsUnderlined`, `scc.ts:261-263`).
 /// Pure.
 fn starts_underlined(cells: &[StyledCell]) -> bool {
-    cells.first().map_or(false, |c| !c.italic && c.underline)
+    cells.first().is_some_and(|c| !c.italic && c.underline)
 }
 
 /// Side-channel from [`wrap_cells`] (web's optional `flags` object,
@@ -4821,7 +4825,7 @@ fn wrap_cells(cells: &[StyledCell], max: usize, flags: &mut WrapFlags) -> Vec<Ve
     let mut rows: Vec<Vec<StyledCell>> = Vec::new();
     let mut rest: Vec<StyledCell> = cells.to_vec();
     loop {
-        while rest.first().map_or(false, |c| c.ch == ' ') {
+        while rest.first().is_some_and(|c| c.ch == ' ') {
             rest.remove(0);
         }
         if rest.is_empty() {
@@ -4844,7 +4848,7 @@ fn wrap_cells(cells: &[StyledCell], max: usize, flags: &mut WrapFlags) -> Vec<Ve
             }
         }
         let mut row: Vec<StyledCell> = rest[..cut].to_vec();
-        while row.last().map_or(false, |c| c.ch == ' ') {
+        while row.last().is_some_and(|c| c.ch == ' ') {
             row.pop();
         }
         rows.push(row);
@@ -5487,7 +5491,7 @@ fn scc_line_has_drop(line: &str) -> bool {
         && trimmed[end..]
             .chars()
             .next()
-            .map_or(false, |c| c.is_whitespace())
+            .is_some_and(|c| c.is_whitespace())
 }
 
 /// Read an SCC document's byte pairs as a frame schedule. Port of
@@ -5540,7 +5544,7 @@ pub fn scc_to_frame_schedule(
             continue;
         };
         let rest = &trimmed[end..];
-        if !rest.chars().next().map_or(false, |c| c.is_whitespace()) {
+        if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
             continue;
         }
         let tc_str = &trimmed[..end];
@@ -6617,9 +6621,11 @@ mod tests {
     #[test]
     fn conversion_edited_view_overwrites_only_panel_fields() {
         let original = model_subtitle();
-        let mut view = CaptionCueView::from_model(&original);
-        view.text = "Edited".to_string();
-        view.end_sec = 6.0;
+        let view = CaptionCueView {
+            text: "Edited".to_string(),
+            end_sec: 6.0,
+            ..CaptionCueView::from_model(&original)
+        };
         let edited = view.apply_to_model(&original);
         assert_eq!(edited.text, "Edited");
         assert_eq!(edited.end_time, 6.0);
@@ -6640,32 +6646,34 @@ mod tests {
         start_time: f64,
         end_time: f64,
     ) -> model::Subtitle {
-        let mut subtitle = model_subtitle();
-        subtitle.id = id.to_string();
-        subtitle.text = text.to_string();
-        subtitle.start_time = start_time;
-        subtitle.end_time = end_time;
-        subtitle.words = Some(vec![
-            model::SubtitleWord {
-                text: "Hello".to_string(),
-                start_time,
-                end_time: start_time + 0.5,
-                extra: Map::from([(
-                    "confidence".to_string(),
-                    serde_json::json!(0.9),
-                )]),
-            },
-            model::SubtitleWord {
-                text: "world".to_string(),
-                start_time: start_time + 0.5,
-                end_time,
-                extra: Map::from([(
-                    "confidence".to_string(),
-                    serde_json::json!(0.8),
-                )]),
-            },
-        ]);
-        subtitle.speaker_base = Some(serde_json::json!({"profile": id}));
+        let mut subtitle = model::Subtitle {
+            id: id.to_string(),
+            text: text.to_string(),
+            start_time,
+            end_time,
+            words: Some(vec![
+                model::SubtitleWord {
+                    text: "Hello".to_string(),
+                    start_time,
+                    end_time: start_time + 0.5,
+                    extra: Map::from([(
+                        "confidence".to_string(),
+                        serde_json::json!(0.9),
+                    )]),
+                },
+                model::SubtitleWord {
+                    text: "world".to_string(),
+                    start_time: start_time + 0.5,
+                    end_time,
+                    extra: Map::from([(
+                        "confidence".to_string(),
+                        serde_json::json!(0.8),
+                    )]),
+                },
+            ]),
+            speaker_base: Some(serde_json::json!({"profile": id})),
+            ..model_subtitle()
+        };
         subtitle.extra.insert(
             "sentinel".to_string(),
             serde_json::json!({"subtitleId": id}),
@@ -7199,10 +7207,12 @@ mod tests {
 
     #[test]
     fn state_from_model_converts_and_sorts() {
-        let mut late = model_subtitle();
-        late.id = "sub-2".to_string();
-        late.start_time = 20.0;
-        late.end_time = 22.0;
+        let late = model::Subtitle {
+            id: "sub-2".to_string(),
+            start_time: 20.0,
+            end_time: 22.0,
+            ..model_subtitle()
+        };
         let state = CaptionsPanelState::from_model(&[late, model_subtitle()]);
         assert_eq!(state.cues.len(), 2);
         assert_eq!(state.cues[0].start_sec, 1.5);
@@ -9540,8 +9550,10 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "scc-delayed" && i.severity == CaptionFormatSeverity::Warning));
-        let mut offset_options = scc_ndf_options();
-        offset_options.offset_seconds = 3600.0;
+        let offset_options = SccOptions {
+            offset_seconds: 3600.0,
+            ..scc_ndf_options()
+        };
         assert_eq!(
             encode_scc(&[cue(0.2, 2.0, "Hello there")], &offset_options).delayed_cues,
             0
