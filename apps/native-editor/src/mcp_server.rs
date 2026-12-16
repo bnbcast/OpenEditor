@@ -3005,7 +3005,7 @@ fn insert_proxy_fallback_fields(result: &mut Value, detail: &str) {
     if let Some(content) = object.get_mut("content").and_then(Value::as_array_mut) {
         for item in content.iter_mut() {
             if let Some(text) = item
-                .get_mut("text")
+                .get("text")
                 .and_then(Value::as_str)
                 .map(str::to_string)
             {

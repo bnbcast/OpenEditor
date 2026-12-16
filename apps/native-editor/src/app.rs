@@ -1994,6 +1994,14 @@ fn split_edit_direction_for_chord(
 /// (`playback.goToIn`/`playback.goToOut`, web `goToMark` in
 /// `edit-point-commands.ts:144-152`) and the exact-Alt clear
 /// (`playback.clearInOut`, web `clearInOut` ibid `:155-158`).
+/// T2967 (T2888 audit ranked slice 3) adds plain `[`/`]` previous/
+/// next-edit-point jumps (web `playback.prevClip`/`nextClip`) —
+/// a BEHAVIOR CHANGE: the plain brackets used to cycle the timeline
+/// selection in temporal order (`timeline::keyboard_selection_cycle_target_temporal`,
+/// still the pure lib helper); the app poll now consumes the press
+/// before the timeline widget renders (see `poll_playhead_keys`),
+/// so in the running app `[/]` seek the playhead instead and never
+/// cycle the selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -2028,6 +2036,14 @@ enum PlayheadKeyAction {
     /// `Shift+ArrowDown`: jump to the next marker and stop (web
     /// `tools.nextMarker`, T2948).
     JumpToNextMarker,
+    /// `[`: jump to the previous edit point (nearest clip start/end
+    /// strictly before the playhead, across all tracks) and stop
+    /// (web `playback.prevClip`, T2967).
+    JumpToPreviousEditPoint,
+    /// `]`: jump to the next edit point (nearest clip start/end
+    /// strictly after the playhead, across all tracks) and stop
+    /// (web `playback.nextClip`, T2967).
+    JumpToNextEditPoint,
 }
 
 /// Seconds jumped by the `ArrowUp`/`ArrowDown` playhead seeks
@@ -2069,12 +2085,24 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// [`transport::loop_nudge_key`] and the split-edit `J`/`L`), so
 /// nothing is shadowed.
 ///
+/// T2967: plain `[` (`Key::OpenBracket`) / `]` (`Key::CloseBracket`)
+/// classify only exact-plain, as the web `playback.prevClip` /
+/// `playback.nextClip` edit-point jumps. Every modified bracket
+/// stays unclassified here — in particular `Alt+[` / `Alt+]`
+/// (±Shift) remain transport's loop-nudge chords
+/// ([`transport::loop_nudge_key`], exact-Alt in transport), and
+/// `Shift+[`/`]` never classify. This plain-bracket meaning
+/// supersedes the timeline widget's former plain-bracket selection
+/// cycling (T1044/T1067, `timeline.rs`): the poll consumes the
+/// classified press (see [`NativeEditorApp::poll_playhead_keys`]),
+/// so the widget never sees it in the running app.
+///
 /// `text_field_focused` is the text-edit guard: while a text field
 /// wants the keyboard the press is ordinary field input (arrow
-/// caret movement, typed `i`/`o`/`q`/`w`/`m`), never a playhead
-/// action. The editor-screen and non-text-focus arrow gates live
-/// in the poll (Welcome keeps its own `Up`/`Down` recents
-/// navigation there).
+/// caret movement, typed `i`/`o`/`q`/`w`/`m`/`[`/`]`), never a
+/// playhead action. The editor-screen and non-text-focus arrow
+/// gates live in the poll (Welcome keeps its own `Up`/`Down`
+/// recents navigation there).
 fn playhead_key_action_for(
     key: egui::Key,
     modifiers: egui::Modifiers,
@@ -2112,6 +2140,12 @@ fn playhead_key_action_for(
         egui::Key::Q if exact_plain => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
         egui::Key::W if exact_plain => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
         egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
+        egui::Key::OpenBracket if exact_plain => {
+            Some(PlayheadKeyAction::JumpToPreviousEditPoint)
+        }
+        egui::Key::CloseBracket if exact_plain => {
+            Some(PlayheadKeyAction::JumpToNextEditPoint)
+        }
         _ => None,
     }
 }
@@ -34395,7 +34429,9 @@ impl NativeEditorApp {
     /// field), OS repeats never match, and the press is read-only
     /// — not consumed, because no other native handler binds these
     /// chords (`Ctrl/Cmd+O` Open is modifier-distinct in
-    /// [`app_shortcut_for`]). One exception to the split-edit
+    /// [`app_shortcut_for`]). The T2967 plain brackets below are
+    /// the one exception: their press IS consumed (see there).
+    /// One exception to the split-edit
     /// focus rule: the vertical arrows additionally yield to a
     /// focused non-timeline widget (a slider keeps its arrows),
     /// mirroring transport's `should_consume_for_focus` for
@@ -34441,6 +34477,29 @@ impl NativeEditorApp {
     /// other letters these fire regardless of non-text focus; only
     /// the classifier's text-edit guard and this poll's
     /// editor-screen gate stop them.
+    ///
+    /// T2967 (BEHAVIOR CHANGE): plain `[`/`]` jump to the
+    /// previous/next edit point via
+    /// [`Self::jump_to_adjacent_edit_point`] (web
+    /// `playback.prevClip`/`playback.nextClip`), firing regardless
+    /// of non-text focus like the other letters. Unlike the other
+    /// chords here every exact-plain bracket press is CONSUMED
+    /// (OS repeats included — they never dispatch a jump, but a
+    /// held bracket must not leak repeats to the widget's
+    /// repeat-inclusive `key_pressed`; the `handle_app_shortcuts`
+    /// `events.retain` pattern, NOT `consume_key`, whose logical
+    /// modifier matching would also eat `Alt+[`/`]` loop nudges):
+    /// this poll runs in `update()`
+    /// before the editor timeline renders later the same frame,
+    /// and removing the press is what removes the timeline
+    /// widget's former plain-bracket selection cycling
+    /// (`timeline::keyboard_selection_cycle_target_temporal` at
+    /// the widget's keyboard block) from the running app. The
+    /// consumption happens for every exact-plain bracket press —
+    /// hit, no-boundary miss, and held-key repeat alike — so
+    /// cycling cannot resurface on a miss or a repeat. `Alt+[`/`]`
+    /// (transport loop nudges) are
+    /// modifier-distinct and stay unconsumed for transport.
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -34459,14 +34518,42 @@ impl NativeEditorApp {
                 _ => None,
             })
         });
+        // T2967: consume every exact-plain bracket press (found
+        // above or not) before dispatch — OS repeats included
+        // (repeats never dispatch the jump, which requires
+        // `repeat == false` like every chord on this poll, but a
+        // held `[`/`]` must not leak its repeats to the timeline
+        // widget's repeat-inclusive `key_pressed` and cycle
+        // there). Modified brackets (`Alt+[`/`]` loop nudges,
+        // Shift/Ctrl/Cmd forms) are retained untouched, and the
+        // text guard keeps typed brackets in fields intact.
+        // Running on no-action frames too removes cycling on
+        // hits, no-boundary misses, and held-key repeats alike.
+        if !text_field_focused {
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if (*key == egui::Key::OpenBracket
+                            || *key == egui::Key::CloseBracket)
+                            && modifiers.is_none()
+                    )
+                });
+            });
+        }
         let Some(action) = action else {
             return;
         };
         // Arrows yield to a focused non-timeline widget (see doc);
-        // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X) fire
-        // regardless of non-text focus, like transport's J/K/L.
-        // T2948's Shift+arrows marker jumps yield with the plain
-        // arrows.
+        // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X, and
+        // T2967's plain brackets) fire regardless of non-text
+        // focus, like transport's J/K/L. T2948's Shift+arrows
+        // marker jumps yield with the plain arrows.
         if matches!(
             action,
             PlayheadKeyAction::SeekBack5Sec
@@ -34546,6 +34633,12 @@ impl NativeEditorApp {
             }
             PlayheadKeyAction::JumpToNextMarker => {
                 self.jump_to_adjacent_marker(true);
+            }
+            PlayheadKeyAction::JumpToPreviousEditPoint => {
+                self.jump_to_adjacent_edit_point(false);
+            }
+            PlayheadKeyAction::JumpToNextEditPoint => {
+                self.jump_to_adjacent_edit_point(true);
             }
         }
     }
@@ -34816,6 +34909,84 @@ impl NativeEditorApp {
             return;
         };
         self.apply_marker_seek(target);
+        self.transport.stop();
+    }
+
+    /// Jump the playhead to the next (`next == true`) or previous
+    /// edit point (T2967, T2888 audit ranked slice 3; web
+    /// `playback.prevClip`/`playback.nextClip`,
+    /// `keyboard-shortcuts.ts:268-285` defaults `[`/`]`, dispatched
+    /// at `useKeyboardShortcuts.ts:375-376` to `seekClipEdge(-1/+1)`):
+    /// web collects every timeline item's start and end
+    /// (`getTimelineItemRanges`, `timeline-item-actions.ts:150-185`
+    /// — all tracks' media clips plus text/shape/svg/sticker
+    /// overlays), keeps the edges strictly on one side of the
+    /// playhead, and seeks to the nearest (`useKeyboardShortcuts.ts:168-177`),
+    /// pausing first (`seek`, ibid `:152-157`).
+    ///
+    /// Native reading (parent T2967 spec): edges come from the
+    /// timeline MIRROR clips (`timeline_clips`, all tracks — the
+    /// flat mirror carries text clips too; shape/svg/sticker
+    /// overlays have no mirror rows and are not jump targets).
+    /// Strictness is plain strict inequality — an edge exactly at
+    /// the playhead is skipped in both directions — NOT web's
+    /// `0.001s` exclusion window (`position ∓ 0.001`, ibid
+    /// `:172-174`); the difference is confined to edges within 1ms
+    /// of the playhead. Sanitization mirrors the add-edit straddle
+    /// scan: a non-finite/non-positive start or duration reads as
+    /// `0.0`, the end is sanitized start + sanitized duration, so
+    /// every edge is finite and `>= 0.0` (a zero-duration clip
+    /// contributes its start twice — harmless under min/max).
+    /// BEHAVIOR CHANGE vs the pre-T2967 native `[`/`]`: this seeks
+    /// the playhead only — the selection is never touched here,
+    /// and the poll consumes the press so the timeline widget's
+    /// former selection cycling cannot also fire (see
+    /// `poll_playhead_keys`). A found target seeks through the
+    /// transport (duration-clamped) and stops playback, like the
+    /// marker jumps; it sets no `status_line`. With no edge in
+    /// that direction nothing moves and playback is untouched —
+    /// a deliberate difference from web's previous-direction
+    /// empty-candidate quirk (`seek(Math.max(0, ...candidates))`
+    /// seeks `0` when empty, ibid `:175`): here BOTH directions
+    /// are silent no-ops on a miss, like the marker jumps.
+    fn jump_to_adjacent_edit_point(&mut self, next: bool) {
+        let playhead_sec = self.transport.playhead_sec;
+        if !playhead_sec.is_finite() {
+            return;
+        }
+        let sanitized = |value: f32| -> f64 {
+            if value.is_finite() && value > 0.0 {
+                value as f64
+            } else {
+                0.0
+            }
+        };
+        let target = self
+            .timeline_clips
+            .iter()
+            .flat_map(|clip| {
+                let start_sec = sanitized(clip.start_sec);
+                let end_sec = start_sec + sanitized(clip.duration_sec);
+                [start_sec, end_sec]
+            })
+            .filter(|&edge_sec| {
+                if next {
+                    edge_sec > playhead_sec
+                } else {
+                    edge_sec < playhead_sec
+                }
+            })
+            .reduce(|best, edge_sec| {
+                if next {
+                    best.min(edge_sec)
+                } else {
+                    best.max(edge_sec)
+                }
+            });
+        let Some(target) = target else {
+            return;
+        };
+        self.transport.seek(target);
         self.transport.stop();
     }
 
@@ -39518,6 +39689,9 @@ impl eframe::App for NativeEditorApp {
         // plain Q/W ripple trims to the playhead on the same poll.
         // T2948 adds plain M add-marker + Shift+Up/Down
         // previous/next-marker jumps on the same poll.
+        // T2967 adds plain [ / ] previous/next edit-point jumps on
+        // the same poll (consumed there, superseding the timeline
+        // widget's former plain-bracket selection cycling).
         self.poll_playhead_keys(ctx);
         // T2952: Shift+K add-edit on the targeted tracks and
         // Cmd/Ctrl+Shift+K on all tracks (exact modifiers; the poll
@@ -61974,7 +62148,14 @@ mod tests {
         // never classifies. T2957 rows: Shift+I/O classify ONLY as
         // the exact-shift go-to marks and Alt+X ONLY as the
         // exact-alt clear — every other modifier combination of
-        // I/O/X never classifies here.
+        // I/O/X never classifies here. T2967 rows: plain [ / ]
+        // classify ONLY as the previous/next edit-point jumps
+        // (web playback.prevClip/nextClip) — this pin supersedes
+        // the old native reading where plain [ / ] cycled the
+        // timeline selection (the app poll now consumes the press
+        // so the widget cycling never fires; see the poll test
+        // below); every modified bracket form never classifies
+        // here (Alt+[ / ] stay transport loop nudges).
         use egui::Modifiers;
 
         let ctrl = Modifiers {
@@ -62038,6 +62219,15 @@ mod tests {
             ),
             // T2948: web tools.addMarker default.
             (egui::Key::M, Some(PlayheadKeyAction::AddMarkerAtPlayhead)),
+            // T2967: web playback.prevClip/nextClip defaults.
+            (
+                egui::Key::OpenBracket,
+                Some(PlayheadKeyAction::JumpToPreviousEditPoint),
+            ),
+            (
+                egui::Key::CloseBracket,
+                Some(PlayheadKeyAction::JumpToNextEditPoint),
+            ),
         ] {
             assert_eq!(
                 playhead_key_action_for(key, Modifiers::NONE, false),
@@ -62088,6 +62278,21 @@ mod tests {
             (egui::Key::M, command),
             (egui::Key::M, alt),
             (egui::Key::M, shift_ctrl),
+            // T2967: brackets are exact-plain only — Alt+[ / ]
+            // are transport loop nudges, Shift/Ctrl/Cmd forms
+            // (incl. combinations) never classify here.
+            (egui::Key::OpenBracket, shift),
+            (egui::Key::OpenBracket, ctrl),
+            (egui::Key::OpenBracket, command),
+            (egui::Key::OpenBracket, alt),
+            (egui::Key::OpenBracket, shift_alt),
+            (egui::Key::OpenBracket, alt_ctrl),
+            (egui::Key::CloseBracket, shift),
+            (egui::Key::CloseBracket, ctrl),
+            (egui::Key::CloseBracket, command),
+            (egui::Key::CloseBracket, alt),
+            (egui::Key::CloseBracket, shift_ctrl),
+            (egui::Key::CloseBracket, alt_command),
             // T2915: Q/W are exact-plain only, like I/O.
             (egui::Key::Q, ctrl),
             (egui::Key::Q, command),
@@ -63200,6 +63405,375 @@ mod tests {
         assert_eq!(app.transport.playhead_sec, 40.0, "Shift+I/O must not fire in a text field");
         assert!(app.transport.playing);
         assert_eq!(app.status_line, "sentinel");
+    }
+
+    #[test]
+    fn edit_point_keys_jump_through_poll_and_supersede_selection_cycling() {
+        // T2967 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `marker_keys_add_at_playhead_and_jump_through_poll`):
+        // plain [ / ] jump to the nearest clip start/end strictly
+        // before/after the playhead across ALL tracks (web
+        // playback.prevClip/nextClip seekClipEdge) and stop the
+        // transport like the marker jumps, setting no status and
+        // touching no selection. BEHAVIOR CHANGE pinned here: the
+        // old native plain-[ / ] selection cycling (timeline
+        // widget, temporal order) is superseded — the poll
+        // consumes the classified press before the timeline widget
+        // renders later in `update()`, so a bracket press can no
+        // longer cycle the selection (asserted via the
+        // after-poll `key_pressed` probe and the unchanged
+        // selection); the pure timeline cycling helpers and their
+        // tests stay untouched (confined to app.rs this wave).
+        // Strictness: an edge exactly at the playhead is skipped
+        // in both directions. No edge in a direction (incl. an
+        // empty timeline) is a silent no-op with playback
+        // untouched — incl. previous-before-the-first-edge, where
+        // web's empty-candidate quirk seeks 0 instead (see
+        // `jump_to_adjacent_edit_point`). Guards: modified
+        // brackets (Alt = transport loop nudge, left unconsumed),
+        // the Welcome screen, and a focused text field.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            // Edges across both tracks, slice order deliberately
+            // non-temporal: A [2,6] B [10,14] C [6,9] D [20,25]
+            // -> edge set {2, 6, 9, 10, 14, 20, 25}.
+            for (track, start, duration, label) in [
+                (0, 2.0, 4.0, "A"),
+                (0, 10.0, 4.0, "B"),
+                (1, 6.0, 3.0, "C"),
+                (1, 20.0, 5.0, "D"),
+            ] {
+                app.timeline_clips.push(timeline::TimelineClip::new(
+                    track,
+                    start,
+                    duration,
+                    label,
+                    egui::Color32::RED,
+                ));
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: None,
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+            }
+            app.selected_clip = Some(0);
+            app.timeline.selected = Some(0);
+            app.status_line = "sentinel".to_string();
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        /// Press through the poll, then report whether the press is
+        /// still visible to later same-frame readers (the timeline
+        /// widget's `key_pressed`): plain brackets must be gone
+        /// (consumed), modified brackets must remain.
+        fn press_and_see_after_poll(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+            repeat: bool,
+        ) -> bool {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                },
+            ];
+            let mut seen_after_poll = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_playhead_keys(ctx);
+                    seen_after_poll = ctx.input(|input| input.key_pressed(key));
+                },
+            );
+            seen_after_poll
+        }
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+
+        // Jump table over the cross-track edge set: hit -> seek +
+        // stop (rate reset by `stop`); selection, status and dirty
+        // untouched throughout (no cycling, no status, no edit).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 7.0;
+        app.transport.playing = true;
+        app.transport.rate = 2.0;
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(
+            app.transport.playhead_sec, 9.0,
+            "] from 7: next edge is C's end (9), across tracks"
+        );
+        assert!(!app.transport.playing, "an edit-point jump stops, like a marker jump");
+        assert_eq!(app.transport.rate, 1.0, "stop resets the shuttle rate");
+        app.transport.playhead_sec = 7.0;
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(
+            app.transport.playhead_sec, 6.0,
+            "[ from 7: previous edge is A end / C start (6)"
+        );
+        assert!(!app.transport.playing);
+        // Strictness at an exact boundary: the edge at the
+        // playhead itself is skipped in both directions.
+        app.transport.playhead_sec = 6.0;
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 9.0, "] from exactly 6 skips 6");
+        app.transport.playhead_sec = 6.0;
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 2.0, "[ from exactly 6 skips 6");
+        app.transport.playhead_sec = 2.0;
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 6.0, "] from exactly 2 skips 2");
+        app.transport.playhead_sec = 25.0;
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 20.0, "[ from exactly 25 skips 25");
+        assert_eq!(app.selected_clip, Some(0), "edit-point jumps never cycle the selection");
+        assert_eq!(app.timeline.selected, Some(0));
+        assert_eq!(app.status_line, "sentinel", "edit-point jumps set no status");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // No boundary in a direction: silent no-op, playback
+        // untouched (both ends, plus before the first edge where
+        // web would seek 0 — the native no-op pin).
+        app.transport.playhead_sec = 1.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 1.0, "no previous edge: playhead stays (not web's seek-to-0)");
+        assert!(app.transport.playing, "no previous edge: playback untouched");
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 2.0, "] from 1 lands the first edge");
+        assert!(!app.transport.playing);
+        app.transport.playhead_sec = 30.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 30.0, "no next edge: playhead stays");
+        assert!(app.transport.playing, "no next edge: playback untouched");
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 25.0, "[ from 30 lands the last edge");
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.status_line, "sentinel");
+
+        // Empty timeline: both jumps are no-ops.
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.screen = welcome::AppScreen::Editor;
+        app.transport.set_duration(60.0);
+        app.transport.playhead_sec = 10.0;
+        app.transport.playing = true;
+        app.status_line = "sentinel".to_string();
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 10.0, "no clips: playhead stays");
+        assert!(app.transport.playing, "no clips: playback untouched");
+        assert_eq!(app.status_line, "sentinel");
+        assert_eq!(app.selected_clip, None);
+
+        // Consumption: a classified plain bracket is removed from
+        // the frame input inside the poll, so the timeline widget
+        // rendered later in `update()` cannot cycle the selection
+        // on it; Alt+] is NOT consumed (transport's loop nudge
+        // keeps its press) and never jumps here.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 7.0;
+        let seen = press_and_see_after_poll(
+            &ctx,
+            &mut app,
+            egui::Key::OpenBracket,
+            Modifiers::NONE,
+            false,
+        );
+        assert!(!seen, "[ consumed by the poll before the timeline widget sees it");
+        assert_eq!(app.transport.playhead_sec, 6.0);
+        assert_eq!(app.selected_clip, Some(0), "no selection cycling on [");
+        app.transport.playhead_sec = 7.0;
+        let seen = press_and_see_after_poll(
+            &ctx,
+            &mut app,
+            egui::Key::CloseBracket,
+            Modifiers::NONE,
+            false,
+        );
+        assert!(!seen, "] consumed by the poll");
+        assert_eq!(app.transport.playhead_sec, 9.0);
+        assert_eq!(app.selected_clip, Some(0), "no selection cycling on ]");
+        app.transport.playhead_sec = 7.0;
+        app.transport.playing = true;
+        let seen = press_and_see_after_poll(&ctx, &mut app, egui::Key::CloseBracket, alt, false);
+        assert!(seen, "Alt+] stays unconsumed for transport's loop nudge");
+        assert_eq!(app.transport.playhead_sec, 7.0, "Alt+] never edit-jumps here");
+        assert!(app.transport.playing);
+        // Held-key OS repeat: never dispatches a second jump (the
+        // poll-wide repeat==false pattern), but is still consumed
+        // so it cannot cycle the selection via the widget's
+        // repeat-inclusive `key_pressed`.
+        let seen = press_and_see_after_poll(
+            &ctx,
+            &mut app,
+            egui::Key::CloseBracket,
+            Modifiers::NONE,
+            true,
+        );
+        assert!(!seen, "a held-key ] repeat is consumed too (no cycling leak)");
+        assert_eq!(app.transport.playhead_sec, 7.0, "a repeat never dispatches the jump");
+        assert!(app.transport.playing, "a repeat leaves playback untouched");
+        assert_eq!(app.selected_clip, Some(0));
+
+        // Modified brackets are inert in this poll (classifier
+        // exactness at poll level).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 7.0;
+        app.transport.playing = true;
+        for (key, modifiers) in [
+            (egui::Key::OpenBracket, shift),
+            (egui::Key::CloseBracket, ctrl),
+            (egui::Key::OpenBracket, shift_alt),
+            (egui::Key::CloseBracket, alt),
+        ] {
+            press(&ctx, &mut app, key, modifiers);
+        }
+        assert_eq!(app.transport.playhead_sec, 7.0, "modified brackets never jump here");
+        assert!(app.transport.playing);
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Welcome screen: the poll is editor-only, so both keys
+        // are inert (and unconsumed by this poll).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.transport.playhead_sec = 7.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::OpenBracket, Modifiers::NONE);
+        press(&ctx, &mut app, egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 7.0, "Welcome: [ / ] are inert");
+        assert!(app.transport.playing);
+        assert_eq!(app.status_line, "sentinel");
+
+        // Text-field focus: [ / ] stay ordinary field input —
+        // no jump, and the poll leaves the press unconsumed.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 7.0;
+        app.transport.playing = true;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        for key in [egui::Key::OpenBracket, egui::Key::CloseBracket] {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let mut seen_after_poll = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_playhead_keys(ctx);
+                    seen_after_poll = ctx.input(|input| input.key_pressed(key));
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                    });
+                },
+            );
+            assert!(seen_after_poll, "{key:?} must stay ordinary text input in a field");
+        }
+        assert_eq!(app.transport.playhead_sec, 7.0, "[ / ] must not jump in a text field");
+        assert!(app.transport.playing);
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
     }
 
     #[test]

@@ -636,8 +636,14 @@
 //! once and the builder multiplies `gain * lane(...)` -- gain
 //! folded with the nest
 //! clip's sanitized volume and its track's rack gain (a muted or
-//! solo-suppressed nest track contributes no nested audio), the
-//! nest clip's own fades applied at the window edges) and
+//! solo-suppressed nest track contributes no nested audio) and
+//! its rack FX chains composed in signal order -- the inner
+//! track chain verbatim, the inner plan master folded into the
+//! per-clip track segment, then the hosting track's rack chain,
+//! with the plan-level `master_fx_chain` reset to the outer
+//! timeline's (T2969; absent racks compose byte-identically to
+//! no chains) -- the nest clip's own fades applied at the
+//! window edges) and
 //! appended to the outer mixdown
 //! before the ordinary range trim, so a nest whose sequence has
 //! no audio is simply video-only. Nest clips on non-visual
@@ -12937,6 +12943,44 @@ fn remap_automation_lane(
     }
 }
 
+/// One rack's FX filter-chain segment for the nest fold below
+/// (T2969): the same pure builder the mixdown extractor uses for
+/// `MixdownClip::track_fx_chain` / `master_fx_chain`
+/// (`crate::audio_mixdown`'s private `extractor_rack_fx_chain`:
+/// `audio_fx_filter_chain` over `rack_view_from_model`), so a rack
+/// folded here renders byte-identically to the chain the extractor
+/// stamps on ordinary clips of the same rack. `None` for an absent
+/// rack or a rack with no contributing effect.
+fn export_rack_fx_chain(rack: Option<&model::AudioRack>) -> Option<String> {
+    rack.and_then(|rack| {
+        crate::audio_rack::audio_fx_filter_chain(&crate::audio_rack::rack_view_from_model(rack))
+    })
+}
+
+/// Append one rack FX segment to a clip's `track_fx_chain` in
+/// signal order (T2969 nest fold): the segments join with `,` --
+/// the filter-chain separator -- so the composed string stays a
+/// single valid segment for the builder's charset check. Mirrors
+/// the builder's absent rule (`sanitized_fx_chain` in
+/// `crate::audio_mixdown`): a `None` or empty/whitespace-only
+/// `segment` leaves `chain` byte-identically untouched (including
+/// a hand-built `Some("")`), and an absent/empty `chain` takes the
+/// segment verbatim (trimmed of surrounding whitespace, which the
+/// extractor's chains never carry). Pure string surgery; the
+/// caller decides the series order.
+fn append_rack_fx_chain_segment(chain: &mut Option<String>, segment: Option<&str>) {
+    let Some(segment) = segment.filter(|segment| !segment.trim().is_empty()) else {
+        return;
+    };
+    let segment = segment.trim();
+    match chain.take() {
+        Some(existing) if !existing.trim().is_empty() => {
+            *chain = Some(format!("{},{}", existing.trim(), segment));
+        }
+        _ => *chain = Some(segment.to_string()),
+    }
+}
+
 /// Trim extracted [`crate::audio_mixdown::MixdownClip`]s to the
 /// half-open timeline range `[range_start, range_end)` (range-aware
 /// extraction, T1723): the post-extraction counterpart of the video
@@ -13001,6 +13045,11 @@ fn remap_automation_lane(
 /// and no anchor is inserted (the builder holds the first kept
 /// point's value back to the new clip start). Values and lane
 /// presence are unchanged.
+///
+/// Rack FX chains (T2969): `track_fx_chain` / `master_fx_chain`
+/// are time-invariant filter segments, so the trim (like the nest
+/// transform that reuses it) leaves them verbatim on the moved
+/// clip -- clips are retimed in place here, never rebuilt.
 fn trim_mixdown_clips_to_range(
     clips: Vec<crate::audio_mixdown::MixdownClip>,
     range_start: f64,
@@ -13842,6 +13891,21 @@ fn transform_nested_video_specs(
 /// `timeline_start_sec`). Values are unchanged for the same
 /// reason as the track lanes above: the nest volume folds into
 /// `gain` once and the builder multiplies it through.
+///
+/// Rack FX chains (T2969): the inner extractor already stamps
+/// each inner clip's `track_fx_chain` (its inner track's rack)
+/// and `master_fx_chain` (the nested timeline's master rack,
+/// duplicated plan-wide), and this transform -- like the window
+/// trim it reuses -- retimes the moved clips IN PLACE rather
+/// than rebuilding them, so both fields ride verbatim through
+/// the window trim, placement and speed multiply: chains are
+/// time-invariant segments with no lane-style time remap. The
+/// composition INTO the outer plan (the hosting track's rack
+/// chain appended, the inner plan master folded into the
+/// per-clip track segment, and `master_fx_chain` reset to the
+/// outer timeline's plan chain) happens at the caller's fold
+/// site in `export_specs_from_project_core`, where the outer
+/// track/timeline are known.
 fn transform_nested_audio_clips(
     local_audio: Vec<crate::audio_mixdown::MixdownClip>,
     clip: &model::Clip,
@@ -14447,7 +14511,13 @@ pub fn export_specs_from_project_gapfilled(
 /// offset/scaled by its placement, and its audio (this core's
 /// returned mixdown clips for the nested timeline) is appended
 /// to the outer mixdown in the outer timeline domain before the
-/// range trim. Missing/cyclic/too-deep nest targets, a
+/// range trim. Rack FX chains compose at that fold (T2969): the
+/// inner track chain rides the expanded clip verbatim, the
+/// inner plan master folds into its per-clip track segment
+/// (ahead of the hosting track's own rack chain), and
+/// `master_fx_chain` is reset to this timeline's plan chain so
+/// the combined plan stays uniform for the mixdown builder.
+/// Missing/cyclic/too-deep nest targets, a
 /// multi-track or transition-bearing nested timeline, a nest
 /// only partially inside the export range, and a nest clip's own
 /// speed ramp/grading/crop/stabilization all reject by name.
@@ -15061,6 +15131,34 @@ fn export_specs_from_project_core(
             // ordinary clips on the track (its pan cannot compose
             // with the inner pan in the flat clip, so pan stays
             // the inner value -- documented limitation).
+            //
+            // Rack FX chains (T2969): the same fold composes the
+            // rack chains in signal order -- inner track chain
+            // (already on the clip from the inner extraction,
+            // carried verbatim by the in-place transform) ->
+            // inner plan master -> hosting track chain -- into
+            // the clip's `track_fx_chain` segment, and resets
+            // `master_fx_chain` to THIS timeline's plan chain
+            // (the value the delegated extractor stamps on every
+            // outer clip). The inner master cannot stay in the
+            // plan-level field: the mixdown builder splices
+            // `master_fx_chain` once after `amix` and requires it
+            // uniform across the whole plan (`master_fx_chain
+            // must match clip 0`), so a nested timeline's master
+            // chain kept there would either reject against the
+            // outer plan or be applied to outer audio it never
+            // belonged to. Folded into the per-clip track segment
+            // it still applies exactly once per expanded clip,
+            // downstream of the inner track stage and upstream
+            // of the hosting track stage (per-clip rather than
+            // on the inner mix -- the documented approximation,
+            // as for the pan split); at a deeper nesting level
+            // the intermediate timeline's plan chain is folded
+            // the same way on the way out. Absent chains compose
+            // to absent: no inner/hosting chain leaves
+            // `track_fx_chain` byte-identical, and no outer
+            // master rack leaves `master_fx_chain` `None` exactly
+            // like the delegated outer clips.
             let nest_track_audible = !selected_track.muted
                 && (!outer_any_solo
                     || selected_track.solo
@@ -15076,8 +15174,22 @@ fn export_specs_from_project_core(
                     }
                     _ => 1.0,
                 };
+                let hosting_track_fx_chain =
+                    export_rack_fx_chain(selected_track.audio_rack.as_ref());
+                let plan_master_fx_chain =
+                    export_rack_fx_chain(project.timeline.master_audio_rack.as_ref());
                 for mut audio_clip in expanded_audio {
                     audio_clip.gain *= track_gain;
+                    let inner_plan_master_fx_chain = audio_clip.master_fx_chain.take();
+                    append_rack_fx_chain_segment(
+                        &mut audio_clip.track_fx_chain,
+                        inner_plan_master_fx_chain.as_deref(),
+                    );
+                    append_rack_fx_chain_segment(
+                        &mut audio_clip.track_fx_chain,
+                        hosting_track_fx_chain.as_deref(),
+                    );
+                    audio_clip.master_fx_chain = plan_master_fx_chain.clone();
                     nested_audio_clips.push(audio_clip);
                 }
             }
@@ -30928,6 +31040,71 @@ mod tests {
         )
     }
 
+    /// T2969 rack-FX nest fixture: the inner audio track `ia1`
+    /// carries an EQ rack and the nested timeline a limiter
+    /// master rack; the hosting track `v1` and the outer master
+    /// rack get EQ racks by direct model mutation after parsing
+    /// (the shared builders emit plain tracks). Outer timeline:
+    /// `pre [0, 2)`, nest `[2, 6)`, outer audio `[0, 6)` on `a1`
+    /// (no rack). Inner: one video clip `[0, 6)` plus `in-au`
+    /// `[0, 6)` on `ia1`.
+    fn export_spec_fx_nested_rack_project() -> model::Project {
+        fn eq_rack(volume: f64) -> serde_json::Value {
+            serde_json::json!({
+                "effects": [
+                    {"id": "eq1", "type": "eq", "bypassed": false,
+                     "params": {"lowGain": 3, "midGain": -2, "midFreq": 800,
+                                "midQ": 2, "highGain": 4}}
+                ],
+                "volume": volume, "pan": 0
+            })
+        }
+        let mut inner_audio_track = export_spec_fx_track(
+            "ia1",
+            "audio",
+            vec![export_spec_fx_clip("in-au", "m-in-au", "ia1", 0.0, 6.0, 0.0)],
+        );
+        inner_audio_track["audioRack"] = eq_rack(1.0);
+        let mut inner = export_spec_fx_sequence_json(
+            "seq-inner",
+            vec![
+                export_spec_fx_track(
+                    "iv1",
+                    "video",
+                    vec![export_spec_fx_clip("in-a", "m-in-a", "iv1", 0.0, 6.0, 0.0)],
+                ),
+                inner_audio_track,
+            ],
+        );
+        inner["timeline"]["duration"] = serde_json::json!(6.0);
+        inner["timeline"]["masterAudioRack"] = serde_json::json!({
+            "effects": [
+                {"id": "lim1", "type": "limiter", "bypassed": false,
+                 "params": {"ceiling": -2, "release": 0.15}}
+            ],
+            "volume": 1.0, "pan": 0
+        });
+        let mut project = export_spec_fx_nested_project(
+            vec![
+                export_spec_fx_clip("pre", "m-pre", "v1", 0.0, 2.0, 0.0),
+                export_spec_fx_nest_clip("nest", "seq-inner", "v1", 2.0, 6.0, 0.0),
+            ],
+            vec![inner],
+        );
+        let parse_rack = |value: serde_json::Value| -> model::AudioRack {
+            serde_json::from_value(value).expect("rack JSON must parse as model::AudioRack")
+        };
+        project
+            .timeline
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == "v1")
+            .expect("hosting track v1")
+            .audio_rack = Some(parse_rack(eq_rack(1.0)));
+        project.timeline.master_audio_rack = Some(parse_rack(eq_rack(1.0)));
+        project
+    }
+
     #[test]
     fn export_specs_nested_simple_expands_specs_offset_and_audio() {
         let project = export_spec_fx_simple_nested_project();
@@ -31292,6 +31469,201 @@ mod tests {
         assert_eq!(out[1].automation_volume, None);
         assert_eq!(out[1].automation_pan, None);
         assert_eq!(out[1].timeline_start_sec, 10.0);
+    }
+
+    #[test]
+    fn export_specs_nested_rack_fx_chains_compose_in_signal_order() {
+        // T2969: inner track EQ + inner master limiter + hosting
+        // track EQ compose into the expanded clip's per-clip
+        // track segment in signal order; the plan-level master
+        // becomes the OUTER timeline's chain (the same EQ string
+        // on every clip, so the mixdown builder's uniformity
+        // check passes and the inner limiter is NOT spliced
+        // post-amix over outer audio). Expected segment strings
+        // are the known-good mappings pinned by
+        // `audio_mixdown`'s extractor rack test for the same
+        // params.
+        let eq_chain = "lowshelf=frequency=120:gain=3,equalizer=frequency=800:\
+                        width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4";
+        let inner_master_chain = "alimiter=limit=0.7943:release=150";
+        let project = export_spec_fx_nested_rack_project();
+        let (_video, audio, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("rack nest extracts");
+        let nested_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-in-au.mp4"))
+            .expect("nested audio clip appended");
+        assert_eq!(
+            nested_audio.track_fx_chain.as_deref(),
+            Some(format!("{eq_chain},{inner_master_chain},{eq_chain}").as_str())
+        );
+        assert_eq!(nested_audio.master_fx_chain.as_deref(), Some(eq_chain));
+        let outer_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-out-au.mp4"))
+            .expect("outer audio clip extracted");
+        assert_eq!(outer_audio.track_fx_chain, None);
+        assert_eq!(outer_audio.master_fx_chain.as_deref(), Some(eq_chain));
+        // The whole plan builds (uniform master) and renders both
+        // stages in their places.
+        let graph = automation_lane_fx_graph(&audio);
+        assert!(
+            graph.contains(
+                &format!("{eq_chain},{inner_master_chain},{eq_chain},adelay=")
+            ),
+            "{graph}"
+        );
+        assert!(
+            graph.contains(&format!("normalize=0,{eq_chain},alimiter=limit=0.99")),
+            "{graph}"
+        );
+        assert!(
+            !graph.contains(&format!("normalize=0,{inner_master_chain}")),
+            "inner master leaked to plan level: {graph}"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_rack_fx_chains_survive_range_trim() {
+        // T2969: the range (2, 6) exactly covers the nest; the
+        // composed chains are time-invariant, so the ranged
+        // trim rebases times without touching them.
+        let eq_chain = "lowshelf=frequency=120:gain=3,equalizer=frequency=800:\
+                        width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4";
+        let inner_master_chain = "alimiter=limit=0.7943:release=150";
+        let project = export_spec_fx_nested_rack_project();
+        let (_video, audio, _, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.0, 6.0)),
+        )
+        .expect("ranged rack nest extracts");
+        let nested_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-in-au.mp4"))
+            .expect("nested audio clip retained in range");
+        assert_eq!(nested_audio.timeline_start_sec, 0.0);
+        assert_eq!(
+            nested_audio.track_fx_chain.as_deref(),
+            Some(format!("{eq_chain},{inner_master_chain},{eq_chain}").as_str())
+        );
+        assert_eq!(nested_audio.master_fx_chain.as_deref(), Some(eq_chain));
+        let outer_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-out-au.mp4"))
+            .expect("outer audio clip retained in range");
+        assert_eq!(outer_audio.timeline_start_sec, 0.0);
+        assert_eq!(outer_audio.track_fx_chain, None);
+        assert_eq!(outer_audio.master_fx_chain.as_deref(), Some(eq_chain));
+        let graph = automation_lane_fx_graph(&audio);
+        assert!(
+            graph.contains(
+                &format!("{eq_chain},{inner_master_chain},{eq_chain},adelay=")
+            ),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_absent_rack_fx_chains_stay_absent() {
+        // T2969 absent case: the plain nested fixture has no
+        // contributing rack effect anywhere (the outer master
+        // rack is volume-only), so expanded and delegated clips
+        // alike keep both chains `None` and the graph renders
+        // the legacy plan byte-identically (no rack segments).
+        let project = export_spec_fx_simple_nested_project();
+        let (_video, audio, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("plain nest extracts");
+        let nested_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-in-au.mp4"))
+            .expect("nested audio clip appended");
+        assert_eq!(nested_audio.track_fx_chain, None);
+        assert_eq!(nested_audio.master_fx_chain, None);
+        let outer_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-out-au.mp4"))
+            .expect("outer audio clip extracted");
+        assert_eq!(outer_audio.track_fx_chain, None);
+        assert_eq!(outer_audio.master_fx_chain, None);
+        let graph = automation_lane_fx_graph(&audio);
+        assert!(
+            graph.contains("normalize=0,alimiter=limit=0.99"),
+            "{graph}"
+        );
+        assert!(!graph.contains("lowshelf"), "{graph}");
+        assert!(!graph.contains("limit=0.7943"), "{graph}");
+    }
+
+    #[test]
+    fn transform_and_trim_retain_rack_fx_chains_verbatim() {
+        // T2969 direct transform/trim contract: both chain
+        // fields ride the in-place retimes verbatim (no
+        // reconstruction site exists in these paths), and an
+        // absent chain stays `None` through both.
+        let nest_value =
+            export_spec_fx_nest_clip("nest", "seq-inner", "v1", 10.0, 2.0, 1.0);
+        let nest_clip: model::Clip =
+            serde_json::from_value(nest_value).expect("nest clip fixture parses");
+        let mut local = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("in.wav"),
+            0.0,
+            8.0,
+            0.0,
+        );
+        local.track_fx_chain = Some("equalizer=frequency=800:gain=-2".to_string());
+        local.master_fx_chain = Some("alimiter=limit=0.7943:release=150".to_string());
+        let absent = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("absent.wav"),
+            0.0,
+            4.0,
+            0.0,
+        );
+        let out = transform_nested_audio_clips(vec![local, absent], &nest_clip, 1.0, 5.0, 2.0);
+        assert_eq!(
+            out[0].track_fx_chain.as_deref(),
+            Some("equalizer=frequency=800:gain=-2")
+        );
+        assert_eq!(
+            out[0].master_fx_chain.as_deref(),
+            Some("alimiter=limit=0.7943:release=150")
+        );
+        assert_eq!(out[1].track_fx_chain, None);
+        assert_eq!(out[1].master_fx_chain, None);
+        let trimmed = trim_mixdown_clips_to_range(out, 10.0, 12.0);
+        assert_eq!(trimmed.len(), 2, "{trimmed:?}");
+        assert_eq!(
+            trimmed[0].track_fx_chain.as_deref(),
+            Some("equalizer=frequency=800:gain=-2")
+        );
+        assert_eq!(
+            trimmed[0].master_fx_chain.as_deref(),
+            Some("alimiter=limit=0.7943:release=150")
+        );
+        assert_eq!(trimmed[1].track_fx_chain, None);
+        assert_eq!(trimmed[1].master_fx_chain, None);
+
+        // The fold's segment-append algebra: absent/empty extras
+        // leave the chain byte-identical (even a hand-built
+        // `Some("")`); a present extra joins with `,` in order.
+        let mut chain: Option<String> = None;
+        append_rack_fx_chain_segment(&mut chain, None);
+        assert_eq!(chain, None);
+        append_rack_fx_chain_segment(&mut chain, Some("   "));
+        assert_eq!(chain, None);
+        append_rack_fx_chain_segment(&mut chain, Some("volume=2"));
+        assert_eq!(chain.as_deref(), Some("volume=2"));
+        append_rack_fx_chain_segment(&mut chain, Some(""));
+        assert_eq!(chain.as_deref(), Some("volume=2"));
+        append_rack_fx_chain_segment(&mut chain, Some("alimiter=limit=0.9"));
+        assert_eq!(chain.as_deref(), Some("volume=2,alimiter=limit=0.9"));
+        let mut empty = Some(String::new());
+        append_rack_fx_chain_segment(&mut empty, None);
+        assert_eq!(empty, Some(String::new()));
     }
 
     #[test]
