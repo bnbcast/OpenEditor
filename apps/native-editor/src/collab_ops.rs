@@ -1,9 +1,12 @@
 //! Inbound collab op application at the typed-model level (slice 1,
 //! `ci-logs/collab-ops-wire-spec.md` §3.2/§4): wire types mirroring
 //! `packages/collab/src/protocol.ts`, a pure applier for
-//! `clip/add|remove|move` replicating the web executor/validator
+//! `clip/add|remove|move|trim` replicating the web executor/validator
 //! semantics (`action-executor.ts` clip cases, `action-validator.ts`
 //! clip gates), snapshot decoding, and sequence-contiguity helpers.
+//! (`clip/trim` joined in T2975: the wire spec §1.2 lists it at
+//! `actions.ts:209-211` and the server never interprets actions, so
+//! it sequences like any other clip op.)
 //!
 //! Everything here is pure over [`model::Project`]: no mirror/UI
 //! state is touched (the app rebuilds mirrors after applying, per
@@ -494,14 +497,115 @@ fn apply_clip_move(project: &mut model::Project, action: &WireAction) -> bool {
     true
 }
 
+/// One present `inPoint`/`outPoint` param: finite and >= 0
+/// (validator `clip/trim` gates, `action-validator.ts:928-950`).
+/// Absence is handled by the caller (fall back to the clip's
+/// existing point); a present-but-invalid value (including `null`
+/// or a string) rejects the whole trim.
+fn valid_trim_point(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|point| point.is_finite() && *point >= 0.0)
+}
+
+/// `clip/trim` (executor :1279-1302 + validator :901-979, spec §1.2
+/// `actions.ts:209-211`; T2975): set `inPoint`/`outPoint` (each
+/// falling back to the clip's existing point when absent) and
+/// derive `duration = outPoint - inPoint` exactly as the web
+/// executor does — `duration` is never itself a trim/move param.
+/// `false` without mutating when: `clipId` is missing/not a string,
+/// the clip is absent, its containing track is locked, a present
+/// point is non-finite/negative/not a number, the effective window
+/// is empty/inverted (`out <= in`), or a restricted media subclip
+/// (`mediaTrimBounds`, `bins.ts:229-235`) would be exited by more
+/// than the validator's `1e-6` tolerance. Two deliberate
+/// strictness notes vs the web validator: the `out <= in` check
+/// runs on the *effective* pair (web checks it only when both
+/// params are present, but its executor would then derive a
+/// non-positive duration from a one-sided trim — never a valid
+/// converged state here), and validation is atomic across every
+/// clip carrying the id (the executor maps all tracks; duplicated
+/// ids are degenerate, but a reject must not half-apply).
+fn apply_clip_trim(project: &mut model::Project, action: &WireAction) -> bool {
+    let Some(params) = params_obj(action) else {
+        return false;
+    };
+    let Some(clip_id) = param_str(params, "clipId") else {
+        return false;
+    };
+    let clip_id = clip_id.to_string();
+    let Some((source_idx, clip_idx)) = find_clip_location(project, &clip_id) else {
+        return false;
+    };
+    if project.timeline.tracks[source_idx].locked {
+        return false;
+    }
+    // Restricted-subclip bounds from the located clip's media
+    // (validator :962-978): only when the media item carries a
+    // subclip with `restrictTrims`.
+    let located = &project.timeline.tracks[source_idx].clips[clip_idx];
+    let bounds = project
+        .media_library
+        .items
+        .iter()
+        .find(|item| item.id == located.media_id)
+        .and_then(|item| item.subclip.as_ref())
+        .filter(|subclip| subclip.restrict_trims)
+        .map(|subclip| (subclip.in_point, subclip.out_point));
+
+    // Pass 1 (read-only): effective window per matching clip.
+    let mut planned: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
+        for (clip_idx, clip) in track.clips.iter().enumerate() {
+            if clip.id != clip_id {
+                continue;
+            }
+            let in_point = match params.get("inPoint") {
+                None => clip.in_point,
+                Some(value) => match valid_trim_point(value) {
+                    Some(point) => point,
+                    None => return false,
+                },
+            };
+            let out_point = match params.get("outPoint") {
+                None => clip.out_point,
+                Some(value) => match valid_trim_point(value) {
+                    Some(point) => point,
+                    None => return false,
+                },
+            };
+            if !(out_point > in_point) {
+                return false;
+            }
+            if let Some((min, max)) = bounds {
+                if in_point < min - 1e-6 || out_point > max + 1e-6 {
+                    return false;
+                }
+            }
+            planned.push((track_idx, clip_idx, in_point, out_point));
+        }
+    }
+    if planned.is_empty() {
+        return false;
+    }
+    // Pass 2: mutate (executor semantics: every clip with the id,
+    // `duration = out - in`).
+    for (track_idx, clip_idx, in_point, out_point) in planned {
+        let clip = &mut project.timeline.tracks[track_idx].clips[clip_idx];
+        clip.in_point = in_point;
+        clip.out_point = out_point;
+        clip.duration = out_point - in_point;
+    }
+    true
+}
+
 /// Apply one wire action to the model (spec §3.2 signature).
-/// Only `clip/add|remove|move` apply in slice 1; every other type
+/// Only `clip/add|remove|move|trim` apply in slice 1; every other type
 /// is an inapplicable no-op (`false`).
 pub fn apply_wire_action(project: &mut model::Project, action: &WireAction) -> bool {
     match action.action_type.as_str() {
         "clip/add" => apply_clip_add(project, action),
         "clip/remove" => apply_clip_remove(project, action),
         "clip/move" => apply_clip_move(project, action),
+        "clip/trim" => apply_clip_trim(project, action),
         _ => false,
     }
 }
@@ -638,16 +742,45 @@ pub fn apply_snapshot_value(project: &mut model::Project, value: &Value) -> bool
 // * `clip/remove` carries only `clipId`.
 // * `clip/move` carries only `clipId/startTime/trackId` — the
 //   applier reads nothing else and retains duration/in/out/media.
-//   A duration/in/out-only (or media-only) change therefore emits
-//   *no* slice-1 op (`clip/trim` is a later slice, T2817 §5).
+//   `clip/move` has no `duration` param on the wire
+//   (`actions.ts:192-195`; the web executor ignores one), so
+//   timing changes ride `clip/trim` instead (T2975): it carries
+//   `clipId/inPoint/outPoint` and every applier derives
+//   `duration = outPoint - inPoint`. The diff emits a trim iff
+//   `duration` changed (exact f64 inequality), with
+//   `inPoint = current.in_point` and
+//   `outPoint = inPoint + current.duration` — identical to the
+//   current `out_point` for a consistent projection, and a
+//   consistent window for a duration-only typed change. (For
+//   the app's mirror current side that in-point is 0: the
+//   mirror carries no in/out, so a locally trimmed slipped
+//   clip converges in duration with its source window reset
+//   to mirror fidelity — same documented bound class as
+//   slice-1 adds.) Duration
+//   is the trigger, not in/out alone, because the app emitter's
+//   current side is the *mirror* projection (`in_point` 0,
+//   `out_point = duration`, `app.rs` `collab_projection_from_mirror`)
+//   while its baseline side is typed: diffing in/out would
+//   phantom-trim every untouched slipped clip (baseline
+//   `in=1, out=5` vs mirror `in=0, out=4`, same duration) on the
+//   first tick. Residual divergences, documented: a pure slip
+//   (in/out shift with duration preserved) and a media-only
+//   change emit nothing outbound (inbound `clip/trim` still
+//   applies a peer's slip fully), and a trim whose source window
+//   exits a restricted media subclip is rejected by peer
+//   appliers (the diff carries no media library to pre-check,
+//   same as track existence/locks — `advance_baseline`'s applied
+//   count exposes it).
 // * `clip/add` is gated on media-library membership (C10): the
 //   caller passes the *baseline* project's media ids (see
 //   [`shared_media_ids`] — the confirmed library, not the live
 //   local one, whose pool imports are unknown to the room).
-//   Moves/removes are not media-gated: they carry no `mediaId` and
-//   the applier never consults the library for them.
+//   Moves/removes/trims are not media-gated: they carry no
+//   `mediaId` and the applier never consults the library for them
+//   (a trim's restricted-subclip bound is the peer applier's check).
 // * Adds/moves with an empty track id or a non-finite/negative
-//   start are dropped (the applier would reject them); the caller
+//   start, and trims with an invalid window, are dropped (the
+//   applier would reject them); the caller
 //   surfaces a notice for such gated-out local changes. Track
 //   existence/locks are *not* in the projection — the caller
 //   validates against the baseline project, and
@@ -656,18 +789,23 @@ pub fn apply_snapshot_value(project: &mut model::Project, value: &Value) -> bool
 // Emission order is deterministic and independent of clip vec
 // order (maps are keyed/sorted by clip id): all removes (sorted
 // by id), then all adds (sorted by id — adds append at the peer
-// track end in this order), then all moves (sorted by id). One
-// tick batches into a single `WireOp` with `touches` = the
-// C7 superset for these types (`clip:{id}` + affected
-// `track:{id}`s, plus `media:{id}` on adds; `locks` empty — the
-// projection carries no bin ids). An empty diff yields an empty
-// `Vec` (no empty op is ever produced).
+// track end in this order), then all moves (sorted by id), then
+// all trims (sorted by id; after moves so a moved+trimmed clip is
+// placed before its window changes — either order converges
+// here, but move-then-trim matches the local gesture). One tick
+// batches into a single `WireOp` with `touches` = the C7
+// superset for these types (`clip:{id}` + affected
+// `track:{id}`s — for a trim, its containing track, mirroring
+// web `computeTouches`' generic clip->track scan,
+// `touches.ts:138-141` — plus `media:{id}` on adds; `locks`
+// empty — the projection carries no bin ids). An empty diff
+// yields an empty `Vec` (no empty op is ever produced).
 
 /// Placement of one clip in a [`CollabProjection`]: exactly the
 /// fields the slice-1 wire ops can carry (see module section).
-/// `duration/in_point/out_point` ride along so future trim diffing
-/// can detect timing-only changes and so adds can emit them; in
-/// slice 1 they never trigger a move on their own.
+/// `duration/in_point/out_point` ride along so adds can emit them
+/// and a duration change can trigger a `clip/trim`; in/out alone
+/// (a slip) never trigger an op outbound (see section docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionClip {
     pub media_id: String,
@@ -774,7 +912,7 @@ pub fn shared_media_ids(project: &model::Project) -> BTreeSet<String> {
 }
 
 /// Build the slice-1 actions for a diff, in deterministic order
-/// (removes, adds, moves; each sorted by clip id via the maps).
+/// (removes, adds, moves, trims; each sorted by clip id via the maps).
 /// `next_action_id` is called once per emitted action, in
 /// emission order, so gated-out clips never consume ids.
 fn diff_actions_inner(
@@ -840,8 +978,9 @@ fn diff_actions_inner(
     // Exact f64 equality: both sides derive from typed clips
     // (mirror f32 casts land identically), so no epsilon. A NaN
     // start compares unequal but then fails the validity gate,
-    // yielding no op. Duration/in/out/media changes alone emit
-    // nothing — `clip/move` cannot carry them.
+    // yielding no op. Duration changes are carried by the trim
+    // pass below, media changes by nothing — `clip/move` cannot
+    // carry either.
     for (clip_id, clip) in &current.clips {
         let Some(previous) = baseline.clips.get(clip_id) else {
             continue;
@@ -869,6 +1008,51 @@ fn diff_actions_inner(
         ));
     }
 
+    // Trims: same id in both, `duration` changed (exact f64
+    // inequality, same rationale as moves; a NaN duration compares
+    // unequal but fails the validity gates below). `clip/trim`
+    // carries in/out only — every applier derives
+    // `duration = out - in` — so `outPoint` is recomputed as
+    // `inPoint + duration` rather than copied from
+    // `current.out_point`: for a consistent projection the two
+    // agree, and for a duration-only typed change (in/out stale,
+    // duration written by mirror sync) the recomputation is what
+    // makes the peer's derived duration equal the current one
+    // (echo suppression still holds: the advanced baseline's
+    // duration becomes this duration). In/out-only changes (a
+    // slip) deliberately emit nothing — see the section docs.
+    // Invalid windows (non-finite/negative in, non-positive or
+    // non-finite duration, overflowing out) are dropped exactly
+    // like invalid starts above: the applier would reject them.
+    for (clip_id, clip) in &current.clips {
+        let Some(previous) = baseline.clips.get(clip_id) else {
+            continue;
+        };
+        if clip_id.is_empty() || clip.duration == previous.duration {
+            continue;
+        }
+        if !clip.duration.is_finite() || clip.duration <= 0.0 {
+            continue;
+        }
+        if !clip.in_point.is_finite() || clip.in_point < 0.0 {
+            continue;
+        }
+        let out_point = clip.in_point + clip.duration;
+        if !out_point.is_finite() {
+            continue;
+        }
+        actions.push(WireAction::new(
+            "clip/trim",
+            next_action_id(),
+            timestamp_ms,
+            json!({
+                "clipId": clip_id,
+                "inPoint": clip.in_point,
+                "outPoint": out_point,
+            }),
+        ));
+    }
+
     actions
 }
 
@@ -884,7 +1068,7 @@ fn diff_actions_inner(
 /// is), minted in emission order. `allowed_media_ids` gates adds
 /// only (C10 — pass [`shared_media_ids`] of the baseline
 /// project). See the section docs for ordering, touches, and the
-/// duration-only/media-only no-op semantics.
+/// trim (duration-change) / slip-and-media-only no-op semantics.
 pub fn diff_projection(
     baseline: &CollabProjection,
     current: &CollabProjection,
@@ -908,7 +1092,7 @@ pub fn diff_projection(
     if actions.is_empty() {
         return Vec::new();
     }
-    // C7 touches superset for the three slice-1 types, derived
+    // C7 touches superset for the four slice-1 types, derived
     // from the projections the actions were diffed from.
     let mut touches = BTreeSet::new();
     for action in &actions {
@@ -939,6 +1123,16 @@ pub fn diff_projection(
                     }
                 }
             }
+            // Web `computeTouches` (`touches.ts:138-141`): a trim
+            // names its clip, so it also touches the clip's
+            // containing track (the current side's track; a trim
+            // never changes tracks — a concurrent move in the same
+            // op touches the source track via its own arm).
+            "clip/trim" => {
+                if let Some(clip) = current.clips.get(clip_id) {
+                    touches.insert(format!("track:{}", clip.track_id));
+                }
+            }
             _ => {}
         }
     }
@@ -963,9 +1157,10 @@ pub fn diff_projection(
 /// Echo suppression by construction: after emitting a diff and
 /// advancing the baseline with it, re-diffing the advanced
 /// baseline against the same current projection yields no ops for
-/// every expressible change (add/remove/move), including when
-/// the only residual divergence is duration/in/out-only, which
-/// slice-1 moves cannot carry.
+/// every expressible change (add/remove/move/trim), including when
+/// the only residual divergence is a slip (in/out shifted with
+/// duration preserved) or a media-only change, which no slice-1
+/// op carries.
 pub fn advance_baseline(baseline_project: &mut model::Project, ops: &[WireOp]) -> usize {
     ops.iter()
         .map(|op| apply_wire_op(baseline_project, op))
@@ -1360,10 +1555,185 @@ mod tests {
     }
 
     #[test]
+    fn clip_trim_both_and_partial_params_derive_duration() {
+        // Both points: executor semantics verbatim — in/out set,
+        // `duration = out - in` derived, placement untouched.
+        let mut project = fixture_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-t1", json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 2.5})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!(clip.in_point, 1.0);
+        assert_eq!(clip.out_point, 2.5);
+        assert_eq!(clip.duration, 1.5, "duration derived as out - in");
+        assert_eq!(clip.start_time, 0.0, "trim never moves the clip");
+        assert_eq!(clip.track_id, "track-1");
+
+        // Out-only: in falls back to the existing point.
+        let mut project = fixture_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-t2", json!({"clipId": "clip-1", "outPoint": 9.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!(clip.in_point, 0.0);
+        assert_eq!(clip.out_point, 9.0);
+        assert_eq!(clip.duration, 9.0);
+
+        // In-only: out falls back to the existing point.
+        let mut project = fixture_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-t3", json!({"clipId": "clip-1", "inPoint": 1.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!(clip.in_point, 1.0);
+        assert_eq!(clip.out_point, 4.0);
+        assert_eq!(clip.duration, 3.0);
+
+        // Neither point: applies as a no-op rewrite (web executor
+        // maps the window onto itself), values unchanged.
+        let mut project = fixture_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-t4", json!({"clipId": "clip-1"})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!((clip.in_point, clip.out_point, clip.duration), (0.0, 4.0, 4.0));
+
+        // Sequenced path: applies and counts like any clip op.
+        let mut project = fixture_project();
+        let op = sequenced_op(
+            6,
+            vec![action("clip/trim", "act-t5", json!({"clipId": "clip-1", "outPoint": 7.0}))],
+        );
+        let outcome = apply_sequenced_op(&mut project, &op, Some(5));
+        assert_eq!(outcome.decision, SeqDecision::Apply);
+        assert_eq!(outcome.applied_actions, 1);
+        assert_eq!(track_clips(&project, "track-1")[0].duration, 7.0);
+    }
+
+    #[test]
+    fn clip_trim_rejections_are_no_ops() {
+        let cases: Vec<(&str, Value)> = vec![
+            ("missing clipId", json!({"outPoint": 3.0})),
+            (
+                "unknown clip",
+                json!({"clipId": "nope", "outPoint": 3.0}),
+            ),
+            (
+                "locked track (clip-2)",
+                json!({"clipId": "clip-2", "inPoint": 0.0, "outPoint": 9.0}),
+            ),
+            (
+                "negative inPoint",
+                json!({"clipId": "clip-1", "inPoint": -1.0}),
+            ),
+            (
+                "negative outPoint",
+                json!({"clipId": "clip-1", "outPoint": -0.5}),
+            ),
+            (
+                "string inPoint",
+                json!({"clipId": "clip-1", "inPoint": "1.0"}),
+            ),
+            (
+                "null outPoint",
+                json!({"clipId": "clip-1", "outPoint": null}),
+            ),
+            (
+                "non-finite inPoint (serializes null)",
+                json!({"clipId": "clip-1", "inPoint": f64::INFINITY}),
+            ),
+            (
+                "out == in",
+                json!({"clipId": "clip-1", "inPoint": 2.0, "outPoint": 2.0}),
+            ),
+            (
+                "out < in",
+                json!({"clipId": "clip-1", "inPoint": 3.0, "outPoint": 1.0}),
+            ),
+            (
+                "in-only inverting existing out",
+                json!({"clipId": "clip-1", "inPoint": 4.0}),
+            ),
+            (
+                "out-only inverting existing in",
+                json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 0.5}),
+            ),
+        ];
+        for (label, params) in cases {
+            let mut project = fixture_project();
+            let before = project.clone();
+            let applied =
+                apply_wire_action(&mut project, &action("clip/trim", "act-tx", params));
+            assert!(!applied, "{label} must reject");
+            assert_eq!(project, before, "{label} must not mutate");
+        }
+        // Non-object params never apply.
+        let mut project = fixture_project();
+        assert!(!apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-tx", Value::Null)
+        ));
+    }
+
+    #[test]
+    fn clip_trim_restricted_subclip_bounds() {
+        // Validator subclip gate (`mediaTrimBounds`): a media
+        // subclip with restrictTrims bounds the effective window
+        // (1e-6 tolerance). Fixture media-1 gains [1.0, 6.0].
+        fn bounded_project() -> model::Project {
+            let mut project = fixture_project();
+            project.media_library.items[0].subclip = Some(model::MediaSubclip {
+                parent_id: "media-1".to_string(),
+                in_point: 1.0,
+                out_point: 6.0,
+                restrict_trims: true,
+                extra: Default::default(),
+            });
+            project
+        }
+        // Inside the bounds (edges inclusive): applies.
+        let mut project = bounded_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/trim", "act-b1", json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 6.0})),
+        ));
+        assert_eq!(track_clips(&project, "track-1")[0].duration, 5.0);
+        // Below min / above max / out-only escaping via the
+        // existing in-point (0.0 < 1.0): all reject untouched.
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "in below bounds min",
+                json!({"clipId": "clip-1", "inPoint": 0.5, "outPoint": 4.0}),
+            ),
+            (
+                "out above bounds max",
+                json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 6.5}),
+            ),
+            (
+                "out-only, existing in below min",
+                json!({"clipId": "clip-1", "outPoint": 4.0}),
+            ),
+        ];
+        for (label, params) in cases {
+            let mut project = bounded_project();
+            let before = project.clone();
+            assert!(
+                !apply_wire_action(&mut project, &action("clip/trim", "act-bx", params)),
+                "{label} must reject",
+            );
+            assert_eq!(project, before, "{label} must not mutate");
+        }
+    }
+
+    #[test]
     fn unknown_action_type_is_false() {
         let mut project = fixture_project();
         let before = project.clone();
-        for ty in ["clip/trim", "track/add", "project/rename", "nonsense", ""] {
+        for ty in ["clip/split", "track/add", "project/rename", "nonsense", ""] {
             assert!(!apply_wire_action(
                 &mut project,
                 &action(ty, "act-u", json!({"clipId": "clip-1", "startTime": 3.0}))
@@ -1450,7 +1820,7 @@ mod tests {
         let mut project = fixture_project();
         let op = sequenced_op(
             6,
-            vec![action("clip/trim", "act-s1", json!({"clipId": "clip-1"}))],
+            vec![action("clip/split", "act-s1", json!({"clipId": "clip-1", "time": 1.0}))],
         );
         let outcome = apply_sequenced_op(&mut project, &op, Some(5));
         assert_eq!(outcome.decision, SeqDecision::Apply);
@@ -1819,7 +2189,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_mixed_order_is_removes_adds_moves_sorted_by_id() {
+    fn diff_mixed_order_is_removes_adds_moves_trims_sorted_by_id() {
         let allowed = allowed_media(&["media-1", "media-2"]);
         let baseline = projection(&[
             ("clip-remove-b", pclip("media-1", "track-1", 0.0, 1.0)),
@@ -1827,6 +2197,8 @@ mod tests {
             ("clip-remove-a", pclip("media-1", "track-1", 0.0, 1.0)),
             ("clip-keep", pclip("media-1", "track-1", 0.0, 1.0)),
             ("clip-move-a", pclip("media-1", "track-1", 0.0, 1.0)),
+            ("clip-trim-b", pclip("media-1", "track-3", 0.0, 1.0)),
+            ("clip-trim-a", pclip("media-1", "track-1", 0.0, 1.0)),
         ]);
         let current = projection(&[
             ("clip-move-a", pclip("media-1", "track-3", 3.0, 1.0)),
@@ -1834,6 +2206,8 @@ mod tests {
             ("clip-keep", pclip("media-1", "track-1", 0.0, 1.0)),
             ("clip-move-b", pclip("media-1", "track-1", 7.0, 1.0)),
             ("clip-add-a", pclip("media-1", "track-1", 2.0, 2.0)),
+            ("clip-trim-b", pclip("media-1", "track-3", 0.0, 3.0)),
+            ("clip-trim-a", pclip("media-1", "track-1", 0.0, 2.0)),
         ]);
         let ops = diff_ops(&baseline, &current, &allowed);
         assert_eq!(ops.len(), 1, "mixed tick batches into one op");
@@ -1847,6 +2221,8 @@ mod tests {
                 ("clip/add", "clip-add-b"),
                 ("clip/move", "clip-move-a"),
                 ("clip/move", "clip-move-b"),
+                ("clip/trim", "clip-trim-a"),
+                ("clip/trim", "clip-trim-b"),
             ],
             "deterministic regardless of source vec order",
         );
@@ -1861,6 +2237,8 @@ mod tests {
                 "c-test:1:op:3",
                 "c-test:1:op:4",
                 "c-test:1:op:5",
+                "c-test:1:op:6",
+                "c-test:1:op:7",
             ]
         );
         assert_eq!(
@@ -1872,6 +2250,8 @@ mod tests {
                 "clip:clip-move-b",
                 "clip:clip-remove-a",
                 "clip:clip-remove-b",
+                "clip:clip-trim-a",
+                "clip:clip-trim-b",
                 "media:media-1",
                 "track:track-1",
                 "track:track-3",
@@ -1919,19 +2299,26 @@ mod tests {
     }
 
     #[test]
-    fn diff_duration_inout_and_media_only_changes_are_no_ops() {
-        // Slice-1 wire semantics: `clip/move` carries only
-        // clipId/startTime/trackId, so timing-only and media-only
-        // changes have no expressible op (T2817 §3b: unsynced
-        // notice, candidate for a later trim slice).
+    fn diff_slip_and_media_only_changes_are_no_ops() {
+        // T2975 semantics: a duration change emits `clip/trim`
+        // (see `diff_duration_change_emits_trim` below), but a
+        // pure slip (in/out shift, duration preserved) and a
+        // media-only change still have no expressible slice-1 op.
+        // The slip case also guards the app mirror encoding: its
+        // current side always carries `in=0, out=duration`, so
+        // in/out-only diffs against a typed baseline are encoding
+        // artifacts for untouched clips, never edits.
         let allowed = allowed_media(&["media-1", "media-2"]);
         let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
-        let mut inout_only = pclip("media-1", "track-1", 0.0, 4.0);
-        inout_only.in_point = 1.0;
-        inout_only.out_point = 2.0;
+        let mut slip = pclip("media-1", "track-1", 0.0, 4.0);
+        slip.in_point = 1.0;
+        slip.out_point = 5.0;
+        let mut window_shift = pclip("media-1", "track-1", 0.0, 4.0);
+        window_shift.in_point = 1.0;
+        window_shift.out_point = 2.0;
         let cases: Vec<(&str, ProjectionClip)> = vec![
-            ("duration only", pclip("media-1", "track-1", 0.0, 9.0)),
-            ("in/out only", inout_only),
+            ("slip (in/out shift, duration kept)", slip),
+            ("window shrink, duration field kept", window_shift),
             ("media only", pclip("media-2", "track-1", 0.0, 4.0)),
         ];
         for (label, current_clip) in cases {
@@ -1941,13 +2328,91 @@ mod tests {
                 "{label} must emit no slice-1 op",
             );
         }
-        // Start + duration together: the move emits (start), and
-        // duration stays behind (not a move param) — documented
-        // divergence, peers keep the old duration.
+    }
+
+    #[test]
+    fn diff_duration_change_emits_trim() {
+        // T2975: duration diffs emit `clip/trim` carrying
+        // inPoint/outPoint only (the applier derives duration);
+        // `clip/move` still never carries a duration field.
+        let allowed = allowed_media(&["media-1"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+
+        // Consistent trim: in 0, duration 9 (out 9 in the helper).
+        let current = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 9.0))]);
+        let ops = diff_ops(&baseline, &current, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(
+            actions[0].params,
+            json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 9.0}),
+        );
+        assert_eq!(
+            ops[0].touches,
+            strings(&["clip:clip-1", "track:track-1"]),
+            "trim touches its clip + containing track (touches.ts)",
+        );
+
+        // Offset window: in 1, duration 2 -> out 3.
+        let mut offset = pclip("media-1", "track-1", 0.0, 2.0);
+        offset.in_point = 1.0;
+        offset.out_point = 3.0;
+        let current = projection(&[("clip-1", offset)]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(actions[0].params["inPoint"], json!(1.0));
+        assert_eq!(actions[0].params["outPoint"], json!(3.0));
+
+        // Duration-only typed change (in/out stale at 0/4, as
+        // mirror sync leaves them): outPoint is recomputed as
+        // in + duration so the peer derives the new duration.
+        let mut duration_only = pclip("media-1", "track-1", 0.0, 9.0);
+        duration_only.out_point = 4.0;
+        let current = projection(&[("clip-1", duration_only)]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(actions[0].params["inPoint"], json!(0.0));
+        assert_eq!(actions[0].params["outPoint"], json!(9.0));
+
+        // Start + duration together: move first, then trim; the
+        // move still carries no duration key.
         let current = projection(&[("clip-1", pclip("media-1", "track-1", 5.0, 9.0))]);
         let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
-        assert_eq!(action_summary(&actions), vec![("clip/move", "clip-1")]);
+        assert_eq!(
+            action_summary(&actions),
+            vec![("clip/move", "clip-1"), ("clip/trim", "clip-1")],
+        );
         assert!(actions[0].params.get("duration").is_none());
+        assert!(actions[1].params.get("duration").is_none());
+    }
+
+    #[test]
+    fn diff_invalid_durations_excluded() {
+        // Trims the applier would reject are dropped by the diff,
+        // like invalid starts: NaN (compares unequal, then fails
+        // the gate), infinite, zero, negative durations, and a
+        // non-finite/negative in-point.
+        let allowed = allowed_media(&["media-1"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let mut bad_in = pclip("media-1", "track-1", 0.0, 9.0);
+        bad_in.in_point = f64::NAN;
+        let mut neg_in = pclip("media-1", "track-1", 0.0, 9.0);
+        neg_in.in_point = -1.0;
+        let cases: Vec<(&str, ProjectionClip)> = vec![
+            ("NaN duration", pclip("media-1", "track-1", 0.0, f64::NAN)),
+            ("infinite duration", pclip("media-1", "track-1", 0.0, f64::INFINITY)),
+            ("zero duration", pclip("media-1", "track-1", 0.0, 0.0)),
+            ("negative duration", pclip("media-1", "track-1", 0.0, -2.0)),
+            ("NaN inPoint", bad_in),
+            ("negative inPoint", neg_in),
+        ];
+        for (label, current_clip) in cases {
+            let current = projection(&[("clip-1", current_clip)]);
+            assert!(
+                diff_ops(&baseline, &current, &allowed).is_empty(),
+                "{label} must emit no trim",
+            );
+        }
     }
 
     #[test]
@@ -2052,11 +2517,39 @@ mod tests {
     }
 
     #[test]
-    fn echo_duration_divergence_still_diffs_empty_after_advance() {
-        // Move + duration change together: advance applies the
-        // move (start/track) only, so baseline duration stays 4
-        // while live is 9 — yet the re-diff is empty because the
-        // residual difference is duration-only (unexpressible).
+    fn echo_trim_round_trip_advance_baseline_converges() {
+        // T2975 echo suppression for trims: a duration-only local
+        // change diffs to one `clip/trim`; advancing the baseline
+        // through the real applier derives the same duration, so
+        // projections converge exactly and the re-diff is empty.
+        let mut baseline = fixture_project();
+        let mut live = fixture_project();
+        {
+            let clip = &mut live.timeline.tracks[0].clips[0];
+            clip.duration = 9.0;
+            clip.out_point = 9.0;
+        }
+        let allowed = shared_media_ids(&baseline);
+        let live_proj = projection_from_project(&live);
+        let ops = diff_projection(
+            &projection_from_project(&baseline),
+            &live_proj,
+            &allowed,
+            "c-test:11:op",
+            10,
+            1_700_000_000_000,
+        );
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(advance_baseline(&mut baseline, &ops), 1);
+        let advanced = projection_from_project(&baseline);
+        assert_eq!(advanced, live_proj, "trim echo converges exactly");
+        assert!(
+            diff_projection(&advanced, &live_proj, &allowed, "c-test:12:op", 11, 0).is_empty(),
+            "echo of our own trim must diff to nothing",
+        );
+
+        // Move + trim in one tick: both emit, both apply, converge.
         let mut baseline = fixture_project();
         let mut live = fixture_project();
         {
@@ -2065,27 +2558,63 @@ mod tests {
             clip.duration = 9.0;
             clip.out_point = 9.0;
         }
+        let live_proj = projection_from_project(&live);
+        let ops = diff_projection(
+            &projection_from_project(&baseline),
+            &live_proj,
+            &allowed,
+            "c-test:13:op",
+            12,
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            action_summary(&flat_actions(&ops)),
+            vec![("clip/move", "clip-1"), ("clip/trim", "clip-1")],
+        );
+        assert_eq!(advance_baseline(&mut baseline, &ops), 2);
+        let advanced = projection_from_project(&baseline);
+        assert_eq!(advanced, live_proj);
+        assert!(
+            diff_projection(&advanced, &live_proj, &allowed, "c-test:14:op", 13, 0).is_empty(),
+            "move+trim echo must diff to nothing",
+        );
+    }
+
+    #[test]
+    fn echo_slip_divergence_still_diffs_empty_after_advance() {
+        // Move + slip together: advance applies the move only, so
+        // baseline in/out stay 0/4 while live is 1/5 — yet the
+        // re-diff is empty because the residual difference is a
+        // duration-preserved slip (unexpressible outbound).
+        let mut baseline = fixture_project();
+        let mut live = fixture_project();
+        {
+            let clip = &mut live.timeline.tracks[0].clips[0];
+            clip.start_time = 6.0;
+            clip.in_point = 1.0;
+            clip.out_point = 5.0;
+        }
         let allowed = shared_media_ids(&baseline);
         let ops = diff_projection(
             &projection_from_project(&baseline),
             &projection_from_project(&live),
             &allowed,
-            "c-test:11:op",
-            10,
+            "c-test:15:op",
+            14,
             1_700_000_000_000,
         );
-        assert_eq!(flat_actions(&ops).len(), 1, "the move");
+        assert_eq!(flat_actions(&ops).len(), 1, "the move only");
         assert_eq!(advance_baseline(&mut baseline, &ops), 1);
         assert_eq!(
-            track_clips(&baseline, "track-1")[0].duration, 4.0,
-            "peer-side duration retained by the move applier",
+            track_clips(&baseline, "track-1")[0].in_point, 0.0,
+            "peer-side in-point retained by the move applier",
         );
         let advanced = projection_from_project(&baseline);
         let live_proj = projection_from_project(&live);
-        assert_ne!(advanced, live_proj, "duration field still diverges");
+        assert_ne!(advanced, live_proj, "in/out fields still diverge");
         assert!(
-            diff_projection(&advanced, &live_proj, &allowed, "c-test:12:op", 11, 0).is_empty(),
-            "duration-only residual must not re-emit",
+            diff_projection(&advanced, &live_proj, &allowed, "c-test:16:op", 15, 0).is_empty(),
+            "slip-only residual must not re-emit",
         );
     }
 
@@ -2111,16 +2640,36 @@ mod tests {
                     "act-rej3",
                     json!({"trackId": "track-3", "mediaId": "media-1", "startTime": 0.0, "clipId": "clip-ok"}),
                 ),
+                // Locked-track trim rejects like move/remove;
+                // an unlocked trim applies.
+                action(
+                    "clip/trim",
+                    "act-rej4",
+                    json!({"clipId": "clip-2", "inPoint": 0.0, "outPoint": 9.0}),
+                ),
+                action(
+                    "clip/trim",
+                    "act-rej5",
+                    json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 7.0}),
+                ),
             ],
             touches: vec![],
             locks: vec![],
         };
-        assert_eq!(advance_baseline(&mut baseline, &[op]), 1);
+        assert_eq!(advance_baseline(&mut baseline, &[op]), 2);
         let clip1 = &track_clips(&baseline, "track-1")[0];
         assert_eq!(clip1.id, "clip-1");
         assert_eq!(clip1.start_time, 0.0, "rejected move did not mutate");
         assert_eq!(clip1.track_id, "track-1");
         assert!(clip_exists(&baseline, "clip-2"), "locked remove rejected");
         assert!(clip_exists(&baseline, "clip-ok"), "valid add applied");
+        assert_eq!(
+            track_clips(&baseline, "track-2")[0].duration, 2.0,
+            "locked trim rejected without mutating",
+        );
+        assert_eq!(
+            track_clips(&baseline, "track-1")[0].duration, 7.0,
+            "unlocked trim applied (out - in derived)",
+        );
     }
 }

@@ -1898,7 +1898,7 @@ impl MixerState {
     /// `meter_level`s change.
     pub fn tick_meters_from_peaks(
         &mut self,
-        track_peaks: &[&[f32]],
+        track_peaks: PerTrackPeaks<'_>,
         time_sec: f64,
         px_per_sec: f64,
         dt_sec: f32,
@@ -1970,6 +1970,11 @@ impl MixerState {
 
 // --- Playhead level source (T1212) ---------------------------------------
 
+/// Per-track waveform peak slices for the playhead meter source
+/// (T1212): entry `i` is track `i`'s peak buckets (one peak per
+/// pixel at the current zoom; see [`instant_level_at`]).
+pub type PerTrackPeaks<'a> = &'a [&'a [f32]];
+
 /// Instantaneous peak level of one track's waveform `peaks` at the
 /// playhead: the magnitude in bucket `floor(time_sec * px_per_sec)`.
 ///
@@ -2032,7 +2037,7 @@ pub fn instant_level_at(peaks: &[f32], time_sec: f64, px_per_sec: f64) -> f32 {
 /// into [`TrackMixerState::tick_meter`] and get the decay path.
 /// Pure: nothing is mutated.
 pub fn track_level_at(
-    track_peaks: &[&[f32]],
+    track_peaks: PerTrackPeaks<'_>,
     track_index: usize,
     time_sec: f64,
     px_per_sec: f64,
@@ -2061,7 +2066,7 @@ pub fn track_level_at(
 /// form is [`MixerState::tick_meters_from_peaks`].
 pub fn tick_meters_from_peaks(
     state: &mut MixerState,
-    track_peaks: &[&[f32]],
+    track_peaks: PerTrackPeaks<'_>,
     time_sec: f64,
     px_per_sec: f64,
     dt_sec: f32,
@@ -3108,8 +3113,10 @@ mod tests {
             (-60.0, "-60.0 dB"),
         ];
         for (gain_db, expected) in cases {
-            let mut state = MixerState::default();
-            state.master_gain_db = gain_db;
+            let state = MixerState {
+                master_gain_db: gain_db,
+                ..Default::default()
+            };
             assert_eq!(master_gain_label(&state), expected, "gain = {gain_db}");
             // Pure: the stored gain is not rewritten.
             assert_eq!(state.master_gain_db, gain_db, "gain = {gain_db}");
@@ -3119,8 +3126,10 @@ mod tests {
     #[test]
     fn master_gain_label_sanitizes_input() {
         // Out-of-range saturates via `clamp_gain_db`; pure (no mutation).
-        let mut state = MixerState::default();
-        state.master_gain_db = 999.0;
+        let mut state = MixerState {
+            master_gain_db: 999.0,
+            ..Default::default()
+        };
         assert_eq!(master_gain_label(&state), "12.0 dB");
         assert_eq!(state.master_gain_db, 999.0);
         state.master_gain_db = -999.0;
@@ -3721,10 +3730,11 @@ mod tests {
         tracks: Vec<TrackMixerState>,
         master_gain_db: f32,
     ) -> MixerState {
-        let mut state = MixerState::default();
-        state.tracks = tracks;
-        state.master_gain_db = master_gain_db;
-        state
+        MixerState {
+            tracks,
+            master_gain_db,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -3881,8 +3891,10 @@ mod tests {
         assert_eq!(master_peak_dbfs(&empty), MIN_GAIN_DB);
         assert_eq!(master_peak_label(&empty), "Peak -60.0 dBFS");
         // Pure: the accessors do not rewrite a (dirty) stored override.
-        let mut dirty = MixerState::default();
-        dirty.master_meter_override = Some(2.0);
+        let dirty = MixerState {
+            master_meter_override: Some(2.0),
+            ..Default::default()
+        };
         assert_eq!(master_peak_dbfs(&dirty), 0.0);
         assert_eq!(dirty.master_meter_override, Some(2.0));
     }
@@ -3927,8 +3939,10 @@ mod tests {
             );
             // A dirty directly-written Some(..) sanitizes the same
             // way in place via `sanitize`.
-            let mut dirty = MixerState::default();
-            dirty.master_meter_override = Some(input);
+            let mut dirty = MixerState {
+                master_meter_override: Some(input),
+                ..Default::default()
+            };
             dirty.sanitize();
             assert_eq!(
                 dirty.master_meter_override,
@@ -3937,8 +3951,10 @@ mod tests {
             );
             // ...and reads the same on the fly, before any sanitize
             // (the `meter_db` formula; 0.0 reads exactly the floor).
-            let mut raw = MixerState::default();
-            raw.master_meter_override = Some(input);
+            let raw = MixerState {
+                master_meter_override: Some(input),
+                ..Default::default()
+            };
             let expected_dbfs = if expected == 0.0 {
                 MIN_GAIN_DB
             } else if expected == 1.0 {

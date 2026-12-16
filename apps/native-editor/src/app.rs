@@ -82,7 +82,13 @@
 //!   `beat_sync_config`), recording the replaced/applied lanes
 //!   under `metadata.essentialSound.ducking`; the bake goes stale
 //!   when dialogue moves and re-applying regenerates it, and the
-//!   status line names the settings summary actually baked.
+//!   status line names the settings summary actually baked. A
+//!   "Restore ducked volume" button beside it (T2977) shows only
+//!   while the selected clip carries that ducking record; it
+//!   writes the recorded previous lane back (or removes the baked
+//!   lane when there was none) only when the current volume lane
+//!   still equals the recorded applied lane, else it refuses
+//!   without writing and keeps the edited lane.
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
 //!   fn); timeline drags are recorded on release.
@@ -5219,6 +5225,187 @@ pub(crate) fn apply_ducking_to_clip(
     Ok(DuckingClipApplied { point_count })
 }
 
+/// Outcome of one baked-ducking restore (T2977): how many
+/// volume-lane points were written back (`0` when the baked lane
+/// was removed instead, there being no previous lane), and
+/// whether a previous lane was recorded at all. The lane itself
+/// is on the clip (see [`restore_ducked_volume_on_clip`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DuckingClipRestored {
+    pub point_count: usize,
+    pub had_previous_lane: bool,
+}
+
+/// The lanes [`apply_ducking_to_clip`] recorded under
+/// `clip.metadata.essentialSound.ducking` (T2836 shape) as
+/// `(previous, applied)`: `previous` is `None` when the key is
+/// absent (the clip had no volume lane when ducked — web
+/// `EssentialSoundState.ducking`, `timeline.ts:312-317`) or
+/// records an empty lane (web `cloneLane` reads empty as absent,
+/// `apps/web/src/services/essential-sound.ts:74-75`). `None` for
+/// the whole record when there is no ducking object, no parseable
+/// `appliedVolumeLane`, an empty applied lane, or an unparseable
+/// `previousVolumeLane` — callers treat that as "no ducking
+/// record" and write nothing. Pure.
+fn ducking_record_lanes(
+    clip: &model::Clip,
+) -> Option<(Option<Vec<model::AutomationPoint>>, Vec<model::AutomationPoint>)> {
+    let ducking = clip
+        .metadata
+        .as_ref()?
+        .as_object()?
+        .get("essentialSound")?
+        .as_object()?
+        .get("ducking")?
+        .as_object()?;
+    let applied: Vec<model::AutomationPoint> =
+        serde_json::from_value(ducking.get("appliedVolumeLane")?.clone()).ok()?;
+    if applied.is_empty() {
+        return None;
+    }
+    let previous = match ducking.get("previousVolumeLane") {
+        None => None,
+        Some(value) => {
+            let lane: Vec<model::AutomationPoint> =
+                serde_json::from_value(value.clone()).ok()?;
+            if lane.is_empty() {
+                None
+            } else {
+                Some(lane)
+            }
+        }
+    };
+    Some((previous, applied))
+}
+
+/// Sanitized `(time, value)` projection of a volume lane for the
+/// restore identity compare (T2977): finite points with
+/// `time >= 0`, values clamped to `0..=4`
+/// ([`crate::ducking::MAX_LINEAR_GAIN`]), `-0.0` normalized to
+/// `0.0`, sorted ascending by time with exact-duplicate times
+/// keeping the last — the extractor sanitize rule
+/// (`audio_mixdown.rs` `sanitize_automation_lane`, mirrored here
+/// because that helper is module-private), minus its near-time
+/// collapse and base anchor, so the compare stays an *exact*
+/// `f64` vec equality over the sanitized pairs. Point `extra`
+/// keys do not participate. Pure.
+fn sanitized_volume_lane_for_compare(
+    points: &[model::AutomationPoint],
+) -> Vec<(f64, f64)> {
+    fn nz(value: f64) -> f64 {
+        if value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    }
+    let mut clean: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|point| point.time.is_finite() && point.time >= 0.0 && point.value.is_finite())
+        .map(|point| {
+            (
+                nz(point.time),
+                nz(point.value.clamp(0.0, crate::ducking::MAX_LINEAR_GAIN)),
+            )
+        })
+        .collect();
+    // Stable sort: among exact-duplicate times the later stored
+    // point stays later, and the dedupe below keeps it (last wins).
+    clean.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(clean.len());
+    for point in clean {
+        if let Some(last) = out.last_mut() {
+            if last.0 == point.0 {
+                *last = point;
+                continue;
+            }
+        }
+        out.push(point);
+    }
+    out
+}
+
+/// Restore the volume lane a baked duck replaced (T2977, pure
+/// core): web `releaseDucking`
+/// (`apps/web/src/services/essential-sound.ts:110-126`) — a baked
+/// duck is put back to the lane it replaced, unless the user
+/// changed that lane since (web `sameLane`,
+/// `packages/core/src/audio/essential-sound.ts:414-416`: the lane
+/// is exactly what `applied` recorded). Live ducks (`live: true`)
+/// are switched off instead on web; this native bake has no live
+/// form, so only the baked record is handled.
+///
+/// Identity check first, before any write: the clip's current
+/// `automation.volume` must sanitize-compare equal to the
+/// recorded `appliedVolumeLane` (see
+/// `sanitized_volume_lane_for_compare`). Match → write
+/// `previousVolumeLane` back, or remove the volume lane when the
+/// record has no previous lane (web `setLane` with no points
+/// clears the lane), preserving the pan lane and automation
+/// `extra`; the consumed `ducking` record is removed from
+/// `metadata.essentialSound` (sibling keys preserved verbatim),
+/// so a clip can be ducked and restored repeatedly. The scalar
+/// `volume` is untouched either way.
+///
+/// Refusals (returned as the status string, clip untouched — all
+/// checks run before any write): a locked owning track (the
+/// [`apply_ducking_to_clip`] guard shape, adapted to restoring),
+/// no ducking record (`metadata.essentialSound.ducking` absent
+/// or unusable — see `ducking_record_lanes`), and the identity
+/// mismatch ("Volume lane changed since ducking — restore
+/// skipped": the edited lane and the record both stay, so
+/// reverting the edit makes a later restore possible again).
+pub(crate) fn restore_ducked_volume_on_clip(
+    clip: &mut model::Clip,
+    track_locked: bool,
+    track_name: &str,
+) -> Result<DuckingClipRestored, String> {
+    if track_locked {
+        return Err(format!(
+            "The track \"{track_name}\" is locked. Unlock it to restore ducked volume."
+        ));
+    }
+    let Some((previous_lane, applied_lane)) = ducking_record_lanes(clip) else {
+        return Err("Restore ducked volume: no ducking record on this clip".to_string());
+    };
+    let current_lane: Vec<model::AutomationPoint> = clip
+        .automation
+        .as_ref()
+        .and_then(|automation| automation.volume.clone())
+        .unwrap_or_default();
+    if sanitized_volume_lane_for_compare(&current_lane)
+        != sanitized_volume_lane_for_compare(&applied_lane)
+    {
+        return Err("Volume lane changed since ducking — restore skipped".to_string());
+    }
+    let point_count = previous_lane.as_ref().map(Vec::len).unwrap_or(0);
+    let had_previous_lane = previous_lane.is_some();
+    // Consume the record (web drops the ducking state once
+    // released): only the `ducking` key goes, every other
+    // metadata / `essentialSound` key survives verbatim.
+    let mut metadata_obj = match clip.metadata.as_ref().and_then(Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    if let Some(essential_obj) =
+        metadata_obj.get_mut("essentialSound").and_then(Value::as_object_mut)
+    {
+        let _ = essential_obj.remove("ducking");
+    }
+    clip.metadata = Some(Value::Object(metadata_obj));
+    let mut automation = clip.automation.take().unwrap_or_else(|| model::ClipAutomation {
+        volume: None,
+        pan: None,
+        extra: Default::default(),
+    });
+    automation.volume = previous_lane;
+    clip.automation = Some(automation);
+    Ok(DuckingClipRestored {
+        point_count,
+        had_previous_lane,
+    })
+}
+
 /// One loudness-measure job snapshot (T2586), cloned by value into
 /// the worker thread (the `TranscribeSource` precedent, T1293): the
 /// selected clip's source span `[start_sec, start_sec + span_sec]`
@@ -7439,6 +7626,20 @@ pub(crate) fn duck_under_dialogue_button_visible(
     props.is_some_and(|props| {
         props.kind.has_audio() && props.audio_type != inspector::AudioTypeKind::Dialogue
     })
+}
+
+/// Whether the app-side "Restore ducked volume" button shows
+/// beside "Duck under dialogue" (T2977): only when the selected
+/// typed clip carries a usable baked-ducking record
+/// (`metadata.essentialSound.ducking` with an applied lane — the
+/// `ducking_record_lanes` shape). Identity is *not* checked
+/// here: a clip whose lane was edited since ducking still shows
+/// the button, and the handler refuses honestly (the web
+/// "kept your edited volume automation" note, in this app's
+/// restore-skipped wording). A successful restore consumes the
+/// record, so the button disappears until the next duck. Pure.
+pub(crate) fn restore_ducked_volume_button_visible(clip: Option<&model::Clip>) -> bool {
+    clip.is_some_and(|clip| ducking_record_lanes(clip).is_some())
 }
 
 /// Merge a freshly assembled warp analysis into a clip's stored
@@ -31149,6 +31350,124 @@ impl NativeEditorApp {
         true
     }
 
+    /// Restore the volume lane a baked duck replaced (T2977):
+    /// the pure core [`restore_ducked_volume_on_clip`] writes the
+    /// recorded `previousVolumeLane` back (or removes the baked
+    /// lane when none was recorded) only when the selected clip's
+    /// current volume lane still sanitize-compares equal to the
+    /// recorded `appliedVolumeLane` (web `releaseDucking` /
+    /// `sameLane` identity rule), preserving the pan lane and
+    /// automation `extra`, and consumes the ducking record.
+    ///
+    /// Refusals with honest status (no write, no undo entry): no
+    /// selection, an active multi-selection, no typed model clip
+    /// behind the selection, a locked owning track (model
+    /// `Track.locked` or the timeline widget lock mirror; web
+    /// loudness guard wording adapted), no ducking record on the
+    /// clip, and — the identity guard — a volume lane changed
+    /// since ducking ("Volume lane changed since ducking —
+    /// restore skipped"; the edited lane and the record stay).
+    ///
+    /// Undo: one [`undo::SnapshotCommand`] over the timeline
+    /// mirror is executed (label "Restore ducked volume", the
+    /// duck/normalize precedent), then
+    /// `sync_undo_clips_from_timeline` ->
+    /// `sync_active_sequence_to_store` -> `mark_dirty`. Same
+    /// honest limitation as the duck bake (T2836): the mirror
+    /// snapshot records one history step but undo/redo of it
+    /// restores the mirror list only — it does not itself revert
+    /// the model volume lane. The status line carries this
+    /// caveat verbatim in short form.
+    pub(crate) fn restore_ducked_volume_for_selected_clip(&mut self) -> bool {
+        let Some(idx) = self.selected_clip else {
+            self.status_line = "Restore ducked volume: no clip selected".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line = "Restore ducked volume: no clip selected".to_string();
+            return false;
+        }
+        if self.inspector_multi_active(&self.inspector_selection_indices()) {
+            self.status_line =
+                "Restore ducked volume applies to one clip at a time — select a single clip"
+                    .to_string();
+            return false;
+        }
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            self.status_line =
+                "Restore ducked volume: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Owning typed track by the clip it contains (name + lock,
+        // the timeline widget lock mirror included — the duck
+        // handler shape).
+        let owning_track = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.clips.iter().any(|clip| clip.id == clip_id))
+                .map(|(track_idx, track)| {
+                    (
+                        track.name.clone(),
+                        track.locked || self.timeline.track_locked(track_idx),
+                    )
+                })
+        });
+        let Some((track_name, track_locked)) = owning_track else {
+            self.status_line =
+                "Restore ducked volume: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        let before_timeline = self.timeline_clips.clone();
+        let restored = {
+            let Some(file) = self.project_file.as_mut() else {
+                self.status_line =
+                    "Restore ducked volume: selected clip has no typed model clip".to_string();
+                return false;
+            };
+            let Some(clip) = file
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|track| track.clips.iter_mut())
+                .find(|clip| clip.id == clip_id)
+            else {
+                self.status_line =
+                    "Restore ducked volume: selected clip has no typed model clip".to_string();
+                return false;
+            };
+            restore_ducked_volume_on_clip(clip, track_locked, &track_name)
+        };
+        let restored = match restored {
+            Ok(restored) => restored,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Restore ducked volume",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        self.status_line = if restored.had_previous_lane {
+            format!(
+                "Restored ducked volume: wrote {} volume points back. Undo restores the timeline mirror only; it does not revert the model volume lane/gain.",
+                restored.point_count
+            )
+        } else {
+            "Restored ducked volume: removed the baked volume lane — scalar clip volume applies. Undo restores the timeline mirror only; it does not revert the model volume lane/gain.".to_string()
+        };
+        true
+    }
+
     /// Drain the async font loader (T1651, MIGRATION 3.17.5),
     /// following the `poll_waveform` pattern: take the receiver out
     /// of `font_rx`, `try_recv` once, and restore it only while the
@@ -35585,10 +35904,18 @@ impl NativeEditorApp {
             // edit the app-held `ducking_settings` (amount
             // magnitude / attack, then release / hold), sanitized
             // on change via `ducking_apply_slider_values`.
+            // T2977: beside that button, a "Restore ducked
+            // volume" button shows while the selected typed clip
+            // carries a T2836 ducking record
+            // (`restore_ducked_volume_button_visible`), latched
+            // in `duck_restore_requested` and consumed
+            // post-render below; the button row wraps so both
+            // labels fit narrow panels.
             // `render_inspector`'s scroll column claims the full
             // remaining height (`auto_shrink` off), so when a row
             // shows, the render gets a height reserved minus the
-            // rows (36px each: warp row, duck button row, and the
+            // rows (36px each: warp row, duck button row — a
+            // second line when Restore wraps under it — and the
             // two duck slider rows) and the rows stay pinned at
             // the panel bottom instead of clipping outside it.
             let multi_title =
@@ -35598,12 +35925,17 @@ impl NativeEditorApp {
             let warp_in_flight = self.warp_analysis_rx.is_some();
             let show_duck_under_dialogue =
                 duck_under_dialogue_button_visible(self.inspector_props.as_ref());
+            // T2977: Restore beside Duck only while the selected
+            // typed clip carries a ducking record.
+            let show_restore_ducked_volume = show_duck_under_dialogue
+                && restore_ducked_volume_button_visible(self.selected_model_clip());
             // T2860: tooltip carries the sanitized settings the
             // next bake would use (recomputed each frame, so a
             // slider edit is reflected before the click lands).
             let duck_hover_settings = ducking_settings_summary(&self.ducking_settings);
             let mut warp_analyse_requested = false;
             let mut duck_requested = false;
+            let mut duck_restore_requested = false;
             egui::SidePanel::right("inspector_panel")
                 .resizable(true)
                 .default_width(280.0)
@@ -35616,7 +35948,17 @@ impl NativeEditorApp {
                         // duck button + its two T2860 slider rows.
                         let reserved_rows_height = (if show_warp_analyse { 36.0 } else { 0.0 })
                             + (if show_duck_under_dialogue {
-                                36.0 + 2.0 * 36.0
+                                // T2977: the Restore button beside Duck can wrap
+                                // the button row onto a second line at panel
+                                // widths that cannot fit both labels, so
+                                // reserve that line too while Restore shows.
+                                36.0
+                                    + (if show_restore_ducked_volume {
+                                        36.0
+                                    } else {
+                                        0.0
+                                    })
+                                    + 2.0 * 36.0
                             } else {
                                 0.0
                             });
@@ -35648,7 +35990,10 @@ impl NativeEditorApp {
                             });
                         }
                         if show_duck_under_dialogue {
-                            ui.horizontal(|ui| {
+                            // T2977: the row wraps so Restore can sit
+                            // beside Duck at wide panels and under it
+                            // at narrow ones instead of clipping.
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .button("Duck under dialogue")
                                     .on_hover_text(format!(
@@ -35657,6 +36002,20 @@ impl NativeEditorApp {
                                     .clicked()
                                 {
                                     duck_requested = true;
+                                }
+                                // T2977: restore the lane the last duck
+                                // replaced, beside the Duck button, only
+                                // while this clip carries a ducking record.
+                                if show_restore_ducked_volume {
+                                    if ui
+                                        .button("Restore ducked volume")
+                                        .on_hover_text(
+                                            "Restore the volume lane an earlier duck replaced — kept, with a note, if you edited the lane since ducking",
+                                        )
+                                        .clicked()
+                                    {
+                                        duck_restore_requested = true;
+                                    }
                                 }
                             });
                             // T2860 slider rows beside the Duck
@@ -35867,6 +36226,15 @@ impl NativeEditorApp {
             // owned by `duck_selected_clip_under_dialogue`.
             if duck_requested {
                 self.duck_selected_clip_under_dialogue();
+            }
+            // T2977: app-side "Restore ducked volume" button
+            // request, consumed post-render beside the duck
+            // consume above (the local latch set inside the panel
+            // closure; no inspector flag exists for it).
+            // Refusals/status are owned by
+            // `restore_ducked_volume_for_selected_clip`.
+            if duck_restore_requested {
+                self.restore_ducked_volume_for_selected_clip();
             }
             // T2586 follow-up: Normalize button request, consumed
             // at the same post-render site (flag always cleared).
@@ -44639,6 +45007,381 @@ mod tests {
         for clip in &project.project.timeline.tracks[0].clips {
             assert!(clip.automation.is_none(), "multi refusal wrote nothing");
         }
+    }
+
+    #[test]
+    fn restore_ducked_volume_button_visibility_table() {
+        // T2977: Restore shows only when the selected typed clip
+        // carries a usable ducking record (an applied lane);
+        // identity is the handler's check, not the button's.
+        assert!(!restore_ducked_volume_button_visible(None), "no clip");
+        let mut clip = duck_test_clip(Some("music"));
+        assert!(
+            !restore_ducked_volume_button_visible(Some(&clip)),
+            "no metadata, no record"
+        );
+        clip.metadata = Some(serde_json::json!({
+            "essentialSound": {"options": {"ducking": true}},
+        }));
+        assert!(
+            !restore_ducked_volume_button_visible(Some(&clip)),
+            "essentialSound without a ducking record"
+        );
+        clip.metadata = Some(serde_json::json!({
+            "essentialSound": {"ducking": {}},
+        }));
+        assert!(
+            !restore_ducked_volume_button_visible(Some(&clip)),
+            "ducking object without an applied lane"
+        );
+        clip.metadata = Some(serde_json::json!({
+            "essentialSound": {
+                "ducking": {"appliedVolumeLane": [{"time": 0.0, "value": 0.5}]},
+            },
+        }));
+        assert!(
+            restore_ducked_volume_button_visible(Some(&clip)),
+            "recorded applied lane shows Restore"
+        );
+    }
+
+    #[test]
+    fn restore_ducking_identity_match_restores_previous_lane_and_preserves_pan_extra() {
+        // T2977 pure core: after a T2836 duck over an existing
+        // lane, the current lane still equals the recorded
+        // applied lane, so restore writes the recorded previous
+        // lane back verbatim (point extras included), preserves
+        // pan + automation extra + sibling metadata, consumes
+        // the ducking record, and leaves the scalar volume be.
+        let mut clip = duck_test_clip(Some("music"));
+        clip.volume = 1.0;
+        clip.metadata = Some(serde_json::json!({
+            "custom": 7,
+            "essentialSound": {
+                "options": {"ducking": true},
+                "loudness": {"targetLufs": -14.0},
+            },
+        }));
+        clip.automation = Some(model::ClipAutomation {
+            volume: Some(vec![
+                model::AutomationPoint {
+                    time: 0.0,
+                    value: 1.0,
+                    extra: Default::default(),
+                },
+                model::AutomationPoint {
+                    time: 20.0,
+                    value: 2.0,
+                    extra: Default::default(),
+                },
+            ]),
+            pan: Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            extra: BTreeMap::from([("custom".to_string(), serde_json::json!(1))]),
+        });
+        let settings = crate::ducking::DuckingSettings {
+            amount_db: -12.0,
+            attack_sec: 0.1,
+            release_sec: 0.2,
+            hold_sec: 0.1,
+        };
+        apply_ducking_to_clip(&mut clip, false, "Music", &[(10.0, 12.0)], &settings)
+            .expect("duck applies");
+        assert!(
+            restore_ducked_volume_button_visible(Some(&clip)),
+            "ducked clip shows Restore"
+        );
+        let restored = restore_ducked_volume_on_clip(&mut clip, false, "Music")
+            .expect("identity match restores");
+        assert_eq!(
+            restored,
+            DuckingClipRestored {
+                point_count: 2,
+                had_previous_lane: true,
+            }
+        );
+        let automation = clip.automation.as_ref().expect("automation");
+        assert_eq!(
+            automation.volume,
+            Some(vec![
+                model::AutomationPoint {
+                    time: 0.0,
+                    value: 1.0,
+                    extra: Default::default(),
+                },
+                model::AutomationPoint {
+                    time: 20.0,
+                    value: 2.0,
+                    extra: Default::default(),
+                },
+            ]),
+            "previous lane written back verbatim"
+        );
+        assert_eq!(
+            automation.pan,
+            Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            "pan lane preserved"
+        );
+        assert_eq!(automation.extra["custom"], serde_json::json!(1), "automation extra preserved");
+        assert_eq!(clip.volume, 1.0, "scalar volume untouched");
+        let metadata = clip.metadata.as_ref().expect("metadata");
+        assert_eq!(metadata["custom"], serde_json::json!(7), "sibling key preserved");
+        assert_eq!(
+            metadata["essentialSound"]["loudness"]["targetLufs"],
+            serde_json::json!(-14.0),
+            "sibling essentialSound block preserved"
+        );
+        assert!(
+            metadata["essentialSound"].get("ducking").is_none(),
+            "ducking record consumed by the restore: {metadata}"
+        );
+        assert!(
+            !restore_ducked_volume_button_visible(Some(&clip)),
+            "record consumed: Restore hides until the next duck"
+        );
+    }
+
+    #[test]
+    fn restore_ducking_removes_lane_when_no_previous_lane_recorded() {
+        // T2977 pure core: the clip had no volume lane when
+        // ducked, so the record has no `previousVolumeLane` and
+        // restore removes the baked lane outright (web `setLane`
+        // with no points), leaving the scalar volume in charge;
+        // pan + automation extra survive.
+        let mut clip = duck_test_clip(Some("music"));
+        clip.automation = Some(model::ClipAutomation {
+            volume: None,
+            pan: Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            extra: BTreeMap::from([("custom".to_string(), serde_json::json!(1))]),
+        });
+        let settings = crate::ducking::DuckingSettings::default();
+        apply_ducking_to_clip(&mut clip, false, "Music", &[(5.0, 9.0)], &settings)
+            .expect("duck applies");
+        assert!(
+            clip.automation
+                .as_ref()
+                .and_then(|automation| automation.volume.as_ref())
+                .is_some(),
+            "baked lane present before restore"
+        );
+        let restored = restore_ducked_volume_on_clip(&mut clip, false, "Music")
+            .expect("identity match restores");
+        assert_eq!(
+            restored,
+            DuckingClipRestored {
+                point_count: 0,
+                had_previous_lane: false,
+            }
+        );
+        let automation = clip.automation.as_ref().expect("automation");
+        assert_eq!(automation.volume, None, "baked lane removed, scalar volume governs");
+        assert_eq!(
+            automation.pan,
+            Some(vec![model::AutomationPoint {
+                time: 0.0,
+                value: -0.5,
+                extra: Default::default(),
+            }]),
+            "pan lane preserved"
+        );
+        assert_eq!(automation.extra["custom"], serde_json::json!(1), "automation extra preserved");
+        assert_eq!(clip.volume, 0.5, "scalar volume untouched");
+    }
+
+    #[test]
+    fn restore_ducking_mismatch_and_no_record_refuse_without_write() {
+        // T2977 pure core refusals: a lane edited since ducking
+        // refuses with the restore-skipped status, clip (edited
+        // lane and record alike) untouched; a clip with no
+        // ducking record refuses as such. A merely reordered
+        // stored lane still sanitizes to the applied lane and
+        // restores (the compare is over sanitized points).
+        let settings = crate::ducking::DuckingSettings::default();
+
+        let mut clip = duck_test_clip(Some("music"));
+        apply_ducking_to_clip(&mut clip, false, "Music", &[(5.0, 9.0)], &settings)
+            .expect("duck applies");
+        let lane = clip
+            .automation
+            .as_mut()
+            .and_then(|automation| automation.volume.as_mut())
+            .expect("baked lane");
+        lane[0].value += 0.25;
+        let before = clip.clone();
+        assert_eq!(
+            restore_ducked_volume_on_clip(&mut clip, false, "Music"),
+            Err("Volume lane changed since ducking — restore skipped".to_string())
+        );
+        assert_eq!(clip, before, "mismatch refusal wrote nothing");
+        assert!(
+            restore_ducked_volume_button_visible(Some(&clip)),
+            "record kept on mismatch, so reverting the edit can restore later"
+        );
+
+        let mut clip = duck_test_clip(Some("music"));
+        apply_ducking_to_clip(&mut clip, false, "Music", &[(5.0, 9.0)], &settings)
+            .expect("duck applies");
+        clip.automation
+            .as_mut()
+            .and_then(|automation| automation.volume.as_mut())
+            .expect("baked lane")
+            .reverse();
+        assert!(
+            restore_ducked_volume_on_clip(&mut clip, false, "Music").is_ok(),
+            "sanitized compare ignores stored point order"
+        );
+
+        let mut clip = duck_test_clip(Some("music"));
+        let before = clip.clone();
+        assert_eq!(
+            restore_ducked_volume_on_clip(&mut clip, false, "Music"),
+            Err("Restore ducked volume: no ducking record on this clip".to_string())
+        );
+        assert_eq!(clip, before, "no-record refusal wrote nothing");
+        assert!(
+            !restore_ducked_volume_button_visible(Some(&clip)),
+            "no record, no Restore button"
+        );
+    }
+
+    #[test]
+    fn restore_ducked_volume_handler_applies_as_one_undo_step() {
+        // T2977 handler: duck (one undo step, T2836), then
+        // restore — the fixture music clip had no lane before
+        // ducking, so the baked lane is removed, the record is
+        // consumed, and exactly one more undo step is recorded
+        // under the "Restore ducked volume" label (the
+        // duck/normalize SnapshotCommand precedent), with the
+        // honest mirror-only undo caveat in the status.
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        assert!(
+            app.duck_selected_clip_under_dialogue(),
+            "duck applies first: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "duck is one undo step");
+        app.dirty = false;
+        assert!(
+            app.restore_ducked_volume_for_selected_clip(),
+            "restore applies: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 2, "restore is one more undo step");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Restore ducked volume"),
+            "undo step label"
+        );
+        assert!(app.dirty, "restore dirties");
+        assert!(
+            app.status_line.contains("removed the baked volume lane"),
+            "restore status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("it does not revert the model volume lane/gain"),
+            "undo-caveat status: {}",
+            app.status_line
+        );
+        let clip =
+            &app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0];
+        assert_eq!(
+            clip.automation.as_ref().and_then(|automation| automation.volume.as_ref()),
+            None,
+            "baked lane removed from the model clip"
+        );
+        assert_eq!(clip.volume, 0.5, "scalar volume untouched");
+        let metadata = clip.metadata.as_ref().expect("metadata");
+        assert!(
+            metadata["essentialSound"].get("ducking").is_none(),
+            "ducking record consumed: {metadata}"
+        );
+        app.do_undo();
+        assert_eq!(app.undo_stack.undo_len(), 1, "undo consumed the restore step");
+    }
+
+    #[test]
+    fn restore_ducked_volume_handler_refusals() {
+        // T2977 handler refusals: no selection, no ducking
+        // record, a lane changed since ducking, and a locked
+        // track all refuse without a write, an undo step, or a
+        // dirty flag (the T2836 duck-refusal shape).
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = None;
+        assert!(!app.restore_ducked_volume_for_selected_clip());
+        assert!(
+            app.status_line.contains("no clip selected"),
+            "no-selection status: {}",
+            app.status_line
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        assert!(!app.restore_ducked_volume_for_selected_clip());
+        assert_eq!(
+            app.status_line,
+            "Restore ducked volume: no ducking record on this clip"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
+        assert!(
+            app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0]
+                .automation
+                .is_none(),
+            "no-record refusal wrote nothing"
+        );
+
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        assert!(app.duck_selected_clip_under_dialogue(), "duck applies first");
+        {
+            let clip = &mut app.project_file.as_mut().expect("typed project").project.timeline.tracks[0].clips[0];
+            let lane = clip
+                .automation
+                .as_mut()
+                .and_then(|automation| automation.volume.as_mut())
+                .expect("baked lane");
+            lane[0].value += 0.25;
+        }
+        app.dirty = false;
+        assert!(!app.restore_ducked_volume_for_selected_clip());
+        assert_eq!(
+            app.status_line,
+            "Volume lane changed since ducking — restore skipped"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "mismatch adds no undo step");
+        assert!(!app.dirty, "mismatch refusal does not dirty");
+        let clip =
+            &app.project_file.as_ref().expect("typed project").project.timeline.tracks[0].clips[0];
+        let lane = clip
+            .automation
+            .as_ref()
+            .and_then(|automation| automation.volume.as_ref())
+            .expect("edited lane kept");
+        assert_eq!(lane[0].value, 0.75, "user edit kept verbatim (0.5 anchor + 0.25)");
+
+        let mut app = app_with_ducking_fixture(true);
+        app.selected_clip = Some(0);
+        assert!(app.duck_selected_clip_under_dialogue(), "duck applies first");
+        app.project_file.as_mut().expect("typed project").project.timeline.tracks[0].locked = true;
+        assert!(!app.restore_ducked_volume_for_selected_clip());
+        assert_eq!(
+            app.status_line,
+            "The track \"Music\" is locked. Unlock it to restore ducked volume."
+        );
+        assert_eq!(app.undo_stack.undo_len(), 1, "locked refusal adds no undo step");
     }
 
     /// Blank app rebuilt from a typed project with two clips on

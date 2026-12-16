@@ -27,15 +27,15 @@
 //!   frame and `Alt+Shift+Left`/`Alt+Shift+Right` by one second
 //!   (`timeline::keyboard_alt_nudge_delta_sec`; plain/`Shift` arrows
 //!   nudge likewise when transport yields them, their rows above
-//!   describing the transport step/seek), plain `[`/`]` cycle the
-//!   selection to the previous/next clip in temporal order
-//!   (`timeline::keyboard_selection_cycle_target_temporal`, T1067),
-//!   plain `N` toggles snap (`timeline::snap_toggle_requested`), plain
+//!   describing the transport step/seek), plain `N` toggles snap
+//!   (`timeline::snap_toggle_requested`; plain `[`/`]` no longer
+//!   cycle the selection here — T2967 rebinds them as playhead
+//!   edit-point jumps, see the playhead bullet below), plain
 //!   `B` toggles the Select <-> Blade tool (`blade_toggle_requested` /
 //!   `tool_after_blade_key`), and plain `Escape` returns the tool to
 //!   Select (`select_tool_requested` / `tool_after_escape_key`; the
 //!   `Escape` row below names this scope). The Alt nudge requires a
-//!   selection; cycling, snap and the blade keys do not.
+//!   selection; snap and the blade keys do not.
 //! - The app-level chords in `app::NativeEditorApp::handle_app_shortcuts`
 //!   (classified by `app::app_shortcut_for`; ignored while a text field
 //!   wants keyboard input): `Ctrl`/`Cmd+O` open, `Ctrl`/`Cmd+S` save,
@@ -100,7 +100,17 @@
 //!   like the other letters firing regardless of non-text focus;
 //!   any Alt/Ctrl/Cmd alongside the Shift refuses the go-to
 //!   chords, and any Shift/Ctrl/Cmd alongside the Alt refuses
-//!   `Alt+X`, like the split-edit chords above.
+//!   `Alt+X`, like the split-edit chords above. T2967 (catalogued
+//!   here) adds exact-plain `[`/`]` previous/next edit-point jumps
+//!   (web `playback.prevClip`/`playback.nextClip`) to the same poll:
+//!   a hit seeks to the nearest clip start/end strictly before/
+//!   after the playhead (across all tracks) and stops, a miss moves
+//!   nothing, and like the other letters they fire regardless of
+//!   non-text focus. Every modified bracket form is refused here
+//!   (`Alt+[`/`]` ±Shift stay transport's loop-nudge chords), and
+//!   the poll consumes every exact-plain bracket press before the
+//!   timeline widget renders, so the widget's former plain-bracket
+//!   selection cycling never fires in the running app.
 //!   `Shift+Q`/`Shift+W`, modified `M` (`Shift+M`, web `Alt+M`
 //!   edit-marker, `Ctrl/Cmd+M`) stay unclassified, and `Ctrl/Cmd+O`
 //!   stays the app-level Open chord above. The plain arrows share
@@ -112,7 +122,9 @@
 //!   own, in the loop cluster after `Shift+L` (`Shift+I`/
 //!   `Shift+O`/`Alt+X` immediately after `I`/`O`, `Q`/`W`
 //!   immediately after them, the marker rows immediately after
-//!   `Q`/`W`).
+//!   `Q`/`W`); the T2967 bracket jumps add no row — their
+//!   pre-existing `[`/`]` rows keep their timeline-block position
+//!   below, reworded to the edit-point actions.
 //! - This help window itself (T793, D7): plain `?` opens it, via the
 //!   pure classifier [`help_open_key_pressed`] polled by `app` in
 //!   `update` before the help window renders, gated by
@@ -228,7 +240,9 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// go-to/clear rows immediately after `I`/`O` and `Q`/`W`
 /// immediately after them; the same poll's `Up`/`Down` ±5s seeks
 /// share the scoped Welcome rows below rather than duplicating
-/// those chords), plus the T2948 `M` add-marker-at-playhead and
+/// those chords, and the T2967 plain `[`/`]` previous/next
+/// edit-point jump rows — pre-existing rows reworded in place,
+/// keeping their timeline-block position below), plus the T2948 `M` add-marker-at-playhead and
 /// exact-`Shift` `Shift+Up Arrow`/`Shift+Down Arrow` previous/next
 /// marker-jump rows immediately after `Q`/`W` in the same cluster,
 /// and the last six
@@ -237,8 +251,10 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// Pool new-bin and History version-name `Enter`s share the
 /// AI-chat `Enter` row, and the timeline blade-select `Escape`
 /// shares the voiceover row). Timeline rows also cover the
-/// Alt-arrow nudge, `[`/`]` selection cycling, `N` snap toggle and `B`
-/// blade toggle dispatched by the same timeline widget key block. See
+/// Alt-arrow nudge, `N` snap toggle and `B`
+/// blade toggle dispatched by the same timeline widget key block
+/// (the `[`/`]` rows between the nudges and `N` mirror the T2967
+/// playhead poll instead — see above). See
 /// the module docs for the modifier-exact and gating rules behind
 /// these rows.
 pub static SHORTCUTS: &[(&str, &str)] = &[
@@ -294,8 +310,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
         "Alt+Shift+Right Arrow",
         "Nudge selected clip forward 1 second (timeline only)",
     ),
-    ("[", "Select previous clip in temporal order (timeline only)"),
-    ("]", "Select next clip in temporal order (timeline only)"),
+    ("[", "Jump to previous edit point (editor only)"),
+    ("]", "Jump to next edit point (editor only)"),
     ("N", "Toggle snap (timeline only)"),
     ("B", "Toggle Blade tool (timeline only)"),
     ("Ctrl/Cmd+O", "Open project"),
@@ -1015,7 +1031,7 @@ fn render_shortcuts_help_inner(
             // Delete/Duplicate); extra modifiers do not fall through to
             // the plain actions above.
             ui.label(t(
-                "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, [ ], B and N do not).",
+                "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, B and N do not).",
             ));
             ui.label(t(
                 "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip, Alt+[ / Alt+] (+Shift) expand the loop trim in transport and Alt+J / Alt+L (exact Alt only) extend the selected edit to the playhead in the editor, Shift+I / Shift+O (exact Shift only) go to the loop in/out point and Alt+X (exact Alt only) clears the loop range in the editor, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
@@ -1067,8 +1083,9 @@ mod tests {
         // go-to/clear rows (`Shift+I`/`Shift+O` go to loop
         // in/out, `Alt+X` clears the loop range, editor only) in
         // the loop cluster) + 2 split-edit (Alt+J/Alt+L, T2573) + 12
-        // timeline (4 editing + 4 Alt-arrow nudges + `[`/`]`
-        // cycling + `N` snap, T1240 audit, + `B` blade toggle) +
+        // timeline-block (4 editing + 4 Alt-arrow nudges + `[`/`]`
+        // T2967 edit-point jumps, formerly selection cycling, + `N`
+        // snap, T1240 audit, + `B` blade toggle) +
         // 16 app-level (7 pre-existing file/edit chords incl. both
         // Redo chords + the 3 T2190 chords N/A/J, + the 3 T2535
         // clipboard chords X/C/V, + the T793 `?` help opener, + the
@@ -1173,20 +1190,28 @@ mod tests {
             assert!(has_key(key), "missing split-edit shortcut {key:?}");
         }
         // timeline.rs widget key block (T900/T1044/T1067, T1240 audit):
-        // Alt-arrow nudges (Alt+Shift = ±1s), plain `[`/`]` temporal
-        // selection cycling, plain `N` snap toggle, and plain `B`
-        // blade toggle (`blade_toggle_requested`).
+        // Alt-arrow nudges (Alt+Shift = ±1s), plain `N` snap toggle,
+        // and plain `B` blade toggle (`blade_toggle_requested`).
         for key in [
             "Alt+Left Arrow",
             "Alt+Right Arrow",
             "Alt+Shift+Left Arrow",
             "Alt+Shift+Right Arrow",
-            "[",
-            "]",
             "N",
             "B",
         ] {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
+        }
+        // app.rs playhead poll (T2967, `playhead_key_action_for`:
+        // exact-plain only, editor only): plain `[`/`]` jump to the
+        // previous/next edit point — the poll consumes the press, so
+        // the timeline widget's former temporal selection cycling
+        // never fires in the running app. Their rows keep the
+        // timeline-block position above (`[`/`]` between the nudges
+        // and `N`), pinned exactly by
+        // `shortcuts_mirror_t2967_edit_point_rows`.
+        for key in ["[", "]"] {
+            assert!(has_key(key), "missing edit-point shortcut {key:?}");
         }
         // app.rs app-level chords (T750): Open/Save/SaveAs/Export and
         // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms), plus
@@ -2086,6 +2111,141 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_mirror_t2967_edit_point_rows() {
+        // T2967 (T2888 audit ranked slice 3; catalogued here): the
+        // same app playhead poll (`playhead_key_action_for` /
+        // `poll_playhead_keys`, via `jump_to_adjacent_edit_point`)
+        // rebinds plain `[`/`]` from the timeline widget's temporal
+        // selection cycling to previous/next edit-point jumps (web
+        // `playback.prevClip`/`playback.nextClip`): a hit seeks to
+        // the nearest clip start/end strictly before/after the
+        // playhead (across all tracks) and stops, a miss moves
+        // nothing. Exact-plain only, editor screen only, ignored
+        // while a text field has focus, and like the other playhead
+        // letters firing regardless of non-text focus. The poll
+        // CONSUMES every exact-plain bracket press before the
+        // timeline widget renders, so the former cycling never
+        // fires in the running app (hits, misses and held-key
+        // repeats alike); modified brackets stay modifier-distinct
+        // — `Alt+[`/`]` (±Shift) remain transport's loop-nudge rows
+        // below. The rows are reworded in place (timeline-block
+        // position kept): no row added, removed or moved.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(
+            action_for("["),
+            "Jump to previous edit point (editor only)"
+        );
+        assert_eq!(action_for("]"), "Jump to next edit point (editor only)");
+        for key in ["[", "]"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Lookup helpers resolve the plain brackets (trim/case
+        // normalized exactly like the conflict finder), and the
+        // stale selection-cycling wording is gone.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "["),
+            Some("Jump to previous edit point (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " ] "),
+            Some("Jump to next edit point (editor only)")
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "edit point"),
+            vec!["[", "]"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "previous edit point"),
+            vec!["["]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "next edit point"),
+            vec!["]"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "jump to previous edit point"),
+            vec!["["]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "jump to next edit point"),
+            vec!["]"]
+        );
+        assert!(
+            shortcut_chords_for_action(SHORTCUTS, "select previous clip").is_empty(),
+            "stale T1067 cycling wording must not survive on the `[` row"
+        );
+        assert!(
+            shortcut_chords_for_action(SHORTCUTS, "temporal order").is_empty(),
+            "stale T1067 cycling wording must not survive on the `]` row"
+        );
+        let edit_point_keys: Vec<&str> = filter_shortcuts("edit point")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(edit_point_keys, ["[", "]"]);
+        let previous_keys: Vec<&str> = filter_shortcuts("PREVIOUS EDIT POINT")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(previous_keys, ["["]);
+        let next_keys: Vec<&str> = filter_shortcuts("next edit point")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(next_keys, ["]"]);
+        // Neighbouring Alt-bracket rows keep their transport loop
+        // actions — disjoint from the plain jumps by modifier.
+        assert_eq!(action_for("Alt+["), "Expand loop in point earlier by 0.1s");
+        assert_eq!(action_for("Alt+]"), "Expand loop out point later by 0.1s");
+        assert_eq!(
+            action_for("Alt+Shift+["),
+            "Expand loop in point earlier by 1s"
+        );
+        assert_eq!(
+            action_for("Alt+Shift+]"),
+            "Expand loop out point later by 1s"
+        );
+        // Exact-plain rule: every other modified bracket form stays
+        // unclassified in `playhead_key_action_for` (Shift/Ctrl/Cmd
+        // forms and combinations) — none may be advertised as an
+        // edit-point row. The Alt forms above are deliberately not
+        // in this list: they keep their own loop-nudge rows.
+        for key in [
+            "Shift+[",
+            "Shift+]",
+            "Ctrl/Cmd+[",
+            "Ctrl/Cmd+]",
+            "Ctrl/Cmd+Shift+[",
+            "Ctrl/Cmd+Shift+]",
+            "Ctrl/Cmd+Alt+[",
+            "Ctrl/Cmd+Alt+]",
+        ] {
+            assert!(
+                !has_key(key),
+                "unclassified edit-point chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "`[`/`]` must not duplicate any existing chord"
+        );
+        // 72 rows at T2957; T2967 rewords the pre-existing `[`/`]`
+        // rows in place, so the count is unchanged.
+        assert_eq!(SHORTCUTS.len(), 72);
+        assert_eq!(shortcut_count(), 72);
+    }
+
+    #[test]
     fn shortcuts_entries_sorted_or_grouped() {
         // Display order is grouped by scope (transport, then timeline,
         // then app-level chords, then scoped handlers); the T1240
@@ -2178,10 +2338,13 @@ mod tests {
         );
         assert!(
             index_of("Alt+Shift+Right Arrow") < index_of("["),
-            "Alt nudges before `[`/`]` cycling"
+            "Alt nudges before `[`/`]` edit-point jumps"
         );
         assert!(index_of("[") < index_of("]"), "`[` before `]`");
-        assert!(index_of("]") < index_of("N"), "cycling before snap toggle");
+        assert!(
+            index_of("]") < index_of("N"),
+            "edit-point jumps before snap toggle"
+        );
         assert!(index_of("N") < index_of("B"), "snap toggle before blade toggle");
         assert!(
             index_of("B") < index_of("Ctrl/Cmd+O"),
