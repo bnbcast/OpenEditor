@@ -63,6 +63,10 @@
 //! - Clip markers: [`ClipMarkersSnapshotCommand`] is the targeted
 //!   counterpart for one typed clip's whole `markers` list
 //!   (absent-on-clear), over a shared [`model::ProjectFile`] handle.
+//! - Media (master-clip) markers: [`MediaMarkersSnapshotCommand`] is
+//!   the media analogue, addressing one `media_library` item by id
+//!   and writing its whole `markers` list (absent-on-clear), over
+//!   the same shared-handle + `touched` pattern.
 //! - Single-clip mirror sync: [`sync_clip_from_timeline`] clones one
 //!   index from the live clip list into an undo mirror (O(1 clip),
 //!   OOB-guarded) for panel edits, instead of a whole-vector sync.
@@ -1680,6 +1684,26 @@ fn typed_clip_at_mut<'a>(
         .nth(clip_index)
 }
 
+/// Normalise a media-marker list to the absent-on-clear form: an
+/// empty list becomes `None` (see [`MediaMarkersSnapshotCommand`]).
+fn normalize_media_markers(markers: Option<Vec<model::Marker>>) -> Option<Vec<model::Marker>> {
+    markers.filter(|markers| !markers.is_empty())
+}
+
+/// The media-library item with `media_id`, or `None` when no item
+/// carries that id (see [`MediaMarkersSnapshotCommand`]).
+fn media_item_by_id_mut<'a>(
+    project: &'a mut model::ProjectFile,
+    media_id: &str,
+) -> Option<&'a mut model::MediaItem> {
+    project
+        .project
+        .media_library
+        .items
+        .iter_mut()
+        .find(|item| item.id == media_id)
+}
+
 /// Whole-list clip-marker snapshot for one typed timeline clip
 /// (T3081; T3054 §S2/D3): `redo` writes [`after`](Self::after) onto
 /// the addressed clip's `markers`, `undo` writes
@@ -1831,6 +1855,163 @@ impl ClipMarkersSnapshotCommand {
 }
 
 impl Undoable for ClipMarkersSnapshotCommand {
+    fn undo(&mut self) {
+        self.apply_markers(&self.before);
+    }
+
+    fn redo(&mut self) {
+        self.apply_markers(&self.after);
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// Whole-list media-marker snapshot for one media-library item
+/// (T3093; the media analogue of [`ClipMarkersSnapshotCommand`]):
+/// `redo` writes [`after`](Self::after) onto the addressed item's
+/// `markers`, `undo` writes [`before`](Self::before), each as an
+/// absolute assignment mirroring the web master `clipmarker/set`
+/// action (one undo step per add/edit/remove, always carrying the
+/// whole replacement list). Like the clip command, it owns a clone
+/// of a shared [`model::ProjectFile`] handle and raises a shared
+/// `touched` flag (see [`touched_handle`](Self::touched_handle)) on
+/// every apply, so an app-side restore hook can copy the handle's
+/// markers back onto the typed model only when a media-marker step
+/// actually ran, never on clip-only undo/redo steps. Unlike the
+/// clip command it writes `MediaItem.markers` only — no clip's
+/// `markers` is ever touched (a master edit is visible on every
+/// instance of the media because it lives on the item).
+///
+/// # Resolution and staleness
+///
+/// The item is addressed by **media id** (`media_id` =
+/// `MediaItem.id`), resolved as a `media_library.items` find by id
+/// at construction and on every apply — a stable identity, not a
+/// position, so reordering the library cannot stale it the way
+/// structural edits can stale the clip command's flattened index.
+/// An unknown/stale id is a silent no-op in both directions — never
+/// a panic — and, exactly like the clip command, the apply still
+/// raises `touched` (the app-side copy-back then re-checks identity
+/// and no-ops).
+///
+/// # Absent-on-clear
+///
+/// `model::MediaItem.markers` serialises absent when `None` (its
+/// `skip_serializing_if`), matching web's absent-on-clear. Both
+/// snapshots are therefore normalised on construction *and* on
+/// apply: an empty list is stored/applied as `None`, never
+/// `Some(vec![])` — including a `before` captured from an item whose
+/// loaded markers were an explicit empty list, so undoing a clear
+/// restores the pre-existing list (or absence) exactly.
+pub struct MediaMarkersSnapshotCommand {
+    /// Id of the addressed media-library item (see the type docs).
+    pub media_id: String,
+    /// The item's markers before the edit, captured from the
+    /// project at construction (`None` when the item had no markers
+    /// or no item carries `media_id`); applied by `undo`.
+    pub before: Option<Vec<model::Marker>>,
+    /// Whole replacement list; applied by `redo`. Normalised so an
+    /// empty list is `None` (absent-on-clear).
+    pub after: Option<Vec<model::Marker>>,
+    /// Label shown for this command (see [`Undoable::label`]).
+    pub label: String,
+    project: Rc<RefCell<model::ProjectFile>>,
+    touched: Rc<Cell<bool>>,
+}
+
+impl MediaMarkersSnapshotCommand {
+    /// Snapshot command for the media-library item `media_id` in
+    /// `project`, capturing `before` as that item's current
+    /// `markers` (normalised absent-on-clear) and applying `after`
+    /// on redo. The command owns a clone of `project` behind the
+    /// shared handle undo/redo mutate (mirroring
+    /// [`ClipMarkersSnapshotCommand::new`]): read the result back
+    /// via [`project_handle`](Self::project_handle), or use
+    /// [`with_project`](Self::with_project) to supply a handle the
+    /// caller keeps. The default label is `"Edit media markers"`;
+    /// override with [`with_label`](Self::with_label). Callers do
+    /// not pre-apply the edit: [`CommandStack::execute`] calls
+    /// `redo` once, applying `after`.
+    pub fn new(
+        project: &model::ProjectFile,
+        media_id: impl Into<String>,
+        after: Option<Vec<model::Marker>>,
+    ) -> Self {
+        Self::with_project(Rc::new(RefCell::new(project.clone())), media_id, after)
+    }
+
+    /// Like [`new`](Self::new) but over a caller-supplied shared
+    /// project handle (capturing `before` from the handle's current
+    /// contents): the caller keeps its own clone to observe/apply
+    /// undo/redo results, exactly as with [`SnapshotCommand`]'s
+    /// target. The handle borrow here is a brief read at
+    /// construction; callers must not hold it across undo/redo.
+    pub fn with_project(
+        project: Rc<RefCell<model::ProjectFile>>,
+        media_id: impl Into<String>,
+        after: Option<Vec<model::Marker>>,
+    ) -> Self {
+        let media_id = media_id.into();
+        let before = {
+            let mut borrowed = project.borrow_mut();
+            match media_item_by_id_mut(&mut *borrowed, &media_id) {
+                Some(item) => normalize_media_markers(item.markers.clone()),
+                None => None,
+            }
+        };
+        Self {
+            media_id,
+            before,
+            after: normalize_media_markers(after),
+            label: "Edit media markers".to_string(),
+            project,
+            touched: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Override the label set by the constructors and return the
+    /// command for chaining (mirrors
+    /// [`ClipMarkersSnapshotCommand::with_label`]).
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// The shared project handle undo/redo mutate.
+    pub fn project_handle(&self) -> &Rc<RefCell<model::ProjectFile>> {
+        &self.project
+    }
+
+    /// Shared flag raised on every apply (the
+    /// [`ClipMarkersSnapshotCommand::touched_handle`] pattern): clone
+    /// the `Rc` before boxing the command into a [`CommandStack`]
+    /// and read `get()`/`take()` it after undo/redo/history jumps to
+    /// gate copying the handle's markers back onto the typed model.
+    pub fn touched_handle(&self) -> &Rc<Cell<bool>> {
+        &self.touched
+    }
+
+    fn apply_markers(&self, markers: &Option<Vec<model::Marker>>) {
+        // Normalise on apply too, so direct writes to the pub
+        // `before`/`after` fields cannot smuggle `Some(vec![])`
+        // onto the item (absent-on-clear, see the type docs).
+        let markers = normalize_media_markers(markers.clone());
+        let mut borrowed = self.project.borrow_mut();
+        if let Some(item) = media_item_by_id_mut(&mut *borrowed, &self.media_id) {
+            item.markers = markers;
+        }
+        // Stale/unknown id: silent no-op on the item (see type
+        // docs), but the apply still happened from the stack's
+        // point of view, so raise `touched` exactly like
+        // `ClipMarkersSnapshotCommand` (the app-side copy-back then
+        // re-checks identity and no-ops).
+        self.touched.set(true);
+    }
+}
+
+impl Undoable for MediaMarkersSnapshotCommand {
     fn undo(&mut self) {
         self.apply_markers(&self.before);
     }
@@ -3331,6 +3512,233 @@ mod tests {
             *project.borrow(),
             untouched,
             "execute with a stale index touches nothing"
+        );
+        assert!(stack.can_undo(), "the no-op entry is still recorded");
+
+        assert!(stack.undo());
+        assert_eq!(*project.borrow(), untouched);
+        assert!(stack.redo());
+        assert_eq!(*project.borrow(), untouched);
+    }
+
+    // --- MediaMarkersSnapshotCommand tests (T3093) ------------------------
+
+    /// Fixture project for the media analogue: the clip-markers
+    /// fixture's timeline (clip-a carries its own marker; clip-b /
+    /// clip-c carry none) plus a three-item media library — media-a
+    /// with one master marker, media-b with no `markers` key, and
+    /// media-c with one master marker — so resolution by id (not
+    /// position) and untouched neighbours/clips are observable.
+    fn media_markers_fixture_project() -> model::ProjectFile {
+        let mut project = clip_markers_fixture_project();
+        project.project.media_library.items = serde_json::from_str(
+            r##"[
+              {"id": "media-a", "name": "a.mp4", "type": "video",
+               "markers": [{"id": "m-a", "time": 1.25, "label": "Intro",
+                            "color": "#3b82f6"}]},
+              {"id": "media-b", "name": "b.mp4", "type": "video"},
+              {"id": "media-c", "name": "c.mp4", "type": "video",
+               "markers": [{"id": "m-c", "time": 3.0, "label": "Marker 1",
+                            "color": "#3b82f6"}]}
+            ]"##,
+        )
+        .expect("media-markers fixture items JSON must parse");
+        project
+    }
+
+    fn shared_media_markers_fixture() -> Rc<RefCell<model::ProjectFile>> {
+        Rc::new(RefCell::new(media_markers_fixture_project()))
+    }
+
+    /// Markers of the media item `media_id` in the shared fixture
+    /// project (cloned out of the borrow).
+    fn fixture_media_markers(
+        project: &Rc<RefCell<model::ProjectFile>>,
+        media_id: &str,
+    ) -> Option<Vec<model::Marker>> {
+        project
+            .borrow()
+            .project
+            .media_library
+            .items
+            .iter()
+            .find(|item| item.id == media_id)
+            .expect("fixture media id in range")
+            .markers
+            .clone()
+    }
+
+    #[test]
+    fn media_markers_snapshot_execute_undo_redo_round_trip_on_fixture() {
+        // Delete shape (the T3090 gap): clearing media-c's sole
+        // master marker applies as absent-on-clear `None`, undo
+        // restores the list, redo re-deletes. media-c is the third
+        // library item, so this also pins resolution by id.
+        let project = shared_media_markers_fixture();
+        let existing = clip_marker("m-c", 3.0, "Marker 1");
+        let cmd = MediaMarkersSnapshotCommand::with_project(project.clone(), "media-c", None)
+            .with_label("Delete media marker");
+        assert_eq!(cmd.media_id, "media-c");
+        assert_eq!(
+            cmd.before,
+            Some(vec![existing.clone()]),
+            "`before` captured from media-c at construction"
+        );
+        assert_eq!(cmd.after, None);
+        assert_eq!(cmd.label(), "Delete media marker");
+
+        let mut stack = CommandStack::new();
+        // execute applies `after` onto media-c only (web delete shape).
+        stack.execute(Box::new(cmd));
+        assert_eq!(
+            fixture_media_markers(&project, "media-c"),
+            None,
+            "deleted master list is absent, not Some([])"
+        );
+        assert_eq!(
+            fixture_media_markers(&project, "media-a"),
+            Some(vec![clip_marker("m-a", 1.25, "Intro")]),
+            "media-a untouched"
+        );
+        assert_eq!(fixture_media_markers(&project, "media-b"), None, "media-b untouched");
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![clip_marker("m-existing", 1.25, "Intro")]),
+            "clip markers untouched: the media command writes MediaItem.markers only"
+        );
+        assert_eq!(
+            fixture_clip_markers(&project, 2),
+            None,
+            "clip-c (media-c's instance) untouched"
+        );
+        assert_eq!(stack.peek_undo_label(), Some("Delete media marker"));
+
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_media_markers(&project, "media-c"),
+            Some(vec![existing.clone()])
+        );
+        assert_eq!(stack.peek_redo_label(), Some("Delete media marker"));
+
+        assert!(stack.redo());
+        assert_eq!(fixture_media_markers(&project, "media-c"), None);
+
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_media_markers(&project, "media-c"),
+            Some(vec![clip_marker("m-c", 3.0, "Marker 1")])
+        );
+        assert!(!stack.can_undo());
+    }
+
+    #[test]
+    fn media_markers_snapshot_absent_on_clear() {
+        // Absent-on-clear, mirroring the clip command: an explicit
+        // empty replacement list normalises to `None` at
+        // construction and lands on the item as `None`.
+        let project = shared_media_markers_fixture();
+        let cmd =
+            MediaMarkersSnapshotCommand::with_project(project.clone(), "media-a", Some(vec![]));
+        assert_eq!(cmd.after, None, "empty replacement stored as absent");
+        assert_eq!(
+            cmd.before,
+            Some(vec![clip_marker("m-a", 1.25, "Intro")])
+        );
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(cmd));
+        assert_eq!(
+            fixture_media_markers(&project, "media-a"),
+            None,
+            "cleared item has absent markers, not Some([])"
+        );
+
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_media_markers(&project, "media-a"),
+            Some(vec![clip_marker("m-a", 1.25, "Intro")]),
+            "undo of the clear restores the prior list"
+        );
+
+        assert!(stack.redo());
+        assert_eq!(fixture_media_markers(&project, "media-a"), None);
+    }
+
+    #[test]
+    fn media_markers_snapshot_new_captures_before_from_project_ref() {
+        // The `(&ProjectFile, media_id, after)` constructor: the
+        // command owns a clone behind its handle, so the source
+        // fixture is untouched and results read back via
+        // `project_handle`. An owned `String` media id is accepted
+        // (`impl Into<String>`, like the clip command's label).
+        let fixture = media_markers_fixture_project();
+        let marker = clip_marker("m-b", 0.5, "Marker 2");
+        let mut cmd = MediaMarkersSnapshotCommand::new(
+            &fixture,
+            "media-b".to_string(),
+            Some(vec![marker.clone()]),
+        );
+        assert_eq!(cmd.media_id, "media-b");
+        assert_eq!(cmd.before, None, "media-b has no `markers` key in the fixture");
+        assert_eq!(cmd.label(), "Edit media markers", "default label");
+        assert!(
+            !cmd.touched_handle().get(),
+            "`touched` stays clear until the first apply"
+        );
+
+        cmd.redo();
+        assert!(
+            cmd.touched_handle().get(),
+            "every apply raises `touched` (clip-marker pattern)"
+        );
+        assert_eq!(
+            fixture_media_markers(cmd.project_handle(), "media-b"),
+            Some(vec![marker.clone()])
+        );
+        cmd.undo();
+        assert_eq!(fixture_media_markers(cmd.project_handle(), "media-b"), None);
+        assert_eq!(
+            fixture
+                .project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == "media-b")
+                .expect("fixture media-b in range")
+                .markers,
+            None,
+            "source fixture untouched (command owns its clone)"
+        );
+    }
+
+    #[test]
+    fn media_markers_snapshot_stale_id_is_noop_not_panic() {
+        let project = shared_media_markers_fixture();
+        let untouched = project.borrow().clone();
+
+        let cmd = MediaMarkersSnapshotCommand::with_project(
+            project.clone(),
+            "media-missing",
+            Some(vec![clip_marker("m-x", 0.0, "Marker 1")]),
+        );
+        assert_eq!(cmd.media_id, "media-missing");
+        assert_eq!(
+            cmd.before, None,
+            "no item carries the stale id at construction"
+        );
+        let touched = cmd.touched_handle().clone();
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(cmd));
+        assert_eq!(
+            *project.borrow(),
+            untouched,
+            "execute with a stale id touches nothing"
+        );
+        assert!(
+            touched.get(),
+            "a stale-id apply still raises `touched` (clip pattern; the \
+             app-side copy-back re-checks identity and no-ops)"
         );
         assert!(stack.can_undo(), "the no-op entry is still recorded");
 

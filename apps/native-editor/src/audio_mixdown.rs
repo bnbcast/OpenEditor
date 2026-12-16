@@ -5708,7 +5708,7 @@ mod tests {
     // --- live ducking read-time synthesis (T3085 L2) --------------------------
 
     fn assert_live_duck_lane(actual: &Option<AutomationLane>, expected: &[(f64, f64)]) {
-        let actual = actual.expect("synthesized live-duck lane present");
+        let actual = actual.as_ref().expect("synthesized live-duck lane present");
         assert_eq!(actual.len(), expected.len(), "lane {actual:?}");
         for ((a_time, a_value), (e_time, e_value)) in actual.iter().zip(expected.iter()) {
             assert!((a_time - e_time).abs() < 1e-9, "time {a_time} != {e_time}");

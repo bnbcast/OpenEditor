@@ -7174,10 +7174,14 @@ mod tests {
             ),
             cm_track("t-audio", model::TrackType::Audio, vec![cover("aud", 0.0, 10.0)]),
         ];
-        let picked = |tracks: &[model::Track], selected: &[&str], playhead: f64| {
+        fn picked<'a>(
+            tracks: &'a [model::Track],
+            selected: &[&str],
+            playhead: f64,
+        ) -> Option<&'a str> {
             clip_for_marker_at(tracks, &cm_selected(selected), playhead)
                 .map(|clip| clip.id.as_str())
-        };
+        }
 
         // Selected-covering beats a topmost clip on an earlier track.
         assert_eq!(picked(&tracks, &["aud"], 5.0), Some("aud"));

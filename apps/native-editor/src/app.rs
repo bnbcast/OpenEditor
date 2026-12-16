@@ -337,6 +337,28 @@ struct ClipMarkerUndoMirror {
     touched: Rc<Cell<bool>>,
 }
 
+/// Retained handles for one executed
+/// [`undo::MediaMarkersSnapshotCommand`] (T3093): the media
+/// analogue of [`ClipMarkerUndoMirror`] (wire-owner choice (a),
+/// retained handle), addressed by media id instead of clip id /
+/// flattened index. Each media-marker undo/redo reads back through
+/// its own command's handle by media id, so older commands restore
+/// correctly after newer ones.
+struct MediaMarkerUndoMirror {
+    /// Typed media-library item id the command addressed
+    /// (copy-back identity).
+    media_id: String,
+    /// The command's shared project handle: undo/redo mutate the
+    /// addressed item's `markers` here; the restore hook copies
+    /// that one list back onto the typed model by id.
+    project: Rc<RefCell<model::ProjectFile>>,
+    /// The command's `touched` flag (`touched_handle()`), raised on
+    /// every apply; the apply path clears it after `execute` (the
+    /// subtitle write-back pattern) so only a real
+    /// undo/redo/history jump restores through it.
+    touched: Rc<Cell<bool>>,
+}
+
 /// Cloned `markers` of the typed clip with `clip_id`: the outer
 /// `None` means no such clip (identity miss — a restore no-op,
 /// never a panic); the inner `None` is the clip's absent-on-clear
@@ -10542,6 +10564,18 @@ pub struct NativeEditorApp {
     /// (the undo stack itself is cleared there, so no retained
     /// handle may restore into the replaced project).
     undo_clip_markers_mirrors: Vec<ClipMarkerUndoMirror>,
+    /// Retained handles for every executed media-marker undo entry
+    /// (T3093, the [`ClipMarkerUndoMirror`] media analogue): one per
+    /// non-label-only master-marker edit, in execute order, each
+    /// carrying its command's project handle (seeded from the typed
+    /// model at apply time) and touched flag.
+    /// `restore_media_markers_from_undo_mirror` consumes the raised
+    /// flag(s) at the undo/redo/history-jump sites and copies that
+    /// item's markers (only) back onto the typed model by id.
+    /// Cleared on project rebuild (the undo stack itself is cleared
+    /// there, so no retained handle may restore into the replaced
+    /// project).
+    undo_media_markers_mirrors: Vec<MediaMarkerUndoMirror>,
     /// Measured word timings of the last successful transcription
     /// whose generated captions have not been written back yet
     /// (T2179, path (b)): set by `poll_transcribe` alongside the
@@ -12351,6 +12385,7 @@ impl NativeEditorApp {
             undo_subtitles: Rc::new(RefCell::new(Vec::new())),
             undo_subtitles_touched: Rc::new(Cell::new(false)),
             undo_clip_markers_mirrors: Vec::new(),
+            undo_media_markers_mirrors: Vec::new(),
             pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
@@ -15812,6 +15847,8 @@ impl NativeEditorApp {
                 self.restore_subtitles_from_undo_mirror();
                 // T3088: same clip-markers-mirror restore as `do_undo`.
                 self.restore_clip_markers_from_undo_mirror();
+                // T3093: same media-markers-mirror restore as `do_undo`.
+                self.restore_media_markers_from_undo_mirror();
                 // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
@@ -17018,6 +17055,56 @@ impl NativeEditorApp {
         }
     }
 
+    /// Copy retained media-marker undo mirrors back onto the typed
+    /// model after an undo/redo/history jump went through a
+    /// media-marker entry (T3093, the
+    /// `restore_clip_markers_from_undo_mirror` media analogue over
+    /// retained handles — see [`MediaMarkerUndoMirror`]): a no-op
+    /// unless a `MediaMarkersSnapshotCommand` raised its mirror's
+    /// `touched` flag, so clip-only undo/redo steps can never
+    /// clobber media markers with a stale handle. Every raised flag
+    /// is consumed here (a history jump may have applied several
+    /// marker commands in sequence); each raised mirror's addressed
+    /// item markers are read from its own handle by media id and
+    /// written markers-only onto the typed item with the same id —
+    /// never the whole `ProjectFile`, and never by a clip index (an
+    /// identity miss on either side is a silent skip). The active
+    /// sequence is flushed only when a list actually changed. Dirty
+    /// is the caller's (`do_undo`/`do_redo`/history jump already mark
+    /// dirty).
+    fn restore_media_markers_from_undo_mirror(&mut self) {
+        let mut raised: Vec<(String, Option<Vec<model::Marker>>)> = Vec::new();
+        for mirror in &self.undo_media_markers_mirrors {
+            if mirror.touched.take() {
+                let markers =
+                    typed_media_markers_by_id(&mirror.project.borrow(), &mirror.media_id);
+                if let Some(markers) = markers {
+                    raised.push((mirror.media_id.clone(), markers));
+                }
+            }
+        }
+        if raised.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let Some(f) = self.project_file.as_mut() else {
+                return;
+            };
+            for (media_id, markers) in &raised {
+                if typed_media_markers_by_id(f, media_id)
+                    .is_some_and(|current| current != *markers)
+                    && set_typed_media_markers_by_id(f, media_id, markers.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.sync_active_sequence_to_store();
+        }
+    }
+
     /// Apply a marker-row seek target to the transport (T2625):
     /// `transport.seek` clamps into the known duration (the panel
     /// already clamped to the same duration via
@@ -17209,7 +17296,11 @@ impl NativeEditorApp {
                     renamed_model_markers(&before.unwrap_or_default(), &rename.marker_id, label)
                 };
                 match after {
-                    Some(after) => self.apply_media_marker_list_change(media_id, after),
+                    Some(after) => self.apply_media_marker_list_change(
+                        media_id,
+                        after,
+                        "Rename media marker",
+                    ),
                     None => false,
                 }
             }
@@ -17251,7 +17342,11 @@ impl NativeEditorApp {
                     model_markers_without_id(&before.unwrap_or_default(), &delete.marker_id)
                 };
                 match after {
-                    Some(after) => self.apply_media_marker_list_change(media_id, after),
+                    Some(after) => self.apply_media_marker_list_change(
+                        media_id,
+                        after,
+                        "Delete media marker",
+                    ),
                     None => false,
                 }
             }
@@ -17344,31 +17439,28 @@ impl NativeEditorApp {
     }
 
     /// Write `after` onto the typed media item `media_id`,
-    /// markers-only (T3090 master scope): typed write by id
-    /// ([`set_typed_media_markers_by_id`]), active-sequence flush,
-    /// dirty — hereafter the next per-frame seed shows the edit on
-    /// every instance of the media.
-    ///
-    /// STOP-report (master undo gap, T3090): this path records **no
-    /// undo entry**, deliberately. [`undo::ClipMarkersSnapshotCommand`]
-    /// (undo.rs, T3081) addresses a *clip* only — a flattened
-    /// typed-timeline `clip_index` resolved via `typed_clip_at_mut`,
-    /// writing that clip's `markers` — so a master-list edit cannot
-    /// ride it, and no media-marker snapshot command exists. This
-    /// slice is confined to `app.rs`, so the gap is pinned rather
-    /// than papered over with a decoy clip command: master
-    /// rename/delete apply to the typed model and dirty, but
-    /// undo/redo will not resurrect them until a media analogue of
-    /// `ClipMarkersSnapshotCommand` lands in undo.rs with a
-    /// generalized app mirror (by media id). (A master *rename* is
-    /// label-only and would skip undo even then, per the
-    /// `marker_change_is_label_only` precedent; the gap bites
-    /// deletes.) Returns `false` on a typed-project / media identity
-    /// miss or when `after` equals the current list.
+    /// markers-only, with the clip add-op's undo pattern (T3090
+    /// master scope, T3093 undo): one
+    /// [`undo::MediaMarkersSnapshotCommand::with_project`] over a
+    /// handle seeded fresh from the typed model (`Rc<RefCell<...>>`
+    /// seeded from `project_file`), its `touched` flag cleared after
+    /// `execute` and the handle+flag+media-id triple retained in
+    /// `undo_media_markers_mirrors`, then the markers-only copy-back
+    /// by id, active-sequence flush, dirty — hereafter the next
+    /// per-frame seed shows the edit on every instance of the media.
+    /// Labelled by `label` (the drain sites pass
+    /// `"Rename media marker"` / `"Delete media marker"`). The one
+    /// exception is a label-only change (a rename — see
+    /// [`model_marker_change_is_label_only`]): like
+    /// `apply_clip_marker_list_change`, it writes back directly to
+    /// the typed item without an undo entry. Returns `false` on a
+    /// typed-project / media identity miss or when `after` equals
+    /// the current list.
     fn apply_media_marker_list_change(
         &mut self,
         media_id: &str,
         after: Vec<model::Marker>,
+        label: &str,
     ) -> bool {
         let before = {
             let Some(f) = self.project_file.as_ref() else {
@@ -17382,14 +17474,43 @@ impl NativeEditorApp {
         if before == after {
             return false;
         }
-        let applied = match self.project_file.as_mut() {
-            Some(f) => {
-                set_typed_media_markers_by_id(f, media_id, normalize_model_markers(after))
+        let after_opt = normalize_model_markers(after.clone());
+        if model_marker_change_is_label_only(&before, &after) {
+            let applied = match self.project_file.as_mut() {
+                Some(f) => set_typed_media_markers_by_id(f, media_id, after_opt),
+                None => false,
+            };
+            if !applied {
+                return false;
             }
-            None => false,
-        };
-        if !applied {
-            return false;
+        } else {
+            let Some(seed_project) = self.project_file.clone() else {
+                return false;
+            };
+            let project_handle = Rc::new(RefCell::new(seed_project));
+            let cmd = undo::MediaMarkersSnapshotCommand::with_project(
+                project_handle.clone(),
+                media_id,
+                after_opt,
+            )
+            .with_label(label.to_string());
+            let touched = cmd.touched_handle().clone();
+            self.undo_stack.execute(Box::new(cmd));
+            touched.set(false);
+            self.undo_media_markers_mirrors.push(MediaMarkerUndoMirror {
+                media_id: media_id.to_string(),
+                project: project_handle.clone(),
+                touched,
+            });
+            let applied_markers =
+                typed_media_markers_by_id(&project_handle.borrow(), media_id);
+            let mut applied = false;
+            if let (Some(markers), Some(f)) = (applied_markers, self.project_file.as_mut()) {
+                applied = set_typed_media_markers_by_id(f, media_id, markers);
+            }
+            if !applied {
+                return false;
+            }
         }
         self.sync_active_sequence_to_store();
         self.mark_dirty();
@@ -18012,10 +18133,9 @@ impl NativeEditorApp {
         // recorded during the render above, beside the sequence
         // write-back: clip-target edits go through
         // `ClipMarkersSnapshotCommand` (label-only renames skip undo,
-        // the sequence precedent); master-target edits write the
-        // typed media list directly with NO undo command — the
-        // STOP-report master-undo gap on
-        // `apply_media_marker_list_change`.
+        // the sequence precedent); master-target edits go through
+        // `MediaMarkersSnapshotCommand` the same way (T3093 —
+        // label-only renames skip undo, deletes record one).
         self.drain_pending_clip_marker_outcome();
         // T2809: the beat-sync section's Apply click lands here
         // (post-render, after the markers write-back above) so the
@@ -28239,6 +28359,9 @@ impl NativeEditorApp {
         // project; fresh handles seed from the new model at add
         // time).
         self.undo_clip_markers_mirrors.clear();
+        // T3093: likewise drop every retained media-marker undo
+        // handle (same rebuild rationale as the clip mirrors above).
+        self.undo_media_markers_mirrors.clear();
         // T2586: likewise drop any in-flight loudness measure (the
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
@@ -35525,6 +35648,9 @@ impl NativeEditorApp {
             // T3088: a clip-marker snapshot restores through its
             // retained mirror the same way (markers-only, by id).
             self.restore_clip_markers_from_undo_mirror();
+            // T3093: a media-marker snapshot restores through its
+            // retained mirror the same way (markers-only, by id).
+            self.restore_media_markers_from_undo_mirror();
             // T1261 T4b: undo restores only the mirror; re-sync text
             // timings into the view + model so they cannot diverge.
             for idx in 0..self.timeline_clips.len() {
@@ -35551,6 +35677,8 @@ impl NativeEditorApp {
             self.restore_subtitles_from_undo_mirror();
             // T3088: see `do_undo`.
             self.restore_clip_markers_from_undo_mirror();
+            // T3093: see `do_undo`.
+            self.restore_media_markers_from_undo_mirror();
             // T1261 T4b: see `do_undo`.
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
@@ -72631,10 +72759,12 @@ mod tests {
         // typed clip + dirty without an undo entry (label-only
         // precedent), a clip delete writes + records one undo step
         // that undo/redo round-trips, and master rename/delete write
-        // the typed media item + dirty with NO undo entry (the
-        // pinned master-undo gap: `ClipMarkersSnapshotCommand` is
-        // clip-index-only, undo.rs T3081). Rebuild reseeds scope to
-        // Sequence (from_model) and mirror-only seeding empties rows.
+        // the typed media item + dirty — rename still with NO undo
+        // entry (label-only), delete now with one undo step that
+        // undo/redo round-trips through the retained media mirror
+        // (T3093: `MediaMarkersSnapshotCommand`). Rebuild reseeds
+        // scope to Sequence (from_model) and mirror-only seeding
+        // empties rows.
         fn clip1_markers(app: &NativeEditorApp) -> Option<Vec<model::Marker>> {
             typed_clip_markers_by_id(
                 app.project_file.as_ref().expect("typed project"),
@@ -72751,6 +72881,10 @@ mod tests {
         assert_eq!(media[0].label, "Renamed master");
         assert_eq!(media[0].time, 1.0, "rename touches only the label");
         assert_eq!(app.undo_stack.undo_len(), undo_len_before, "master rename adds no undo entry");
+        assert!(
+            app.undo_media_markers_mirrors.is_empty(),
+            "label-only master rename retains no media mirror (direct typed write)"
+        );
         app.seed_markers_clip_rows();
         assert_eq!(app.markers_panel.clip_rows.len(), 2);
         assert!(
@@ -72761,11 +72895,11 @@ mod tests {
             "reseeded master rows on every instance show the rename"
         );
 
-        // Master delete (GAP PIN, T3090 STOP-report): typed media
-        // write + dirty, rows lose the master on every instance,
-        // but NO undo entry is recorded — ClipMarkersSnapshotCommand
-        // (undo.rs, T3081) addresses a flattened clip_index only and
-        // no media analogue exists in this app.rs-confined slice.
+        // Master delete (T3093, flipped gap pin): typed media
+        // write + dirty + one undo step ("Delete media marker")
+        // through MediaMarkersSnapshotCommand, retained in a media
+        // mirror; undo restores the media list, redo re-deletes to
+        // absent-on-clear.
         let undo_len_before = app.undo_stack.undo_len();
         app.dirty = false;
         let master_idx = row_index(&app, "master-1");
@@ -72775,13 +72909,50 @@ mod tests {
         assert_eq!(media_markers(&app), None, "sole master marker deleted: absent-on-clear");
         assert_eq!(
             app.undo_stack.undo_len(),
-            undo_len_before,
-            "GAP PIN: master delete records no undo entry (clip-only ClipMarkersSnapshotCommand)"
+            undo_len_before + 1,
+            "master delete records one undo entry"
         );
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("Delete media marker"));
+        assert_eq!(app.undo_media_markers_mirrors.len(), 1, "delete retains one media mirror");
         app.seed_markers_clip_rows();
         assert!(
             app.markers_panel.clip_rows.is_empty(),
             "master gone from the media item: no rows on any instance after reseeding"
+        );
+        app.do_undo();
+        let restored = media_markers(&app).expect("undo restores the media list");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, "master-1");
+        assert_eq!(
+            restored[0].label,
+            "Renamed master",
+            "undo restores through the retained media mirror"
+        );
+        assert_eq!(restored[0].time, 1.0);
+        app.do_redo();
+        assert_eq!(media_markers(&app), None, "redo re-deletes the master marker");
+        // Restore gate (T3093): with the mirror's `touched` flag
+        // consumed by the redo above, a stale handle must not
+        // clobber the typed media list. Diverge the retained
+        // handle, then a bare restore is a no-op.
+        {
+            let mirror = &app.undo_media_markers_mirrors[0];
+            let mut handle = mirror.project.borrow_mut();
+            if let Some(item) = handle
+                .project
+                .media_library
+                .items
+                .iter_mut()
+                .find(|item| item.id == "media-ticks")
+            {
+                item.markers = Some(vec![t3086_model_marker("stale", 9.0, None, "#ff0000")]);
+            }
+        }
+        app.restore_media_markers_from_undo_mirror();
+        assert_eq!(
+            media_markers(&app),
+            None,
+            "gate: an unraised (stale) media mirror never restores"
         );
 
         // Mirror-only: seeding leaves rows empty.
