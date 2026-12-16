@@ -96,9 +96,12 @@
 //!   T2948, exact-`Shift`-only marker jumps and, from T2957,
 //!   exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out,
 //!   exact-`Alt` `Alt+X` clear-loop, from T3028 exact-
-//!   `Alt+Shift` five-frame arrow-seeks and, from T3039,
+//!   `Alt+Shift` five-frame arrow-seeks, from T3039,
 //!   exact-`Shift` `Shift+Q`/`Shift+W` ripple-trim aliases
-//!   exceptions below): plain
+//!   and, from T3053, exact-`Alt` `Alt+M` edit-marker,
+//!   exact-`Cmd+Alt` `Ctrl/Cmd+Alt+M` clear-marker-at-playhead
+//!   and exact-`Cmd+Alt+Shift` `Ctrl/Cmd+Alt+Shift+M`
+//!   clear-all-markers exceptions below): plain
 //!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
 //!   non-timeline widget, like transport's Left/Right), plain
 //!   `I`/`O` mark the loop in/out point at the playhead, plain
@@ -153,8 +156,24 @@
 //!   status strings, firing regardless of non-text focus like the
 //!   plain letters; every other modified `Q`/`W` form stays
 //!   unclassified.
-//!   Modified `M` (`Shift+M`, web `Alt+M`
-//!   edit-marker, `Ctrl/Cmd+M`) stays unclassified, and `Ctrl/Cmd+O`
+//!   T3053 (web marker suite slice b1) adds exact-`Alt`
+//!   `Alt+M` (web `tools.editMarker`: select the marker at or
+//!   nearest before the playhead in the markers panel and open
+//!   the markers window; with none there, `"No marker to edit"`
+//!   on the status line), exact-`Cmd+Alt` `Ctrl/Cmd+Alt+M`
+//!   (web `tools.clearMarker`: delete only the marker at the
+//!   playhead, through the panel remove + write-back; with none
+//!   there, `"No marker at the playhead"` on the status line)
+//!   and exact-`Cmd+Alt+Shift` `Ctrl/Cmd+Alt+Shift+M`
+//!   (web `tools.clearAllMarkers`: delete every marker through
+//!   the same single write-back) — `Cmd` here is any command
+//!   form (`ctrl || command || mac_cmd`), editor screen only,
+//!   ignored while a text field has focus, and like plain `M`
+//!   firing regardless of non-text focus. `Shift+M` and
+//!   `Ctrl/Cmd+M` alone stay inert (web binds neither), and
+//!   `Alt+Shift+M` (web `tools.addClipMarker`, add clip marker)
+//!   is DEFERRED pending clip-marker plumbing — it stays
+//!   unclassified and has no row below. `Ctrl/Cmd+O`
 //!   stays the app-level Open chord above. The plain arrows share
 //!   the single scoped `Up Arrow`/`Down Arrow` rows below with the
 //!   Welcome recents navigation (the History-`Enter` sharing
@@ -166,7 +185,9 @@
 //!   `Shift+O`/`Alt+X` immediately after `I`/`O`, `Q`/`W`
 //!   immediately after them, the `Shift+Q`/`Shift+W` alias rows
 //!   immediately after `Q`/`W`, the marker rows immediately after
-//!   them); the T2967 bracket jumps add no row — their
+//!   them, with the T3053 `Alt+M`/`Ctrl/Cmd+Alt+M`/
+//!   `Ctrl/Cmd+Alt+Shift+M` rows immediately after `M`); the
+//!   T2967 bracket jumps add no row — their
 //!   pre-existing `[`/`]` rows keep their timeline-block position
 //!   below, reworded to the edit-point actions. T3028 likewise adds
 //!   no row: its `Alt+Shift+Left Arrow`/`Alt+Shift+Right Arrow`
@@ -320,7 +341,13 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// nudges), plus the T2948 `M` add-marker-at-playhead and
 /// exact-`Shift` `Shift+Up Arrow`/`Shift+Down Arrow` previous/next
 /// marker-jump rows immediately after the `Shift+Q`/`Shift+W`
-/// alias rows in the same cluster,
+/// alias rows in the same cluster, plus the T3053 exact-`Alt`
+/// `Alt+M` edit-marker, exact-`Cmd+Alt` `Ctrl/Cmd+Alt+M`
+/// clear-marker-at-playhead and exact-`Cmd+Alt+Shift`
+/// `Ctrl/Cmd+Alt+Shift+M` clear-all-markers rows immediately
+/// after `M` (web `tools.editMarker`/`tools.clearMarker`/
+/// `tools.clearAllMarkers`; web `Alt+Shift+M` add-clip-marker
+/// stays deferred pending clip-marker plumbing and has no row),
 /// plus the T2952 `Shift+K` targeted-tracks and
 /// `Ctrl/Cmd+Shift+K` every-unlocked-track add-edit rows (mirroring
 /// `app::add_edit_key_action_for`/`poll_add_edit_keys`, editor only)
@@ -357,6 +384,18 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Shift+Q", "Ripple trim start to playhead (editor only)"),
     ("Shift+W", "Ripple trim end to playhead (editor only)"),
     ("M", "Add marker at playhead (editor only)"),
+    (
+        "Alt+M",
+        "Edit the marker at or nearest before the playhead (editor only)",
+    ),
+    (
+        "Ctrl/Cmd+Alt+M",
+        "Delete the marker at the playhead (editor only)",
+    ),
+    (
+        "Ctrl/Cmd+Alt+Shift+M",
+        "Delete every marker (editor only)",
+    ),
     ("Shift+Up Arrow", "Go to previous marker (editor only)"),
     ("Shift+Down Arrow", "Go to next marker (editor only)"),
     ("Shift+K", "Add edit at playhead on targeted tracks (editor only)"),
@@ -1164,12 +1203,15 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 31 transport/playhead/add-edit (17 pre-T2902 incl. Shift+L /
+        // 34 transport/playhead/add-edit (17 pre-T2902 incl. Shift+L /
         // Shift+arrows + the 4 Alt-bracket loop-trim rows, + the
         // T2902 `I`/`O` loop-mark rows + the T2915 `Q`/`W`
         // ripple-trim rows + the 2 T3039 exact-Shift `Shift+Q`/
         // `Shift+W` alias rows + the T2948 `M` add-marker and
-        // `Shift+Up`/`Shift+Down` marker-jump rows + the 3 T2957
+        // `Shift+Up`/`Shift+Down` marker-jump rows + the 3 T3053
+        // marker edit/clear rows (`Alt+M` edit, `Ctrl/Cmd+Alt+M`
+        // clear-at, `Ctrl/Cmd+Alt+Shift+M` clear-all, editor only)
+        // + the 3 T2957
         // go-to/clear rows (`Shift+I`/`Shift+O` go to loop
         // in/out, `Alt+X` clears the loop range, editor only) in
         // the loop cluster + the 2 T2952 add-edit rows (`Shift+K`
@@ -1195,7 +1237,7 @@ mod tests {
         // Backspace keyframes). The T2902 plain arrows add no rows:
         // they share the Up/Down rows (the T2948 Shift+arrows are
         // distinct chords with their own rows).
-        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(SHORTCUTS.len(), 80);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1246,7 +1288,9 @@ mod tests {
         // plain `I`/`O` loop marks, the T2915 plain `Q`/`W`
         // ripple trims plus the T3039 exact-Shift `Shift+Q`/
         // `Shift+W` aliases (same actions), the T2948 plain `M` add-marker plus
-        // exact-Shift `Shift+Up`/`Shift+Down` marker jumps, and
+        // exact-Shift `Shift+Up`/`Shift+Down` marker jumps, the
+        // T3053 exact-Alt `Alt+M` edit-marker and exact-`Cmd+Alt`
+        // clear-marker chords, and
         // the T2957 exact-Shift `Shift+I`/`Shift+O` go-to-loop-
         // in/out plus exact-Alt `Alt+X` clear-loop chords
         // (`playhead_key_action_for`), which sit in the loop
@@ -1278,6 +1322,9 @@ mod tests {
             "Shift+Q",
             "Shift+W",
             "M",
+            "Alt+M",
+            "Ctrl/Cmd+Alt+M",
+            "Ctrl/Cmd+Alt+Shift+M",
             "Shift+Up Arrow",
             "Shift+Down Arrow",
             "Shift+K",
@@ -1679,9 +1726,11 @@ mod tests {
         // added the `Shift+K` targeted / `Ctrl/Cmd+Shift+K`
         // all-unlocked add-edit rows, for 74; T3031 then added
         // the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -1803,9 +1852,11 @@ mod tests {
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the 2 add-edit rows, for 74; T3031 then added
         // the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -1921,9 +1972,11 @@ mod tests {
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the 2 add-edit rows, for 74; T3031 then added
         // the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2009,9 +2062,11 @@ mod tests {
         // `Alt+X` go-to/clear-loop rows (catalogued T2960), for 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
         // then added the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2084,7 +2139,14 @@ mod tests {
         );
         assert_eq!(
             shortcut_chords_for_action(SHORTCUTS, "marker"),
-            vec!["M", "Shift+Up Arrow", "Shift+Down Arrow"]
+            vec![
+                "M",
+                "Alt+M",
+                "Ctrl/Cmd+Alt+M",
+                "Ctrl/Cmd+Alt+Shift+M",
+                "Shift+Up Arrow",
+                "Shift+Down Arrow"
+            ]
         );
         assert_eq!(
             shortcut_chords_for_action(SHORTCUTS, "add marker"),
@@ -2102,20 +2164,33 @@ mod tests {
             .iter()
             .map(|(key, _)| *key)
             .collect();
-        assert_eq!(marker_keys, ["M", "Shift+Up Arrow", "Shift+Down Arrow"]);
+        assert_eq!(
+            marker_keys,
+            [
+                "M",
+                "Alt+M",
+                "Ctrl/Cmd+Alt+M",
+                "Ctrl/Cmd+Alt+Shift+M",
+                "Shift+Up Arrow",
+                "Shift+Down Arrow"
+            ]
+        );
         let previous_keys: Vec<&str> = filter_shortcuts("previous marker")
             .iter()
             .map(|(key, _)| *key)
             .collect();
         assert_eq!(previous_keys, ["Shift+Up Arrow"]);
-        // Exact-modifier rules: modified `M` stays unclassified in
-        // `playhead_key_action_for` (web `Alt+M` edit-marker and
-        // `Shift+M` never classify here), and the Shift+arrows
-        // classify only with Shift alone — any Alt/Ctrl/Cmd
-        // alongside refuses. None may be advertised.
+        // Exact-modifier rules: `Shift+M` and `Ctrl/Cmd+M` alone
+        // stay unclassified in `playhead_key_action_for` (web
+        // binds neither) and `Alt+Shift+M` (web add-clip-marker)
+        // stays DEFERRED pending clip-marker plumbing, so none
+        // may be advertised; the T3053 `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` rows above are the classified
+        // forms. The Shift+arrows classify only with Shift
+        // alone — any Alt/Ctrl/Cmd alongside refuses.
         for key in [
             "Shift+M",
-            "Alt+M",
+            "Alt+Shift+M",
             "Ctrl/Cmd+M",
             "Ctrl/Cmd+Shift+M",
             "Alt+Up Arrow",
@@ -2141,9 +2216,106 @@ mod tests {
         // go-to/clear-loop rows (catalogued T2960), for 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
         // then added the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t3053_marker_edit_clear_rows() {
+        // T3053 (web marker suite slice b1): the same app
+        // playhead poll (`playhead_key_action_for` /
+        // `poll_playhead_keys`) adds exact-`Alt` `Alt+M`
+        // edit-marker-at/nearest-before-playhead (web
+        // `tools.editMarker`: select the marker in the panel and
+        // open the markers window; none → "No marker to edit"
+        // on the status line), exact-`Cmd+Alt` `Ctrl/Cmd+Alt+M`
+        // clear-marker-at-playhead (web `tools.clearMarker`:
+        // delete only the marker at the playhead through the
+        // panel remove + write-back; none → "No marker at the
+        // playhead") and exact-`Cmd+Alt+Shift`
+        // `Ctrl/Cmd+Alt+Shift+M` clear-all-markers (web
+        // `tools.clearAllMarkers`, same single write-back).
+        // `Cmd` is any command form (`ctrl || command ||
+        // mac_cmd`), hence the `Ctrl/Cmd+` label prefix like
+        // every other command chord here. Editor screen only,
+        // ignored while a text field has focus, firing
+        // regardless of non-text focus like plain `M`. The
+        // `Alt+M` action wording deliberately omits web's
+        // "(also M twice)": native plain `M` stacks a second
+        // marker instead of editing (T2948 reading), so the
+        // parenthetical would misdescribe the native chord.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(
+            action_for("Alt+M"),
+            "Edit the marker at or nearest before the playhead (editor only)"
+        );
+        assert_eq!(
+            action_for("Ctrl/Cmd+Alt+M"),
+            "Delete the marker at the playhead (editor only)"
+        );
+        assert_eq!(
+            action_for("Ctrl/Cmd+Alt+Shift+M"),
+            "Delete every marker (editor only)"
+        );
+        for key in ["Alt+M", "Ctrl/Cmd+Alt+M", "Ctrl/Cmd+Alt+Shift+M"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Lookup helpers resolve the new chords (trim/case
+        // normalized exactly like the conflict finder).
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "alt+m"),
+            Some("Edit the marker at or nearest before the playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "ctrl/cmd+alt+m"),
+            Some("Delete the marker at the playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " Ctrl/Cmd+Alt+Shift+M "),
+            Some("Delete every marker (editor only)")
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "edit the marker"),
+            vec!["Alt+M"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "delete the marker"),
+            vec!["Ctrl/Cmd+Alt+M"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "delete every marker"),
+            vec!["Ctrl/Cmd+Alt+Shift+M"]
+        );
+        // Exact-modifier rules: `Shift+M` and `Ctrl/Cmd+M` alone
+        // stay unclassified (web binds neither), and the
+        // deferred web `Alt+Shift+M` add-clip-marker chord must
+        // have no row until clip-marker plumbing lands — none
+        // may be advertised.
+        for key in ["Shift+M", "Ctrl/Cmd+M", "Ctrl/Cmd+Shift+M", "Alt+Shift+M"] {
+            assert!(
+                !has_key(key),
+                "unclassified/deferred marker chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "`Alt+M`/`Ctrl/Cmd+Alt+M`/`Ctrl/Cmd+Alt+Shift+M` must not duplicate any existing chord"
+        );
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2283,9 +2455,11 @@ mod tests {
         // 69 rows at T2948 + the 3 T2957 go-to/clear chords = 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
         // then added the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2421,9 +2595,11 @@ mod tests {
         // rows in place, so that change alone left the count at 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
         // then added the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2580,9 +2756,11 @@ mod tests {
         // so that change alone left the count at 74; T3031 then
         // added the plain `E` extend row (and re-chorded the
         // Alt+J/Alt+L rows in place), for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2707,9 +2885,11 @@ mod tests {
         // 72 rows at T2960/T2967 + the 2 T2952 add-edit chords
         // (after the marker jumps, before the Alt-bracket trim)
         // = 74; T3031 then added the plain `E` extend row, for 75; T3039 then added
-        // the `Shift+Q`/`Shift+W` alias rows, for 77.
-        assert_eq!(SHORTCUTS.len(), 77);
-        assert_eq!(shortcut_count(), 77);
+        // the `Shift+Q`/`Shift+W` alias rows, for 77;
+        // T3053 then added the `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` marker edit/clear rows, for 80.
+        assert_eq!(SHORTCUTS.len(), 80);
+        assert_eq!(shortcut_count(), 80);
     }
 
     #[test]
@@ -2727,7 +2907,9 @@ mod tests {
         // them, the T3039 `Shift+Q`/`Shift+W` alias rows
         // immediately after `Q`/`W`), and the T2948
         // `M`/`Shift+Up`/`Shift+Down` marker rows immediately
-        // after them, followed by the T2952
+        // after them (with the T3053 `Alt+M`/`Ctrl/Cmd+Alt+M`/
+        // `Ctrl/Cmd+Alt+Shift+M` edit/clear rows immediately
+        // after `M`), followed by the T2952
         // `Shift+K`/`Ctrl/Cmd+Shift+K` add-edit rows, before the
         // Alt-bracket trim.
         // The T2939 `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords sit in
@@ -2788,6 +2970,22 @@ mod tests {
         assert!(
             index_of("M") < index_of("Shift+Up Arrow"),
             "add-marker before T2948 previous-marker jump"
+        );
+        assert!(
+            index_of("M") < index_of("Alt+M"),
+            "add-marker before T3053 edit-marker `Alt+M`"
+        );
+        assert!(
+            index_of("Alt+M") < index_of("Ctrl/Cmd+Alt+M"),
+            "T3053 edit-marker before clear-at `Ctrl/Cmd+Alt+M`"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+Alt+M") < index_of("Ctrl/Cmd+Alt+Shift+M"),
+            "clear-at before T3053 clear-all `Ctrl/Cmd+Alt+Shift+M`"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+Alt+Shift+M") < index_of("Shift+Up Arrow"),
+            "T3053 marker edit/clear rows before T2948 marker jumps"
         );
         assert!(
             index_of("Shift+Up Arrow") < index_of("Shift+Down Arrow"),
@@ -2932,8 +3130,11 @@ mod tests {
         // jumps) plus the 1 T3031 row (plain `E` extend, between
         // the Alt+L cut and `Shift+L`) plus the 2 T3039 rows
         // (`Shift+Q`/`Shift+W` ripple-trim aliases on the same
-        // playhead poll, after `Q`/`W`), pinned exactly by the
-        // length asserts above.
+        // playhead poll, after `Q`/`W`) plus the 3 T3053 rows
+        // (`Alt+M` edit-marker, `Ctrl/Cmd+Alt+M` clear-at-playhead
+        // and `Ctrl/Cmd+Alt+Shift+M` clear-all on the same
+        // playhead poll, immediately after `M`), pinned exactly
+        // by the length asserts above.
         assert!(
             SHORTCUTS.len() > 72,
             "T1240/T2190/T2273/T2904/T2902/T2915/T2939/T2948/T2957/T2952/T3031 additions must grow the list past 72"
@@ -3109,7 +3310,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 77 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 80 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -3549,14 +3750,16 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 77 SHORTCUTS chord labels by hand
+        // T1800: inspected all 80 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, the T3031 plain `E` extend,
         // Shift+L, the T2902 plain
         // `I`/`O` loop marks, the T2957 exact-Shift
         // `Shift+I`/`Shift+O` go-to marks and exact-Alt `Alt+X`
         // clear, the T2915 plain `Q`/`W` ripple trims and the
         // T3039 exact-`Shift` `Shift+Q`/`Shift+W` alias rows,
-        // the T2948 plain `M` add-marker and exact-Shift
+        // the T2948 plain `M` add-marker, the T3053 exact-Alt
+        // `Alt+M` edit-marker and exact-`Cmd+Alt(+Shift)`
+        // clear-marker chords, and exact-Shift
         // `Shift+Up Arrow`/`Shift+Down Arrow` marker jumps,
         // the T2952 `Shift+K` targeted and `Ctrl/Cmd+Shift+K`
         // every-unlocked-track add-edit chords,

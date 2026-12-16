@@ -2180,6 +2180,16 @@ fn clamp_split_edit_frames(frames: u32) -> u32 {
 /// `Shift+W` as aliases classifying to the same ripple-trim
 /// variants as plain `Q`/`W` — a native leniency alias with no
 /// web chord (web binds plain `q`/`w` only).
+/// T3053 (web marker suite slice b1) adds the modified-`M`
+/// edit/clear chords: exact-`Alt` `Alt+M` edit-marker-at/nearest-
+/// before-playhead (web `tools.editMarker`), exact-`Cmd+Alt`
+/// `Ctrl/Cmd+Alt+M` clear-marker-at-playhead (web
+/// `tools.clearMarker`) and exact-`Cmd+Alt+Shift`
+/// `Ctrl/Cmd+Alt+Shift+M` clear-all-markers (web
+/// `tools.clearAllMarkers`). Web's `Alt+Shift+M` clip marker
+/// (`tools.addClipMarker`) is DEFERRED — it needs clip-marker
+/// plumbing the native panel does not carry — so it stays
+/// unclassified (and uncatalogued) until that plumbing lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -2210,6 +2220,16 @@ enum PlayheadKeyAction {
     /// `M`: add a marker at the playhead (web `tools.addMarker`,
     /// T2948).
     AddMarkerAtPlayhead,
+    /// `Alt+M`: edit the marker at (or nearest before) the
+    /// playhead — select it in the markers panel and open the
+    /// markers window (web `tools.editMarker`, T3053).
+    EditMarkerAtPlayhead,
+    /// `Ctrl/Cmd+Alt+M`: delete the marker at the playhead (web
+    /// `tools.clearMarker`, T3053).
+    ClearMarkerAtPlayhead,
+    /// `Ctrl/Cmd+Alt+Shift+M`: delete every marker (web
+    /// `tools.clearAllMarkers`, T3053).
+    ClearAllMarkers,
     /// `Shift+ArrowUp`: jump to the previous marker and stop (web
     /// `tools.prevMarker`, T2948).
     JumpToPreviousMarker,
@@ -2262,11 +2282,28 @@ const PLAYHEAD_ALT_SHIFT_STEP_FRAMES: f64 = 5.0;
 /// `Shift+ArrowDown` (web prev/next marker) classify only with
 /// Shift alone — no Alt/Ctrl/Cmd alongside (`Ctrl+Shift+ArrowUp`
 /// and friends never classify) — and plain `M` joins the
-/// exact-plain letters (web `tools.addMarker`; modified `M` such
-/// as web `Alt+M` edit-marker or `Shift+M` never classifies
-/// here). No native handler binds plain `M` or the Shift+arrows
+/// exact-plain letters (web `tools.addMarker`). No native
+/// handler binds plain `M` or the Shift+arrows
 /// (transport reserves only `Shift+Left`/`Shift+Right` ±1s seeks),
 /// so nothing is shadowed.
+///
+/// T3053 adds the remaining exact-modifier `M` exceptions.
+/// `Alt+M` (web `tools.editMarker`) classifies only with Alt
+/// alone (no Shift/Ctrl/Cmd alongside) — the `exact_alt_only`
+/// gate. `Ctrl/Cmd+Alt+M` (web `tools.clearMarker`, whose `cmd`
+/// is any command form `ctrl || command || mac_cmd`, the
+/// [`app_shortcut_for`] composition) classifies only with Alt
+/// plus exactly one command form and no Shift, and
+/// `Ctrl/Cmd+Alt+Shift+M` (web `tools.clearAllMarkers`) only
+/// with Alt+Shift plus a command form. Every other modified `M`
+/// form never classifies: `Shift+M` and `Ctrl/Cmd+M` alone stay
+/// inert (web parity — web binds neither), and `Alt+Shift+M`
+/// (web `tools.addClipMarker`, add clip marker) is DEFERRED
+/// pending clip-marker plumbing the native markers panel does
+/// not carry, so it classifies nowhere and has no catalogue row
+/// either. No native handler binds any of the three T3053
+/// chords in any form, so nothing is shadowed; their poll
+/// letters fire regardless of non-text focus like plain `M`.
 ///
 /// T2957 adds two more exact-modifier exceptions. `Shift+I`/
 /// `Shift+O` (web `playback.goToIn`/`goToOut`) classify only with
@@ -2334,7 +2371,21 @@ fn playhead_key_action_for(
         && !modifiers.ctrl
         && !modifiers.command
         && !modifiers.mac_cmd;
-    if !exact_plain && !exact_shift_only && !exact_alt_only && !exact_alt_shift_only {
+    // T3053: web `cmd` = any command form (`ctrl || command ||
+    // mac_cmd`, the `app_shortcut_for` / `add_edit_key_action_for`
+    // composition), so `Cmd+Alt+M` / `Cmd+Alt+Shift+M` accept any
+    // one command form alongside Alt (and Shift, for clear-all)
+    // and nothing else.
+    let any_command = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+    let exact_cmd_alt_only = modifiers.alt && !modifiers.shift && any_command;
+    let exact_cmd_alt_shift_only = modifiers.alt && modifiers.shift && any_command;
+    if !exact_plain
+        && !exact_shift_only
+        && !exact_alt_only
+        && !exact_alt_shift_only
+        && !exact_cmd_alt_only
+        && !exact_cmd_alt_shift_only
+    {
         return None;
     }
     match key {
@@ -2356,6 +2407,13 @@ fn playhead_key_action_for(
             Some(PlayheadKeyAction::RippleTrimEndToPlayhead)
         }
         egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
+        // T3053: exact-Alt `Alt+M` edit, exact-Cmd+Alt clear-at,
+        // exact-Cmd+Alt+Shift clear-all. `Alt+Shift+M` (web
+        // `tools.addClipMarker`) deliberately has no arm: clip
+        // markers are deferred pending clip-marker plumbing.
+        egui::Key::M if exact_alt_only => Some(PlayheadKeyAction::EditMarkerAtPlayhead),
+        egui::Key::M if exact_cmd_alt_only => Some(PlayheadKeyAction::ClearMarkerAtPlayhead),
+        egui::Key::M if exact_cmd_alt_shift_only => Some(PlayheadKeyAction::ClearAllMarkers),
         egui::Key::OpenBracket if exact_plain => {
             Some(PlayheadKeyAction::JumpToPreviousEditPoint)
         }
@@ -35835,8 +35893,9 @@ impl NativeEditorApp {
             return;
         };
         // Arrows yield to a focused non-timeline widget (see doc);
-        // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X, and
-        // T2967's plain brackets) fire regardless of non-text
+        // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X,
+        // T2967's plain brackets, and T3053's Alt/Cmd+Alt(+Shift)+M
+        // marker edit/clears) fire regardless of non-text
         // focus, like transport's J/K/L. T2948's Shift+arrows
         // marker jumps yield with the plain arrows, as do T3028's
         // Alt+Shift+Left/Right five-frame seeks.
@@ -35927,6 +35986,15 @@ impl NativeEditorApp {
             }
             PlayheadKeyAction::AddMarkerAtPlayhead => {
                 self.add_marker_at_playhead_from_key();
+            }
+            PlayheadKeyAction::EditMarkerAtPlayhead => {
+                self.edit_marker_at_playhead_from_key();
+            }
+            PlayheadKeyAction::ClearMarkerAtPlayhead => {
+                self.clear_marker_at_playhead_from_key();
+            }
+            PlayheadKeyAction::ClearAllMarkers => {
+                self.clear_all_markers_from_key();
             }
             PlayheadKeyAction::JumpToPreviousMarker => {
                 self.jump_to_adjacent_marker(false);
@@ -36147,6 +36215,111 @@ impl NativeEditorApp {
         if self.write_back_markers_if_changed() {
             self.status_line = format!("Marker added at {:.2}s", marker.time_sec);
         }
+    }
+
+    /// Panel index of the marker web's `markerAt` resolves at the
+    /// playhead (T3053; `marker-commands.ts:95-112`, core
+    /// `markerAt`/`prevMarker` in `marker-nav.ts:29-52`): with
+    /// `at_only == false` (web `Alt+M` edit) the marker at the
+    /// playhead, else (`at_only == true`, web `Cmd+Alt+M` clear)
+    /// only that marker. Web's `markerAt` is span-based — a
+    /// marker whose `[time, time + duration]` contains the
+    /// playhead within `EPS = 1e-6`s, preferring the latest start
+    /// — but the native panel view (`markers::MarkerView`) carries
+    /// no `duration`, so span containment collapses to the point
+    /// form `|time - playhead| <= 1e-6` here (a range marker
+    /// matches only at its start within that epsilon, never from
+    /// inside its span). The not-at fallback is web `prevMarker`:
+    /// the last marker strictly before `playhead - 1e-6`. The
+    /// scan is order-independent (latest time wins, ties keep the
+    /// first index, as web's `>` replacement does); non-finite
+    /// stored times and a non-finite playhead never match.
+    fn marker_index_at_or_before_playhead(&self, at_only: bool) -> Option<usize> {
+        const EPS: f64 = 1e-6;
+        let playhead_sec = self.transport.playhead_sec;
+        if !playhead_sec.is_finite() {
+            return None;
+        }
+        let mut at: Option<(usize, f64)> = None;
+        let mut before: Option<(usize, f64)> = None;
+        for (index, marker) in self.markers_panel.markers.iter().enumerate() {
+            let time_sec = marker.time_sec;
+            if !time_sec.is_finite() {
+                continue;
+            }
+            if playhead_sec >= time_sec - EPS && playhead_sec <= time_sec + EPS {
+                if at.is_none_or(|(_, best)| time_sec > best) {
+                    at = Some((index, time_sec));
+                }
+            } else if !at_only && time_sec < playhead_sec - EPS {
+                if before.is_none_or(|(_, best)| time_sec > best) {
+                    before = Some((index, time_sec));
+                }
+            }
+        }
+        at.or(before).map(|(index, _)| index)
+    }
+
+    /// Edit the marker at (or nearest before) the playhead
+    /// (T3053; web `tools.editMarker`, `marker-commands.ts:94-103`):
+    /// select the resolved marker in the panel and open the
+    /// markers window (`markers_open = true`), which renders the
+    /// selected row's label edit field — the native reading of
+    /// web `editMarker` (open the Markers panel with the row in
+    /// edit mode; the panel has no separate editing flag). With
+    /// no marker at or before the playhead nothing is selected or
+    /// opened and web's toast wording lands on `status_line`
+    /// (`"No marker to edit"`, `en.json`; web appends "Press M to
+    /// add a marker at the playhead." as the toast body, which
+    /// the single-line status does not carry). Selection/opening
+    /// mutates no marker list, so no write-back, dirty or undo.
+    fn edit_marker_at_playhead_from_key(&mut self) {
+        let Some(index) = self.marker_index_at_or_before_playhead(false) else {
+            self.status_line = "No marker to edit".to_string();
+            return;
+        };
+        self.markers_panel.selected = Some(index);
+        self.markers_open = true;
+    }
+
+    /// Delete the marker at the playhead (T3053; web
+    /// `tools.clearMarker`, `marker-commands.ts:105-112`): the
+    /// panel remove path
+    /// ([`crate::markers::MarkersPanelState::remove_marker_at`],
+    /// which keeps the selection on a surviving marker) followed
+    /// by [`Self::write_back_markers_if_changed`] — one "Delete
+    /// marker" undo snapshot, apply to the typed model, dirty
+    /// (with no typed project the write-back consumes the snapshot
+    /// and names the cannot-save error on `status_line`, kept
+    /// here because this fn sets no success status, like web's
+    /// toast-less `removeMarker`). With no marker at the playhead
+    /// web toasts and deletes nothing: `"No marker at the
+    /// playhead"` (`en.json`) lands on `status_line`.
+    fn clear_marker_at_playhead_from_key(&mut self) {
+        let Some(index) = self.marker_index_at_or_before_playhead(true) else {
+            self.status_line = "No marker at the playhead".to_string();
+            return;
+        };
+        if self.markers_panel.remove_marker_at(index).is_some() {
+            self.write_back_markers_if_changed();
+        }
+    }
+
+    /// Delete every marker (T3053; web `tools.clearAllMarkers`,
+    /// `marker-commands.ts:114-125`): clear the panel list and run
+    /// the single [`Self::write_back_markers_if_changed`] — one
+    /// "Delete marker" undo snapshot over the whole list (web's
+    /// one history group), apply to the typed model, dirty. The
+    /// selection is cleared with the list. With no markers web
+    /// returns silently (`marker-commands.ts:118`), so this fn
+    /// writes nothing and sets no status.
+    fn clear_all_markers_from_key(&mut self) {
+        if self.markers_panel.markers.is_empty() {
+            return;
+        }
+        self.markers_panel.markers.clear();
+        self.markers_panel.selected = None;
+        self.write_back_markers_if_changed();
     }
 
     /// Jump the playhead to the next (`next == true`) or previous
@@ -65810,10 +65983,14 @@ mod tests {
         // the text-field guard blocks every row; other modifiers
         // (Ctrl/Cmd+O = Open) and neighbouring chords (J shuttle,
         // Escape help-close, `?` help-open) never classify here.
-        // T2948 rows: plain M classifies (modified M never does),
-        // and Shift+Up/Down classify ONLY as the exact-shift
+        // T2948 rows: plain M classifies, and Shift+Up/Down
+        // classify ONLY as the exact-shift
         // marker jumps — any Shift+Ctrl/Cmd/Alt arrow combination
-        // never classifies. T2957 rows: Shift+I/O classify ONLY as
+        // never classifies. T3053 rows: Alt+M (exact-Alt edit),
+        // Cmd+Alt+M (any command form, clear-at) and
+        // Cmd+Alt+Shift+M (any command form, clear-all) classify
+        // below; Shift+M, Ctrl/Cmd+M alone, and Alt+Shift+M
+        // (web add-clip-marker, deferred) never classify. T2957 rows: Shift+I/O classify ONLY as
         // the exact-shift go-to marks and Alt+X ONLY as the
         // exact-alt clear — every other modifier combination of
         // I/O/X never classifies here. T2967 rows: plain [ / ]
@@ -65888,6 +66065,21 @@ mod tests {
             command: true,
             ..Modifiers::NONE
         };
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+        let alt_mac_cmd = Modifiers {
+            alt: true,
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift_mac_cmd = Modifiers {
+            alt: true,
+            shift: true,
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
 
         for (key, expected) in [
             (egui::Key::ArrowUp, Some(PlayheadKeyAction::SeekBack5Sec)),
@@ -65960,13 +66152,18 @@ mod tests {
             (egui::Key::ArrowDown, shift_alt),
             (egui::Key::ArrowUp, ctrl),
             (egui::Key::ArrowDown, alt),
-            // T2948: M is exact-plain only — Shift+M and Alt+M
-            // (web editMarker) stay unclassified here.
+            // T2948/T3053: plain M is exact-plain only — Shift+M,
+            // Ctrl/Cmd/MacCmd+M alone (web binds neither), and
+            // Alt+Shift+M (web addClipMarker, deferred pending
+            // clip-marker plumbing) stay unclassified here.
+            // Alt+M / Cmd+Alt(+Shift)+M classify below.
             (egui::Key::M, shift),
             (egui::Key::M, ctrl),
             (egui::Key::M, command),
-            (egui::Key::M, alt),
+            (egui::Key::M, mac_cmd),
+            (egui::Key::M, shift_alt),
             (egui::Key::M, shift_ctrl),
+            (egui::Key::M, shift_command),
             // T2967: brackets are exact-plain only — Alt+[ / ]
             // are transport loop nudges, Shift/Ctrl/Cmd forms
             // (incl. combinations) never classify here.
@@ -66126,6 +66323,47 @@ mod tests {
                 playhead_key_action_for(key, shift, true),
                 None,
                 "exact-Shift {key:?} must not fire while a text field has focus"
+            );
+        }
+        // T3053 positive rows: exact-Alt M is the web edit-marker
+        // chord (distinct from plain M's add above), Cmd+Alt+M
+        // (any command form: Ctrl, Cmd or MacCmd, Alt required,
+        // no Shift) is clear-marker-at-playhead, and
+        // Cmd+Alt+Shift+M is clear-all-markers; the text guard
+        // blocks every row too.
+        for (modifiers, expected) in [
+            (alt, Some(PlayheadKeyAction::EditMarkerAtPlayhead)),
+            (alt_ctrl, Some(PlayheadKeyAction::ClearMarkerAtPlayhead)),
+            (
+                alt_command,
+                Some(PlayheadKeyAction::ClearMarkerAtPlayhead),
+            ),
+            (
+                alt_mac_cmd,
+                Some(PlayheadKeyAction::ClearMarkerAtPlayhead),
+            ),
+            (
+                alt_shift_ctrl,
+                Some(PlayheadKeyAction::ClearAllMarkers),
+            ),
+            (
+                alt_shift_command,
+                Some(PlayheadKeyAction::ClearAllMarkers),
+            ),
+            (
+                alt_shift_mac_cmd,
+                Some(PlayheadKeyAction::ClearAllMarkers),
+            ),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(egui::Key::M, modifiers, false),
+                expected,
+                "{modifiers:?} + M must classify"
+            );
+            assert_eq!(
+                playhead_key_action_for(egui::Key::M, modifiers, true),
+                None,
+                "{modifiers:?} + M must not fire while a text field has focus"
             );
         }
         // The modifier-distinct neighbours still classify in their
@@ -67352,6 +67590,339 @@ mod tests {
         assert_eq!(app.markers_panel.markers.len(), 3, "M must not fire in a text field");
         assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
         assert_eq!(app.transport.playhead_sec, 12.0, "Shift+Down must not fire in a text field");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn marker_alt_suite_keys_through_poll() {
+        // T3053 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `marker_keys_add_at_playhead_and_jump_through_poll`):
+        // exact-Alt `Alt+M` edits (web `tools.editMarker`) — the
+        // marker at the playhead, else the nearest one before it,
+        // is selected in the panel and the markers window opens,
+        // with no marker at/before the playhead web's
+        // "No marker to edit" lands on the status line and
+        // nothing opens; exact-Cmd+Alt `Ctrl/Cmd+Alt+M` (web
+        // `tools.clearMarker`) deletes only the marker at the
+        // playhead (1e-6 point EPS — web `markerAt` span reading,
+        // see `marker_index_at_or_before_playhead`) through the
+        // panel remove + write-back (typed model, one
+        // "Delete marker" undo step, dirty), with no marker at
+        // the playhead "No marker at the playhead" on the status
+        // line; exact-Cmd+Alt+Shift `Ctrl/Cmd+Alt+Shift+M` (web
+        // `tools.clearAllMarkers`) empties panel + typed model in
+        // that same single write-back. Inert neighbours:
+        // Shift+M, Ctrl+M and Alt+Shift+M (web add-clip-marker,
+        // deferred) do nothing, and the Welcome screen ignores
+        // the whole suite.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn ready_with(times: &[f64]) -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            let state =
+                welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            let mut file = minimal_project_file(&state);
+            file.project.timeline.markers = times
+                .iter()
+                .enumerate()
+                .map(|(index, time)| {
+                    crate::markers::MarkerView::new_with_id(
+                        format!("m{index}"),
+                        *time,
+                        format!("M{index}"),
+                        "#ff0000",
+                    )
+                    .to_model()
+                })
+                .collect();
+            app.project_file = Some(file);
+            app.rebuild_from_project();
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            app.dirty = false;
+            app.status_line = "sentinel".to_string();
+            app
+        }
+
+        fn ready() -> NativeEditorApp {
+            ready_with(&[2.0, 8.0, 20.0])
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        fn model_marker_times(app: &NativeEditorApp) -> Vec<f64> {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .markers
+                .iter()
+                .map(|marker| marker.time)
+                .collect()
+        }
+
+        fn selected_time(app: &NativeEditorApp) -> Option<f64> {
+            app.markers_panel.selected.and_then(|idx| {
+                app.markers_panel.markers.get(idx).map(|m| m.time_sec)
+            })
+        }
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_alt = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command_alt = Modifiers {
+            alt: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        // Alt+M exactly at a marker: it is selected, the markers
+        // window opens, and nothing else moves (no status, no
+        // dirty, no undo, lists untouched).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 8.0;
+        press(&ctx, &mut app, egui::Key::M, alt);
+        assert_eq!(
+            selected_time(&app),
+            Some(8.0),
+            "Alt+M at a marker selects that marker"
+        );
+        assert!(app.markers_open, "Alt+M opens the markers window");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.status_line, "sentinel", "edit sets no status on a hit");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Alt+M between markers: the nearest marker before the
+        // playhead is edited (web `markerAt ?? prevMarker`).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, alt);
+        assert_eq!(
+            selected_time(&app),
+            Some(8.0),
+            "Alt+M between markers selects the nearest one before"
+        );
+        assert!(app.markers_open, "Alt+M opens the markers window");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Alt+M with no marker at or before the playhead: web's
+        // toast wording on the status line, window stays closed,
+        // selection untouched.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.markers_panel.selected = Some(2);
+        app.transport.playhead_sec = 1.0;
+        press(&ctx, &mut app, egui::Key::M, alt);
+        assert_eq!(app.status_line, "No marker to edit");
+        assert!(!app.markers_open, "no marker to edit: window stays closed");
+        assert_eq!(app.markers_panel.selected, Some(2), "selection untouched");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Ctrl+Alt+M exactly at a marker: only that marker is
+        // removed (panel + typed model), one "Delete marker"
+        // undo step, dirty — and undo/redo round-trips.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 8.0;
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt);
+        assert_eq!(
+            app.markers_panel
+                .markers
+                .iter()
+                .map(|m| m.time_sec)
+                .collect::<Vec<_>>(),
+            vec![2.0, 20.0],
+            "clear-at removes only the at-playhead marker from the panel"
+        );
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 20.0],
+            "clear-at writes back to the typed model"
+        );
+        assert_eq!(
+            app.markers_last_snapshot, app.markers_panel.markers,
+            "write-back consumes the snapshot"
+        );
+        assert!(app.dirty, "clear-at dirties via the write-back");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Delete marker"),
+            "one undo step for the deletion"
+        );
+        app.do_undo();
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0, 20.0],
+            "undo restores the cleared marker"
+        );
+        app.do_redo();
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 20.0],
+            "redo re-clears it"
+        );
+
+        // The Cmd form (command+Alt, no Ctrl) is the same chord:
+        // at the last marker it removes only that one.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 20.0;
+        press(&ctx, &mut app, egui::Key::M, command_alt);
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0],
+            "Cmd+Alt+M clears the marker at the playhead"
+        );
+        assert!(app.dirty);
+
+        // Cmd+Alt+M with no marker at the playhead — between
+        // markers, and just outside the 1e-6 at-EPS — toasts
+        // web's wording and deletes nothing. (Alt+M would edit
+        // the 8.0 marker in both cases; clear-at must not.)
+        for playhead_sec in [12.0, 8.0 + 2e-6] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            app.transport.playhead_sec = playhead_sec;
+            press(&ctx, &mut app, egui::Key::M, ctrl_alt);
+            assert_eq!(
+                app.status_line, "No marker at the playhead",
+                "playhead {playhead_sec}: no marker at the playhead"
+            );
+            assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+            assert!(!app.dirty && !app.undo_stack.can_undo());
+        }
+
+        // Ctrl+Alt+Shift+M: every marker goes in one write-back
+        // (panel + typed model empty, selection cleared, dirty,
+        // one undo step that restores all three).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.markers_panel.selected = Some(1);
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt_shift);
+        assert!(
+            app.markers_panel.markers.is_empty(),
+            "clear-all empties the panel"
+        );
+        assert_eq!(app.markers_panel.selected, None, "selection cleared with the list");
+        assert!(
+            model_marker_times(&app).is_empty(),
+            "clear-all empties the typed model"
+        );
+        assert!(app.dirty, "clear-all dirties via the write-back");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Delete marker"),
+            "one undo step for the whole clear (web's history group)"
+        );
+        app.do_undo();
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0, 20.0],
+            "undo restores every marker"
+        );
+
+        // Clear-all with no markers is web's silent no-op.
+        let ctx = egui::Context::default();
+        let mut app = ready_with(&[]);
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt_shift);
+        assert_eq!(app.status_line, "sentinel", "empty clear-all sets no status");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Inert neighbours at poll level: Shift+M adds/selects/
+        // opens nothing, Ctrl+M alone likewise, and Alt+Shift+M
+        // (web tools.addClipMarker) stays deferred — no clip
+        // marker, panel marker, selection or window change.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 12.0;
+        for modifiers in [shift, ctrl, alt_shift] {
+            press(&ctx, &mut app, egui::Key::M, modifiers);
+        }
+        assert_eq!(app.markers_panel.markers.len(), 3, "inert M forms add nothing");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.markers_panel.selected, None, "inert M forms select nothing");
+        assert!(!app.markers_open, "inert M forms open nothing");
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Welcome screen: the poll is editor-only, so the whole
+        // suite is inert there.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.transport.playhead_sec = 8.0;
+        press(&ctx, &mut app, egui::Key::M, alt);
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt);
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt_shift);
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.markers_panel.selected, None, "Welcome: Alt+M selects nothing");
+        assert!(!app.markers_open, "Welcome: Alt+M opens nothing");
+        assert_eq!(app.status_line, "sentinel");
         assert!(!app.dirty && !app.undo_stack.can_undo());
     }
 
