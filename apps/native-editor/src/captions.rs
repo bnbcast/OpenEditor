@@ -21,9 +21,16 @@
 //! burn-in ASS ([`build_ass_with_style`]) plus the CEA-608 SEI schedule
 //! ([`caption_frame_schedule`]) skip hidden cues, and
 //! `caption_track_id` feeds per-track derivation ([`pick_caption_track`]
-//! and the `*_for_caption_track` builder variants, T3011 — the panel
-//! list itself still flattens all tracks; see
-//! [`CaptionsPanelState::from_model`]).
+//! and the `*_for_caption_track` builder variants, T3011). The panel's
+//! canonical `cues` vec still flattens all tracks (see
+//! [`CaptionsPanelState::from_model`]); T3015 adds a display-only track
+//! filter over it ([`CaptionsPanelState::track_filter`]):
+//! [`CaptionsPanelState::display_cue_indices`] derives the visible rows
+//! while keeping each row's index into the full vec, so selection,
+//! batch, style cards and the positional
+//! [`apply_captions_to_model`] write-back (which truncates a filtered
+//! slice — see its docs) all keep addressing the same cues. The
+//! filtered list must never be substituted for `cues` itself.
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
 //! `apply_to_model` so ids are not lost. The view carries no
@@ -287,6 +294,16 @@ pub const MIN_CUE_DURATION: f64 = MIN_CUE_DURATION_SEC;
 /// distinct from the single-edge [`CaptionsPanelState::nudge_selected_edge`].
 pub const CUE_NUDGE_STEP_SEC: f64 = 0.1;
 
+/// Maximum length (in `char`s) of a sanitized panel track-filter value
+/// ([`CaptionsPanelState::set_track_filter`] /
+/// [`CaptionsPanelState::sanitized_track_filter`], T3015): real track
+/// ids are short (`"en"`, `"es-2"`, `"cap-1"`), so 64 is generous
+/// headroom while keeping a direct setter call from storing an
+/// unbounded string. Selector options come from ids already present on
+/// cues; an id longer than this would be capped on selection and then
+/// match no cue (see the setter docs).
+pub const MAX_CAPTION_TRACK_FILTER_LEN: usize = 64;
+
 /// Same sanitize rule as `preview.rs::sanitize_sec`: non-finite or negative
 /// times become `0.0`.
 fn sanitize_sec(sec: f64) -> f64 {
@@ -357,10 +374,14 @@ pub struct CaptionCueView {
     /// Its only consumer is per-track derivation: [`pick_caption_track`]
     /// (and the `*_for_caption_track` builders built on it) matches a
     /// requested non-empty track id against this field exactly. The
-    /// panel list still flattens every track (see
-    /// [`CaptionsPanelState::from_model`]); per-track panel seeding is
-    /// available via [`CaptionsPanelState::from_model_for_caption_track`]
-    /// but no track-selector UI consumes it yet (app follow-up).
+    /// panel's canonical cue list still flattens every track (see
+    /// [`CaptionsPanelState::from_model`]); the T3015 header selector
+    /// filters only the *displayed* rows by this field (see
+    /// [`CaptionsPanelState::display_cue_indices`]), and per-track
+    /// panel seeding remains available via
+    /// [`CaptionsPanelState::from_model_for_caption_track`] (not used
+    /// by the selector, whose flattened seeding keeps positional
+    /// write-back safe).
     ///
     /// Serde: defaulted (pre-field payloads deserialize as `None`) and
     /// skipped when `None`, mirroring `model::Subtitle::caption_track_id`,
@@ -615,6 +636,64 @@ pub fn list_caption_tracks(subtitles: &[model::Subtitle]) -> Vec<CaptionTrackSum
         }
     }
     tracks.into_values().collect()
+}
+
+/// Sanitize a panel track-filter value (T3015): `None` stays `None`;
+/// `Some(raw)` is trimmed (Unicode whitespace, like
+/// [`CaptionSearchOptions::sanitized`]) and capped at
+/// [`MAX_CAPTION_TRACK_FILTER_LEN`] chars; an empty/whitespace-only
+/// result becomes `None` (all tracks), matching
+/// [`pick_caption_track`]'s native rule that `""` selects every cue.
+/// Interior characters are preserved verbatim (matching stays exact).
+/// Pure.
+fn sanitize_caption_track_filter(filter: Option<&str>) -> Option<String> {
+    let raw = filter?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(
+            trimmed
+                .chars()
+                .take(MAX_CAPTION_TRACK_FILTER_LEN)
+                .collect(),
+        )
+    }
+}
+
+/// Display label for a panel track-filter value (T3015): sanitized via
+/// the same rule as [`CaptionsPanelState::set_track_filter`], so
+/// `None`/empty/whitespace yields `"All tracks"` and `Some(id)` yields
+/// the (trimmed/capped) id verbatim. Pure.
+pub fn caption_track_filter_label(filter: Option<&str>) -> String {
+    match sanitize_caption_track_filter(filter) {
+        None => "All tracks".to_string(),
+        Some(id) => id,
+    }
+}
+
+/// Display label for one caption-track summary in the panel track
+/// selector (T3015): the track id, with the summary's language appended
+/// as `"{id} ({language})"` when a non-empty one is present — note
+/// summaries built panel-side ([`CaptionsPanelState::caption_tracks`])
+/// always carry `language: None` ([`CaptionCueView`] has no language
+/// field), so panel labels are the bare id, while model-side summaries
+/// from [`list_caption_tracks`] can show it. The default track
+/// (`id == ""`) labels as its language when present, else
+/// `"Default track"`; the selector does not offer it as a choice (see
+/// [`CaptionsPanelState::selectable_caption_tracks`]). Pure.
+pub fn caption_track_summary_label(summary: &CaptionTrackSummary) -> String {
+    let language = summary
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|language| !language.is_empty());
+    match (summary.id.as_str(), language) {
+        ("", Some(language)) => language.to_string(),
+        ("", None) => "Default track".to_string(),
+        (id, Some(language)) => format!("{id} ({language})"),
+        (id, None) => id.to_string(),
+    }
 }
 
 /// Caption cue views for `project.timeline.subtitles`, in stored order:
@@ -2615,6 +2694,67 @@ pub fn to_vtt(cues: &[CaptionCueView]) -> String {
     build_vtt(cues)
 }
 
+/// Cloned [`pick_caption_track`] output: the owned subset the
+/// `*_for_caption_track` builder variants delegate on, so each legacy
+/// builder runs unchanged (selection, sorting, formatting) on exactly
+/// the picked cues. Private. Pure.
+fn pick_caption_track_cloned(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> Vec<CaptionCueView> {
+    pick_caption_track(cues, caption_track_id)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Build an SRT document from one caption track (T3011): [`build_srt`]
+/// over [`pick_caption_track`]'s selection. `None`/`Some("")` keeps
+/// every cue, so the output is byte-identical to [`build_srt`]; a
+/// non-empty `Some(id)` builds only that track's cues (numbering
+/// restarts at 1 over the picked subset, as in web's per-track
+/// `exportSrt`, `caption-formats.ts:265-276`). Hidden cues are *not*
+/// filtered here (the SRT builder never filtered them). Pure; writes
+/// no files.
+pub fn build_srt_for_caption_track(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> String {
+    build_srt(&pick_caption_track_cloned(cues, caption_track_id))
+}
+
+/// [`build_srt_for_caption_track`] under the pair name [`to_srt`]
+/// mirrors. Pure; writes no files.
+pub fn to_srt_for_caption_track(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> String {
+    build_srt_for_caption_track(cues, caption_track_id)
+}
+
+/// Build a WebVTT document from one caption track (T3011):
+/// [`build_vtt`] over [`pick_caption_track`]'s selection.
+/// `None`/`Some("")` is byte-identical to [`build_vtt`]; a non-empty
+/// `Some(id)` builds only that track's cues (web's per-track
+/// `exportVtt` selecting on `captionTrackId`,
+/// `caption-formats.ts:258-263`). Hidden cues are not filtered (the
+/// VTT builder never filtered them). Pure; writes no files.
+pub fn build_vtt_for_caption_track(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> String {
+    build_vtt(&pick_caption_track_cloned(cues, caption_track_id))
+}
+
+/// [`build_vtt_for_caption_track`] under the pair name [`to_vtt`]
+/// mirrors. Pure; writes no files.
+pub fn to_vtt_for_caption_track(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> String {
+    build_vtt_for_caption_track(cues, caption_track_id)
+}
+
 /// Parse one numeric component of an import timestamp (see
 /// [`parse_import_timestamp`]), naming the whole token on failure.
 fn parse_timestamp_component(
@@ -3667,6 +3807,34 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
     out
 }
 
+/// Build an ASS document from one caption track with the default
+/// style (T3011): [`build_ass_with_style_for_caption_track`] under
+/// [`AssStyle::default()`]. Pure; writes no files.
+pub fn build_ass_for_caption_track(
+    cues: &[CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> String {
+    build_ass_with_style_for_caption_track(cues, &AssStyle::default(), caption_track_id)
+}
+
+/// Build a SubStation Alpha document from one caption track (T3011,
+/// the burn-in derivation): [`build_ass_with_style`] over
+/// [`pick_caption_track`]'s selection, so style precedence, per-cue
+/// `CueStyle<N>` numbering (in first-appearance order over the picked
+/// subset) and the hidden-cue skip all behave exactly as the legacy
+/// builder — track picking runs first, hidden skipping second, so a
+/// hidden cue on the picked track still never burns in.
+/// `None`/`Some("")` keeps every cue and is byte-identical to
+/// [`build_ass_with_style`]. Pure; writes no files (the caller saves
+/// the returned string, e.g. as the burn-in sidecar).
+pub fn build_ass_with_style_for_caption_track(
+    cues: &[CaptionCueView],
+    style: &AssStyle,
+    caption_track_id: Option<&str>,
+) -> String {
+    build_ass_with_style(&pick_caption_track_cloned(cues, caption_track_id), style)
+}
+
 // ---------------------------------------------------------------------------
 // ASS import: pure parse_ass (mirrors build_ass / build_ass_with_style)
 // ---------------------------------------------------------------------------
@@ -4675,8 +4843,8 @@ fn scc_issue(
 
 /// SCC export options. Port of web `SccOptions` (`scc.ts:48-65`) with
 /// native field types: `caption_track_id` (`string | undefined` ->
-/// `Option<String>`; see [`pick_caption_track`] for why it currently
-/// selects every cue), `frame_rate`/`drop_frame` optional like web,
+/// `Option<String>`; see [`pick_caption_track`] for the native
+/// `None`/`""` legacy rule), `frame_rate`/`drop_frame` optional like web,
 /// `offset_seconds` defaulting to 0, and `max_columns`/`max_rows`
 /// as the web-clamped integers (32 / 4 by default; [`encode_scc`]
 /// clamps into web's 8..=32 and 1..=4 ranges).
@@ -4722,24 +4890,46 @@ pub struct SccExportResult {
     pub delayed_cues: usize,
 }
 
-/// Pick the cues of one caption track. Web has no standalone pick
-/// function: `encodeScc` filters inline on
+/// Pick the cues of one caption track, in input order. Web has no
+/// standalone pick function: `encodeScc` filters inline on
 /// `(c.captionTrackId ?? "") === options.captionTrackId`
-/// (`scc.ts:459`), with `undefined` selecting all cues and `""` the
-/// default track. Native [`CaptionCueView`] has no `caption_track_id`
-/// — a cue slice is a single track already — so this helper returns
-/// every cue in input order for any `caption_track_id`, and callers
-/// must pass only the desired track's cues. The parameter is kept
-/// for call-site parity with web's option. Hidden cues are *not*
-/// filtered here either: the SEI derivation excludes them in
-/// [`caption_frame_schedule`] (and burn-in in [`build_ass_with_style`]),
-/// while the SCC file encoder keeps web's track-only selection. Pure.
+/// (`scc.ts:459`, the same predicate in `caption-formats.ts:260`
+/// `select()` and `caption-qc.ts:102`), with `undefined` selecting
+/// all cues and `""` selecting only the default (untagged) track.
+///
+/// Native matching (T3011, via `caption_track_matches` on each cue's
+/// carried [`CaptionCueView::caption_track_id`]):
+///
+/// * `caption_track_id` `None` **or** `Some("")` selects every cue —
+///   the legacy behaviour every pre-T3011 caller relied on (the
+///   parameter was previously ignored entirely), so existing
+///   derivations stay byte-identical. This is a deliberate divergence
+///   from web on `""` only: web's `""` means default-track-only,
+///   native's still means all tracks (there is therefore no way to
+///   ask this helper for the default track alone; filter on
+///   `cue.caption_track_id` being `None`/`Some("")` directly, or use
+///   [`list_caption_tracks`]' empty-id entry, until an app-side track
+///   choice threads a richer selector through).
+/// * `Some(id)` with non-empty `id` selects only cues whose carried
+///   id is exactly `Some(id)` (case-sensitive): untagged (`None`) and
+///   empty-tagged (`Some("")`) cues are excluded, as are other
+///   tracks' cues — web parity for every non-empty id.
+///
+/// Hidden cues are *not* filtered here: the SEI derivation excludes
+/// them in [`caption_frame_schedule`] (and burn-in in
+/// [`build_ass_with_style`]), while the SCC file encoder keeps web's
+/// track-only selection. Callers deriving from panel views should
+/// note the carried track reflects the cue's source subtitle; the
+/// positional model write-back ([`apply_captions_to_model`]) keeps
+/// track ids with positions, so re-deriving from the model is
+/// authoritative after a reordered write-back. Pure.
 pub fn pick_caption_track<'a>(
     cues: &'a [CaptionCueView],
     caption_track_id: Option<&str>,
 ) -> Vec<&'a CaptionCueView> {
-    let _ = caption_track_id;
-    cues.iter().collect()
+    cues.iter()
+        .filter(|cue| caption_track_matches(cue.caption_track_id.as_deref(), caption_track_id))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -5585,9 +5775,18 @@ fn encode_scc_slots(cues: &[CaptionCueView], options: &SccOptions) -> SccSlotEnc
     let opts = resolve_scc_options(options);
     let rate = opts.rate;
     let offset = opts.offset_seconds;
-    let picked = pick_caption_track(cues, options.caption_track_id.as_deref());
+    // Track filter via the shared `caption_track_matches` predicate
+    // (the same rule `pick_caption_track` applies), but enumerated
+    // over the *input* slice so issue `cue_index` values stay
+    // input-slice indices even when the filter drops earlier cues.
     let mut selected: Vec<(usize, &CaptionCueView)> = Vec::new();
-    for (index, cue) in picked.into_iter().enumerate() {
+    for (index, cue) in cues.iter().enumerate() {
+        if !caption_track_matches(
+            cue.caption_track_id.as_deref(),
+            options.caption_track_id.as_deref(),
+        ) {
+            continue;
+        }
         if !cue.text.trim().is_empty()
             && sanitize_sec(cue.end_sec) > sanitize_sec(cue.start_sec)
         {
@@ -5959,9 +6158,11 @@ pub fn scc_to_frame_schedule(
 /// unsupported rate. At 29.97 drop-frame labels are used
 /// internally; at 30 fps the schedule is non-drop (frame counts are
 /// identical either way — drop-frame only relabels). All cues are
-/// taken as the single caption track (see [`pick_caption_track`]);
-/// cue selection, wrapping/overflow truncation, EOC pre-roll and
-/// delays follow [`encode_scc`] (whose issues this entry does not
+/// taken regardless of track (the legacy flattened derivation; see
+/// [`pick_caption_track`] and
+/// [`caption_frame_schedule_for_caption_track`] for the per-track
+/// form); cue selection, wrapping/overflow truncation, EOC pre-roll
+/// and delays follow [`encode_scc`] (whose issues this entry does not
 /// return). Empty/blank/degenerate cues simply contribute no pairs.
 /// Hidden cues (`cue.hidden`) contribute no pairs either: the SEI
 /// embed is a flattened, no-track-selection derivation, so — like
@@ -6007,6 +6208,26 @@ pub fn caption_frame_schedule(
         );
     }
     Ok(schedule)
+}
+
+/// Schedule one caption track as a per-frame CEA-608 pair map at
+/// `fps` (T3011): [`caption_frame_schedule`] over
+/// [`pick_caption_track`]'s selection. Track picking runs first, the
+/// hidden-cue skip inside the delegate second, so a hidden cue on the
+/// picked track still contributes no pairs and a visible cue on
+/// another track contributes none either. `None`/`Some("")` keeps
+/// every cue and is byte-identical to [`caption_frame_schedule`]
+/// (including the verbatim unsupported-fps error, which the delegate
+/// still raises before encoding). Pure.
+pub fn caption_frame_schedule_for_caption_track(
+    cues: &[CaptionCueView],
+    fps: f64,
+    caption_track_id: Option<&str>,
+) -> Result<BTreeMap<u64, Cc608Pair>, String> {
+    caption_frame_schedule(
+        &pick_caption_track_cloned(cues, caption_track_id),
+        fps,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6194,6 +6415,32 @@ pub struct CaptionsPanelState {
     /// Copy ASS (see [`build_ass_with_style`]'s precedence rule); drag
     /// it back to the sanitized default to restore per-cue styling.
     pub ass_style: AssStyle,
+    /// Display track filter (T3015): `None` shows every cue; a
+    /// non-empty `Some(id)` shows only cues whose carried
+    /// `caption_track_id` is exactly `Some(id)` (the
+    /// [`pick_caption_track`] rule). Preferred writes go through
+    /// [`Self::set_track_filter`], which trims/caps the id and
+    /// normalizes empty to `None`; direct `pub` assignment bypasses
+    /// that, so derivation always re-sanitizes on read via
+    /// [`Self::sanitized_track_filter`] (a directly assigned
+    /// `Some("")`/`Some("  es  ")` therefore reads as all/`"es"`).
+    ///
+    /// Display-only by design (the T3015 edit-mapping decision):
+    /// `cues` stays the full flattened list and every mutating
+    /// operation keeps addressing it by full-list index —
+    /// [`Self::selected`], [`Self::batch_selection`] and
+    /// `pending_style_cards` are all full-list indices, and the
+    /// integrator's write-back ([`apply_captions_to_model`] over the
+    /// full `cues`) is positional, so passing it a filtered slice
+    /// would remap model-only fields onto the wrong subtitles and
+    /// truncate the hidden tracks away. [`CaptionCueView`] carries no
+    /// cue id, so there is no id lookup to fall back on; the
+    /// original index is the identity the panel edits by. Changing
+    /// the filter never sets [`Self::changed`] (panel-only field, like
+    /// `ass_style`) and never clears the selection/batch: a selected
+    /// cue on another track simply has no editor until the filter
+    /// changes back (see [`render_captions_panel`]).
+    pub track_filter: Option<String>,
     /// Whether `cues` was actually mutated through this panel's
     /// methods or render edits since seeding ([`Self::from_model`] /
     /// `Default` start clean) or the last [`Self::take_changed`] /
@@ -6203,7 +6450,7 @@ pub struct CaptionsPanelState {
     /// edit to a different string, and a style card queued for a cue
     /// whose pending card differs. Selection-only moves (including batch
     /// toggles) and panel-only fields (`draft_text`, find/replacement,
-    /// `style_preset` on its own, `ass_style`) never set it. `pub` like
+    /// `style_preset` on its own, `ass_style`, `track_filter`) never set it. `pub` like
     /// the other fields here, but
     /// prefer [`Self::has_changed`] / [`Self::take_changed`]; direct
     /// mutation of the pub `cues` vec bypasses this flag by design.
@@ -6213,8 +6460,37 @@ pub struct CaptionsPanelState {
 impl CaptionsPanelState {
     /// Panel state seeded from persistence-model subtitles (converted via
     /// [`views_from_model`] and sorted by start).
+    ///
+    /// This deliberately seeds **all tracks flattened** into one sorted
+    /// list (the long-standing panel behaviour, with its positional
+    /// write-back hazards documented on [`apply_captions_to_model`]);
+    /// T3011 does not change it, and the T3015 track selector does not
+    /// either — it filters the display over this flattened list (see
+    /// [`Self::display_cue_indices`]) with `track_filter: None`.
+    /// Per-track seeding is available via
+    /// [`Self::from_model_for_caption_track`], but seeding a filtered
+    /// vec into the panel is unsafe for the positional write-back
+    /// (other tracks would truncate), so the selector never reseeds.
     pub fn from_model(subtitles: &[model::Subtitle]) -> Self {
-        let mut cues = views_from_model(subtitles);
+        Self::from_model_for_caption_track(subtitles, None)
+    }
+
+    /// Panel state seeded from one caption track's subtitles (converted
+    /// via [`views_from_model_for_caption_track`] and sorted by start,
+    /// otherwise identical to [`Self::from_model`]):
+    /// `None`/`Some("")` is exactly [`Self::from_model`] (flattened);
+    /// a non-empty `Some(id)` seeds only that track's cues. Seeding
+    /// starts clean (`changed: false`) like [`Self::from_model`], and
+    /// records the (sanitized) seed track as the initial
+    /// [`Self::track_filter`] so the display filter matches the seeded
+    /// cues (`None`/`Some("")` flatten to all-tracks). The panel
+    /// selector UI does not call this (it filters in place over the
+    /// flattened [`Self::from_model`] seeding). Pure.
+    pub fn from_model_for_caption_track(
+        subtitles: &[model::Subtitle],
+        caption_track_id: Option<&str>,
+    ) -> Self {
+        let mut cues = views_from_model_for_caption_track(subtitles, caption_track_id);
         sort_cues(&mut cues);
         Self {
             cues,
@@ -6226,7 +6502,165 @@ impl CaptionsPanelState {
             caption_search: CaptionSearchOptions::default(),
             replacement: String::new(),
             ass_style: AssStyle::default(),
+            track_filter: sanitize_caption_track_filter(caption_track_id),
             changed: false,
+        }
+    }
+
+    /// This panel's cues of one caption track, in panel order:
+    /// [`pick_caption_track`] over [`Self::cues`]. The panel list
+    /// itself stays flattened (see [`Self::from_model`]); this is the
+    /// derivation a per-track consumer (export/QC) uses without
+    /// reseeding. `None`/`Some("")` returns every cue. Pure.
+    pub fn cues_for_caption_track(
+        &self,
+        caption_track_id: Option<&str>,
+    ) -> Vec<&CaptionCueView> {
+        pick_caption_track(&self.cues, caption_track_id)
+    }
+
+    /// Distinct caption tracks among this panel's cues, sorted by
+    /// track id (byte order; `""` first): the view-side counterpart of
+    /// [`list_caption_tracks`] feeding the header track selector.
+    /// `language` is always `None` (the view carries no language);
+    /// use [`list_caption_tracks`] on the model subtitles for language
+    /// summaries. Pure.
+    pub fn caption_tracks(&self) -> Vec<CaptionTrackSummary> {
+        let mut tracks: BTreeMap<String, CaptionTrackSummary> = BTreeMap::new();
+        for cue in &self.cues {
+            let id = cue.caption_track_id.clone().unwrap_or_default();
+            let entry = tracks
+                .entry(id.clone())
+                .or_insert_with(|| CaptionTrackSummary {
+                    id,
+                    language: None,
+                    cue_count: 0,
+                });
+            entry.cue_count += 1;
+        }
+        tracks.into_values().collect()
+    }
+
+    /// Tracks the header selector offers (T3015): [`Self::caption_tracks`]
+    /// minus the default track (`id == ""`, untagged/empty-tagged
+    /// cues). The default track is deliberately not selectable on its
+    /// own: under [`pick_caption_track`]'s native rule `Some("")`
+    /// selects *every* cue (see its docs — there is no selector value
+    /// for default-track-only), so untagged cues are reachable only
+    /// under All tracks (`None`). Sorted by track id, like
+    /// [`Self::caption_tracks`]. Pure.
+    pub fn selectable_caption_tracks(&self) -> Vec<CaptionTrackSummary> {
+        self.caption_tracks()
+            .into_iter()
+            .filter(|track| !track.id.is_empty())
+            .collect()
+    }
+
+    /// Set the display track filter (T3015), sanitized: trimmed,
+    /// capped at [`MAX_CAPTION_TRACK_FILTER_LEN`] chars, and
+    /// empty/whitespace/`None` normalized to `None` (all tracks).
+    /// Returns the sanitized value now stored. Never touches `cues`,
+    /// the selection/batch, or [`Self::changed`] (panel-only field) —
+    /// a selected cue on another track is retained and its editor
+    /// reappears when the filter changes back. Note an existing cue
+    /// id longer than the cap (or with edge whitespace) would be
+    /// mangled by the cap/trim and then match no cue; real ids are
+    /// short, and the cap guards direct setter input, not selector
+    /// data (see [`MAX_CAPTION_TRACK_FILTER_LEN`]).
+    pub fn set_track_filter(&mut self, filter: Option<&str>) -> Option<String> {
+        self.track_filter = sanitize_caption_track_filter(filter);
+        self.track_filter.clone()
+    }
+
+    /// Clear the display track filter back to all tracks (`None`).
+    /// Selection-only in effect: never sets [`Self::changed`].
+    pub fn clear_track_filter(&mut self) {
+        self.track_filter = None;
+    }
+
+    /// The stored [`Self::track_filter`] re-sanitized on read
+    /// (trim/cap/empty-to-`None`, as [`Self::set_track_filter`]), so a
+    /// direct `pub` field assignment bypassing the setter still
+    /// derives correctly. Pure.
+    pub fn sanitized_track_filter(&self) -> Option<String> {
+        sanitize_caption_track_filter(self.track_filter.as_deref())
+    }
+
+    /// Indices into [`Self::cues`] of the cues the panel displays
+    /// under the current [`Self::sanitized_track_filter`] (T3015), in
+    /// panel order: the index-preserving form of
+    /// [`pick_caption_track`] (same `caption_track_matches` predicate
+    /// it applies, enumerated over `cues` so each visible row keeps
+    /// its original index — the identity every panel edit and the
+    /// positional [`apply_captions_to_model`] write-back address).
+    /// `None` (all tracks) yields `0..cues.len()`. Pure.
+    pub fn display_cue_indices(&self) -> Vec<usize> {
+        let filter = self.sanitized_track_filter();
+        self.cues
+            .iter()
+            .enumerate()
+            .filter(|(_, cue)| {
+                caption_track_matches(cue.caption_track_id.as_deref(), filter.as_deref())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The cues the panel displays under the current track filter
+    /// (T3015), in panel order: [`Self::display_cue_indices`] resolved
+    /// against [`Self::cues`]. Identical in content/order to
+    /// [`pick_caption_track`] over `cues` with the sanitized filter
+    /// (the tests pin this equivalence). Pure.
+    pub fn display_cues(&self) -> Vec<&CaptionCueView> {
+        self.display_cue_indices()
+            .into_iter()
+            .map(|index| &self.cues[index])
+            .collect()
+    }
+
+    /// Whether the cue at full-list `index` is shown under the current
+    /// track filter (T3015): `false` when out of bounds. Pure.
+    pub fn is_cue_displayed(&self, index: usize) -> bool {
+        let filter = self.sanitized_track_filter();
+        match self.cues.get(index) {
+            Some(cue) => {
+                caption_track_matches(cue.caption_track_id.as_deref(), filter.as_deref())
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the selected cue (if any) is shown under the current
+    /// track filter (T3015); `false` with no/out-of-bounds selection.
+    /// Pure.
+    pub fn selected_is_displayed(&self) -> bool {
+        match self.selected {
+            Some(index) => self.is_cue_displayed(index),
+            None => false,
+        }
+    }
+
+    /// Whether "Merge with next" may run on the selected cue under the
+    /// current track filter (T3015): the selection must be displayed
+    /// and its next *displayed* cue must be the immediately following
+    /// cue in the full list (`selected + 1`). [`merge_cues`] requires
+    /// exactly adjacent indices and warns that merging across tracks
+    /// is the caller's error (the left track id wins), so under a
+    /// filter the panel gates the button to the same-track adjacency
+    /// case instead of merging into the next full-list cue when that
+    /// cue is on another track. With no filter this is exactly "a
+    /// next cue exists". Pure.
+    pub fn can_merge_selected_with_next_in_display(&self) -> bool {
+        let Some(selected) = self.selected else {
+            return false;
+        };
+        if !self.is_cue_displayed(selected) {
+            return false;
+        }
+        let display = self.display_cue_indices();
+        match display.iter().position(|&index| index == selected) {
+            Some(position) => display.get(position + 1) == Some(&(selected + 1)),
+            None => false,
         }
     }
 
@@ -6421,14 +6855,21 @@ impl CaptionsPanelState {
     /// and the draft is cleared. Returns the new cue. The selection tracks
     /// the inserted cue by its pre-sort index (not by value equality), so a
     /// duplicate of an existing cue selects the new copy, not the first
-    /// equal one.
+    /// equal one. Under an active track filter (T3015) the new cue is
+    /// tagged with the sanitized filter id before insertion, so it
+    /// lands on the displayed track (and stays selectable/visible);
+    /// with no filter it keeps [`make_caption_at_playhead`]'s untagged
+    /// default-track landing.
     pub fn add_caption_at_playhead(&mut self, playhead_sec: f64) -> CaptionCueView {
         let text = if self.draft_text.trim().is_empty() {
             DEFAULT_NEW_CUE_TEXT.to_string()
         } else {
             self.draft_text.clone()
         };
-        let cue = make_caption_at_playhead(playhead_sec, text, &self.cues);
+        let mut cue = make_caption_at_playhead(playhead_sec, text, &self.cues);
+        if let Some(track_id) = self.sanitized_track_filter() {
+            cue.caption_track_id = Some(track_id);
+        }
         self.cues.push(cue.clone());
         let inserted_idx = self.cues.len() - 1;
         let order = sorted_order(&self.cues);
@@ -6684,7 +7125,14 @@ const ASS_FONT_SIZE_HINT: &str = "Font size is the only panel style control; \
     any value off 48 overrides per-cue styles. \
     Untouched = per-cue styles burn in.";
 
-/// Render the captions panel: style-preset row, draft + "Add caption at
+/// Render the captions panel: track-selector row (T3015: "All tracks"
+/// plus each selectable track id from
+/// [`CaptionsPanelState::selectable_caption_tracks`], writing
+/// [`CaptionsPanelState::track_filter`] through its sanitized setter;
+/// the cue list and selected-cue editor below then show only that
+/// track's cues, still addressed by full-list index — see
+/// [`CaptionsPanelState::display_cue_indices`]), style-preset row,
+/// draft + "Add caption at
 /// playhead" row, the find & replace row (find field, match-case /
 /// whole-word checkboxes, `"{m} matches in {k} captions"` count label,
 /// replacement field and "Replace all" button over
@@ -6722,6 +7170,53 @@ pub fn render_captions_panel(
 
     ui.heading("Captions");
 
+    // Track selector (T3015): All tracks + each distinct non-empty
+    // track id present on the cues (labels via
+    // `caption_track_summary_label`; panel-side summaries carry no
+    // language, so labels are bare ids). The default/untagged track
+    // (`""`) is not offered — `Some("")` means all tracks under
+    // `pick_caption_track`'s native rule, so untagged cues show under
+    // All tracks only (see `selectable_caption_tracks`). The choice
+    // is latched into a local and applied through the sanitized
+    // setter after the combo closes; changing it is selection-only
+    // (never sets `changed`, never clears selection/batch).
+    ui.horizontal(|ui| {
+        ui.label("Track:");
+        let tracks = state.selectable_caption_tracks();
+        let selected_text =
+            caption_track_filter_label(state.sanitized_track_filter().as_deref());
+        let mut chosen: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("Caption track filter")
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        state.sanitized_track_filter().is_none(),
+                        "All tracks",
+                    )
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                for track in &tracks {
+                    let is_current = state.sanitized_track_filter().as_deref()
+                        == sanitize_caption_track_filter(Some(&track.id)).as_deref();
+                    if ui
+                        .selectable_label(
+                            is_current,
+                            caption_track_summary_label(track),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(Some(track.id.clone()));
+                    }
+                }
+            });
+        if let Some(chosen_filter) = chosen {
+            state.set_track_filter(chosen_filter.as_deref());
+        }
+    });
+
     // Style cards: clicking one queues it for the batch when a batch
     // selection is ticked, otherwise for the selected cue (both record
     // `style_preset`; the model-side mapping is `apply_style_card`).
@@ -6753,7 +7248,10 @@ pub fn render_captions_panel(
 
     // Find & replace row (web `CaptionEditorPanel.tsx:242-259`): find
     // field + match-case/whole-word toggles + count label + replacement
-    // field + Replace All. The cue list below stays unfiltered; the
+    // field + Replace All. T3015 scope note: the track filter scopes
+    // only the cue-list display + selected-cue editor below;
+    // find/replace (and the QC/copy rows) remain whole-list as before,
+    // so "Replace all" still edits cues on hidden tracks. The
     // replacement is applied verbatim via `replace_all_matches`.
     ui.horizontal(|ui| {
         ui.label("Find:");
@@ -6780,13 +7278,22 @@ pub fn render_captions_panel(
     ui.label(format!("{match_count} matches in {matched_cues} captions"));
 
     // Cue list: click selects the cue and yields its seek target.
+    // T3015: rows are the display derivation's full-list indices
+    // (`display_cue_indices`), so click/batch still address the
+    // canonical flattened `cues` vec (and its positional write-back)
+    // exactly — the filtered rows are never a substitute vec.
     egui::ScrollArea::vertical()
         .max_height(180.0)
         .show(ui, |ui| {
-            if state.cues.is_empty() {
-                ui.label("No captions");
+            let display_indices = state.display_cue_indices();
+            if display_indices.is_empty() {
+                if state.cues.is_empty() {
+                    ui.label("No captions");
+                } else {
+                    ui.label("No captions on this track");
+                }
             }
-            for idx in 0..state.cues.len() {
+            for idx in display_indices {
                 let (meta_label, text_label, is_selected) = {
                     let cue = &state.cues[idx];
                     let text = if cue.text.trim().is_empty() {
@@ -6828,8 +7335,18 @@ pub fn render_captions_panel(
             }
         });
 
-    // Selected-cue editor + delete.
-    match state.selected.filter(|idx| *idx < state.cues.len()) {
+    // Selected-cue editor + delete. T3015: shown only when the
+    // selected cue is in the displayed track; a valid selection on
+    // another track keeps its (full-list) index and gets the
+    // off-track note below instead of an editor — never cleared by
+    // the filter. All ops here still address the full `cues` vec by
+    // the selected original index.
+    let selected_hidden = matches!(state.selected, Some(idx) if idx < state.cues.len())
+        && !state.selected_is_displayed();
+    match state
+        .selected
+        .filter(|idx| *idx < state.cues.len() && state.is_cue_displayed(*idx))
+    {
         Some(idx) => {
             ui.label("Selected caption");
             // Same precise meta line as the cue-list rows, repeated
@@ -6848,7 +7365,10 @@ pub fn render_captions_panel(
             }
             // Split/merge/nudge ops on the selected cue. Disabled states
             // mirror the ops' own guards: split needs the playhead
-            // strictly inside the cue, merge needs a next cue, and a
+            // strictly inside the cue, merge needs the next *displayed*
+            // cue to be the immediately following full-list cue (T3015:
+            // no cross-track merge under a filter — see
+            // `can_merge_selected_with_next_in_display`), and a
             // whole-cue nudge left needs a finite start above zero.
             let (can_split, can_nudge_left, can_nudge_right) = {
                 let cue = &state.cues[idx];
@@ -6862,7 +7382,7 @@ pub fn render_captions_panel(
                     cue.start_sec.is_finite() && cue.end_sec.is_finite(),
                 )
             };
-            let has_next = idx + 1 < state.cues.len();
+            let has_next = state.can_merge_selected_with_next_in_display();
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(can_split, egui::Button::new("Split at playhead"))
@@ -6894,14 +7414,28 @@ pub fn render_captions_panel(
             }
         }
         None => {
-            state.selected = None;
-            ui.label("Select a caption to edit");
+            if selected_hidden {
+                // Valid full-list selection on a filtered-out track:
+                // retained (not cleared like a stale selection), so
+                // switching the selector back restores this editor.
+                ui.label(
+                    egui::RichText::new("Selected caption is on another track")
+                        .small()
+                        .weak(),
+                );
+            } else {
+                state.selected = None;
+                ui.label("Select a caption to edit");
+            }
         }
     }
 
     // Copy-to-clipboard export row (SRT/VTT/ASS): each button copies the
     // corresponding pure builder's output for the current cue list via
-    // the egui context. Saving to a file remains the caller's job. The
+    // the egui context. T3015 scope note: like find/replace and QC,
+    // this row copies the whole flattened list regardless of the
+    // display track filter (per-track copy/burn-in derivation is the
+    // app follow-up in the T3015 report). Saving to a file remains the caller's job. The
     // font-size drag value edits `ass_style.font_size` in place (clamped
     // to the sanitized range, as `build_ass_with_style` also sanitizes),
     // and "Copy ASS" exports with the panel's style. Font-size-only UI
@@ -6962,6 +7496,18 @@ mod tests {
     ) -> CaptionCueView {
         CaptionCueView {
             style: Some(style),
+            ..cue(start_sec, end_sec, text)
+        }
+    }
+
+    fn tracked_cue(
+        start_sec: f64,
+        end_sec: f64,
+        text: &str,
+        caption_track_id: Option<&str>,
+    ) -> CaptionCueView {
+        CaptionCueView {
+            caption_track_id: caption_track_id.map(str::to_string),
             ..cue(start_sec, end_sec, text)
         }
     }
@@ -7070,6 +7616,324 @@ mod tests {
         let mut cues = vec![hidden_cue(0.0, 4.0, "one two three four")];
         assert!(split_cue_at(&mut cues, 0, 2.0));
         assert!(cues.iter().all(|cue| cue.hidden), "{cues:?}");
+    }
+
+    // -- caption-track carrier + per-track derivation (T3011) ----------------
+
+    #[test]
+    fn caption_track_id_carrier_roundtrips_model_conversions() {
+        // `model_subtitle()` carries `caption_track_id: Some("cap-1")`.
+        let original = model_subtitle();
+        let view = CaptionCueView::from_model(&original);
+        assert_eq!(view.caption_track_id, Some("cap-1".to_string()));
+        assert_eq!(view.caption_track_id, original.caption_track_id);
+        // Unedited round trip through the preserving path is exact.
+        assert_eq!(view.apply_to_model(&original), original);
+        // Fresh minting carries the track back losslessly.
+        let minted = view.to_model_with_id("sub-tracked");
+        assert_eq!(minted.caption_track_id, Some("cap-1".to_string()));
+        assert_eq!(CaptionCueView::from_model(&minted), view);
+        // `::new` cues are untagged, and mint untagged.
+        assert_eq!(cue(0.0, 1.0, "x").caption_track_id, None);
+        assert_eq!(cue(0.0, 1.0, "x").to_model().caption_track_id, None);
+        // `apply_to_model` preserves the *base* track even when the
+        // view's carrier was cleared (the `hidden`/`style` precedent).
+        let cleared = CaptionCueView {
+            caption_track_id: None,
+            ..view.clone()
+        };
+        assert_eq!(
+            cleared.apply_to_model(&original).caption_track_id,
+            original.caption_track_id
+        );
+        // Split keeps the source track on both halves.
+        let mut cues = vec![tracked_cue(0.0, 4.0, "one two three four", Some("es"))];
+        assert!(split_cue_at(&mut cues, 0, 2.0));
+        assert_eq!(cues.len(), 2);
+        assert!(cues
+            .iter()
+            .all(|cue| cue.caption_track_id.as_deref() == Some("es")), "{cues:?}");
+    }
+
+    #[test]
+    fn pick_caption_track_filter_table_matching_none_empty_untagged() {
+        let cues = vec![
+            tracked_cue(0.0, 1.0, "Hello EN", Some("en")),
+            tracked_cue(1.0, 2.0, "Hello default", None),
+            tracked_cue(2.0, 3.0, "Hola", Some("es")),
+            tracked_cue(3.0, 4.0, "Second EN", Some("en")),
+            tracked_cue(4.0, 5.0, "Empty tagged", Some("")),
+        ];
+        let texts = |track_id: Option<&str>| -> Vec<&str> {
+            pick_caption_track(&cues, track_id)
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect()
+        };
+        let all = vec![
+            "Hello EN",
+            "Hello default",
+            "Hola",
+            "Second EN",
+            "Empty tagged",
+        ];
+        // Legacy rows: `None` and `""` both select every cue, in
+        // input order (native divergence from web on `""` only —
+        // web's `""` is default-track-only, `scc.ts:459`).
+        assert_eq!(texts(None), all);
+        assert_eq!(texts(Some("")), all);
+        // Matching rows: only exact (case-sensitive) tag matches;
+        // untagged and empty-tagged cues are excluded.
+        assert_eq!(texts(Some("en")), vec!["Hello EN", "Second EN"]);
+        assert_eq!(texts(Some("es")), vec!["Hola"]);
+        assert_eq!(texts(Some("fr")), Vec::<&str>::new());
+        assert_eq!(texts(Some("EN")), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn per_track_builders_legacy_byte_identical_and_filtered() {
+        let en = tracked_cue(0.0, 1.5, "Hello", Some("en"));
+        let untagged = cue(2.0, 3.0, "Default");
+        let es = tracked_cue(3.0, 4.0, "Hola", Some("es"));
+        let cues = vec![en.clone(), untagged.clone(), es.clone()];
+
+        // Legacy: `None` (and `""`) are byte-identical to the
+        // unfiltered builders for SRT / VTT / ASS / SEI alike.
+        assert_eq!(build_srt_for_caption_track(&cues, None), build_srt(&cues));
+        assert_eq!(
+            build_srt_for_caption_track(&cues, Some("")),
+            build_srt(&cues)
+        );
+        assert_eq!(
+            to_srt_for_caption_track(&cues, None),
+            to_srt(&cues)
+        );
+        assert_eq!(build_vtt_for_caption_track(&cues, None), build_vtt(&cues));
+        assert_eq!(
+            build_vtt_for_caption_track(&cues, Some("")),
+            build_vtt(&cues)
+        );
+        assert_eq!(
+            to_vtt_for_caption_track(&cues, None),
+            to_vtt(&cues)
+        );
+        assert_eq!(
+            build_ass_for_caption_track(&cues, None),
+            build_ass(&cues)
+        );
+        assert_eq!(
+            build_ass_with_style_for_caption_track(&cues, &AssStyle::default(), None),
+            build_ass_with_style(&cues, &AssStyle::default())
+        );
+        assert_eq!(
+            build_ass_with_style_for_caption_track(&cues, &AssStyle::default(), Some("")),
+            build_ass_with_style(&cues, &AssStyle::default())
+        );
+        assert_eq!(
+            caption_frame_schedule_for_caption_track(&cues, 29.97, None)
+                .expect("legacy schedule"),
+            caption_frame_schedule(&cues, 29.97).expect("legacy schedule")
+        );
+        assert_eq!(
+            caption_frame_schedule_for_caption_track(&cues, 29.97, Some(""))
+                .expect("legacy schedule"),
+            caption_frame_schedule(&cues, 29.97).expect("legacy schedule")
+        );
+
+        // Filtered: only the picked track's cues render (numbering
+        // restarts over the picked subset).
+        let srt_es = build_srt_for_caption_track(&cues, Some("es"));
+        assert!(srt_es.contains("Hola"), "{srt_es:?}");
+        assert!(srt_es.contains("1\n00:00:03,000"), "{srt_es:?}");
+        assert!(!srt_es.contains("Hello"), "{srt_es:?}");
+        assert!(!srt_es.contains("Default"), "{srt_es:?}");
+        let vtt_es = build_vtt_for_caption_track(&cues, Some("es"));
+        assert!(vtt_es.contains("Hola"), "{vtt_es:?}");
+        assert!(!vtt_es.contains("Hello"), "{vtt_es:?}");
+        let ass_es = build_ass_with_style_for_caption_track(
+            &cues,
+            &AssStyle::default(),
+            Some("es"),
+        );
+        assert!(ass_es.contains(
+            "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Hola"
+        ), "{ass_es:?}");
+        assert_eq!(ass_es.matches("Dialogue:").count(), 1, "{ass_es:?}");
+        assert_eq!(
+            caption_frame_schedule_for_caption_track(&cues, 29.97, Some("es"))
+                .expect("es schedule"),
+            caption_frame_schedule(&[es], 29.97).expect("es-only schedule")
+        );
+        // The unsupported-fps gate still precedes cue selection.
+        assert!(caption_frame_schedule_for_caption_track(&cues, 24.0, Some("es")).is_err());
+
+        // Track picking runs before the hidden skip: a hidden cue on
+        // the picked track still never burns in / schedules.
+        let hidden_es = CaptionCueView {
+            hidden: true,
+            ..tracked_cue(3.0, 4.0, "Bonjour cache", Some("es"))
+        };
+        let visible_es = tracked_cue(3.0, 4.0, "Hola", Some("es"));
+        let mixed_es = vec![hidden_es, visible_es.clone()];
+        let ass = build_ass_for_caption_track(&mixed_es, Some("es"));
+        assert!(ass.contains("Hola"), "{ass:?}");
+        assert!(!ass.contains("Bonjour"), "{ass:?}");
+        assert_eq!(
+            caption_frame_schedule_for_caption_track(&mixed_es, 29.97, Some("es"))
+                .expect("es schedule"),
+            caption_frame_schedule(&[visible_es], 29.97).expect("visible schedule")
+        );
+        // Sanity: the en/untagged fixtures really are other tracks.
+        assert_eq!(pick_caption_track(&cues, Some("en")).len(), 1);
+        assert_eq!(pick_caption_track(&cues, Some("es"))[0].text, "Hola");
+        let _ = (en, untagged);
+    }
+
+    #[test]
+    fn list_caption_tracks_and_model_derivation_helpers() {
+        let mut untagged_en = model_subtitle();
+        untagged_en.caption_track_id = None;
+        untagged_en.language = Some("en".to_string());
+        untagged_en.text = "Default".to_string();
+        let mut es_first = model_subtitle();
+        es_first.caption_track_id = Some("es".to_string());
+        es_first.language = Some("es".to_string());
+        es_first.text = "Hola".to_string();
+        let mut empty_tagged = model_subtitle();
+        empty_tagged.caption_track_id = Some(String::new());
+        empty_tagged.language = None;
+        empty_tagged.text = "Also default".to_string();
+        let mut es_second = model_subtitle();
+        es_second.caption_track_id = Some("es".to_string());
+        es_second.language = Some("fr".to_string());
+        es_second.text = "Hola again".to_string();
+        // Slice order is scrambled on purpose: listing sorts by id,
+        // counts follow the cues, first non-empty language wins.
+        let subtitles = vec![
+            es_first.clone(),
+            untagged_en.clone(),
+            es_second.clone(),
+            empty_tagged.clone(),
+        ];
+
+        assert_eq!(
+            list_caption_tracks(&subtitles),
+            vec![
+                CaptionTrackSummary {
+                    id: String::new(),
+                    language: Some("en".to_string()),
+                    cue_count: 2,
+                },
+                CaptionTrackSummary {
+                    id: "es".to_string(),
+                    language: Some("es".to_string()),
+                    cue_count: 2,
+                },
+            ]
+        );
+        assert!(list_caption_tracks(&[]).is_empty());
+
+        // Model-side derivation: legacy rows equal the flattened
+        // helpers; a non-empty id keeps only that track, in order.
+        assert_eq!(
+            views_from_model_for_caption_track(&subtitles, None),
+            views_from_model(&subtitles)
+        );
+        assert_eq!(
+            views_from_model_for_caption_track(&subtitles, Some("")),
+            views_from_model(&subtitles)
+        );
+        let es_views = views_from_model_for_caption_track(&subtitles, Some("es"));
+        assert_eq!(
+            es_views.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+            vec!["Hola", "Hola again"]
+        );
+        let project = project_with_subtitles(subtitles.clone());
+        assert_eq!(
+            captions_from_project_for_caption_track(&project, None),
+            captions_from_project(&project)
+        );
+        assert_eq!(
+            captions_from_project_for_caption_track(&project, Some("es")).len(),
+            2
+        );
+
+        // Panel seeding: `from_model` still flattens every track
+        // (unchanged); the per-track seeder matches it on legacy rows.
+        let flattened = CaptionsPanelState::from_model(&subtitles);
+        assert_eq!(flattened.cues.len(), 4);
+        assert_eq!(
+            CaptionsPanelState::from_model_for_caption_track(&subtitles, None),
+            flattened
+        );
+        assert_eq!(
+            CaptionsPanelState::from_model_for_caption_track(&subtitles, Some("")),
+            flattened
+        );
+        let es_panel = CaptionsPanelState::from_model_for_caption_track(
+            &subtitles,
+            Some("es"),
+        );
+        assert_eq!(es_panel.cues.len(), 2);
+        assert!(!es_panel.changed);
+        assert_eq!(
+            flattened
+                .cues_for_caption_track(Some("es"))
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Hola", "Hola again"]
+        );
+        assert_eq!(flattened.cues_for_caption_track(None).len(), 4);
+        // View-side track listing: same ids/counts, language always
+        // `None` (views carry no language).
+        assert_eq!(
+            flattened.caption_tracks(),
+            vec![
+                CaptionTrackSummary {
+                    id: String::new(),
+                    language: None,
+                    cue_count: 2,
+                },
+                CaptionTrackSummary {
+                    id: "es".to_string(),
+                    language: None,
+                    cue_count: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_scc_filters_by_track_and_keeps_input_indices() {
+        // Web parity case (`scc.test.ts:321-324`): one track per call.
+        let en = tracked_cue(5.0, 7.0, "english", Some("en"));
+        let es = tracked_cue(1.0, 3.0, "x \u{4e2d}", Some("es"));
+        let cues = vec![en, es.clone()];
+        let es_options = SccOptions {
+            caption_track_id: Some("es".to_string()),
+            ..scc_ndf_options()
+        };
+        let filtered = encode_scc(&cues, &es_options);
+        assert_eq!(filtered.cue_count, 1, "{:?}", filtered.issues);
+        assert_eq!(filtered.dropped_count, 0);
+        // Byte-identical to encoding the es cue alone.
+        assert_eq!(
+            filtered.content,
+            encode_scc(&[es], &scc_ndf_options()).content
+        );
+        // The unsupported-char issue still points at the cue's index
+        // in the *input* slice (1), not its picked position (0).
+        assert!(filtered.issues.iter().any(|issue| {
+            issue.code == "scc-unsupported-char" && issue.cue_index == Some(1)
+        }), "{:?}", filtered.issues);
+        // Legacy rows keep both cues.
+        assert_eq!(encode_scc(&cues, &scc_ndf_options()).cue_count, 2);
+        let empty_options = SccOptions {
+            caption_track_id: Some(String::new()),
+            ..scc_ndf_options()
+        };
+        assert_eq!(encode_scc(&cues, &empty_options).cue_count, 2);
     }
 
     // -- project-level write-back: apply_captions_to_model (T1133) -----------
@@ -7856,6 +8720,270 @@ mod tests {
             });
         });
         assert!(empty.cues.is_empty());
+    }
+
+    // -- panel track filter (T3015) -----------------------------------------
+    //
+    // Decision pinned here: the filter is display-only over the
+    // canonical flattened `cues`. `CaptionCueView` has no cue id and
+    // `apply_captions_to_model` pairs positionally (truncating a
+    // filtered slice), so rows/edits keep addressing cues by their
+    // full-list index — never by display position.
+
+    #[test]
+    fn track_filter_setter_sanitizes_and_round_trips_selector_state() {
+        let mut state = CaptionsPanelState::default();
+        assert_eq!(state.track_filter, None);
+        assert_eq!(state.sanitized_track_filter(), None);
+        // Trim + store; getter and label round-trip the same value.
+        assert_eq!(
+            state.set_track_filter(Some("  es  ")),
+            Some("es".to_string())
+        );
+        assert_eq!(state.track_filter, Some("es".to_string()));
+        assert_eq!(state.sanitized_track_filter(), Some("es".to_string()));
+        assert_eq!(
+            caption_track_filter_label(state.sanitized_track_filter().as_deref()),
+            "es"
+        );
+        // Empty / whitespace / None all normalize to All tracks.
+        for input in [Some(""), Some("   "), None] {
+            assert_eq!(state.set_track_filter(input), None, "{input:?}");
+            assert_eq!(state.track_filter, None);
+            assert_eq!(caption_track_filter_label(input), "All tracks");
+        }
+        // Cap: an overlong id is capped at MAX_CAPTION_TRACK_FILTER_LEN.
+        let long = "x".repeat(100);
+        state.set_track_filter(Some(&long));
+        let stored = state.track_filter.clone().expect("capped id stored");
+        assert_eq!(stored.chars().count(), MAX_CAPTION_TRACK_FILTER_LEN);
+        assert!(stored.chars().all(|ch| ch == 'x'));
+        // Direct pub-field assignment is re-sanitized on read.
+        state.track_filter = Some("  fr ".to_string());
+        assert_eq!(state.sanitized_track_filter(), Some("fr".to_string()));
+        state.track_filter = Some(String::new());
+        assert_eq!(state.sanitized_track_filter(), None);
+        // Clearing is panel-only: the changed flag is untouched.
+        state.track_filter = Some("es".to_string());
+        state.clear_track_filter();
+        assert_eq!(state.track_filter, None);
+        assert!(!state.has_changed());
+        // Summary labels: id, id+language, and the default track.
+        let summary = |id: &str, language: Option<&str>| CaptionTrackSummary {
+            id: id.to_string(),
+            language: language.map(str::to_string),
+            cue_count: 2,
+        };
+        assert_eq!(
+            caption_track_summary_label(&summary("es", Some("Spanish"))),
+            "es (Spanish)"
+        );
+        assert_eq!(caption_track_summary_label(&summary("en", None)), "en");
+        assert_eq!(
+            caption_track_summary_label(&summary("", None)),
+            "Default track"
+        );
+    }
+
+    #[test]
+    fn panel_track_display_derivation_table_matches_pick() {
+        let cues = vec![
+            tracked_cue(0.0, 1.0, "untagged", None),
+            tracked_cue(1.0, 2.0, "empty-tagged", Some("")),
+            tracked_cue(2.0, 3.0, "english", Some("en")),
+            tracked_cue(3.0, 4.0, "spanish one", Some("es")),
+            tracked_cue(4.0, 5.0, "spanish two", Some("es")),
+        ];
+        // (directly assigned field, expected full-list display indices)
+        let cases: Vec<(Option<String>, Vec<usize>)> = vec![
+            (None, vec![0, 1, 2, 3, 4]),
+            // Some("") reads as all tracks (pick's native rule).
+            (Some(String::new()), vec![0, 1, 2, 3, 4]),
+            (Some("en".to_string()), vec![2]),
+            (Some("es".to_string()), vec![3, 4]),
+            (Some("missing".to_string()), vec![]),
+            // Case-sensitive, like pick_caption_track.
+            (Some("ES".to_string()), vec![]),
+        ];
+        for (filter, expected) in cases {
+            let state = CaptionsPanelState {
+                cues: cues.clone(),
+                track_filter: filter.clone(),
+                ..CaptionsPanelState::default()
+            };
+            assert_eq!(
+                state.display_cue_indices(),
+                expected,
+                "filter {filter:?}"
+            );
+            // Display refs are exactly pick_caption_track's output
+            // under the sanitized filter (index-preserving form).
+            let shown: Vec<&str> = state
+                .display_cues()
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect();
+            let picked: Vec<&str> = pick_caption_track(
+                &state.cues,
+                state.sanitized_track_filter().as_deref(),
+            )
+            .iter()
+            .map(|cue| cue.text.as_str())
+            .collect();
+            assert_eq!(shown, picked, "filter {filter:?}");
+            for index in 0..state.cues.len() {
+                assert_eq!(
+                    state.is_cue_displayed(index),
+                    expected.contains(&index),
+                    "filter {filter:?} index {index}"
+                );
+            }
+            assert!(!state.is_cue_displayed(99));
+        }
+        // Selector options: distinct ids present, default track excluded.
+        let state = CaptionsPanelState {
+            cues,
+            ..CaptionsPanelState::default()
+        };
+        let all_ids: Vec<&str> = state
+            .caption_tracks()
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect();
+        assert_eq!(all_ids, ["", "en", "es"]);
+        let selectable_ids: Vec<&str> = state
+            .selectable_caption_tracks()
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect();
+        assert_eq!(selectable_ids, ["en", "es"]);
+    }
+
+    #[test]
+    fn panel_track_filter_edits_use_original_indices_and_write_back_safely() {
+        let interleaved = vec![
+            tracked_cue(0.0, 1.0, "en one", Some("en")),
+            tracked_cue(2.0, 3.0, "es one", Some("es")),
+            tracked_cue(4.0, 5.0, "en two", Some("en")),
+            tracked_cue(6.0, 7.0, "es two", Some("es")),
+        ];
+        let mut state = CaptionsPanelState {
+            cues: interleaved.clone(),
+            ..CaptionsPanelState::default()
+        };
+        state.set_track_filter(Some("es"));
+        assert_eq!(state.display_cue_indices(), [1, 3]);
+        // Clicking the first displayed row selects by original index
+        // (1), not display position (0), and seeks to that cue.
+        assert_eq!(state.click_cue(state.display_cue_indices()[0]), Some(2.0));
+        assert_eq!(state.selected, Some(1));
+        assert!(state.selected_is_displayed());
+        // Text edit lands on cues[1] only.
+        assert!(state.update_selected_text("es edited"));
+        assert_eq!(state.cues[1].text, "es edited");
+        assert_eq!(state.cues[0].text, "en one");
+        assert_eq!(state.cues[2].text, "en two");
+        // Batch + style cards likewise key by original index.
+        assert!(state.toggle_batch_select(3));
+        assert_eq!(state.batch_selection, [3]);
+        assert_eq!(state.apply_style_card_to_batch(CaptionStylePreset::Bold), 1);
+        assert_eq!(
+            state.pending_style_cards.keys().copied().collect::<Vec<_>>(),
+            [3]
+        );
+        // Merge gating: selected es cue's next full-list cue is the en
+        // cue at 2 (not displayed-adjacent), so no cross-track merge;
+        // the last displayed cue has no merge either.
+        assert!(!state.can_merge_selected_with_next_in_display());
+        state.selected = Some(3);
+        assert!(!state.can_merge_selected_with_next_in_display());
+        state.clear_track_filter();
+        state.selected = Some(1);
+        assert!(state.can_merge_selected_with_next_in_display());
+        // Hidden-track selection: retained, not displayed, no merge.
+        state.set_track_filter(Some("es"));
+        state.selected = Some(0);
+        assert!(!state.selected_is_displayed());
+        assert!(!state.can_merge_selected_with_next_in_display());
+        // Write-back over the FULL vec: no truncation, model-only
+        // fields (id, track) stay with their positions, edit at [1].
+        let mut subtitles: Vec<model::Subtitle> = Vec::new();
+        for (index, cue) in interleaved.iter().enumerate() {
+            let mut subtitle = model_subtitle();
+            subtitle.id = format!("sub-{index}");
+            subtitle.text = cue.text.clone();
+            subtitle.start_time = cue.start_sec;
+            subtitle.end_time = cue.end_sec;
+            subtitle.caption_track_id = cue.caption_track_id.clone();
+            subtitles.push(subtitle);
+        }
+        let mut project = project_with_subtitles(subtitles);
+        apply_captions_to_model(&mut project, &state.cues);
+        assert_eq!(project.timeline.subtitles.len(), 4);
+        let written = &project.timeline.subtitles;
+        assert_eq!(written[0].id, "sub-0");
+        assert_eq!(written[0].text, "en one");
+        assert_eq!(written[1].id, "sub-1");
+        assert_eq!(written[1].text, "es edited");
+        assert_eq!(written[1].caption_track_id.as_deref(), Some("es"));
+        assert_eq!(written[2].id, "sub-2");
+        assert_eq!(written[2].text, "en two");
+        assert_eq!(written[3].id, "sub-3");
+        assert_eq!(written[3].text, "es two");
+    }
+
+    #[test]
+    fn panel_track_filter_tags_cues_added_at_playhead() {
+        let mut state = CaptionsPanelState {
+            cues: vec![tracked_cue(10.0, 13.0, "later es", Some("es"))],
+            draft_text: "Hola".to_string(),
+            ..CaptionsPanelState::default()
+        };
+        state.set_track_filter(Some("es"));
+        let added = state.add_caption_at_playhead(2.0);
+        assert_eq!(added.caption_track_id, Some("es".to_string()));
+        assert!(state.selected_is_displayed());
+        let selected = state.selected.expect("added cue selected");
+        assert_eq!(state.cues[selected], added);
+        assert!(state.display_cue_indices().contains(&selected));
+        // No filter: the pre-existing untagged landing is unchanged.
+        let mut plain = CaptionsPanelState::default();
+        let added_plain = plain.add_caption_at_playhead(0.0);
+        assert_eq!(added_plain.caption_track_id, None);
+    }
+
+    #[test]
+    fn render_panel_with_track_filter_smoke_retains_hidden_selection() {
+        // Headless: a selected cue on a filtered-out track renders
+        // without an editor and keeps its selection; no click mutates.
+        let ctx = egui::Context::default();
+        let mut state = CaptionsPanelState {
+            cues: vec![
+                tracked_cue(0.0, 2.0, "english", Some("en")),
+                tracked_cue(3.0, 5.0, "spanish", Some("es")),
+            ],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        state.set_track_filter(Some("es"));
+        let before = state.cues.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_captions_panel(ui, &mut state, 1.0);
+            });
+        });
+        assert_eq!(state.cues, before, "render without clicks mutates nothing");
+        assert_eq!(state.selected, Some(0), "hidden selection retained");
+        assert_eq!(state.track_filter, Some("es".to_string()));
+        // Displayed selection likewise retained under the filter.
+        state.selected = Some(1);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_captions_panel(ui, &mut state, 1.0);
+            });
+        });
+        assert_eq!(state.cues, before);
+        assert_eq!(state.selected, Some(1));
     }
 
     #[test]
@@ -10069,8 +11197,11 @@ mod tests {
         assert!(caption_frame_schedule(&cues, 29.97)
             .expect("blank schedule")
             .is_empty());
-        // Pick = all cues (native single track; see pick_caption_track).
-        assert_eq!(pick_caption_track(&cues, Some("es")).len(), 3);
+        // Pick (T3011): these cues are untagged, so a non-empty track
+        // id picks none of them; `None`/`""` keep the legacy all-cues
+        // pick (see pick_caption_track's filter table test).
+        assert_eq!(pick_caption_track(&cues, Some("es")).len(), 0);
+        assert_eq!(pick_caption_track(&cues, Some("")).len(), 3);
         assert_eq!(pick_caption_track(&cues, None).len(), 3);
         // Speaker is never written into SCC (web encodes text only).
         let with_speaker = vec![CaptionCueView::new(1.0, 3.0, "Hello", Some("Ada".to_string()))];
@@ -10105,11 +11236,13 @@ mod tests {
             .expect("all-hidden schedule")
             .is_empty());
         assert!(caption_frame_schedule(&[hidden.clone()], 24.0).is_err());
-        // Per-track selection case: `pick_caption_track` has the track-id
-        // parameter but ignores it (native single-track view, no
-        // `caption_track_id`) and does not filter hidden cues — hidden
-        // exclusion lives in this SEI derivation, not in track picking.
-        assert_eq!(pick_caption_track(&mixed, Some("es")).len(), 2);
+        // Per-track selection (T3011, superseding the T2983 pin that
+        // left the track-id parameter ignored): `pick_caption_track`
+        // now filters on the carried `caption_track_id` — both cues
+        // here are untagged, so `Some("es")` picks none — but it still
+        // does not filter hidden cues: hidden exclusion lives in this
+        // SEI derivation (and burn-in), not in track picking.
+        assert_eq!(pick_caption_track(&mixed, Some("es")).len(), 0);
         assert_eq!(pick_caption_track(&mixed, Some("")).len(), 2);
         assert_eq!(pick_caption_track(&mixed, None).len(), 2);
         // Scope pin: the SCC *file* encoder keeps web's track-only
