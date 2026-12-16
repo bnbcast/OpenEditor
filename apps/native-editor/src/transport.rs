@@ -2210,8 +2210,10 @@ mod tests {
 
     #[test]
     fn tick_loops_when_enabled() {
-        let mut t = TransportState::new(10.0, 30.0);
-        t.loop_enabled = true;
+        let mut t = TransportState {
+            loop_enabled: true,
+            ..TransportState::new(10.0, 30.0)
+        };
         t.seek_clamped(9.5);
         t.play();
         t.tick(1.0);
@@ -2248,8 +2250,10 @@ mod tests {
 
     #[test]
     fn shuttle_reverse_loops_to_the_end_when_enabled() {
-        let mut t = TransportState::new(10.0, 30.0);
-        t.loop_enabled = true;
+        let mut t = TransportState {
+            loop_enabled: true,
+            ..TransportState::new(10.0, 30.0)
+        };
         t.seek_clamped(0.5);
         t.shuttle_reverse();
         t.tick(1.0);
@@ -2319,9 +2323,11 @@ mod tests {
 
     #[test]
     fn loop_range_validates_direct_field_writes() {
-        let mut t = TransportState::new(10.0, 30.0);
-        t.loop_in_sec = Some(5.0);
-        t.loop_out_sec = Some(5.0);
+        let mut t = TransportState {
+            loop_in_sec: Some(5.0),
+            loop_out_sec: Some(5.0),
+            ..TransportState::new(10.0, 30.0)
+        };
         assert_eq!(t.loop_range(), None, "in == out is not a range");
         t.loop_in_sec = Some(f64::NAN);
         t.loop_out_sec = Some(6.0);
@@ -2758,13 +2764,17 @@ mod tests {
 
         // Invalid other endpoint: no clamp bound, and the delegated
         // plain setter's validation decides (NaN rejects unchanged).
-        let mut t = TransportState::new(10.0, 30.0);
-        t.loop_out_sec = Some(f64::NAN);
+        let mut t = TransportState {
+            loop_out_sec: Some(f64::NAN),
+            ..TransportState::new(10.0, 30.0)
+        };
         t.seek_clamped(3.0);
         assert!(!t.set_loop_in_at_playhead(), "set_loop_in rejects against NaN out");
         assert_eq!(t.loop_in_sec, None);
-        let mut t = TransportState::new(10.0, 30.0);
-        t.loop_in_sec = Some(f64::NAN);
+        let mut t = TransportState {
+            loop_in_sec: Some(f64::NAN),
+            ..TransportState::new(10.0, 30.0)
+        };
         t.seek_clamped(3.0);
         assert!(!t.set_loop_out_at_playhead(), "set_loop_out rejects against NaN in");
         assert_eq!(t.loop_out_sec, None);
@@ -3223,12 +3233,16 @@ mod tests {
 
         // Invalid direct field writes (reversed / NaN bounds) are not a
         // displayable range either.
-        let mut t = enabled_range_state();
-        t.loop_in_sec = Some(5.0);
-        t.loop_out_sec = Some(2.0);
+        let mut t = TransportState {
+            loop_in_sec: Some(5.0),
+            loop_out_sec: Some(2.0),
+            ..enabled_range_state()
+        };
         assert_eq!(t.loop_range_display(), None);
-        let mut t = enabled_range_state();
-        t.loop_in_sec = Some(f64::NAN);
+        let mut t = TransportState {
+            loop_in_sec: Some(f64::NAN),
+            ..enabled_range_state()
+        };
         assert_eq!(t.loop_range_display(), None);
     }
 
@@ -3452,8 +3466,10 @@ mod tests {
         );
         // Direct field writes of invalid values sanitize on read and
         // are not written back (the label takes &TransportState).
-        let mut t = TransportState::new(65.5, 30.0);
-        t.duration_sec = -5.0;
+        let mut t = TransportState {
+            duration_sec: -5.0,
+            ..TransportState::new(65.5, 30.0)
+        };
         assert_eq!(transport_duration_label(&t), "00:00.0");
         assert_eq!(t.duration_sec, -5.0, "state left unmutated");
         t.duration_sec = f64::NAN;
@@ -4149,8 +4165,10 @@ mod tests {
 
     #[test]
     fn invalid_fps_falls_back_to_default_when_stepping() {
-        let mut t = TransportState::new(10.0, 30.0);
-        t.fps = 0.0; // direct field write bypasses normalization
+        let mut t = TransportState {
+            fps: 0.0, // direct field write bypasses normalization
+            ..TransportState::new(10.0, 30.0)
+        };
         assert_eq!(t.frame_rate(), DEFAULT_FPS);
         approx(t.step_frame(1), 1.0 / DEFAULT_FPS, 1e-9);
         assert_eq!(t.fps, 0.0, "stepping does not rewrite the stored fps");

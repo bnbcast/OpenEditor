@@ -80,10 +80,25 @@
 //!
 //! * **Media slots** stay placeholders: the first video track's clips
 //!   are replaced with one placeholder clip (plus a placeholder media
-//!   item) per media slot, tiling the timeline back to back. The media
-//!   slot count is `placeholder_count - text_slots.len()` (for the
-//!   builtins that is the slideshow's five photos, and zero for the
-//!   all-text templates).
+//!   item) per media slot, tiling the timeline back to back. Media
+//!   slots are explicit typed entries ([`TemplateMediaSlot`]): for the
+//!   builtins that is the slideshow's five `image-1..5` photos (kind
+//!   [`TemplateMediaKind::Image`], so their derived placeholder media
+//!   items are `MediaType::Image`, not video), and zero for the
+//!   all-text templates. A custom spec with no explicit media slots
+//!   still derives its media count as
+//!   `placeholder_count - text_slots.len()` (see
+//!   [`TemplateSpec::media_placeholder_count`]).
+//!
+//! Every slot also carries the web placeholder's `required` flag
+//! ([`TemplateTextSlot::required`] / [`TemplateMediaSlot::required`]),
+//! and every spec stores the web `settings.frameRate` as
+//! [`TemplateSpec::fps`] (30 on all nine builtins). [`apply_template`]
+//! sets the project frame rate from `fps` when it is finite and
+//! positive; [`validate_template_slots`] refuses a blank required
+//! slot by name. Wiring `fps` through the welcome screen's
+//! `NewProjectSpec` (which presets all carry 30 fps) is outside this
+//! module — see that function's docs in `welcome.rs`.
 //! * **Copy slots** become real typed [`model::TextClip`] entries in
 //!   `project.text_clips`, carrying the web placeholder `defaultValue`
 //!   copy at the web clip's authored start time, duration and
@@ -246,8 +261,9 @@ pub fn gallery_category_for_source(source_category: &str) -> TemplateCategory {
 /// One text/copy slot of a template, mirroring one `type: "text"`
 /// entry of a web builtin's `placeholders` in `template-engine.ts`
 /// together with the timeline clip that carries it there: the
-/// placeholder default copy, and that clip's authored `startTime`,
-/// `duration` and transform `position` in the web template timeline.
+/// placeholder default copy, its `required` flag, and that clip's
+/// authored `startTime`, `duration` and transform `position` in the
+/// web template timeline.
 ///
 /// The `f64` fields are seconds / normalised frame fractions. Equality
 /// and hashing compare their bit patterns, so the struct can stay
@@ -262,6 +278,13 @@ pub struct TemplateTextSlot {
     /// Web placeholder `defaultValue`: the copy the built-in starts
     /// with, e.g. `"Your Channel"`.
     pub default_text: &'static str,
+    /// Web placeholder `required` flag: a blank resolved value for a
+    /// required slot is a validation error (see
+    /// [`validate_placeholder_values`] / [`validate_template_slots`]),
+    /// mirroring `TemplateEngine.applyTemplate`'s required check in
+    /// `template-engine.ts` (default values fill in before the check,
+    /// so an absent value with a non-blank default is fine).
+    pub required: bool,
     /// Web timeline clip `startTime`, in seconds.
     pub start_time: f64,
     /// Web timeline clip `duration`, in seconds.
@@ -276,6 +299,7 @@ impl PartialEq for TemplateTextSlot {
         self.placeholder_id == other.placeholder_id
             && self.label == other.label
             && self.default_text == other.default_text
+            && self.required == other.required
             && self.start_time.to_bits() == other.start_time.to_bits()
             && self.duration.to_bits() == other.duration.to_bits()
             && self.position.x.to_bits() == other.position.x.to_bits()
@@ -291,6 +315,7 @@ impl std::hash::Hash for TemplateTextSlot {
         self.placeholder_id.hash(state);
         self.label.hash(state);
         self.default_text.hash(state);
+        self.required.hash(state);
         self.start_time.to_bits().hash(state);
         self.duration.to_bits().hash(state);
         self.position.x.to_bits().hash(state);
@@ -298,11 +323,121 @@ impl std::hash::Hash for TemplateTextSlot {
     }
 }
 
+/// Kind of a template media placeholder slot, resolved from the web
+/// timeline track that carries its clips: the slideshow's photos sit
+/// on an `image` track (`track-images` in `template-engine.ts`), so
+/// they are [`Self::Image`] even though their placeholder entries are
+/// `type: "media"`. The kind is preserved on the derived placeholder
+/// media items (see [`TemplateMediaKind::media_type`]) instead of
+/// collapsing every media slot to video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TemplateMediaKind {
+    /// Video media slot (the legacy fallback for a custom spec that
+    /// only derives a media count from `placeholder_count`).
+    #[default]
+    Video,
+    /// Image media slot (the slideshow's five photos).
+    Image,
+    /// Audio media slot.
+    Audio,
+}
+
+impl TemplateMediaKind {
+    /// The [`model::MediaType`] a derived placeholder media item for a
+    /// slot of this kind carries.
+    pub fn media_type(self) -> model::MediaType {
+        match self {
+            Self::Video => model::MediaType::Video,
+            Self::Image => model::MediaType::Image,
+            Self::Audio => model::MediaType::Audio,
+        }
+    }
+
+    /// The [`model::TrackType`] of the web timeline track carrying
+    /// slots of this kind.
+    pub fn track_type(self) -> model::TrackType {
+        match self {
+            Self::Video => model::TrackType::Video,
+            Self::Image => model::TrackType::Image,
+            Self::Audio => model::TrackType::Audio,
+        }
+    }
+
+    /// Web media-type label (`"video"` / `"image"` / `"audio"`), as in
+    /// a web `MediaItem.type`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Image => "image",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+/// One media placeholder slot of a template, mirroring one
+/// `type: "media"` entry of a web builtin's `placeholders` in
+/// `template-engine.ts` together with the timeline clip that carries
+/// it there: the placeholder id/label/`required` flag, the slot's
+/// [`TemplateMediaKind`] (from its timeline track's type) and that
+/// clip's authored `startTime`/`duration`.
+///
+/// Only the slideshow builtin has media slots (five photos); every
+/// other builtin's `media_slots` is empty. Equality and hashing
+/// compare the `f64` fields by bit pattern, like
+/// [`TemplateTextSlot`].
+#[derive(Debug, Clone)]
+pub struct TemplateMediaSlot {
+    /// Web placeholder id, e.g. `"image-1"`.
+    pub placeholder_id: &'static str,
+    /// Web placeholder label, e.g. `"Photo 1"`.
+    pub label: &'static str,
+    /// Web placeholder `required` flag (slideshow `image-1..3` true,
+    /// `image-4..5` false). See [`TemplateTextSlot::required`].
+    pub required: bool,
+    /// Kind resolved from the web timeline track carrying this slot
+    /// (`Image` for the slideshow's photo clips on `track-images`).
+    pub kind: TemplateMediaKind,
+    /// Web timeline clip `startTime`, in seconds.
+    pub start_time: f64,
+    /// Web timeline clip `duration`, in seconds.
+    pub duration: f64,
+}
+
+impl PartialEq for TemplateMediaSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.placeholder_id == other.placeholder_id
+            && self.label == other.label
+            && self.required == other.required
+            && self.kind == other.kind
+            && self.start_time.to_bits() == other.start_time.to_bits()
+            && self.duration.to_bits() == other.duration.to_bits()
+    }
+}
+
+impl Eq for TemplateMediaSlot {}
+
+impl std::hash::Hash for TemplateMediaSlot {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.placeholder_id.hash(state);
+        self.label.hash(state);
+        self.required.hash(state);
+        self.kind.hash(state);
+        self.start_time.to_bits().hash(state);
+        self.duration.to_bits().hash(state);
+    }
+}
+
 /// One built-in template: the gallery-relevant slice of a web
-/// `BUILTIN_TEMPLATES` entry (identity, duration, editable-placeholder
-/// count, tags) plus the `TemplateThumb` fallback gradient stops and
-/// the web entry's text/copy slots ([`TemplateTextSlot`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// `BUILTIN_TEMPLATES` entry (identity, duration, frame rate,
+/// editable-placeholder count, tags) plus the `TemplateThumb`
+/// fallback gradient stops and the web entry's text/copy slots
+/// ([`TemplateTextSlot`]) and media slots ([`TemplateMediaSlot`]).
+///
+/// `PartialEq`/`Eq`/`Hash` are manual (like [`TemplateTextSlot`]'s)
+/// because [`Self::fps`] is an `f64`: they compare/hash its bit
+/// pattern along with every other field.
+#[derive(Debug, Clone, Copy)]
 pub struct TemplateSpec {
     /// Web template id, e.g. `"builtin-youtube-intro"`.
     pub id: &'static str,
@@ -317,16 +452,32 @@ pub struct TemplateSpec {
     pub source_category: &'static str,
     /// Timeline duration in seconds (`timeline.duration` on the web).
     pub duration_secs: u32,
+    /// Frame rate in frames per second (`settings.frameRate` on the
+    /// web): `30.0` on all nine built-ins. Stored per template (the
+    /// web welcome presets' 30 fps is *not* relied on):
+    /// [`apply_template`] writes it to `settings.frame_rate` when it
+    /// is finite and positive. See also [`Self::frame_rate`].
+    pub fps: f64,
     /// Number of placeholders — the web card's "{count} editable" badge:
     /// media slots plus [`Self::text_slots`]. For the nine built-ins
-    /// `text_slots.len() <= placeholder_count`, and the difference is
-    /// the media-slot count (see [`Self::media_placeholder_count`]).
+    /// this equals `media_slots.len() + text_slots.len()`; for a
+    /// custom spec with no explicit media slots the media count is
+    /// derived as the difference (see [`Self::media_placeholder_count`]).
     pub placeholder_count: usize,
     /// Text/copy slots of this template, in web timeline order (see
     /// [`TemplateTextSlot`]). Empty for a spec with no copy slots;
     /// such specs instantiate placeholders only. [`apply_template`]
     /// turns each non-blank slot into a real [`model::TextClip`].
     pub text_slots: &'static [TemplateTextSlot],
+    /// Media placeholder slots of this template, in web placeholder
+    /// order (see [`TemplateMediaSlot`]). Empty for the eight all-text
+    /// built-ins; the slideshow carries its five photo slots here. When
+    /// non-empty this list is authoritative for the media-slot count
+    /// and kinds (see [`Self::media_placeholder_count`]); when empty, a
+    /// custom spec's media count falls back to the legacy derivation
+    /// `placeholder_count - text_slots.len()` with
+    /// [`TemplateMediaKind::Video`] placeholders.
+    pub media_slots: &'static [TemplateMediaSlot],
     /// Web tags (the card shows the first two, plus a `+n` overflow).
     pub tags: &'static [&'static str],
     /// Gradient start colour `[r, g, b]` (top-left), from the web
@@ -344,6 +495,47 @@ pub struct TemplateSpec {
 /// mapping on [`apply_template_to_project`].)
 pub type Template = TemplateSpec;
 
+impl PartialEq for TemplateSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.description == other.description
+            && self.category == other.category
+            && self.source_category == other.source_category
+            && self.duration_secs == other.duration_secs
+            && self.fps.to_bits() == other.fps.to_bits()
+            && self.placeholder_count == other.placeholder_count
+            && self.text_slots == other.text_slots
+            && self.media_slots == other.media_slots
+            && self.tags == other.tags
+            && self.from_color == other.from_color
+            && self.to_color == other.to_color
+            && self.initials == other.initials
+    }
+}
+
+impl Eq for TemplateSpec {}
+
+impl std::hash::Hash for TemplateSpec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.id.hash(state);
+        self.name.hash(state);
+        self.description.hash(state);
+        self.category.hash(state);
+        self.source_category.hash(state);
+        self.duration_secs.hash(state);
+        self.fps.to_bits().hash(state);
+        self.placeholder_count.hash(state);
+        self.text_slots.hash(state);
+        self.media_slots.hash(state);
+        self.tags.hash(state);
+        self.from_color.hash(state);
+        self.to_color.hash(state);
+        self.initials.hash(state);
+    }
+}
+
 impl TemplateSpec {
     /// Duration badge, formatted like the web `TemplateCard`:
     /// `"10s"` under a minute, `"1m"` / `"1m 5s"` at or over it.
@@ -357,13 +549,59 @@ impl TemplateSpec {
         format!("{} editable", self.placeholder_count)
     }
 
-    /// Number of media (non-copy) placeholder slots:
+    /// Frame rate accessor: the stored [`Self::fps`] verbatim (the
+    /// web `settings.frameRate`). [`apply_template`] only writes it
+    /// when finite and positive; this accessor never sanitises.
+    pub fn frame_rate(&self) -> f64 {
+        self.fps
+    }
+
+    /// Number of media (non-copy) placeholder slots. When
+    /// [`Self::media_slots`] is non-empty it is authoritative and its
+    /// length is returned; when it is empty the count is derived as
     /// `placeholder_count - text_slots.len()`, saturating at 0 for a
-    /// custom spec whose copy slots outnumber its editable count.
-    /// [`apply_template`] creates one placeholder media clip per
-    /// media slot; the nine built-ins have 5 (slideshow photos) or 0.
+    /// custom spec whose copy slots outnumber its editable count
+    /// (the legacy behaviour for specs that only set
+    /// `placeholder_count`). [`apply_template`] creates one
+    /// placeholder media clip per media slot; the nine built-ins have
+    /// 5 (slideshow photos) or 0 either way.
     pub fn media_placeholder_count(&self) -> usize {
-        self.placeholder_count.saturating_sub(self.text_slots.len())
+        if !self.media_slots.is_empty() {
+            self.media_slots.len()
+        } else {
+            self.placeholder_count.saturating_sub(self.text_slots.len())
+        }
+    }
+
+    /// Kind of the `index`-th (0-based) media slot: the explicit
+    /// [`TemplateMediaSlot::kind`] when [`Self::media_slots`] carries
+    /// the slot, else [`TemplateMediaKind::Video`] (the legacy derived
+    /// placeholders are videos, as before). An out-of-range `index`
+    /// also yields `Video`.
+    pub fn media_kind_for(&self, index: usize) -> TemplateMediaKind {
+        self.media_slots
+            .get(index)
+            .map(|slot| slot.kind)
+            .unwrap_or_default()
+    }
+
+    /// Number of text/copy slots whose web `required` flag is set.
+    pub fn required_text_slot_count(&self) -> usize {
+        self.text_slots.iter().filter(|slot| slot.required).count()
+    }
+
+    /// Number of media slots whose web `required` flag is set. Legacy
+    /// derived media slots (no explicit [`Self::media_slots`]) carry
+    /// no required data and count as not required: for the built-ins
+    /// this is 3 (slideshow `image-1..3`) or 0.
+    pub fn required_media_slot_count(&self) -> usize {
+        self.media_slots.iter().filter(|slot| slot.required).count()
+    }
+
+    /// Total number of required slots (text plus media), counting
+    /// each slot's web `required` flag once.
+    pub fn required_slot_count(&self) -> usize {
+        self.required_text_slot_count() + self.required_media_slot_count()
     }
 
     /// Category badge label, e.g. `"TikTok"`.
@@ -462,16 +700,21 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::YouTube,
         source_category: "youtube",
         duration_secs: 10,
+        // Web settings.frameRate: 30 (template-engine.ts:61).
+        fps: 30.0,
         placeholder_count: 1,
         // Web: clip-channel-name on track-text-1, 1s + 8s, centred.
         text_slots: &[TemplateTextSlot {
             placeholder_id: "channel-name",
             label: "Channel Name",
             default_text: "Your Channel",
+            // Web placeholder required: true (:116).
+            required: true,
             start_time: 1.0,
             duration: 8.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         }],
+        media_slots: &[],
         tags: &["youtube", "intro", "animated"],
         // hsl(8 68% 44%) -> hsl(113 72% 30%)
         from_color: [188, 56, 36],
@@ -485,16 +728,21 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::TikTok,
         source_category: "tiktok",
         duration_secs: 15,
+        // Web settings.frameRate: 30 (:135).
+        fps: 30.0,
         placeholder_count: 1,
         // Web: clip-cta on track-text-1, 10s + 5s, lower third.
         text_slots: &[TemplateTextSlot {
             placeholder_id: "cta-text",
             label: "Call to Action",
             default_text: "Swipe Up!",
+            // Web placeholder required: true (:193).
+            required: true,
             start_time: 10.0,
             duration: 5.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
         }],
+        media_slots: &[],
         tags: &["tiktok", "vertical", "promo"],
         // hsl(173 68% 44%) -> hsl(233 72% 30%)
         from_color: [36, 188, 171],
@@ -508,6 +756,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::General,
         source_category: "lower-third",
         duration_secs: 5,
+        // Web settings.frameRate: 30 (:212).
+        fps: 30.0,
         placeholder_count: 2,
         // Web: clip-name 0.5s + 4s and clip-title 0.7s + 3.8s, lower left.
         text_slots: &[
@@ -515,6 +765,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "name",
                 label: "Name",
                 default_text: "John Smith",
+                // Web placeholder required: true (:301).
+                required: true,
                 start_time: 0.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.82 },
@@ -523,11 +775,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "title",
                 label: "Title/Position",
                 default_text: "CEO, Company Inc.",
+                // Web placeholder required: false (:308).
+                required: false,
                 start_time: 0.7,
                 duration: 3.8,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.88 },
             },
         ],
+        media_slots: &[],
         tags: &["lower-third", "name", "title", "interview"],
         // hsl(227 68% 44%) -> hsl(286 72% 30%)
         from_color: [36, 69, 188],
@@ -541,6 +796,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::General,
         source_category: "slideshow",
         duration_secs: 30,
+        // Web settings.frameRate: 30 (:327).
+        fps: 30.0,
         placeholder_count: 6,
         // Web: clip-caption on track-text-caption, 2s + 26s, bottom.
         // The other five placeholders are the media image slots.
@@ -548,10 +805,58 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             placeholder_id: "caption",
             label: "Caption",
             default_text: "My Photo Album",
+            // Web placeholder required: false (:468).
+            required: false,
             start_time: 2.0,
             duration: 26.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
         }],
+        // Web: clip-image-1..5 on the image track `track-images`
+        // (:334-417), 6s each from 0/6/12/18/24; placeholders
+        // image-1..5 Photos 1-5, required true/true/true/false/false
+        // (:459-463). Kind Image (image track), not Video.
+        media_slots: &[
+            TemplateMediaSlot {
+                placeholder_id: "image-1",
+                label: "Photo 1",
+                required: true,
+                kind: TemplateMediaKind::Image,
+                start_time: 0.0,
+                duration: 6.0,
+            },
+            TemplateMediaSlot {
+                placeholder_id: "image-2",
+                label: "Photo 2",
+                required: true,
+                kind: TemplateMediaKind::Image,
+                start_time: 6.0,
+                duration: 6.0,
+            },
+            TemplateMediaSlot {
+                placeholder_id: "image-3",
+                label: "Photo 3",
+                required: true,
+                kind: TemplateMediaKind::Image,
+                start_time: 12.0,
+                duration: 6.0,
+            },
+            TemplateMediaSlot {
+                placeholder_id: "image-4",
+                label: "Photo 4",
+                required: false,
+                kind: TemplateMediaKind::Image,
+                start_time: 18.0,
+                duration: 6.0,
+            },
+            TemplateMediaSlot {
+                placeholder_id: "image-5",
+                label: "Photo 5",
+                required: false,
+                kind: TemplateMediaKind::Image,
+                start_time: 24.0,
+                duration: 6.0,
+            },
+        ],
         tags: &["slideshow", "photos", "memories"],
         // hsl(24 68% 44%) -> hsl(133 72% 30%)
         from_color: [188, 97, 36],
@@ -565,6 +870,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::Instagram,
         source_category: "instagram",
         duration_secs: 30,
+        // Web settings.frameRate: 30 (:487).
+        fps: 30.0,
         placeholder_count: 2,
         // Web: clip-hook 0.5s + 4s (top) and clip-cta-reel 25s + 5s.
         text_slots: &[
@@ -572,6 +879,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "hook-text",
                 label: "Hook Text",
                 default_text: "Wait for it...",
+                // Web placeholder required: true (:576).
+                required: true,
                 start_time: 0.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.15 },
@@ -580,11 +889,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "cta-text",
                 label: "Call to Action",
                 default_text: "Follow for more!",
+                // Web placeholder required: false (:583).
+                required: false,
                 start_time: 25.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
             },
         ],
+        media_slots: &[],
         tags: &["instagram", "reel", "vertical", "hook"],
         // hsl(280 68% 44%) -> hsl(24 72% 30%)
         from_color: [138, 36, 188],
@@ -598,6 +910,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::YouTube,
         source_category: "youtube",
         duration_secs: 60,
+        // Web settings.frameRate: 30 (:602).
+        fps: 30.0,
         placeholder_count: 2,
         // Web: clip-title-short 0s + 5s (top) and clip-subscribe 50s + 10s.
         text_slots: &[
@@ -605,6 +919,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "title",
                 label: "Video Title",
                 default_text: "Did You Know?",
+                // Web placeholder required: true (:685).
+                required: true,
                 start_time: 0.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.1 },
@@ -613,11 +929,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "subscribe-cta",
                 label: "Subscribe CTA",
                 default_text: "Subscribe for more!",
+                // Web placeholder required: false (:692).
+                required: false,
                 start_time: 50.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
             },
         ],
+        media_slots: &[],
         tags: &["youtube", "shorts", "vertical", "subscribe"],
         // hsl(23 68% 44%) -> hsl(124 72% 30%)
         from_color: [188, 94, 36],
@@ -631,6 +950,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::Instagram,
         source_category: "instagram",
         duration_secs: 10,
+        // Web settings.frameRate: 30 (:711).
+        fps: 30.0,
         placeholder_count: 2,
         // Web: clip-quote 0.5s + 9s and clip-author 1.5s + 8s.
         text_slots: &[
@@ -638,6 +959,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "quote",
                 label: "Quote",
                 default_text: "The only way to do great work is to love what you do.",
+                // Web placeholder required: true (:797).
+                required: true,
                 start_time: 0.5,
                 duration: 9.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.45 },
@@ -646,11 +969,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "author",
                 label: "Author",
                 default_text: "- Steve Jobs",
+                // Web placeholder required: true (:804).
+                required: true,
                 start_time: 1.5,
                 duration: 8.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.7 },
             },
         ],
+        media_slots: &[],
         tags: &["instagram", "quote", "inspiration", "square"],
         // hsl(272 68% 44%) -> hsl(23 72% 30%)
         from_color: [117, 36, 188],
@@ -664,6 +990,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::TikTok,
         source_category: "tiktok",
         duration_secs: 15,
+        // Web settings.frameRate: 30 (:823).
+        fps: 30.0,
         placeholder_count: 3,
         // Web: headline 0s + 5s, price 5s + 10s, cta-promo 10s + 5s.
         text_slots: &[
@@ -671,6 +999,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "headline",
                 label: "Headline",
                 default_text: "NEW ARRIVAL",
+                // Web placeholder required: true (:943).
+                required: true,
                 start_time: 0.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.12 },
@@ -679,6 +1009,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "price",
                 label: "Price",
                 default_text: "$29.99",
+                // Web placeholder required: true (:950).
+                required: true,
                 start_time: 5.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.75 },
@@ -687,11 +1019,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "cta",
                 label: "Call to Action",
                 default_text: "Shop Now - Link in Bio!",
+                // Web placeholder required: true (:957).
+                required: true,
                 start_time: 10.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.88 },
             },
         ],
+        media_slots: &[],
         tags: &["tiktok", "product", "promo", "ecommerce"],
         // hsl(180 68% 44%) -> hsl(282 72% 30%)
         from_color: [36, 188, 188],
@@ -705,6 +1040,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
         category: TemplateCategory::Instagram,
         source_category: "instagram",
         duration_secs: 10,
+        // Web settings.frameRate: 30 (:976).
+        fps: 30.0,
         placeholder_count: 3,
         // Web: event 0s + 10s, date 1s + 9s, swipe 5s + 5s.
         text_slots: &[
@@ -712,6 +1049,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "event-name",
                 label: "Event Name",
                 default_text: "LAUNCH DAY",
+                // Web placeholder required: true (:1090).
+                required: true,
                 start_time: 0.0,
                 duration: 10.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.25 },
@@ -720,6 +1059,8 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "event-date",
                 label: "Date",
                 default_text: "January 20th",
+                // Web placeholder required: true (:1097).
+                required: true,
                 start_time: 1.0,
                 duration: 9.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.6 },
@@ -728,11 +1069,14 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 placeholder_id: "swipe-cta",
                 label: "Swipe CTA",
                 default_text: "Swipe Up for Details",
+                // Web placeholder required: false (:1104).
+                required: false,
                 start_time: 5.0,
                 duration: 5.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
             },
         ],
+        media_slots: &[],
         tags: &["instagram", "stories", "countdown", "event"],
         // hsl(288 68% 44%) -> hsl(29 72% 30%)
         from_color: [158, 36, 188],
@@ -785,10 +1129,10 @@ fn sanitized_non_negative_secs(value: f64) -> f64 {
 /// Total duration of `spec` in seconds: the maximum end over all of
 /// its timed elements. The actual [`TemplateSpec`] fields are the
 /// timeline `duration_secs` (an end at `duration_secs` from `0`) and
-/// each [`TemplateTextSlot`]'s `start_time + duration`; there are no
-/// separate clip entries on the spec. So the result is
+/// each [`TemplateTextSlot`]'s / [`TemplateMediaSlot`]'s
+/// `start_time + duration`. So the result is
 /// `max(duration_secs, max sanitized slot end)`, and a spec with
-/// `duration_secs == 0` and no text slots (or only slots whose
+/// `duration_secs == 0` and no slots (or only slots whose
 /// sanitized ends are `0`) yields `0.0`.
 ///
 /// Each slot component is sanitized separately (see
@@ -801,6 +1145,15 @@ fn sanitized_non_negative_secs(value: f64) -> f64 {
 pub fn template_total_duration(spec: &TemplateSpec) -> f64 {
     let mut total = f64::from(spec.duration_secs);
     for slot in spec.text_slots {
+        let end = sanitized_non_negative_secs(
+            sanitized_non_negative_secs(slot.start_time)
+                + sanitized_non_negative_secs(slot.duration),
+        );
+        if end > total {
+            total = end;
+        }
+    }
+    for slot in spec.media_slots {
         let end = sanitized_non_negative_secs(
             sanitized_non_negative_secs(slot.start_time)
                 + sanitized_non_negative_secs(slot.duration),
@@ -842,23 +1195,93 @@ pub fn template_has_text_slots(spec: &TemplateSpec) -> bool {
 
 /// Total number of slots of `spec`: its text/copy slots
 /// (`spec.text_slots.len()`, see [`template_text_slot_count`]) plus
-/// its media placeholder slots. `TemplateSpec` has no stored media
-/// slice: the media count is derived by
-/// [`TemplateSpec::media_placeholder_count`] as
-/// `placeholder_count - text_slots.len()`, saturating at 0. For the
-/// nine built-ins this therefore equals `placeholder_count` (e.g.
-/// the slideshow: 1 caption + 5 photos = 6); for a custom spec whose
-/// copy slots outnumber `placeholder_count` it is just
-/// `text_slots.len()`. Unlike [`template_clip_count`], blank text
-/// slots still count here.
+/// its media placeholder slots ([`TemplateSpec::media_placeholder_count`]:
+/// the explicit `media_slots.len()` when present, else the legacy
+/// derivation `placeholder_count - text_slots.len()` saturating at
+/// 0). For the nine built-ins this therefore equals
+/// `placeholder_count` (e.g. the slideshow: 1 caption + 5 photos = 6);
+/// for a custom spec whose copy slots outnumber `placeholder_count`
+/// (with no explicit media slots) it is just `text_slots.len()`.
+/// Unlike [`template_clip_count`], blank text slots still count here.
+/// This is also the length of the canonical slot list that
+/// [`template_required_flags`] / [`validate_template_slots`] use.
 pub fn template_slot_count(spec: &TemplateSpec) -> usize {
     spec.text_slots.len() + spec.media_placeholder_count()
 }
 
+/// Canonical slot list of `spec` as `(placeholder_id, label, required)`
+/// triples, in the order [`validate_template_slots`]' `filled` slice
+/// parallels: media slots first (explicit [`TemplateMediaSlot`]s in
+/// order, or that many anonymous not-required slots for a legacy
+/// derived media count), then text slots in `text_slots` order. For
+/// the nine built-ins this is exactly the web `placeholders` order
+/// (the slideshow lists `image-1..5` before `caption`, as in
+/// `template-engine.ts`); every all-text builtin is just its text
+/// slots in order. Anonymous derived slots get an empty id/label and
+/// `required == false` (they carry no web data).
+fn canonical_template_slots(spec: &TemplateSpec) -> Vec<(String, String, bool)> {
+    let mut slots = Vec::with_capacity(template_slot_count(spec));
+    if spec.media_slots.is_empty() {
+        for _ in 0..spec.media_placeholder_count() {
+            slots.push((String::new(), String::new(), false));
+        }
+    } else {
+        for slot in spec.media_slots {
+            slots.push((
+                slot.placeholder_id.to_string(),
+                slot.label.to_string(),
+                slot.required,
+            ));
+        }
+    }
+    for slot in spec.text_slots {
+        slots.push((
+            slot.placeholder_id.to_string(),
+            slot.label.to_string(),
+            slot.required,
+        ));
+    }
+    slots
+}
+
+/// `required` flags of `spec`'s slots in canonical order (see
+/// `canonical_template_slots`): media slots first, then text slots.
+/// Its length is [`template_slot_count`]; e.g. the slideshow yields
+/// `[true, true, true, false, false, false]` (Photos 1–3 required,
+/// Photos 4–5 and the caption optional) and Lower Third yields
+/// `[true, false]`.
+pub fn template_required_flags(spec: &TemplateSpec) -> Vec<bool> {
+    canonical_template_slots(spec)
+        .into_iter()
+        .map(|(_, _, required)| required)
+        .collect()
+}
+
+/// Number of the template's text/copy slots flagged `required` on the
+/// web (see [`TemplateSpec::required_text_slot_count`]).
+pub fn template_required_text_slot_count(spec: &TemplateSpec) -> usize {
+    spec.required_text_slot_count()
+}
+
+/// Number of the template's media slots flagged `required` on the web
+/// (see [`TemplateSpec::required_media_slot_count`]): 3 for the
+/// slideshow (Photos 1–3), 0 for every other builtin.
+pub fn template_required_media_slot_count(spec: &TemplateSpec) -> usize {
+    spec.required_media_slot_count()
+}
+
+/// Total number of `required` slots of `spec` (text plus media; see
+/// [`TemplateSpec::required_slot_count`] and
+/// [`template_required_flags`]).
+pub fn template_required_slot_count(spec: &TemplateSpec) -> usize {
+    spec.required_slot_count()
+}
+
 /// Placeholder ids of `spec`'s text/copy slots, in slot order: each
 /// [`TemplateTextSlot::placeholder_id`] in `spec.text_slots` order.
-/// Media placeholder slots have no ids on the spec, so e.g. the
-/// slideshow (6 placeholders) yields only `["caption"]`.
+/// This is text slots only: the slideshow (6 placeholders) yields
+/// only `["caption"]`, its media ids (`image-1..5`) live on
+/// `spec.media_slots`.
 pub fn template_placeholder_ids(spec: &TemplateSpec) -> Vec<&'static str> {
     spec.text_slots
         .iter()
@@ -1121,6 +1544,9 @@ pub struct TemplateSummary {
     pub name: String,
     /// Timeline duration in seconds (`f64::from(spec.duration_secs)`).
     pub duration_sec: f64,
+    /// Frame rate (`spec.fps`, the web `settings.frameRate`): 30.0 on
+    /// all nine built-ins.
+    pub fps: f64,
     /// Gallery pill category of the spec (its single `category` field).
     pub category: TemplateCategory,
     /// Media (non-copy) placeholder slots, from
@@ -1143,6 +1569,7 @@ pub fn summary_for(spec: &TemplateSpec) -> TemplateSummary {
         id: spec.id.to_string(),
         name: spec.name.to_string(),
         duration_sec: f64::from(spec.duration_secs),
+        fps: spec.fps,
         category: spec.category,
         media_placeholders: spec.media_placeholder_count(),
         text_slots: spec.text_slots.len(),
@@ -1350,9 +1777,13 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
 /// What it does:
 ///
 /// * sets `project.settings.width`/`height` from the template aspect
-///   (see [`TemplateSpec::dimensions`]); the frame rate, sample rate,
-///   channels and every other setting are preserved from the base.
-///   [`model::ProjectSettings`] has no background field and the spec's
+///   (see [`TemplateSpec::dimensions`]) and `settings.frame_rate`
+///   from [`TemplateSpec::fps`] when that is finite and positive
+///   (all nine built-ins: 30.0, the web `settings.frameRate` — the
+///   welcome presets' 30 fps is no longer relied on); a non-finite or
+///   non-positive `fps` preserves the base frame rate. The sample
+///   rate, channels and every other setting are preserved from the
+///   base. [`model::ProjectSettings`] has no background field and the spec's
 ///   `from_color`/`to_color` are thumbnail gradient stops (web
 ///   template settings carry no colour palette), so no background
 ///   colour is applied — `timeline.layout_background_color` is
@@ -1365,10 +1796,15 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
 ///   `spec.duration_secs / media_placeholder_count` long (none when
 ///   the count is 0 — e.g. the all-text built-ins). Each media clip is
 ///   labelled from the template description (see `placeholder_name`)
-///   and references a new placeholder video media item of the same
-///   name in the media library (`isPlaceholder = true`, sized to the
-///   template dimensions); media items from an earlier application of
-///   the same template are replaced rather than duplicated;
+///   and references a new placeholder media item of the same name in
+///   the media library (`isPlaceholder = true`, sized to the template
+///   dimensions, frame rate as above); the item's media type is the
+///   slot's [`TemplateMediaKind`] (the slideshow's photo slots yield
+///   `MediaType::Image` items — still carried on the first video
+///   track, whose collapse is unchanged — while legacy derived slots
+///   with no explicit kind stay `MediaType::Video`); media items from
+///   an earlier application of the same template are replaced rather
+///   than duplicated;
 /// * replaces this template's own entries in `project.text_clips`
 ///   (creating the array when absent) with real
 ///   [`model::TextClip`]s built from `spec.text_slots` (see
@@ -1392,7 +1828,14 @@ pub fn apply_template(
     let (width, height) = spec.dimensions();
     base_project_file.project.settings.width = width;
     base_project_file.project.settings.height = height;
-    let frame_rate = base_project_file.project.settings.frame_rate;
+    // Template fps wins when usable (web settings.frameRate); a
+    // non-finite/non-positive fps on a custom spec preserves the base.
+    let frame_rate = if spec.fps.is_finite() && spec.fps > 0.0 {
+        spec.fps
+    } else {
+        base_project_file.project.settings.frame_rate
+    };
+    base_project_file.project.settings.frame_rate = frame_rate;
     let sample_rate = base_project_file.project.settings.sample_rate;
     let channels = base_project_file.project.settings.channels;
 
@@ -1454,6 +1897,9 @@ pub fn apply_template(
         let number = index + 1;
         let name = placeholder_name(spec, index);
         let media_id = format!("{}-placeholder-media-{number}", spec.id);
+        // Slot kind preserved on the derived item (slideshow photos
+        // stay Image); legacy derived slots fall back to Video.
+        let media_kind = spec.media_kind_for(index);
         let start_time = clip_duration * (index as f64);
         clips.push(model::Clip {
             id: format!("{}-placeholder-{number}", spec.id),
@@ -1500,7 +1946,7 @@ pub fn apply_template(
         media_items.push(model::MediaItem {
             id: media_id,
             name,
-            media_type: model::MediaType::Video,
+            media_type: media_kind.media_type(),
             file_handle: None,
             blob: None,
             metadata: model::MediaMetadata {
@@ -1738,12 +2184,12 @@ fn unique_template_track_name(base: &str, project: &model::Project) -> String {
 /// |---|---|
 /// | `id` | Base of every reminted id: track `{id}-track-video-1`, media item `{id}-placeholder-media-{n}`, timeline clip `{id}-placeholder-{n}`, text clip via `template_text_clips` (`{id}-text-{placeholder_id}`); each then passed through the `-template` reminting. |
 /// | `name` | New track's base name (suffixed `" (2)"`, ... on collision); falls back to `id`, then `"Template"`, when blank. |
-/// | `placeholder_count` + `text_slots.len()` (via [`TemplateSpec::media_placeholder_count`]) | Number of timeline placeholder clips (and matching media items), tiling `[0, duration_secs)` back to back like `apply_template`. |
+/// | `media_slots` (explicit, else `placeholder_count` + `text_slots.len()` via [`TemplateSpec::media_placeholder_count`]) | Number of timeline placeholder clips (and matching media items), tiling `[0, duration_secs)` back to back like `apply_template`; each item's `media_type` is the slot's [`TemplateMediaKind`] (`Image` for the slideshow's photos). |
 /// | `duration_secs` | Tiling span above, and `timeline.duration = max(existing, duration_secs)`. |
 /// | `description` | Placeholder clip `label` / media item `name` (via `placeholder_name`) and media item `description` (`None` when blank). |
 /// | `text_slots[].default_text` / `start_time` / `duration` / `position` / `placeholder_id` / `label` | [`model::TextClip`] `text` / `start_time` / `duration` / `transform.position` / id base / font-size rule, via `template_text_clips`; `track_id` is the new track's reminted id. |
-/// | `dimensions()` (aspect) + target `project.settings` | Placeholder media item `metadata`: width/height from the template, frame/sample rate and channels preserved from the target project. |
-/// | `category`, `source_category`, `tags`, `from_color`, `to_color`, `initials` | Not applied: gallery/thumbnail metadata only (no model destination). |
+/// | `dimensions()` (aspect) + target `project.settings` | Placeholder media item `metadata`: width/height from the template, frame/sample rate and channels preserved from the target project (the append path deliberately does not overwrite project settings, so `fps` is not applied here — unlike [`apply_template`]). |
+/// | `category`, `source_category`, `tags`, `from_color`, `to_color`, `initials`, `fps` | Not applied: gallery/thumbnail metadata only (no model destination; `fps` see above). |
 pub fn apply_template_to_project(
     template: &Template,
     project: &mut model::Project,
@@ -1799,6 +2245,8 @@ pub fn apply_template_to_project(
             &format!("{}-placeholder-{number}", template.id),
             &mut used_ids,
         );
+        // Slot kind preserved on the derived item (see `apply_template`).
+        let media_kind = template.media_kind_for(index);
         let start_time = clip_duration * (index as f64);
         clips.push(model::Clip {
             id: clip_id,
@@ -1845,7 +2293,7 @@ pub fn apply_template_to_project(
         media_items.push(model::MediaItem {
             id: media_id,
             name,
-            media_type: model::MediaType::Video,
+            media_type: media_kind.media_type(),
             file_handle: None,
             blob: None,
             metadata: model::MediaMetadata {
@@ -2832,42 +3280,91 @@ pub fn render_template_preview_modal(
 // Template placeholder value validation
 // ---------------------------------------------------------------------------
 
+/// Validate that every *required* slot of `template` is filled,
+/// against a caller-supplied filled/blank map.
+///
+/// `filled` parallels the canonical slot list (see
+/// `template_required_flags` / [`template_slot_count`]): media slots
+/// first — the slideshow's `image-1..5` — then text slots in order;
+/// for the all-text builtins it is just the text slots. `filled[i]`
+/// is whether slot `i` has a (non-blank) value. A slice shorter than
+/// the slot count treats the missing tail as blank (so a required
+/// slot the caller never supplied is still flagged); entries beyond
+/// the slot count are ignored. Optional slots may be blank freely.
+///
+/// Returns `Ok(())` when no required slot is blank, otherwise `Err`
+/// naming the *first* blank required slot in canonical order, in the
+/// exact form `"missing required placeholder '{id}' ({label}) for
+/// template '{template_id}'"` — e.g. for the slideshow with only
+/// Photo 2 unfilled:
+/// `"missing required placeholder 'image-2' (Photo 2) for template
+/// 'builtin-slideshow'"`. This mirrors the web's required check in
+/// `TemplateEngine.applyTemplate` (`template-engine.ts`, which
+/// collects the labels of required-but-blank placeholders) —
+/// except that here one named refusal is returned rather than a
+/// list, and "filled" is the caller's bool rather than a replacement
+/// value. Legacy derived media slots (no explicit `media_slots`)
+/// carry no required data and never refuse. For text-slot value maps
+/// see [`validate_placeholder_values`].
+pub fn validate_template_slots(template: &TemplateSpec, filled: &[bool]) -> Result<(), String> {
+    for (index, (placeholder_id, label, required)) in
+        canonical_template_slots(template).iter().enumerate()
+    {
+        if *required && !filled.get(index).copied().unwrap_or(false) {
+            return Err(format!(
+                "missing required placeholder '{placeholder_id}' ({label}) for template '{}'",
+                template.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Problems with `values` as placeholder overrides for `spec`, in the
 /// [`apply_placeholder_values`] keying scheme (exact, case-sensitive
 /// match on [`TemplateTextSlot::placeholder_id`]): one string per
 /// problem, empty when there are none. This is a pure check — `spec`
 /// and `values` are not mutated and nothing is applied.
 ///
-/// [`TemplateTextSlot`] has no `required` flag (its fields are the
-/// placeholder id, label, `default_text`, timing and position), so a
-/// slot is *not* flagged merely because its resolved copy (the
-/// provided value when present, otherwise `default_text`) is blank.
-/// Exactly two kinds of problem are reported, in this order:
+/// The resolved copy of a slot is the provided value when present,
+/// otherwise its `default_text` (the web fills defaults before its
+/// required check in `TemplateEngine.applyTemplate`). Problems are
+/// reported in this order:
 ///
 /// 1. Unknown placeholder ids — a key in `values` matching no text
 ///    slot of `spec` (which [`apply_placeholder_values`] would
 ///    silently ignore), reported as
 ///    `"unknown placeholder id: {id}"`, sorted lexicographically
 ///    by id.
-/// 2. Blank overrides of a non-blank default — a slot whose provided
-///    value is blank (`value.trim().is_empty()`, so a whitespace-only
-///    value counts) while its `default_text` is non-blank, reported
-///    as `"placeholder '{id}' has a blank value; its text clip will
-///    be skipped"`, in `spec.text_slots` order. This is the value
-///    [`apply_placeholder_values`] would install as the slot's copy,
-///    after which the appliers skip blank-copy slots (`template_text_clips`
-///    drops them), so the clip would silently disappear.
+/// 2. Per text slot, in `spec.text_slots` order, at most one of:
+///    * a blank override of a non-blank default — the provided value
+///      is blank (`value.trim().is_empty()`, so whitespace-only
+///      counts) while `default_text` is non-blank, reported as
+///      `"placeholder '{id}' has a blank value; its text clip will
+///      be skipped"`. This is the value [`apply_placeholder_values`]
+///      would install, after which the appliers skip blank-copy
+///      slots (`template_text_clips` drops them), so the clip would
+///      silently disappear; or
+///    * a blank required slot — [`TemplateTextSlot::required`] is
+///      set and the resolved copy is blank (absent value with a blank
+///      default, or a blank provided value against a blank default),
+///      reported as `"placeholder '{id}' is required but has no
+///      value"`. An absent value with a non-blank default is *not*
+///      flagged (the default fills it, as on the web), and an
+///      optional slot with a blank default is not flagged either: its
+///      clip is skipped because of the authored default alone, so
+///      nothing is silently dropped. A provided value with non-blank
+///      content surrounded by whitespace is likewise fine (used
+///      verbatim, as [`apply_placeholder_values`] does).
 ///
-/// An absent value is never flagged (the slot keeps its default), and
-/// a blank provided value against a blank `default_text` is not
-/// flagged either: such a slot's clip is skipped because of the
-/// authored default alone, so nothing is silently dropped. A provided
-/// value with non-blank content surrounded by whitespace is likewise
-/// fine (it is used verbatim, as [`apply_placeholder_values`] does).
+/// Media slots have no text values to validate here; for the
+/// filled/blank check over *all* slots (media included) see
+/// [`validate_template_slots`].
 ///
-/// An empty result means no unknown ids and no harmful blank
-/// overrides; it does *not* mean every slot was provided — see
-/// [`missing_placeholder_values`] for the slots with no value at all.
+/// An empty result means no unknown ids, no harmful blank overrides
+/// and no blank required text slots; it does *not* mean every slot
+/// was provided — see [`missing_placeholder_values`] for the slots
+/// with no value at all.
 pub fn validate_placeholder_values(
     spec: &TemplateSpec,
     values: &HashMap<String, String>,
@@ -2887,12 +3384,22 @@ pub fn validate_placeholder_values(
         .map(|id| format!("unknown placeholder id: {id}"))
         .collect();
     for slot in spec.text_slots {
-        let provided_blank = values
-            .get(slot.placeholder_id)
-            .is_some_and(|value| value.trim().is_empty());
-        if provided_blank && !slot.default_text.trim().is_empty() {
+        let provided = values.get(slot.placeholder_id);
+        let provided_blank =
+            provided.is_some_and(|value| value.trim().is_empty());
+        let default_blank = slot.default_text.trim().is_empty();
+        if provided_blank && !default_blank {
             problems.push(format!(
                 "placeholder '{}' has a blank value; its text clip will be skipped",
+                slot.placeholder_id
+            ));
+        } else if slot.required
+            && provided
+                .map(|value| value.trim().is_empty())
+                .unwrap_or(default_blank)
+        {
+            problems.push(format!(
+                "placeholder '{}' is required but has no value",
                 slot.placeholder_id
             ));
         }
@@ -2958,6 +3465,138 @@ mod tests {
             assert_eq!(template.placeholder_count, placeholders, "{id}");
             assert_eq!(template.category, category, "{id}");
             assert!(!template.description.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn builtin_fps_matches_web_frame_rate_for_every_template() {
+        // (id, fps) from each builtin's `settings.frameRate` in
+        // template-engine.ts: 30 on all nine (intro :61, tiktok :135,
+        // lower-third :212, slideshow :327, reel :487, shorts :602,
+        // quote :711, product :823, countdown :976).
+        let expected: [(&str, f64); 9] = [
+            ("builtin-youtube-intro", 30.0),
+            ("builtin-tiktok-promo", 30.0),
+            ("builtin-lower-third", 30.0),
+            ("builtin-slideshow", 30.0),
+            ("builtin-instagram-reel", 30.0),
+            ("builtin-youtube-shorts", 30.0),
+            ("builtin-quote-card", 30.0),
+            ("builtin-product-promo", 30.0),
+            ("builtin-countdown", 30.0),
+        ];
+        assert_eq!(expected.len(), BUILTIN_TEMPLATES.len());
+        for (template, &(id, fps)) in BUILTIN_TEMPLATES.iter().zip(expected.iter()) {
+            assert_eq!(template.id, id);
+            assert_eq!(template.fps, fps, "{id}");
+            assert_eq!(template.frame_rate(), fps, "{id}");
+            assert_eq!(summary_for(template).fps, fps, "{id}");
+        }
+    }
+
+    #[test]
+    fn builtin_required_flags_match_web_placeholders() {
+        // (id, canonical required flags, required total, required
+        // text, required media) from each builtin's web `placeholders`
+        // in template-engine.ts. Canonical order is media slots
+        // first, then text slots — the slideshow's web order.
+        let expected: [(&str, &[bool], usize, usize, usize); 9] = [
+            // channel-name required (:116)
+            ("builtin-youtube-intro", &[true], 1, 1, 0),
+            // cta-text required (:193)
+            ("builtin-tiktok-promo", &[true], 1, 1, 0),
+            // name required (:301), title optional (:308)
+            ("builtin-lower-third", &[true, false], 1, 1, 0),
+            // image-1..3 required (:459-461), image-4..5 optional
+            // (:462-463), caption optional (:468)
+            (
+                "builtin-slideshow",
+                &[true, true, true, false, false, false],
+                3,
+                0,
+                3,
+            ),
+            // hook-text required (:576), cta-text optional (:583)
+            ("builtin-instagram-reel", &[true, false], 1, 1, 0),
+            // title required (:685), subscribe-cta optional (:692)
+            ("builtin-youtube-shorts", &[true, false], 1, 1, 0),
+            // quote (:797) and author (:804) both required
+            ("builtin-quote-card", &[true, true], 2, 2, 0),
+            // headline (:943), price (:950), cta (:957) all required
+            ("builtin-product-promo", &[true, true, true], 3, 3, 0),
+            // event-name (:1090), event-date (:1097) required,
+            // swipe-cta optional (:1104)
+            ("builtin-countdown", &[true, true, false], 2, 2, 0),
+        ];
+        assert_eq!(expected.len(), BUILTIN_TEMPLATES.len());
+        for (template, &(id, flags, total, text, media)) in
+            BUILTIN_TEMPLATES.iter().zip(expected.iter())
+        {
+            assert_eq!(template.id, id);
+            assert_eq!(template_required_flags(template).as_slice(), flags, "{id}");
+            assert_eq!(template.required_slot_count(), total, "{id}");
+            assert_eq!(template_required_slot_count(template), total, "{id}");
+            assert_eq!(template.required_text_slot_count(), text, "{id}");
+            assert_eq!(template_required_text_slot_count(template), text, "{id}");
+            assert_eq!(template.required_media_slot_count(), media, "{id}");
+            assert_eq!(template_required_media_slot_count(template), media, "{id}");
+            // Canonical flags cover exactly the editable slots.
+            assert_eq!(flags.len(), template_slot_count(template), "{id}");
+            assert_eq!(flags.len(), template.placeholder_count, "{id}");
+        }
+    }
+
+    #[test]
+    fn slideshow_media_slots_preserve_image_kind_ids_labels_and_timing() {
+        // Web placeholders image-1..5 Photos 1-5 (:459-463) on the
+        // image track `track-images`, clips at 0/6/12/18/24s + 6s
+        // (:337-417).
+        let slideshow = spec("builtin-slideshow");
+        assert_eq!(slideshow.media_slots.len(), 5);
+        assert_eq!(slideshow.media_placeholder_count(), 5);
+        let ids: Vec<&str> = slideshow
+            .media_slots
+            .iter()
+            .map(|slot| slot.placeholder_id)
+            .collect();
+        assert_eq!(ids, ["image-1", "image-2", "image-3", "image-4", "image-5"]);
+        let labels: Vec<&str> = slideshow
+            .media_slots
+            .iter()
+            .map(|slot| slot.label)
+            .collect();
+        assert_eq!(labels, ["Photo 1", "Photo 2", "Photo 3", "Photo 4", "Photo 5"]);
+        let required: Vec<bool> = slideshow
+            .media_slots
+            .iter()
+            .map(|slot| slot.required)
+            .collect();
+        assert_eq!(required, [true, true, true, false, false]);
+        let timings: Vec<(f64, f64)> = slideshow
+            .media_slots
+            .iter()
+            .map(|slot| (slot.start_time, slot.duration))
+            .collect();
+        assert_eq!(
+            timings,
+            [(0.0, 6.0), (6.0, 6.0), (12.0, 6.0), (18.0, 6.0), (24.0, 6.0)]
+        );
+        for (index, slot) in slideshow.media_slots.iter().enumerate() {
+            // Image kind preserved, not collapsed to Video.
+            assert_eq!(slot.kind, TemplateMediaKind::Image, "{}", slot.placeholder_id);
+            assert_eq!(slot.kind.media_type(), model::MediaType::Image);
+            assert_eq!(slot.kind.track_type(), model::TrackType::Image);
+            assert_eq!(slot.kind.label(), "image");
+            assert_eq!(slideshow.media_kind_for(index), TemplateMediaKind::Image);
+        }
+        // Out-of-range indexes fall back to the legacy Video kind.
+        assert_eq!(slideshow.media_kind_for(5), TemplateMediaKind::Video);
+
+        // Every other builtin is all-text: no explicit media slots.
+        for template in BUILTIN_TEMPLATES.iter().filter(|t| t.id != "builtin-slideshow") {
+            assert!(template.media_slots.is_empty(), "{}", template.id);
+            assert_eq!(template.media_placeholder_count(), 0, "{}", template.id);
+            assert_eq!(template.media_kind_for(0), TemplateMediaKind::Video, "{}", template.id);
         }
     }
 
@@ -3721,6 +4360,7 @@ mod tests {
                     placeholder_id: "late",
                     label: "Late",
                     default_text: "Late",
+                    required: false,
                     start_time: 2.5,
                     duration: 4.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3729,6 +4369,7 @@ mod tests {
                     placeholder_id: "early",
                     label: "Early",
                     default_text: "Early",
+                    required: false,
                     start_time: 0.0,
                     duration: 1.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3758,6 +4399,7 @@ mod tests {
                     placeholder_id: "nan-start",
                     label: "NaN Start",
                     default_text: "x",
+                    required: false,
                     start_time: f64::NAN,
                     duration: 2.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3766,6 +4408,7 @@ mod tests {
                     placeholder_id: "neg-start",
                     label: "Negative Start",
                     default_text: "x",
+                    required: false,
                     start_time: -3.0,
                     duration: 4.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3774,6 +4417,7 @@ mod tests {
                     placeholder_id: "neg-duration",
                     label: "Negative Duration",
                     default_text: "x",
+                    required: false,
                     start_time: 3.0,
                     duration: -5.0,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3782,6 +4426,7 @@ mod tests {
                     placeholder_id: "inf-duration",
                     label: "Infinite Duration",
                     default_text: "x",
+                    required: false,
                     start_time: 2.0,
                     duration: f64::INFINITY,
                     position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3815,6 +4460,7 @@ mod tests {
                 placeholder_id: "late",
                 label: "Late",
                 default_text: "Late",
+                required: false,
                 start_time: 2.5,
                 duration: 4.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -3907,8 +4553,8 @@ mod tests {
 
     #[test]
     fn template_placeholder_ids_and_has_placeholder_match_builtin_slideshow() {
-        // The slideshow's six placeholders are five (id-less) photos
-        // plus one caption text slot.
+        // The slideshow's six placeholders are five photos (ids on
+        // `media_slots`) plus one caption text slot.
         let slideshow = spec("builtin-slideshow");
         assert_eq!(template_placeholder_ids(slideshow), vec!["caption"]);
         assert!(template_has_placeholder(slideshow, "caption"));
@@ -4410,7 +5056,9 @@ mod tests {
                 .find(|item| item.id == clip.media_id)
                 .expect("placeholder media item");
             assert_eq!(media.name, clip.label.as_deref().expect("label"));
-            assert_eq!(media.media_type, model::MediaType::Video);
+            // Slideshow photo slots keep their Image kind on the
+            // derived placeholder items (not collapsed to Video).
+            assert_eq!(media.media_type, model::MediaType::Image);
             assert_eq!(media.is_placeholder, Some(true));
             assert_eq!((media.metadata.width, media.metadata.height), (1920, 1080));
             assert_eq!(media.metadata.duration, 6.0);
@@ -4470,8 +5118,11 @@ mod tests {
         let audio_before = base.project.timeline.tracks[1].clone();
         let applied = apply_template(spec("builtin-tiktok-promo"), base);
 
-        // Settings other than width/height survive untouched.
-        assert_eq!(applied.project.settings.frame_rate, 24.0);
+        // Settings other than width/height/frame_rate survive
+        // untouched; the frame rate now comes from the template's
+        // stored fps (TikTok Promo: web settings.frameRate 30), not
+        // the base's 24.
+        assert_eq!(applied.project.settings.frame_rate, 30.0);
         assert_eq!(applied.project.settings.sample_rate, 44_100);
         assert_eq!(applied.project.settings.channels, 1);
 
@@ -4487,6 +5138,34 @@ mod tests {
         // field and the spec's colours are thumbnail gradient stops,
         // so the timeline background colour stays as the base had it.
         assert_eq!(applied.project.timeline.layout_background_color, None);
+    }
+
+    #[test]
+    fn apply_template_writes_template_fps_to_settings_and_media() {
+        // Every builtin carries web frameRate 30 over the base's 24.
+        for template in BUILTIN_TEMPLATES {
+            let applied = apply_template(template, base_project_file());
+            assert_eq!(applied.project.settings.frame_rate, 30.0, "{}", template.id);
+        }
+
+        // A custom fps wins, including in placeholder media metadata.
+        let mut custom = *spec("builtin-slideshow");
+        custom.fps = 25.0;
+        let applied = apply_template(&custom, base_project_file());
+        assert_eq!(applied.project.settings.frame_rate, 25.0);
+        assert_eq!(applied.project.media_library.items.len(), 5);
+        for item in &applied.project.media_library.items {
+            assert_eq!(item.metadata.frame_rate, 25.0, "{}", item.id);
+            assert_eq!(item.media_type, model::MediaType::Image, "{}", item.id);
+        }
+
+        // A non-finite or non-positive fps preserves the base rate.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut custom = *spec("builtin-slideshow");
+            custom.fps = bad;
+            let applied = apply_template(&custom, base_project_file());
+            assert_eq!(applied.project.settings.frame_rate, 24.0, "fps={bad}");
+        }
     }
 
     #[test]
@@ -4711,6 +5390,10 @@ mod tests {
     fn apply_template_no_copy_spec_keeps_placeholders_and_leaves_text_clips_untouched() {
         let mut no_copy = *spec("builtin-slideshow");
         no_copy.text_slots = &[];
+        // Clear the explicit photo slots too: with them present the
+        // explicit list (5) would be authoritative over the derived
+        // count this fixture exercises (2 - 0 = 2 media placeholders).
+        no_copy.media_slots = &[];
         no_copy.placeholder_count = 2;
 
         // On a fresh base: placeholders only, `textClips` stays absent.
@@ -4788,6 +5471,7 @@ mod tests {
             placeholder_id: "blank",
             label: "Blank",
             default_text: "   ",
+            required: false,
             start_time: 0.0,
             duration: 1.0,
             position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -4857,8 +5541,11 @@ mod tests {
                 .find(|item| item.id == clip.media_id)
                 .expect("placeholder media item");
             assert_eq!(media.name, clip.label.as_deref().expect("label"));
+            // Photo slots keep their Image kind on the appended items.
+            assert_eq!(media.media_type, model::MediaType::Image);
             assert_eq!((media.metadata.width, media.metadata.height), (1920, 1080));
-            // Target settings preserved for the media metadata.
+            // Target settings preserved for the media metadata (the
+            // append path does not overwrite settings with template fps).
             assert_eq!(media.metadata.frame_rate, 24.0);
         }
         assert_eq!(project.media_library.items.len(), 5);
@@ -5324,16 +6011,19 @@ mod tests {
             0
         );
 
-        // Slots carry no `required` flag, so a blank/absent value is
-        // only a problem when it overrides a non-blank default: a
-        // slot whose authored default is already blank is never
-        // flagged, whether the value is provided blank or absent.
+        // An optional (`required: false`) slot whose authored default
+        // is already blank is never flagged, whether the value is
+        // provided blank or absent: a blank/absent value is only a
+        // problem when it overrides a non-blank default (or, for a
+        // required slot, leaves the resolved copy blank — see
+        // `validate_placeholder_values_flags_blank_required_slot`).
         let mut custom = *spec;
         custom.text_slots = Box::leak(
             Vec::from([TemplateTextSlot {
                 placeholder_id: "tagline",
                 label: "Tagline",
                 default_text: "",
+                required: false,
                 start_time: 0.0,
                 duration: 1.0,
                 position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -5348,6 +6038,118 @@ mod tests {
             .is_empty()
         );
         assert!(validate_placeholder_values(&custom, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn validate_template_slots_table_names_first_blank_required() {
+        // Lower Third: name required, title optional.
+        let lower = spec("builtin-lower-third");
+        assert_eq!(validate_template_slots(lower, &[true, true]), Ok(()));
+        assert_eq!(validate_template_slots(lower, &[true, false]), Ok(()));
+        // Entries past the slot count are ignored.
+        assert_eq!(validate_template_slots(lower, &[true, false, false]), Ok(()));
+        let name_err = "missing required placeholder 'name' (Name) for template 'builtin-lower-third'";
+        assert_eq!(validate_template_slots(lower, &[false, true]), Err(name_err.to_string()));
+        // A short slice treats the missing tail as blank.
+        assert_eq!(validate_template_slots(lower, &[false]), Err(name_err.to_string()));
+        assert_eq!(validate_template_slots(lower, &[]), Err(name_err.to_string()));
+
+        // Slideshow canonical order: image-1..5 (Photos 1-3 required,
+        // 4-5 optional) then caption (optional).
+        let slideshow = spec("builtin-slideshow");
+        assert_eq!(
+            validate_template_slots(slideshow, &[true, true, true, false, false, false]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_template_slots(slideshow, &[true, true, true, true, true, true]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_template_slots(slideshow, &[true, false, true, true, true, true]),
+            Err("missing required placeholder 'image-2' (Photo 2) for template 'builtin-slideshow'".to_string())
+        );
+        assert_eq!(
+            validate_template_slots(slideshow, &[false, true, true, true, true, true]),
+            Err("missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'".to_string())
+        );
+        // A text-only-length slice leaves the media slots blank.
+        assert_eq!(
+            validate_template_slots(slideshow, &[true]),
+            Err("missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'".to_string())
+        );
+
+        // Single-slot and later-slot refusals name that slot.
+        assert_eq!(
+            validate_template_slots(spec("builtin-youtube-intro"), &[false]),
+            Err("missing required placeholder 'channel-name' (Channel Name) for template 'builtin-youtube-intro'".to_string())
+        );
+        assert_eq!(
+            validate_template_slots(spec("builtin-quote-card"), &[true, false]),
+            Err("missing required placeholder 'author' (Author) for template 'builtin-quote-card'".to_string())
+        );
+        assert_eq!(
+            validate_template_slots(spec("builtin-countdown"), &[true, false, true]),
+            Err("missing required placeholder 'event-date' (Date) for template 'builtin-countdown'".to_string())
+        );
+        assert_eq!(
+            validate_template_slots(spec("builtin-product-promo"), &[true, true, false]),
+            Err("missing required placeholder 'cta' (Call to Action) for template 'builtin-product-promo'".to_string())
+        );
+        // All-required-filled passes for every builtin, and a fully
+        // blank map always refuses at the first required slot.
+        for template in BUILTIN_TEMPLATES {
+            let filled = vec![true; template_slot_count(template)];
+            assert_eq!(validate_template_slots(template, &filled), Ok(()), "{}", template.id);
+            let blank = vec![false; template_slot_count(template)];
+            assert!(validate_template_slots(template, &blank).is_err(), "{}", template.id);
+        }
+
+        // Legacy derived media slots (no explicit media_slots) carry
+        // no required data and never refuse.
+        let mut legacy = *spec("builtin-slideshow");
+        legacy.media_slots = &[];
+        legacy.text_slots = &[];
+        legacy.placeholder_count = 2;
+        assert_eq!(validate_template_slots(&legacy, &[]), Ok(()));
+    }
+
+    #[test]
+    fn validate_placeholder_values_flags_blank_required_slot() {
+        // A required slot with a blank default has no resolved value
+        // when absent or provided blank: flagged by name, once.
+        let mut custom = *spec("builtin-lower-third");
+        custom.text_slots = Box::leak(
+            Vec::from([TemplateTextSlot {
+                placeholder_id: "tagline",
+                label: "Tagline",
+                default_text: "",
+                required: true,
+                start_time: 0.0,
+                duration: 1.0,
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+            }])
+            .into_boxed_slice(),
+        );
+        let expected = ["placeholder 'tagline' is required but has no value"];
+        assert_eq!(validate_placeholder_values(&custom, &HashMap::new()), expected);
+        assert_eq!(
+            validate_placeholder_values(
+                &custom,
+                &HashMap::from([("tagline".to_string(), "  ".to_string())]),
+            ),
+            expected
+        );
+        assert!(validate_placeholder_values(
+            &custom,
+            &HashMap::from([("tagline".to_string(), "hi".to_string())]),
+        )
+        .is_empty());
+
+        // A required slot with a non-blank default is fine when
+        // absent (the default fills it, as on the web): Lower
+        // Third's `name` is required with default "John Smith".
+        assert!(validate_placeholder_values(spec("builtin-lower-third"), &HashMap::new()).is_empty());
     }
 
     #[test]

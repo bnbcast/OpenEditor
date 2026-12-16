@@ -1157,7 +1157,9 @@ impl From<TemplatesAction> for WelcomeAction {
 /// Unknown (future) templates fall back by gallery category:
 /// TikTok/Instagram are vertical, everything else horizontal.
 pub fn new_project_spec_for_template(template: &TemplateSpec) -> NewProjectSpec {
-    match template.id {
+    // T2916: carry the template's stored fps (presets hardcode 30;
+    // a future non-30 template must not lie in the status line).
+    let spec = match template.id {
         "builtin-quote-card" => NewProjectSpec::square(),
         "builtin-tiktok-promo"
         | "builtin-instagram-reel"
@@ -1175,7 +1177,8 @@ pub fn new_project_spec_for_template(template: &TemplateSpec) -> NewProjectSpec 
             | templates::TemplateCategory::General
             | templates::TemplateCategory::All => NewProjectSpec::horizontal(),
         },
-    }
+    };
+    spec.with_fps(template.fps)
 }
 
 /// The [`NewProjectSpec`] for the built-in template with `id` (see

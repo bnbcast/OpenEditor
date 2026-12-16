@@ -406,6 +406,10 @@ fn next_tick_delay(interval: Duration) -> Duration {
     }
 }
 
+/// Shared snapshot slot republishing the worker's private state to
+/// [`AutosaveWorkerHandle::state_snapshot`] callers.
+type SharedAutosaveState = Arc<Mutex<AutosaveState>>;
+
 /// Lock the shared snapshot slot, recovering the inner state if a holder
 /// panicked while holding it (a poisoned snapshot must not wedge the
 /// worker or `state_snapshot` callers).
@@ -437,6 +441,11 @@ enum WorkerSaveMark {
     /// clear dirty only, keeping `last_saved`.
     ClearPending,
 }
+
+/// Shared single-slot manual-save queue between
+/// [`AutosaveWorkerHandle`] and the worker thread (latest queued
+/// [`WorkerSaveMark`] wins; see [`lock_save_mark`]).
+type WorkerSaveMarkSlot = Arc<Mutex<Option<WorkerSaveMark>>>;
 
 /// Lock the shared save-mark slot, recovering the inner value if a
 /// holder panicked while holding it (same rationale as [`lock_state`]).
@@ -492,12 +501,12 @@ pub struct AutosaveWorkerHandle {
     /// [`clear_pending`](Self::clear_pending) under the slot lock
     /// together with clearing `dirty`; taken by the worker at the top
     /// of each poll, before it re-mirrors `dirty`.
-    save_mark: Arc<Mutex<Option<WorkerSaveMark>>>,
+    save_mark: WorkerSaveMarkSlot,
     /// Latest published copy of the worker's private state, for
     /// [`state_snapshot`](Self::state_snapshot). `AutosaveState` is
     /// `Clone`+`Copy`, so snapshotting is a plain clone of this slot —
     /// no separate snapshot type is needed.
-    shared_state: Arc<Mutex<AutosaveState>>,
+    shared_state: SharedAutosaveState,
 }
 
 impl AutosaveWorkerHandle {
@@ -709,14 +718,14 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(false));
     let enabled = Arc::new(AtomicBool::new(true));
-    let save_mark: Arc<Mutex<Option<WorkerSaveMark>>> = Arc::new(Mutex::new(None));
+    let save_mark: WorkerSaveMarkSlot = Arc::new(Mutex::new(None));
     let initial_state = AutosaveState {
         last_saved: 0,
         dirty: false,
         enabled: true,
         interval_sec: worker_interval_sec(interval_ms),
     };
-    let shared_state = Arc::new(Mutex::new(initial_state));
+    let shared_state: SharedAutosaveState = Arc::new(Mutex::new(initial_state));
 
     let thread_stop = Arc::clone(&stop);
     let thread_dirty = Arc::clone(&dirty);
@@ -1022,8 +1031,7 @@ pub fn write_autosave_value(
 /// [`recovery_decision`] for the open-time prompt decision.
 pub fn autosave_exists(project_path: &Path) -> bool {
     std::fs::metadata(project_io::autosave_path_for(project_path))
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
+        .is_ok_and(|metadata| metadata.is_file())
 }
 
 #[cfg(test)]
@@ -1817,6 +1825,9 @@ mod tests {
         );
     }
 
+    /// One `(input, clamped)` row of the interval-clamp table.
+    type ClampIntervalCase = (i64, i64);
+
     #[test]
     fn clamp_autosave_interval_sec_table() {
         assert_eq!(AUTOSAVE_INTERVAL_MIN_SEC, 60);
@@ -1830,7 +1841,7 @@ mod tests {
         // (input, clamped): below/at/above both bounds, negatives,
         // zero, and values far past either end (i64 extremes included
         // so no arithmetic on the input can overflow).
-        let cases: &[(i64, i64)] = &[
+        let cases: &[ClampIntervalCase] = &[
             (i64::MIN, 60),
             (-3_600, 60),
             (-1, 60),
@@ -1855,11 +1866,15 @@ mod tests {
         }
     }
 
+    /// One `(input, expected)` duration-pair row for the sanitize
+    /// and next-tick-delay tables.
+    type DurationCase = (Duration, Duration);
+
     #[test]
     fn sanitize_and_next_tick_delay_are_pure_and_bounded() {
         // Sanitization (settings path): zero/tiny -> 60s minimum,
         // huge -> 1800s maximum, in-range whole seconds unchanged.
-        let sanitize_cases: &[(Duration, Duration)] = &[
+        let sanitize_cases: &[DurationCase] = &[
             (Duration::ZERO, Duration::from_secs(60)),
             (Duration::from_millis(100), Duration::from_secs(60)),
             (Duration::from_secs(59), Duration::from_secs(60)),
@@ -1886,7 +1901,7 @@ mod tests {
         // This pure table replaces a timing test, which would have to
         // wait out a real clamped (>= 60s) interval.
         let poll = Duration::from_millis(WORKER_POLL_MS);
-        let tick_cases: &[(Duration, Duration)] = &[
+        let tick_cases: &[DurationCase] = &[
             (Duration::ZERO, poll),
             (Duration::from_millis(50), Duration::from_millis(50)),
             (Duration::from_millis(100), poll),

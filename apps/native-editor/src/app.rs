@@ -8346,6 +8346,132 @@ pub(crate) fn apply_drift_models(
     applied
 }
 
+/// One pre-create preview entry for [`multicam_drift_display`]
+/// (T2920): an angle's display name and media duration plus its
+/// measured lag model ([`crate::multicam::MulticamDriftModel`],
+/// `b - a`), or `None` for the sync reference / an unmeasured
+/// angle (the `run_multicam_audio_attempt` outcome shape, whose
+/// reference entry is always `None`). No current dialog state
+/// stores these: `MulticamCreateDialogState` drafts carry no
+/// drift fields and `MulticamAnalysisPending` snapshots create
+/// inputs, not results — the worker result is consumed by
+/// `poll_multicam_audio_analysis` to finish the create (closing
+/// the window). This entry type is the seam a future
+/// stored-preview slice fills.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // constructed by the decision-table tests until a state slice stores preview models
+pub(crate) struct MulticamDriftPreviewAngle {
+    pub name: String,
+    pub duration: f64,
+    pub model: Option<crate::multicam::MulticamDriftModel>,
+}
+
+/// What `multicam_source_window` renders for drift (T2920),
+/// decided purely by [`multicam_drift_display`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MulticamDriftDisplay {
+    /// Post-create: the dialog was opened on an existing source
+    /// whose angles carry stored drift. Rows are
+    /// `crate::multicam::drift_table_rows` verbatim (stored
+    /// offset-convention `a - b` values; name / intercept / rate /
+    /// end), and `worst` is the `format_drift_summary` one-liner
+    /// for `worst_drift_angle` (`None` when every drifting angle
+    /// is non-finite and so unrankable).
+    Stored {
+        rows: Vec<crate::multicam::DriftTableRow>,
+        worst: Option<String>,
+    },
+    /// Pre-create: pending `MulticamDriftModel` results exist
+    /// before any source is created. Rows are synthesised by
+    /// negating each lag (`b - a` → stored `a - b`, the
+    /// `apply_drift_analysis` conversion) and carry a
+    /// `"(preview)"` name suffix; `None` references and models
+    /// `apply_drift_analysis` would refuse produce no row.
+    Preview {
+        rows: Vec<crate::multicam::DriftTableRow>,
+    },
+    /// A drift data source was present at render (a stored
+    /// source, or an analysed-models slice) but held no usable
+    /// drift: the window renders the honest empty line
+    /// "Drift measured after sync analysis" and nothing else.
+    Empty,
+    /// Neither input was present: the window renders no drift
+    /// section at all. This is the create dialog's current
+    /// shape (see [`MulticamDriftPreviewAngle`]).
+    Hidden,
+}
+
+/// Decide which drift rows `multicam_source_window` renders
+/// (T2920) from the two possible state inputs. Pure.
+///
+/// Precedence: a stored source with any non-zero drift field
+/// wins (authoritative, post-create); otherwise usable preview
+/// models render as `(preview)` rows; otherwise `Empty` when
+/// either input was present (`Some`) but empty, all-zero, or
+/// unusable, and `Hidden` only when both are `None`. A stored
+/// slice whose drift fields are all zero — including `-0.0` —
+/// counts as present-but-no-drift, not as a stored table (an
+/// all-zero `worst_drift_angle` tie would otherwise highlight
+/// the first angle dishonestly). Preview usability mirrors
+/// `apply_drift_analysis`'s refusals (finite intercept/slope,
+/// finite confidence `> 0`) so a preview row can never promise
+/// values the create tail would refuse to store.
+pub(crate) fn multicam_drift_display(
+    stored_angles: Option<&[crate::multicam::MulticamAngle]>,
+    preview_angles: Option<&[MulticamDriftPreviewAngle]>,
+) -> MulticamDriftDisplay {
+    if let Some(angles) = stored_angles {
+        let has_drift = angles.iter().any(|angle| {
+            angle.drift_intercept_seconds != 0.0 || angle.drift_seconds_per_second != 0.0
+        });
+        if has_drift {
+            return MulticamDriftDisplay::Stored {
+                rows: crate::multicam::drift_table_rows(angles),
+                worst: crate::multicam::worst_drift_angle(angles)
+                    .map(crate::multicam::format_drift_summary),
+            };
+        }
+    }
+    if let Some(previews) = preview_angles {
+        let synthesised: Vec<crate::multicam::MulticamAngle> = previews
+            .iter()
+            .filter_map(|preview| {
+                let model = preview.model.as_ref()?;
+                if !model.intercept_seconds.is_finite()
+                    || !model.seconds_per_second.is_finite()
+                    || !model.confidence.is_finite()
+                    || model.confidence <= 0.0
+                {
+                    return None;
+                }
+                Some(crate::multicam::MulticamAngle {
+                    id: preview.name.clone(),
+                    name: preview.name.clone(),
+                    media_id: String::new(),
+                    offset: 0.0,
+                    drift_intercept_seconds: -model.intercept_seconds,
+                    drift_seconds_per_second: -model.seconds_per_second,
+                    duration: preview.duration,
+                    color: String::new(),
+                    extra: BTreeMap::new(),
+                })
+            })
+            .collect();
+        if !synthesised.is_empty() {
+            let mut rows = crate::multicam::drift_table_rows(&synthesised);
+            for row in &mut rows {
+                row.angle_name = format!("{} (preview)", row.angle_name);
+            }
+            return MulticamDriftDisplay::Preview { rows };
+        }
+    }
+    if stored_angles.is_some() || preview_angles.is_some() {
+        MulticamDriftDisplay::Empty
+    } else {
+        MulticamDriftDisplay::Hidden
+    }
+}
+
 /// Shared create-tail mapping for both create flows (T2525):
 /// per-angle `NewMulticamAngle`s from parallel media/angle-id/
 /// offset slices (callers build equal lengths; zip truncates to
@@ -20125,7 +20251,13 @@ impl NativeEditorApp {
     /// analysis is pending the window shows "Analyzing audio…",
     /// disables Create (single-flight), and its Cancel button
     /// cancels the analysis (drafts intact) instead of closing;
-    /// closing the window itself cancels likewise.
+    /// closing the window itself cancels likewise. T2920 drift
+    /// display: after the per-angle rows the window renders the
+    /// [`multicam_drift_display`] decision (stored rows + worst
+    /// line, `(preview)` rows, or the present-but-empty honest
+    /// line) — with today's create-only shapes neither input can
+    /// be present at render, so it decides `Hidden` (see the
+    /// pre-window comment below).
     fn multicam_source_window(&mut self, ctx: &egui::Context) {
         if !self.multicam_source_open {
             return;
@@ -20135,6 +20267,19 @@ impl NativeEditorApp {
             .len()
             .min(crate::multicam::MAX_MULTICAM_ANGLES)
             .max(2);
+        // T2920 drift-section inputs: neither can be present at
+        // render with today's dialog shapes — this window is
+        // create-only (never opened on an existing
+        // `MulticamSource`), `MulticamCreateDialogState` drafts
+        // carry no drift fields or analysed-models slot, and
+        // `MulticamAnalysisPending` snapshots the create inputs,
+        // not worker results (the poll consumes the result to
+        // finish the create and close this window). So the
+        // decision is `Hidden` and no drift section renders; a
+        // future state slice storing preview models (or opening
+        // the dialog on a source) only has to pass `Some(..)`
+        // here — see `multicam_drift_display`.
+        let drift_display = multicam_drift_display(None, None);
         let mut open = self.multicam_source_open;
         let mut create_requested = false;
         let mut cancel_requested = false;
@@ -20255,6 +20400,46 @@ impl NativeEditorApp {
                 }
                 if let Some(index) = remove_requested {
                     self.multicam_create_dialog.remove_angle(index);
+                }
+                // T2920: drift rows after the per-angle rows (the
+                // T2880 insertion boundary). Stored/preview rows
+                // read name · intercept · rate · end (ms / ms/s,
+                // stored-convention signs); `Empty` is the honest
+                // present-but-no-drift line. With the current
+                // create-only dialog shapes this decides `Hidden`
+                // (see the pre-window comment), so nothing renders.
+                let (drift_rows, drift_worst): (
+                    &[crate::multicam::DriftTableRow],
+                    Option<&str>,
+                ) = match &drift_display {
+                    MulticamDriftDisplay::Stored { rows, worst } => {
+                        (rows, worst.as_deref())
+                    }
+                    MulticamDriftDisplay::Preview { rows } => (rows, None),
+                    MulticamDriftDisplay::Empty | MulticamDriftDisplay::Hidden => {
+                        (&[], None)
+                    }
+                };
+                if !drift_rows.is_empty() {
+                    ui.separator();
+                    ui.label("Drift");
+                    for row in drift_rows {
+                        ui.label(format!(
+                            "{} · {} · {} · {}",
+                            row.angle_name,
+                            row.intercept_ms,
+                            row.rate_ms_per_s,
+                            row.end_offset_ms
+                        ));
+                    }
+                    if let Some(worst) = drift_worst {
+                        ui.label(egui::RichText::new(worst).weak());
+                    }
+                } else if matches!(drift_display, MulticamDriftDisplay::Empty) {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Drift measured after sync analysis").weak(),
+                    );
                 }
                 if ui
                     .add_enabled(
@@ -56593,6 +56778,139 @@ mod tests {
         assert_eq!(
             app.multicam_create_dialog,
             MulticamCreateDialogState::default()
+        );
+    }
+
+    #[test]
+    fn multicam_drift_display_decides_rows_from_state_inputs() {
+        // T2920 pure decision table for the drift section after
+        // the per-angle rows: stored drift wins (rows verbatim +
+        // worst summary), usable preview lags negate b-a -> a-b
+        // with a "(preview)" suffix, present-but-empty/unusable
+        // inputs decide the honest `Empty` line, and only
+        // both-absent (the current create-dialog shapes) hides.
+        fn angle(
+            name: &str,
+            intercept: f64,
+            slope: f64,
+            duration: f64,
+        ) -> crate::multicam::MulticamAngle {
+            crate::multicam::MulticamAngle {
+                id: format!("id-{name}"),
+                name: name.to_string(),
+                media_id: "media-x".to_string(),
+                offset: 0.0,
+                drift_intercept_seconds: intercept,
+                drift_seconds_per_second: slope,
+                duration,
+                color: "#ef4444".to_string(),
+                extra: BTreeMap::new(),
+            }
+        }
+        fn model(
+            intercept_seconds: f64,
+            seconds_per_second: f64,
+            confidence: f64,
+        ) -> crate::multicam::MulticamDriftModel {
+            crate::multicam::MulticamDriftModel {
+                intercept_seconds,
+                seconds_per_second,
+                parts_per_million: seconds_per_second * 1_000_000.0,
+                confidence,
+                observations: Vec::new(),
+            }
+        }
+        fn preview(
+            name: &str,
+            duration: f64,
+            model: Option<crate::multicam::MulticamDriftModel>,
+        ) -> MulticamDriftPreviewAngle {
+            MulticamDriftPreviewAngle {
+                name: name.to_string(),
+                duration,
+                model,
+            }
+        }
+
+        let drifted = angle("Cam 2", -0.1, -0.00005, 3600.0);
+        let stored = vec![angle("Cam 1", 0.0, 0.0, 20.0), drifted];
+        // Reference `None` first, then a lag model (+0.1 s growing
+        // +50 ppm): the preview must negate it to the stored
+        // convention (-100.0 ms / -0.050 ms/s / -280.0 ms at end).
+        let usable_preview = vec![
+            preview("Cam 1", 20.0, None),
+            preview("Cam 2", 3600.0, Some(model(0.1, 0.00005, 0.9))),
+        ];
+        let preview_expected = MulticamDriftDisplay::Preview {
+            rows: vec![crate::multicam::DriftTableRow {
+                angle_name: "Cam 2 (preview)".to_string(),
+                intercept_ms: "-100.0 ms".to_string(),
+                rate_ms_per_s: "-0.050 ms/s".to_string(),
+                end_offset_ms: "-280.0 ms".to_string(),
+            }],
+        };
+
+        // Neither input present: the current create-dialog shapes.
+        assert_eq!(
+            multicam_drift_display(None, None),
+            MulticamDriftDisplay::Hidden
+        );
+        // Stored drift wins over preview; worst is the summary
+        // one-liner for the largest reached correction.
+        assert_eq!(
+            multicam_drift_display(Some(&stored), Some(&usable_preview)),
+            MulticamDriftDisplay::Stored {
+                rows: crate::multicam::drift_table_rows(&stored),
+                worst: Some(
+                    "Cam 2: -100.0 ms at start, -0.050 ms/s, -280.0 ms at end".to_string()
+                ),
+            }
+        );
+        // Preview alone: reference skipped, lag negated, suffixed.
+        assert_eq!(
+            multicam_drift_display(None, Some(&usable_preview)),
+            preview_expected.clone()
+        );
+        // All-zero stored drift (incl. -0.0) is present-but-no-drift:
+        // falls through to preview, else `Empty` — never a stored
+        // table highlighting the first angle on a zero tie.
+        let zero_stored = vec![angle("Cam 1", -0.0, -0.0, 20.0)];
+        assert_eq!(
+            multicam_drift_display(Some(&zero_stored), Some(&usable_preview)),
+            preview_expected
+        );
+        assert_eq!(
+            multicam_drift_display(Some(&zero_stored), None),
+            MulticamDriftDisplay::Empty
+        );
+        // Present-but-empty inputs decide `Empty`, not `Hidden`.
+        assert_eq!(
+            multicam_drift_display(Some(&[]), None),
+            MulticamDriftDisplay::Empty
+        );
+        assert_eq!(
+            multicam_drift_display(None, Some(&[])),
+            MulticamDriftDisplay::Empty
+        );
+        // Unusable preview models mirror `apply_drift_analysis`
+        // refusals (zero confidence, non-finite intercept).
+        let unusable_preview = vec![
+            preview("Cam 2", 3600.0, Some(model(0.1, 0.00005, 0.0))),
+            preview("Cam 3", 3600.0, Some(model(f64::NAN, 0.0, 0.9))),
+        ];
+        assert_eq!(
+            multicam_drift_display(None, Some(&unusable_preview)),
+            MulticamDriftDisplay::Empty
+        );
+        // Non-finite stored drift still renders its (sanitised)
+        // rows, with no rankable worst angle.
+        let nan_stored = vec![angle("Cam 9", f64::NAN, 0.0, 10.0)];
+        assert_eq!(
+            multicam_drift_display(Some(&nan_stored), None),
+            MulticamDriftDisplay::Stored {
+                rows: crate::multicam::drift_table_rows(&nan_stored),
+                worst: None,
+            }
         );
     }
 

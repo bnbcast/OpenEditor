@@ -55,6 +55,24 @@
 //! `keySource`, which has no web default and stays absent (=
 //! unkeyed); no known kind seeds empty `params`.
 //!
+//! Parameter editors (T2921, closing the T2887 audit's 0/81 editable
+//! gap): each *enabled* row expands to one control per param in the
+//! kind's spec table ([`rack_effect_param_specs`] — the 81 web
+//! `RackParamSpec` / `RepairParamSpec` / `CreativeParamSpec` entries
+//! from the three definition files above, with labels, ranges, steps
+//! and units). Sliders are [`egui::DragValue`]s over the spec range,
+//! `options` params (distortion / channel-map modes) and the
+//! `noiseReduction.focus` string are combo boxes, `toggle` params are
+//! checkboxes over their 0/1 values, and the compressor `keySource`
+//! string is a text field. Reads/writes go through
+//! [`AudioRackEffectView::param_f64`] / [`AudioRackEffectView::set_param_f64`]
+//! (clamp to the spec range, discrete params rounded — the web
+//! `sanitize*Params` rules, via the same clamp/fallback core as
+//! `rack_param_f64`); a no-click render writes nothing, so sparse or
+//! out-of-spec stored params are carried faithfully until edited.
+//! Unknown kinds have no spec table and keep their params verbatim
+//! with no invented controls.
+//!
 //! Wire-up in the app crate: hold an [`AudioRackPanelState`] (seeded
 //! with [`AudioRackPanelState::from_model`] from a track's
 //! `audio_rack` or the timeline's `master_audio_rack`), call
@@ -306,8 +324,11 @@ pub fn effect_kind_label(wire: &str) -> String {
 /// verbatim even when unknown); `enabled` is the single stored
 /// toggle and is exactly `!model.bypassed` — see
 /// [`Self::is_bypassed`] / [`Self::set_bypassed`]. `params` is cloned
-/// from the model and carried back unchanged (no per-kind parameter
-/// editing in this prototype).
+/// from the model; the panel edits it per-param through the spec
+/// accessors ([`Self::param_f64`] / [`Self::set_param_f64`] and the
+/// string-param helpers), which sanitize on write, while entries the
+/// panel never touches (unknown keys, unknown kinds) carry back
+/// verbatim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioRackEffectView {
     /// Effect slot id (`model::AudioRackEffect.id`).
@@ -431,6 +452,179 @@ impl AudioRackEffectView {
     /// [`Self::toggle_enabled`], named for the bypass control.
     pub fn toggle_bypass(&mut self) {
         self.toggle_enabled();
+    }
+
+    // --- param accessors (spec-driven panel editors, T2921) ----------------
+    //
+    // Reads sanitize on the fly (the `rack_param_f64` clamp/fallback
+    // core, plus discrete rounding); writes store only the sanitized
+    // value ([`RackParamSpec::sanitize`]). Neither touches any other
+    // param, the enabled toggle, or unknown entries in `params`.
+
+    /// The numeric spec for param `key` on this effect's kind, or
+    /// `None` for unknown kinds / keys / string params. Pure.
+    pub fn param_spec(&self, key: &str) -> Option<&'static RackParamSpec> {
+        self.known_kind()
+            .and_then(|kind| rack_effect_param_spec(kind, key))
+    }
+
+    /// Sanitized numeric value of `spec`'s param: a stored bool
+    /// counts as 1/0 (web repair/creative sanitizers), a stored
+    /// finite number clamps into the spec range via
+    /// `rack_param_f64`, discrete params round, and a missing /
+    /// non-numeric / non-finite stored value falls back to the spec
+    /// default — never writing anything back. Pure read.
+    pub fn param_f64(&self, spec: &RackParamSpec) -> f64 {
+        match self.params.get(spec.key) {
+            Some(Value::Bool(on)) => spec.sanitize(if *on { 1.0 } else { 0.0 }),
+            Some(_) => {
+                let clamped = rack_param_f64(
+                    &self.params,
+                    spec.key,
+                    spec.default,
+                    spec.min,
+                    spec.max,
+                );
+                // `rack_param_f64` already fell back to the default
+                // for non-finite/non-numeric stores; discrete params
+                // additionally round (web creative sanitize).
+                if spec.is_discrete() {
+                    clamped.round().clamp(spec.min, spec.max)
+                } else {
+                    clamped
+                }
+            }
+            None => spec.sanitize(spec.default),
+        }
+    }
+
+    /// Store `value` for `spec`'s param after
+    /// [`RackParamSpec::sanitize`] (finite-or-default, clamped,
+    /// discrete rounded). Whole numbers store as integers, matching
+    /// the seeded defaults' shape. Returns the sanitized value
+    /// stored, so callers/tests can compare without re-reading.
+    pub fn set_param_f64(&mut self, spec: &RackParamSpec, value: f64) -> f64 {
+        let sanitized = spec.sanitize(value);
+        self.params
+            .insert(spec.key.to_string(), rack_param_json_value(sanitized));
+        sanitized
+    }
+
+    /// Checkbox state of a toggle param (`param_f64 != 0.0`).
+    pub fn param_bool(&self, spec: &RackParamSpec) -> bool {
+        self.param_f64(spec) != 0.0
+    }
+
+    /// Store a toggle param as 1 (on) / 0 (off), sanitized like
+    /// [`Self::set_param_f64`]. Returns the stored value's bool.
+    pub fn set_param_bool(&mut self, spec: &RackParamSpec, on: bool) -> bool {
+        self.set_param_f64(spec, if on { 1.0 } else { 0.0 }) != 0.0
+    }
+
+    /// Combo-box index of a select param: the sanitized value
+    /// rounded and clamped into `0..options.len()`
+    /// (0 for a spec without options). Pure read.
+    pub fn param_index(&self, spec: &RackParamSpec) -> usize {
+        if spec.options.is_empty() {
+            return 0;
+        }
+        (self.param_f64(spec).round() as usize).min(spec.options.len() - 1)
+    }
+
+    /// Store a select param by combo-box index (sanitized like
+    /// [`Self::set_param_f64`]; an out-of-range index clamps).
+    /// Returns the index actually stored.
+    pub fn set_param_index(&mut self, spec: &RackParamSpec, index: usize) -> usize {
+        self.set_param_f64(spec, index as f64);
+        self.param_index(spec)
+    }
+
+    /// Raw stored string for `key` (empty when absent or not a
+    /// string). This is the *draft* text for string params: the
+    /// panel's text field writes it per keystroke via
+    /// [`Self::set_param_text`], so an in-progress value such as
+    /// `"track:"` round-trips while typing even though it is not yet
+    /// a valid sidechain key (see [`Self::key_source`] for the
+    /// sanitized read). Pure.
+    pub fn param_text(&self, key: &str) -> String {
+        self.params
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Store draft text for a string param verbatim; empty text
+    /// removes the entry (absent = the web default: unkeyed for
+    /// `keySource`). Sanitized reads ([`Self::key_source`],
+    /// [`Self::noise_focus`]) interpret the draft; committed writes
+    /// that must satisfy the web rules up front use
+    /// [`Self::set_key_source`] / [`Self::set_noise_focus`].
+    pub fn set_param_text(&mut self, key: &str, text: &str) {
+        if text.is_empty() {
+            self.params.remove(key);
+        } else {
+            self.params
+                .insert(key.to_string(), serde_json::json!(text));
+        }
+    }
+
+    /// Sanitized noise-reduction focus: the stored string when it is
+    /// one of [`NOISE_REDUCTION_FOCUS_OPTIONS`], else the web
+    /// default `"balanced"` (web sanitize semantics). Pure read;
+    /// never writes back.
+    pub fn noise_focus(&self) -> &'static str {
+        let stored = self.param_text(NOISE_REDUCTION_FOCUS_PARAM);
+        NOISE_REDUCTION_FOCUS_OPTIONS
+            .iter()
+            .copied()
+            .find(|option| *option == stored)
+            .unwrap_or(NOISE_REDUCTION_FOCUS_DEFAULT)
+    }
+
+    /// Store a noise-reduction focus string, accepting only the
+    /// web-valid options (anything else leaves `params` untouched).
+    /// Returns whether the value was stored.
+    pub fn set_noise_focus(&mut self, focus: &str) -> bool {
+        if NOISE_REDUCTION_FOCUS_OPTIONS.contains(&focus) {
+            self.set_param_text(NOISE_REDUCTION_FOCUS_PARAM, focus);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sanitized compressor sidechain key: `Some(text)` only when
+    /// the stored `keySource` draft is web-valid
+    /// ([`is_valid_rack_key_source`]), else `None` (unkeyed — the
+    /// web sanitizer drops an invalid/absent key). Pure read.
+    pub fn key_source(&self) -> Option<String> {
+        let stored = self.param_text(KEY_SOURCE_PARAM);
+        if is_valid_rack_key_source(&stored) {
+            Some(stored)
+        } else {
+            None
+        }
+    }
+
+    /// Store a compressor sidechain key under the web sanitize
+    /// rules (parseable `"track:<id>"` / `"bus:<id>"`, ≤160 chars):
+    /// a valid key is stored, empty text removes the entry
+    /// (unkeyed), and any other text is rejected leaving `params`
+    /// untouched. Returns whether the write was accepted. (The
+    /// panel text field writes per-keystroke drafts through
+    /// [`Self::set_param_text`] instead, and [`Self::key_source`]
+    /// applies this same validation on read.)
+    pub fn set_key_source(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            self.params.remove(KEY_SOURCE_PARAM);
+            true
+        } else if is_valid_rack_key_source(text) {
+            self.set_param_text(KEY_SOURCE_PARAM, text);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -632,6 +826,395 @@ pub fn default_rack_effect_params(
         AudioRackEffectKind::ChannelMap => {
             BTreeMap::from([("mode".to_string(), json!(0))])
         }
+    }
+}
+
+/// Compressor sidechain-key string param (`KEY_SOURCE_PARAM` in web
+/// `sidechain.ts`): `"track:<id>"` / `"bus:<id>"`, absent = unkeyed.
+pub const KEY_SOURCE_PARAM: &str = "keySource";
+
+/// Compressor key-detection high-pass param (`KEY_HPF_PARAM` in web
+/// `sidechain.ts`); the numeric spec lives in the compressor table.
+pub const KEY_HPF_PARAM: &str = "keyHpf";
+
+/// Noise-reduction focus string param (web `defaultRackEffectParams`
+/// seeds `"balanced"`; validated against
+/// [`NOISE_REDUCTION_FOCUS_OPTIONS`] by the web sanitizer).
+pub const NOISE_REDUCTION_FOCUS_PARAM: &str = "focus";
+
+/// Valid `noiseReduction.focus` strings, in web `NOISE_FOCUS` order
+/// (`track-audio-rack.ts`).
+pub const NOISE_REDUCTION_FOCUS_OPTIONS: [&str; 7] = [
+    "balanced", "speech", "whiteNoise", "music", "heavy", "wind", "hum",
+];
+
+/// Default `noiseReduction.focus` (web-seeded, see
+/// [`default_rack_effect_params`]).
+pub const NOISE_REDUCTION_FOCUS_DEFAULT: &str = "balanced";
+
+/// Distortion `mode` labels (`DISTORTION_MODES` in web
+/// `creative-fx-definitions.ts`); the param value is the index.
+pub const DISTORTION_MODES: [&str; 3] = ["Soft", "Hard", "Tube"];
+
+/// Channel-map `mode` labels (`CHANNEL_MAP_MODES` in web
+/// `creative-fx-definitions.ts`); the param value is the index.
+pub const CHANNEL_MAP_MODES: [&str; 5] = [
+    "Normal", "Swap L / R", "Mono (L + R)", "Left to both", "Right to both",
+];
+
+/// One web rack param spec, unified over core's `RackParamSpec`
+/// (`track-audio-rack.ts`), `RepairParamSpec`
+/// (`audio/repair/repair-definitions.ts`) and `CreativeParamSpec`
+/// (`audio/creative/creative-fx-definitions.ts`): same field set
+/// (`key`, `label`, `min`, `max`, `step`, `default`, `unit`, plus
+/// the optional `toggle` switch rendering and `options` select
+/// rendering). Repair specs have no `options`; built-in specs have
+/// neither toggle nor options in the web tables.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RackParamSpec {
+    /// Stored param key (`params` map key), e.g. `"gainDb"`.
+    pub key: &'static str,
+    /// Display label from the web spec, e.g. `"Mid frequency"`.
+    pub label: &'static str,
+    /// Inclusive minimum (web sanitize clamps into `min..=max`).
+    pub min: f64,
+    /// Inclusive maximum.
+    pub max: f64,
+    /// Editor step (the `DragValue` speed for slider params).
+    pub step: f64,
+    /// Web spec default; also the fallback for a missing,
+    /// non-numeric or non-finite stored value.
+    pub default: f64,
+    /// Unit suffix from the web spec (`"dB"`, `"Hz"`, `"s"`, ...;
+    /// empty when the spec has none).
+    pub unit: &'static str,
+    /// Rendered as an on/off checkbox over the 0/1 value.
+    pub toggle: bool,
+    /// Index-into-labels select options; empty for non-select params.
+    pub options: &'static [&'static str],
+}
+
+impl RackParamSpec {
+    /// Plain slider/number spec (the web `p(...)` helper's shape).
+    pub const fn new(
+        key: &'static str,
+        label: &'static str,
+        min: f64,
+        max: f64,
+        step: f64,
+        default: f64,
+        unit: &'static str,
+    ) -> Self {
+        Self {
+            key,
+            label,
+            min,
+            max,
+            step,
+            default,
+            unit,
+            toggle: false,
+            options: &[],
+        }
+    }
+
+    /// Checkbox spec: value is 0/1 (step 1, `min..=max` is `0..=1`).
+    pub const fn new_toggle(
+        key: &'static str,
+        label: &'static str,
+        min: f64,
+        max: f64,
+        step: f64,
+        default: f64,
+        unit: &'static str,
+    ) -> Self {
+        Self {
+            key,
+            label,
+            min,
+            max,
+            step,
+            default,
+            unit,
+            toggle: true,
+            options: &[],
+        }
+    }
+
+    /// Combo-box spec: value is an index into `options` (labels are
+    /// the web `options` / mode-name lists).
+    pub const fn new_options(
+        key: &'static str,
+        label: &'static str,
+        min: f64,
+        max: f64,
+        step: f64,
+        default: f64,
+        unit: &'static str,
+        options: &'static [&'static str],
+    ) -> Self {
+        Self {
+            key,
+            label,
+            min,
+            max,
+            step,
+            default,
+            unit,
+            toggle: false,
+            options,
+        }
+    }
+
+    /// Whether this spec renders as a combo box (non-empty `options`).
+    pub fn is_select(self) -> bool {
+        !self.options.is_empty()
+    }
+
+    /// Whether this param is discrete (never smoothed / always
+    /// rounded on write): a toggle, a select, or phaser `stages` —
+    /// web `isDiscreteCreativeParam`, applied uniformly here.
+    pub fn is_discrete(self) -> bool {
+        self.toggle || self.is_select() || self.key == "stages"
+    }
+
+    /// Web-sanitize one value for this spec: a non-finite value
+    /// falls back to `default` (the web sanitizers start from the
+    /// defaults and only accept finite numbers), finite values clamp
+    /// into `min..=max`, and discrete params round to a whole number
+    /// (then clamp again). Pure.
+    pub fn sanitize(self, value: f64) -> f64 {
+        let clamped = if value.is_finite() {
+            value.clamp(self.min, self.max)
+        } else {
+            self.default.clamp(self.min, self.max)
+        };
+        if self.is_discrete() {
+            clamped.round().clamp(self.min, self.max)
+        } else {
+            clamped
+        }
+    }
+}
+
+const GAIN_PARAMS: &[RackParamSpec] = &[RackParamSpec::new(
+    "gainDb", "Gain", -24.0, 24.0, 0.1, 0.0, "dB",
+)];
+const EQ_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("lowGain", "Low (120 Hz)", -24.0, 24.0, 0.1, 0.0, "dB"),
+    RackParamSpec::new("midGain", "Mid", -24.0, 24.0, 0.1, 0.0, "dB"),
+    RackParamSpec::new("midFreq", "Mid frequency", 200.0, 8000.0, 10.0, 1000.0, "Hz"),
+    RackParamSpec::new("midQ", "Mid Q", 0.1, 10.0, 0.05, 1.0, ""),
+    RackParamSpec::new("highGain", "High (6 kHz)", -24.0, 24.0, 0.1, 0.0, "dB"),
+];
+const COMPRESSOR_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("threshold", "Threshold", -60.0, 0.0, 0.5, -24.0, "dB"),
+    RackParamSpec::new("ratio", "Ratio", 1.0, 20.0, 0.1, 4.0, ":1"),
+    RackParamSpec::new("attack", "Attack", 0.001, 1.0, 0.001, 0.003, "s"),
+    RackParamSpec::new("release", "Release", 0.01, 3.0, 0.01, 0.25, "s"),
+    RackParamSpec::new("knee", "Knee", 0.0, 40.0, 0.5, 30.0, "dB"),
+    RackParamSpec::new("makeupGain", "Makeup gain", 0.0, 24.0, 0.1, 0.0, "dB"),
+    RackParamSpec::new(KEY_HPF_PARAM, "Key high-pass", 20.0, 2000.0, 10.0, 20.0, "Hz"),
+];
+const LIMITER_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("ceiling", "Ceiling", -24.0, 0.0, 0.1, -1.0, "dB"),
+    RackParamSpec::new("release", "Release", 0.01, 1.0, 0.01, 0.1, "s"),
+];
+const REVERB_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("roomSize", "Room size", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("damping", "Damping", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("wetLevel", "Wet", 0.0, 1.0, 0.01, 0.3, ""),
+    RackParamSpec::new("dryLevel", "Dry", 0.0, 1.0, 0.01, 1.0, ""),
+];
+const DELAY_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("time", "Time", 0.0, 2.0, 0.01, 0.3, "s"),
+    RackParamSpec::new("feedback", "Feedback", 0.0, 0.95, 0.01, 0.3, ""),
+    RackParamSpec::new("wetLevel", "Wet", 0.0, 1.0, 0.01, 0.3, ""),
+];
+const NOISE_REDUCTION_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("threshold", "Threshold", -60.0, 0.0, 0.5, -40.0, "dB"),
+    RackParamSpec::new("reduction", "Reduction", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("attack", "Attack", 0.0, 100.0, 1.0, 10.0, "ms"),
+    RackParamSpec::new("release", "Release", 0.0, 500.0, 5.0, 100.0, "ms"),
+];
+const DE_HUM_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("frequency", "Hum frequency", 40.0, 70.0, 0.1, 60.0, "Hz"),
+    RackParamSpec::new("harmonics", "Harmonics", 1.0, 8.0, 1.0, 4.0, ""),
+    RackParamSpec::new("q", "Notch Q", 5.0, 100.0, 1.0, 30.0, ""),
+    RackParamSpec::new("depth", "Depth", 0.0, 1.0, 0.01, 1.0, ""),
+];
+const DE_CLICK_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("sensitivity", "Sensitivity", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("maxWidth", "Max click width", 2.0, 48.0, 1.0, 24.0, "smp"),
+];
+const DE_CLIP_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("threshold", "Clip level", -24.0, 0.0, 0.1, -0.5, "dBFS"),
+    RackParamSpec::new("maxRun", "Max clipped run", 4.0, 120.0, 1.0, 64.0, "smp"),
+];
+const DE_ESS_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("frequency", "Center", 2500.0, 12000.0, 50.0, 6500.0, "Hz"),
+    RackParamSpec::new("bandwidthQ", "Band Q", 0.3, 6.0, 0.1, 1.5, ""),
+    RackParamSpec::new("threshold", "Threshold", -60.0, 0.0, 0.5, -30.0, "dB"),
+    RackParamSpec::new("ratio", "Ratio", 1.0, 20.0, 0.1, 6.0, ":1"),
+    RackParamSpec::new("attack", "Attack", 0.0002, 0.05, 0.0002, 0.001, "s"),
+    RackParamSpec::new("release", "Release", 0.005, 0.5, 0.005, 0.05, "s"),
+    RackParamSpec::new_toggle("listen", "Listen to band", 0.0, 1.0, 1.0, 0.0, ""),
+];
+const DE_REVERB_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("amount", "Amount", 0.0, 1.0, 0.01, 0.6, ""),
+    RackParamSpec::new("rt60", "Room decay (RT60)", 0.1, 3.0, 0.05, 0.8, "s"),
+    RackParamSpec::new("floor", "Max reduction", -40.0, 0.0, 1.0, -18.0, "dB"),
+];
+const GATE_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("threshold", "Threshold", -80.0, 0.0, 0.5, -50.0, "dB"),
+    RackParamSpec::new("range", "Range", -80.0, 0.0, 1.0, -30.0, "dB"),
+    RackParamSpec::new("attack", "Attack", 0.0002, 0.2, 0.0002, 0.002, "s"),
+    RackParamSpec::new("hold", "Hold", 0.0, 1.0, 0.005, 0.05, "s"),
+    RackParamSpec::new("release", "Release", 0.01, 2.0, 0.01, 0.15, "s"),
+];
+const BRICKWALL_LIMITER_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("ceiling", "Ceiling", -24.0, 0.0, 0.1, -1.0, "dBTP"),
+    RackParamSpec::new("release", "Release", 0.01, 1.0, 0.01, 0.1, "s"),
+];
+const LOW_PASS_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("frequency", "Cutoff", 100.0, 20000.0, 10.0, 12000.0, "Hz"),
+    RackParamSpec::new("slope", "Slope", 12.0, 48.0, 12.0, 12.0, "dB/oct"),
+];
+const CHORUS_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("rate", "Rate", 0.05, 10.0, 0.01, 0.8, "Hz"),
+    RackParamSpec::new("depth", "Depth", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("delay", "Delay", 0.1, 30.0, 0.1, 12.0, "ms"),
+    RackParamSpec::new("feedback", "Feedback", -0.9, 0.9, 0.01, 0.0, ""),
+    RackParamSpec::new("spread", "Stereo spread", 0.0, 1.0, 0.01, 0.5, ""),
+    RackParamSpec::new("mix", "Mix", 0.0, 1.0, 0.01, 0.5, ""),
+];
+const FLANGER_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("rate", "Rate", 0.05, 10.0, 0.01, 0.25, "Hz"),
+    RackParamSpec::new("depth", "Depth", 0.0, 1.0, 0.01, 0.7, ""),
+    RackParamSpec::new("delay", "Delay", 0.1, 30.0, 0.1, 2.0, "ms"),
+    RackParamSpec::new("feedback", "Feedback", -0.9, 0.9, 0.01, 0.5, ""),
+    RackParamSpec::new("spread", "Stereo spread", 0.0, 1.0, 0.01, 0.25, ""),
+    RackParamSpec::new("mix", "Mix", 0.0, 1.0, 0.01, 0.5, ""),
+];
+const PHASER_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("rate", "Rate", 0.05, 10.0, 0.01, 0.5, "Hz"),
+    RackParamSpec::new("depth", "Depth", 0.0, 1.0, 0.01, 0.8, ""),
+    RackParamSpec::new("frequency", "Centre", 100.0, 4000.0, 10.0, 800.0, "Hz"),
+    RackParamSpec::new("feedback", "Feedback", -0.9, 0.9, 0.01, 0.4, ""),
+    RackParamSpec::new("stages", "Stages", 2.0, 12.0, 2.0, 4.0, ""),
+    RackParamSpec::new("mix", "Mix", 0.0, 1.0, 0.01, 0.5, ""),
+];
+const DISTORTION_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new_options("mode", "Mode", 0.0, 2.0, 1.0, 0.0, "", &DISTORTION_MODES[..]),
+    RackParamSpec::new("drive", "Drive", 0.0, 40.0, 0.5, 12.0, "dB"),
+    RackParamSpec::new("tone", "Tone", 500.0, 20000.0, 10.0, 12000.0, "Hz"),
+    RackParamSpec::new("level", "Output", -24.0, 12.0, 0.5, -6.0, "dB"),
+    RackParamSpec::new("mix", "Mix", 0.0, 1.0, 0.01, 1.0, ""),
+];
+const STEREO_WIDTH_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new("width", "Width", 0.0, 2.0, 0.01, 1.0, ""),
+    RackParamSpec::new("midGain", "Mid level", -12.0, 12.0, 0.1, 0.0, "dB"),
+];
+const INVERT_POLARITY_PARAMS: &[RackParamSpec] = &[
+    RackParamSpec::new_toggle("left", "Left", 0.0, 1.0, 1.0, 1.0, ""),
+    RackParamSpec::new_toggle("right", "Right", 0.0, 1.0, 1.0, 1.0, ""),
+];
+const CHANNEL_MAP_PARAMS: &[RackParamSpec] = &[RackParamSpec::new_options(
+    "mode", "Mode", 0.0, 4.0, 1.0, 0.0, "", &CHANNEL_MAP_MODES[..],
+)];
+
+/// The numeric param spec table for `kind`, in web definition order:
+/// the single source for the panel's param editors (and the
+/// 81 audited web specs: 26 built-in incl. `keyHpf`, 27 repair, 28
+/// creative). The two string params are not numeric specs and are
+/// edited separately: `noiseReduction.focus` (combo over
+/// [`NOISE_REDUCTION_FOCUS_OPTIONS`]) and compressor `keySource`
+/// (text field). Pure: returns the table's static slice.
+pub fn rack_effect_param_specs(kind: AudioRackEffectKind) -> &'static [RackParamSpec] {
+    match kind {
+        AudioRackEffectKind::Gain => GAIN_PARAMS,
+        AudioRackEffectKind::Eq => EQ_PARAMS,
+        AudioRackEffectKind::Compressor => COMPRESSOR_PARAMS,
+        AudioRackEffectKind::Limiter => LIMITER_PARAMS,
+        AudioRackEffectKind::Reverb => REVERB_PARAMS,
+        AudioRackEffectKind::Delay => DELAY_PARAMS,
+        AudioRackEffectKind::NoiseReduction => NOISE_REDUCTION_PARAMS,
+        AudioRackEffectKind::DeHum => DE_HUM_PARAMS,
+        AudioRackEffectKind::DeClick => DE_CLICK_PARAMS,
+        AudioRackEffectKind::DeClip => DE_CLIP_PARAMS,
+        AudioRackEffectKind::DeEss => DE_ESS_PARAMS,
+        AudioRackEffectKind::DeReverb => DE_REVERB_PARAMS,
+        AudioRackEffectKind::Gate => GATE_PARAMS,
+        AudioRackEffectKind::BrickwallLimiter => BRICKWALL_LIMITER_PARAMS,
+        AudioRackEffectKind::LowPass => LOW_PASS_PARAMS,
+        AudioRackEffectKind::Chorus => CHORUS_PARAMS,
+        AudioRackEffectKind::Flanger => FLANGER_PARAMS,
+        AudioRackEffectKind::Phaser => PHASER_PARAMS,
+        AudioRackEffectKind::Distortion => DISTORTION_PARAMS,
+        AudioRackEffectKind::StereoWidth => STEREO_WIDTH_PARAMS,
+        AudioRackEffectKind::InvertPolarity => INVERT_POLARITY_PARAMS,
+        AudioRackEffectKind::ChannelMap => CHANNEL_MAP_PARAMS,
+    }
+}
+
+/// Spec table for a raw wire kind string; empty for unknown kinds
+/// (no invented controls; their params pass through verbatim).
+pub fn rack_param_specs_for_wire(kind_wire: &str) -> &'static [RackParamSpec] {
+    match AudioRackEffectKind::from_wire_str(kind_wire) {
+        Some(kind) => rack_effect_param_specs(kind),
+        None => &[],
+    }
+}
+
+/// The spec for param `key` on `kind`, or `None` when the kind has
+/// no such numeric spec (unknown kind, unknown key, or a string
+/// param such as `focus` / `keySource`). Pure.
+pub fn rack_effect_param_spec(
+    kind: AudioRackEffectKind,
+    key: &str,
+) -> Option<&'static RackParamSpec> {
+    rack_effect_param_specs(kind).iter().find(|spec| spec.key == key)
+}
+
+/// Total numeric spec count across all known kinds (the T2887
+/// audit's 81 web param specs). Pure.
+pub fn rack_param_spec_count() -> usize {
+    AudioRackEffectKind::ALL
+        .iter()
+        .map(|kind| rack_effect_param_specs(*kind).len())
+        .sum()
+}
+
+/// Parse a compressor sidechain key (`"track:<id>"` / `"bus:<id>"`,
+/// web `parseKeySource` in `sidechain.ts`): `Some((kind, id))` with
+/// a non-empty id, else `None`. Pure.
+pub fn parse_rack_key_source(value: &str) -> Option<(&str, &str)> {
+    let (kind, id) = value.split_once(':')?;
+    if (kind == "track" || kind == "bus") && !id.is_empty() {
+        Some((kind, id))
+    } else {
+        None
+    }
+}
+
+/// Whether `value` is a web-valid sidechain key for storage:
+/// [`parse_rack_key_source`] accepts it and it is at most 160 chars
+/// (the web `sanitizeRackEffectParams` limit). Pure.
+pub fn is_valid_rack_key_source(value: &str) -> bool {
+    value.len() <= 160 && parse_rack_key_source(value).is_some()
+}
+
+/// JSON value for a sanitized numeric param: whole numbers store as
+/// integers (matching the seeded web defaults' shape, e.g. mode
+/// indices), fractions as f64. Caller passes a finite value (see
+/// [`RackParamSpec::sanitize`]); a non-finite slip falls back to 0.
+fn rack_param_json_value(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= i64::MAX as f64 {
+        serde_json::json!(value as i64)
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or_else(|| serde_json::json!(0))
     }
 }
 
@@ -1383,8 +1966,11 @@ fn rack_effect_filter_segment(effect: &AudioRackEffectView) -> Option<String> {
             // A keyed (sidechain) compressor detects on another
             // signal in core; a plain linear-chain segment cannot
             // represent that, so it is skipped rather than silently
-            // becoming an unkeyed compressor.
-            if matches!(params.get("keySource"), Some(Value::String(key)) if !key.is_empty()) {
+            // becoming an unkeyed compressor. Only a web-valid key
+            // (`key_source()`) counts: an invalid in-progress text
+            // draft is dropped by the web sanitizer too, i.e.
+            // unkeyed here.
+            if effect.key_source().is_some() {
                 return None;
             }
             // `threshold` -60..0 dB (default -24), `ratio` 1..20
@@ -2013,7 +2599,10 @@ impl AudioRackPanelState {
 /// Render one effect row: enabled checkbox, display name, raw kind
 /// in parentheses, and a Bypass toggle (highlighted while bypassed).
 /// Both controls drive the same underlying toggle
-/// (`enabled` / `!bypassed`), so they always agree. Mutates
+/// (`enabled` / `!bypassed`), so they always agree. When the effect
+/// is enabled, the row expands to the kind's param editors
+/// ([`render_audio_rack_effect_params`]); a bypassed row shows no
+/// controls and its params are preserved untouched. Mutates
 /// `effect` in place; no side effects.
 pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectView) {
     ui.horizontal(|ui| {
@@ -2036,10 +2625,155 @@ pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectVie
             effect.toggle_bypass();
         }
     });
+    if effect.enabled {
+        render_audio_rack_effect_params(ui, effect);
+    }
+}
+
+/// Render the param editors under an (enabled) effect row: one
+/// control per numeric spec in [`rack_effect_param_specs`] for the
+/// kind, in web definition order, plus the kind's string param when
+/// it has one (`noiseReduction.focus` combo, compressor `keySource`
+/// text field). Unknown kinds render nothing — no spec is invented
+/// for them and their params stay verbatim. Writes happen only on
+/// an actual edit (a no-click render mutates nothing, so sparse
+/// stored params are not backfilled with defaults here). Mutates
+/// `effect` in place; no side effects beyond the edited params.
+pub fn render_audio_rack_effect_params(ui: &mut Ui, effect: &mut AudioRackEffectView) {
+    let Some(kind) = effect.known_kind() else {
+        return;
+    };
+    for spec in rack_effect_param_specs(kind) {
+        render_rack_param_control(ui, effect, spec);
+    }
+    match kind {
+        AudioRackEffectKind::NoiseReduction => {
+            // String select: combo over the web focus options. The
+            // displayed value is the sanitized focus (invalid/absent
+            // shows the default); only a click writes via
+            // `set_noise_focus`, so a no-click frame stores nothing.
+            let mut focus = effect.noise_focus().to_string();
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                ui.label("Focus");
+                egui::ComboBox::from_id_salt(format!(
+                    "audio-rack-focus-{}",
+                    effect.id
+                ))
+                .selected_text(effect.noise_focus())
+                .show_ui(ui, |ui| {
+                    for option in NOISE_REDUCTION_FOCUS_OPTIONS {
+                        if ui
+                            .selectable_value(&mut focus, option.to_string(), option)
+                            .clicked()
+                        {
+                            clicked = true;
+                        }
+                    }
+                });
+            });
+            if clicked {
+                effect.set_noise_focus(&focus);
+            }
+        }
+        AudioRackEffectKind::Compressor => {
+            // Text param: the draft is stored per keystroke via
+            // `set_param_text` (empty = unkeyed, entry removed);
+            // `key_source()` applies the web validation on read, so
+            // a half-typed key is not yet a sidechain key.
+            ui.horizontal(|ui| {
+                ui.label("Key source");
+                let mut text = effect.param_text(KEY_SOURCE_PARAM);
+                let response = ui.add(
+                    TextEdit::singleline(&mut text)
+                        .hint_text("track:<id> or bus:<id>"),
+                );
+                response.on_hover_text(
+                    "Sidechain key source — detects on that track/bus \
+                     instead of its own signal (empty = unkeyed)",
+                );
+                if response.changed() {
+                    effect.set_param_text(KEY_SOURCE_PARAM, &text);
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Render the single control for one numeric param `spec` of
+/// `effect` (the expanded-row editor for that param): a checkbox
+/// for `toggle` specs, a combo box for `options` specs, and a
+/// [`egui::DragValue`] over `min..=max` at the spec `step` (unit as
+/// suffix) for plain slider/number specs. The current value is the
+/// sanitized read ([`AudioRackEffectView::param_f64`]); an edit
+/// writes back through the sanitizing setter only, so a no-click
+/// frame mutates nothing. Mutates `effect` in place on edit only.
+pub fn render_rack_param_control(
+    ui: &mut Ui,
+    effect: &mut AudioRackEffectView,
+    spec: &RackParamSpec,
+) {
+    if spec.toggle {
+        let mut on = effect.param_bool(spec);
+        if ui
+            .checkbox(&mut on, spec.label)
+            .on_hover_text(format!(
+                "{} ({})",
+                spec.key, effect.kind
+            ))
+            .changed()
+        {
+            effect.set_param_bool(spec, on);
+        }
+        return;
+    }
+    if spec.is_select() {
+        let index = effect.param_index(spec);
+        let mut picked = index;
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(spec.label);
+            egui::ComboBox::from_id_salt(format!(
+                "audio-rack-param-{}-{}",
+                effect.id, spec.key
+            ))
+            .selected_text(
+                spec.options.get(index).copied().unwrap_or_default(),
+            )
+            .show_ui(ui, |ui| {
+                for (i, label) in spec.options.iter().enumerate() {
+                    if ui.selectable_value(&mut picked, i, *label).clicked() {
+                        clicked = true;
+                    }
+                }
+            });
+        });
+        if clicked && picked != index {
+            effect.set_param_index(spec, picked);
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(spec.label);
+        let mut value = effect.param_f64(spec);
+        let response = ui.add(
+            egui::DragValue::new(&mut value)
+                .range(spec.min..=spec.max)
+                .speed(spec.step)
+                .suffix(spec.unit),
+        );
+        response.on_hover_text(format!("{} ({})", spec.key, effect.kind));
+        if response.changed() {
+            effect.set_param_f64(spec, value);
+        }
+    });
 }
 
 /// Render the audio rack panel into an existing `ui`: the
-/// state-only note, one row per effect (`No effects` when empty),
+/// state-only note, one row per effect (`No effects` when empty;
+/// enabled rows expand to their param editors — see
+/// [`render_audio_rack_effect_row`]),
 /// stored volume/pan when the model carries them, the add-effect
 /// menu — an `Add effect` button toggling a list of every known
 /// kind (label + wire string); choosing one appends an enabled
@@ -3884,6 +4618,299 @@ mod tests {
             });
         });
         assert_eq!(state, before, "no-click render must not mutate state");
+    }
+
+    // --- param spec table + editors (T2921) --------------------------------
+
+    #[test]
+    fn rack_param_specs_cover_all_81_web_params_matching_seeded_defaults() {
+        // The T2887 audit count: 81 numeric web param specs.
+        assert_eq!(rack_param_spec_count(), 81);
+        for kind in AudioRackEffectKind::ALL.iter().copied() {
+            let specs = rack_effect_param_specs(kind);
+            assert!(!specs.is_empty(), "{kind:?}");
+            assert_eq!(
+                rack_param_specs_for_wire(kind.as_str()),
+                specs,
+                "{kind:?} wire lookup"
+            );
+            // Keys unique; every spec well-formed (stepped, ranged,
+            // default inside the range, labelled).
+            let mut keys = std::collections::BTreeSet::new();
+            for spec in specs {
+                assert!(keys.insert(spec.key), "{kind:?} duplicate {}", spec.key);
+                assert!(spec.min <= spec.max, "{kind:?}.{}", spec.key);
+                assert!(spec.step > 0.0, "{kind:?}.{}", spec.key);
+                assert!(
+                    spec.default >= spec.min && spec.default <= spec.max,
+                    "{kind:?}.{} default in range",
+                    spec.key
+                );
+                assert!(!spec.label.is_empty(), "{kind:?}.{}", spec.key);
+                assert!(
+                    !spec.is_select() || spec.options.len() > 1,
+                    "{kind:?}.{} select needs options",
+                    spec.key
+                );
+            }
+            // Spec defaults are exactly the seeded defaults (T2910
+            // table), and every seeded param except the string
+            // `focus` has a numeric spec.
+            let seeded = default_rack_effect_params(kind);
+            for spec in specs {
+                assert_eq!(
+                    seeded.get(spec.key).and_then(Value::as_f64),
+                    Some(spec.default),
+                    "{kind:?}.{} seeded default vs spec",
+                    spec.key
+                );
+            }
+            for key in seeded.keys() {
+                if key == NOISE_REDUCTION_FOCUS_PARAM {
+                    assert_eq!(kind, AudioRackEffectKind::NoiseReduction);
+                } else {
+                    assert!(
+                        rack_effect_param_spec(kind, key).is_some(),
+                        "{kind:?} seeded {key} has a spec"
+                    );
+                }
+            }
+        }
+        // Unknown kinds have no invented specs.
+        assert!(rack_param_specs_for_wire("futureFx").is_empty());
+        assert_eq!(
+            rack_effect_param_spec(AudioRackEffectKind::Gain, "nope"),
+            None
+        );
+        assert_eq!(
+            rack_effect_param_spec(AudioRackEffectKind::NoiseReduction, "focus"),
+            None,
+            "focus is a string param, not a numeric spec"
+        );
+
+        // Spot-check transcribed web values per editor flavour.
+        let mid_freq = rack_effect_param_spec(AudioRackEffectKind::Eq, "midFreq")
+            .expect("eq midFreq");
+        assert_eq!(mid_freq.label, "Mid frequency");
+        assert_eq!(
+            (mid_freq.min, mid_freq.max, mid_freq.step, mid_freq.default, mid_freq.unit),
+            (200.0, 8000.0, 10.0, 1000.0, "Hz")
+        );
+        let key_hpf =
+            rack_effect_param_spec(AudioRackEffectKind::Compressor, KEY_HPF_PARAM)
+                .expect("compressor keyHpf");
+        assert_eq!(key_hpf.label, "Key high-pass");
+        assert_eq!((key_hpf.min, key_hpf.max, key_hpf.default), (20.0, 2000.0, 20.0));
+        let listen = rack_effect_param_spec(AudioRackEffectKind::DeEss, "listen")
+            .expect("deEss listen");
+        assert!(listen.toggle && listen.is_discrete(), "checkbox flavour");
+        let left =
+            rack_effect_param_spec(AudioRackEffectKind::InvertPolarity, "left")
+                .expect("invertPolarity left");
+        assert!(left.toggle && left.default == 1.0);
+        let mode =
+            rack_effect_param_spec(AudioRackEffectKind::Distortion, "mode")
+                .expect("distortion mode");
+        assert!(mode.is_select() && mode.is_discrete());
+        assert_eq!(mode.options, DISTORTION_MODES.as_slice());
+        assert_eq!(mode.max, 2.0);
+        let channel_mode =
+            rack_effect_param_spec(AudioRackEffectKind::ChannelMap, "mode")
+                .expect("channelMap mode");
+        assert_eq!(channel_mode.options, CHANNEL_MAP_MODES.as_slice());
+        assert_eq!(channel_mode.max, 4.0);
+        let stages = rack_effect_param_spec(AudioRackEffectKind::Phaser, "stages")
+            .expect("phaser stages");
+        assert!(stages.is_discrete() && !stages.toggle && !stages.is_select());
+        let gate_threshold =
+            rack_effect_param_spec(AudioRackEffectKind::Gate, "threshold")
+                .expect("gate threshold");
+        assert_eq!((gate_threshold.min, gate_threshold.max), (-80.0, 0.0));
+        assert_eq!(
+            NOISE_REDUCTION_FOCUS_OPTIONS,
+            ["balanced", "speech", "whiteNoise", "music", "heavy", "wind", "hum"]
+        );
+        assert_eq!(parse_rack_key_source("track:drums"), Some(("track", "drums")));
+        assert_eq!(parse_rack_key_source("bus:mix"), Some(("bus", "mix")));
+        assert_eq!(parse_rack_key_source("track:"), None);
+        assert_eq!(parse_rack_key_source("drums"), None);
+        assert!(is_valid_rack_key_source("track:drums"));
+        assert!(!is_valid_rack_key_source("bogus"));
+    }
+
+    #[test]
+    fn param_edits_write_sanitized_values_and_round_trip_through_model() {
+        // Slider flavour: clamp on write, default on non-finite.
+        let gain_spec = rack_effect_param_spec(AudioRackEffectKind::Gain, "gainDb")
+            .expect("gainDb spec");
+        let mut gain = make_effect_view(AudioRackEffectKind::Gain, &[]);
+        assert_eq!(gain.set_param_f64(gain_spec, 99.0), 24.0, "clamps to max");
+        assert_eq!(gain.params.get("gainDb"), Some(&serde_json::json!(24)));
+        assert_eq!(gain.param_f64(gain_spec), 24.0);
+        assert_eq!(gain.set_param_f64(gain_spec, -99.0), -24.0);
+        assert_eq!(gain.set_param_f64(gain_spec, f64::NAN), 0.0, "non-finite -> default");
+        assert_eq!(gain.set_param_f64(gain_spec, 3.5), 3.5);
+        // Model round trip carries the edited value, and
+        // apply_to_model preserves the base slot's automation/extra.
+        let mut base = model_effect(&gain.id, "gain", false);
+        base.automation = Some(BTreeMap::from([(
+            "gainDb".to_string(),
+            vec![model::AutomationPoint {
+                time: 1.0,
+                value: 6.0,
+                extra: BTreeMap::new(),
+            }],
+        )]));
+        base.extra = BTreeMap::from([("note".to_string(), serde_json::json!("keep"))]);
+        let applied = gain.apply_to_model(&base);
+        assert_eq!(applied.params.get("gainDb"), Some(&serde_json::json!(3.5)));
+        assert_eq!(applied.automation, base.automation);
+        assert_eq!(applied.extra, base.extra);
+        assert!(!applied.bypassed, "enabled parity preserved");
+        let restored = AudioRackEffectView::from_model(&applied);
+        assert_eq!(restored.param_f64(gain_spec), 3.5);
+        assert_eq!(restored.to_model().params, applied.params);
+
+        // Discrete rounding: select index and phaser stages.
+        let mode_spec =
+            rack_effect_param_spec(AudioRackEffectKind::Distortion, "mode")
+                .expect("mode spec");
+        let mut distortion = make_effect_view(AudioRackEffectKind::Distortion, &[]);
+        assert_eq!(distortion.set_param_index(mode_spec, 1), 1);
+        assert_eq!(distortion.params.get("mode"), Some(&serde_json::json!(1)));
+        assert_eq!(distortion.set_param_f64(mode_spec, 1.6), 2.0, "discrete rounds");
+        assert_eq!(distortion.param_index(mode_spec), 2);
+        let stages_spec = rack_effect_param_spec(AudioRackEffectKind::Phaser, "stages")
+            .expect("stages spec");
+        let mut phaser = make_effect_view(AudioRackEffectKind::Phaser, &[]);
+        assert_eq!(phaser.set_param_f64(stages_spec, 5.3), 6.0);
+
+        // Checkbox flavour: stored 0/1 round-trips through the model.
+        let listen_spec = rack_effect_param_spec(AudioRackEffectKind::DeEss, "listen")
+            .expect("listen spec");
+        let mut de_ess = make_effect_view(AudioRackEffectKind::DeEss, &[]);
+        assert!(!de_ess.param_bool(listen_spec), "seeded off");
+        assert!(de_ess.set_param_bool(listen_spec, true));
+        assert_eq!(de_ess.params.get("listen"), Some(&serde_json::json!(1)));
+        let de_ess_rt = AudioRackEffectView::from_model(&de_ess.to_model());
+        assert!(de_ess_rt.param_bool(listen_spec), "toggle survives round trip");
+        let left_spec =
+            rack_effect_param_spec(AudioRackEffectKind::InvertPolarity, "left")
+                .expect("left spec");
+        let mut invert = make_effect_view(AudioRackEffectKind::InvertPolarity, &[]);
+        assert!(invert.param_bool(left_spec), "seeded on (default 1)");
+        assert!(!invert.set_param_bool(left_spec, false));
+        assert_eq!(invert.params.get("left"), Some(&serde_json::json!(0)));
+
+        // Text flavour: committed writes validate (web sanitize);
+        // drafts store per keystroke and validate on read.
+        let mut compressor =
+            make_effect_view(AudioRackEffectKind::Compressor, &[]);
+        assert_eq!(compressor.key_source(), None, "absent = unkeyed");
+        assert!(compressor.set_key_source("track:drums"));
+        let comp_rt = AudioRackEffectView::from_model(&compressor.to_model());
+        assert_eq!(comp_rt.key_source().as_deref(), Some("track:drums"));
+        assert!(!compressor.set_key_source("bogus"), "invalid key rejected");
+        assert_eq!(compressor.key_source().as_deref(), Some("track:drums"));
+        compressor.set_param_text(KEY_SOURCE_PARAM, "track:");
+        assert_eq!(compressor.param_text(KEY_SOURCE_PARAM), "track:");
+        assert_eq!(compressor.key_source(), None, "half-typed draft is unkeyed");
+        let draft_rack = AudioRackView {
+            effects: vec![compressor.clone()],
+            volume: None,
+            pan: None,
+        };
+        assert!(
+            audio_fx_filter_chain(&draft_rack).is_some_and(|chain| chain.contains("acompressor")),
+            "invalid draft key does not suppress the unkeyed segment"
+        );
+        compressor.set_param_text(KEY_SOURCE_PARAM, "bus:music");
+        assert_eq!(compressor.key_source().as_deref(), Some("bus:music"));
+        let keyed_rack = AudioRackView {
+            effects: vec![compressor.clone()],
+            volume: None,
+            pan: None,
+        };
+        assert_eq!(
+            audio_fx_filter_chain(&keyed_rack),
+            None,
+            "valid keyed compressor is skipped by the linear chain"
+        );
+        assert!(compressor.set_key_source(""), "empty clears to unkeyed");
+        assert_eq!(compressor.key_source(), None);
+        assert!(!compressor.params.contains_key(KEY_SOURCE_PARAM));
+
+        // String-select flavour: noise focus.
+        let mut noise = make_effect_view(AudioRackEffectKind::NoiseReduction, &[]);
+        assert_eq!(noise.noise_focus(), "balanced", "web-seeded default");
+        assert!(noise.set_noise_focus("speech"));
+        let noise_rt = AudioRackEffectView::from_model(&noise.to_model());
+        assert_eq!(noise_rt.noise_focus(), "speech");
+        assert!(!noise.set_noise_focus("bogus"), "unknown focus rejected");
+        assert_eq!(noise.noise_focus(), "speech");
+        let bare = AudioRackEffectView::new("fx-n", "noiseReduction", true, BTreeMap::new());
+        assert_eq!(bare.noise_focus(), "balanced", "missing focus reads as default");
+        assert!(bare.params.is_empty(), "read does not backfill");
+    }
+
+    #[test]
+    fn panel_render_with_seeded_param_editors_no_panic_no_mutation() {
+        // Headless render smoke over every control flavour at once:
+        // sliders (gain/eq), toggle (deEss listen, invertPolarity),
+        // selects (distortion/channelMap modes, noise focus) and the
+        // compressor keySource text field — all seeded by add (T2910).
+        let mut rack = AudioRackView::default();
+        for kind in [
+            AudioRackEffectKind::Gain,
+            AudioRackEffectKind::Eq,
+            AudioRackEffectKind::Compressor,
+            AudioRackEffectKind::NoiseReduction,
+            AudioRackEffectKind::DeEss,
+            AudioRackEffectKind::Distortion,
+            AudioRackEffectKind::InvertPolarity,
+            AudioRackEffectKind::ChannelMap,
+        ] {
+            assert!(rack.add_effect(kind).is_some(), "{kind:?}");
+            assert!(
+                !rack_effect_param_specs(kind).is_empty(),
+                "{kind:?} seeded kinds have editors"
+            );
+        }
+        assert!(rack.effects[2].set_key_source("track:drums"));
+        assert!(rack.effects[3].set_noise_focus("wind"));
+        // One bypassed slot: its row stays collapsed (params kept).
+        assert!(rack.set_effect_enabled(0, false));
+        let mut state = AudioRackPanelState::new(rack);
+        let before = state.clone();
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_audio_rack_panel(ui, &mut state);
+                });
+            });
+        }
+        assert_eq!(state, before, "no-click render must not mutate state");
+
+        // Unknown kind: row renders (no invented controls), params
+        // carried verbatim, no panic.
+        let mut unknown = AudioRackEffectView::new(
+            "fx-x",
+            "futureFx",
+            true,
+            BTreeMap::from([
+                ("weird".to_string(), serde_json::json!(1)),
+                ("label".to_string(), serde_json::json!("keep")),
+            ]),
+        );
+        let unknown_before = unknown.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_rack_effect_row(ui, &mut unknown);
+            });
+        });
+        assert_eq!(unknown, unknown_before);
     }
 
     // --- rack view / panel state for a track -------------------------------
