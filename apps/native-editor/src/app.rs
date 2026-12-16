@@ -26847,6 +26847,12 @@ impl NativeEditorApp {
         self.transcribe_rx = None;
         self.captions_translate_rx = None;
         self.captions_translate_undo_label = None;
+        // T2986: likewise drop any stashed translated track and any
+        // pending subtitles-undo restore flag — both belong to the
+        // replaced project's captions (the undo stack itself is
+        // cleared below, so no restore may land in the new project).
+        self.pending_caption_translation = None;
+        self.undo_subtitles_touched.set(false);
         // T2586: likewise drop any in-flight loudness measure (the
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
@@ -26920,6 +26926,9 @@ impl NativeEditorApp {
         // state below (the typed seed re-syncs it in
         // `rebuild_from_project`).
         *self.undo_automation_lanes.borrow_mut() = Vec::new();
+        // T2986: the subtitles undo mirror resets with the panels
+        // above (the typed seed re-syncs it below).
+        *self.undo_subtitles.borrow_mut() = Vec::new();
         // T1263 §A8.1: a collab session belongs to one project room,
         // and cloud share provenance is `None` there — drop both on
         // every project switch (rebuild is the single funnel).
@@ -27161,6 +27170,11 @@ impl NativeEditorApp {
         // the model (the `restore_automation_lanes_from_undo_mirror`
         // no-op guard).
         self.sync_undo_automation_lanes_from_model();
+        // T2986: seed the subtitles undo mirror from the model the
+        // same way (the touched-flag gate in
+        // `restore_subtitles_from_undo_mirror` is the real guard; the
+        // seed just keeps the handle coherent for the new project).
+        self.sync_undo_subtitles_from_model();
 
         let max_end = self
             .timeline_clips
