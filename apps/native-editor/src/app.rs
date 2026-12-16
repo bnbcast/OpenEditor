@@ -2077,6 +2077,66 @@ fn playhead_key_action_for(
     }
 }
 
+/// Add-edit-at-playhead key action (T2952, T2888 audit slice): the
+/// web `shift+k` / `cmd+shift+k` add-edit chords, classified from one
+/// key press by [`add_edit_key_action_for`] and dispatched by
+/// [`NativeEditorApp::poll_add_edit_keys`]. Web distinguishes the two
+/// chords by scope, not by operation — both split at the playhead:
+/// `editing.addEdit` (`shift+k`) splits the targeted tracks and
+/// `editing.addEditAllTracks` (`cmd+shift+k`) splits every unlocked
+/// track (`apps/web/src/services/keyboard-shortcuts.ts:678-686,717-726`;
+/// dispatched at `apps/web/src/hooks/useKeyboardShortcuts.ts:483-484`
+/// to `addEditToTargetedTracks` / `addEditToAllTracks` in
+/// `apps/web/src/services/premiere-edit-commands.ts:382-398`, planned
+/// by `planAddEdit` / `planAddEditToAllTracks` in
+/// `packages/core/src/editing/premiere-edits.ts:851-879`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddEditKeyAction {
+    /// `Shift+K`: add edit on the targeted tracks (web realizes this
+    /// as the tracks of the current selection natively — see
+    /// [`NativeEditorApp::apply_add_edit_at_playhead`]), falling back
+    /// to every unlocked track when nothing is targeted.
+    AddEditToTargetedTracks,
+    /// `Cmd/Ctrl+Shift+K` (any command form): add edit on every
+    /// unlocked track.
+    AddEditToAllTracks,
+}
+
+/// Classify a key press as an add-edit chord, or `None` (T2952).
+///
+/// Exact-modifier rules mirror the T2902+ classifier/poll patterns
+/// ([`playhead_key_action_for`] / [`split_edit_direction_for_chord`]):
+/// Shift is required for both variants, so plain `K` stays the
+/// transport shuttle stop (`transport::shuttle_key_for` accepts only
+/// the exact-plain chord and leaves `Shift+K` a no-op there —
+/// `transport.rs:268,277-287`) and `Ctrl/Cmd+K` without Shift stays
+/// unclassified. Any command modifier (`ctrl || command || mac_cmd`,
+/// the same composition [`app_shortcut_for`] uses, matching web's
+/// `cmd` = meta-or-ctrl combo matching) selects the all-tracks
+/// variant; Shift alone selects the targeted variant. Alt never
+/// matches in either variant (`Alt+Shift+K` and friends stay
+/// unclassified), and no app-level chord binds `K`, so
+/// `Cmd/Ctrl+Shift+K` cannot collide with `handle_app_shortcuts`.
+///
+/// `text_field_focused` is the text-edit guard: while a text field
+/// wants the keyboard the press is ordinary field input, never an
+/// add-edit. The editor-screen gate lives in the poll.
+fn add_edit_key_action_for(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    text_field_focused: bool,
+) -> Option<AddEditKeyAction> {
+    if text_field_focused || key != egui::Key::K || !modifiers.shift || modifiers.alt {
+        return None;
+    }
+    let command = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+    if command {
+        Some(AddEditKeyAction::AddEditToAllTracks)
+    } else {
+        Some(AddEditKeyAction::AddEditToTargetedTracks)
+    }
+}
+
 /// Whether `focused` is a timeline widget whose Left/Right arrows
 /// belong to transport/timeline, not egui spatial focus navigation
 /// (T2276, audit P0 #3): the canvas, the ruler, or a clip.
@@ -34395,6 +34455,186 @@ impl NativeEditorApp {
         }
     }
 
+    /// `Shift+K` add edit on the targeted tracks and
+    /// `Cmd/Ctrl+Shift+K` add edit on all tracks (T2952, T2888 audit
+    /// slice; web `editing.addEdit` / `editing.addEditAllTracks` —
+    /// see [`add_edit_key_action_for`]). Mirrors the
+    /// [`Self::poll_split_edit_key`] / [`Self::poll_playhead_keys`]
+    /// poll pattern: editor screen only (web mounts
+    /// `useKeyboardShortcuts` in the editor only), text-edit focus
+    /// gates the chord through the classifier's `text_field_focused`
+    /// input (the letter stays ordinary text in a field), OS repeats
+    /// never match, and the press is read-only — not consumed,
+    /// because no other native handler binds these chords (plain `K`
+    /// stays transport shuttle, and transport/`app_shortcut_for`
+    /// reject every Shift+`K` form). Like the playhead-key letters
+    /// the chord fires regardless of non-text focus. Polled from
+    /// `update()` after [`Self::poll_playhead_keys`] (whose
+    /// exact-plain / exact-Shift classifiers never claim `K`).
+    fn poll_add_edit_keys(&mut self, ctx: &egui::Context) {
+        if !self.screen.is_editor() {
+            return;
+        }
+        let text_field_focused = shortcuts_help::focused_widget_is_text_edit(ctx);
+        let action = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => add_edit_key_action_for(*key, *modifiers, text_field_focused),
+                _ => None,
+            })
+        });
+        if let Some(action) = action {
+            self.apply_add_edit_at_playhead(action);
+        }
+    }
+
+    /// Add an edit at the canonical playhead (T2952; web
+    /// `addEditToTargetedTracks` / `addEditToAllTracks`,
+    /// `premiere-edit-commands.ts:382-398`): split every eligible
+    /// clip strictly straddling the playhead there — web's core
+    /// `splitAt` (`premiere-edits.ts:100-124`) cuts every clip on the
+    /// given tracks with `start < time - EPS && end > time + EPS`
+    /// (EPS `1e-6`, `:37`), one plan / one undo step, locked tracks
+    /// excluded (`unlockedTrackIds`, `:85-90`).
+    ///
+    /// Track scope by variant (web distinguishes them; this is the
+    /// documented native reading): `Cmd/Ctrl+Shift+K` is every
+    /// unlocked track. `Shift+K` is the targeted tracks — web's
+    /// target set is the `targetedTrackIds` store
+    /// (`premiere-edit-commands.ts:80-86`, toggled by
+    /// `tracks.toggleTarget`), which has no native counterpart, so
+    /// natively the targeted tracks are the tracks of the current
+    /// timeline selection ([`Self::clipboard_selection_indices`],
+    /// linked-expanded when linked selection is on — the selection
+    /// resolution T2915 documented for the ripple trims); with no
+    /// selection the targeted set is empty and, exactly as web's
+    /// `planAddEdit` (`premiere-edits.ts:866-879`: "An empty or
+    /// missing list means every unlocked track", and the shortcut
+    /// description at `keyboard-shortcuts.ts:720`), every unlocked
+    /// track splits. A selection whose tracks hold nothing under
+    /// the playhead never falls back (web's empty-plan failure on
+    /// the targeted tracks, mirrored by T2915's selection rule).
+    /// Locked tracks never split in either variant.
+    ///
+    /// Application reuses the sibling blade/playhead split pathway:
+    /// each straddling clip is cut at the playhead via
+    /// `timeline_ops::split_selected_linked` anchored at that clip
+    /// with linked expansion off (every straddling clip on an
+    /// eligible track is its own anchor — web `splitAt` is per-track,
+    /// and a linked partner on an ineligible track must not be cut
+    /// by expansion), then [`Self::apply_split_result`] applies the
+    /// blade outcome follow-through verbatim: a `clip_media` clone
+    /// inserted per right piece in ascending order, the index-based
+    /// undo stack cleared + re-synced from the mirror (the sibling
+    /// split undo semantics — not a snapshot step), dirty, and the
+    /// status line. The typed model is then synced from the mirror
+    /// (`sync_typed_from_mirror`, the T2915 ripple-trim pattern,
+    /// plus the active-sequence flush) — inheriting the sibling
+    /// split's documented shared-model-id limitation there (split
+    /// pieces keep one `model_clip_id`; the typed write-back
+    /// resolves shared ids to the last piece, exactly as a blade
+    /// split already does on save/autosave). Selection indices are
+    /// not remapped and text-view entries are not re-spanned, both
+    /// exactly as the blade outcome leaves them. Straddle detection
+    /// mirrors the split core's sanitized span
+    /// (`timeline_ops::edit_clip_span_sec`: finite positive start /
+    /// duration, else `0.0`); a playhead exactly on a clip edge
+    /// splits nothing, and web's `1e-6` epsilon at the edge differs
+    /// only within that epsilon (inherited from the split core).
+    /// With no eligible clip under the playhead nothing mutates and
+    /// web's verbatim failure message lands on `status_line`
+    /// (`"No clips under the playhead on the targeted tracks."` /
+    /// `"No unlocked clips under the playhead."`).
+    fn apply_add_edit_at_playhead(&mut self, action: AddEditKeyAction) {
+        let failure = match action {
+            AddEditKeyAction::AddEditToTargetedTracks => {
+                "No clips under the playhead on the targeted tracks."
+            }
+            AddEditKeyAction::AddEditToAllTracks => "No unlocked clips under the playhead.",
+        };
+        let playhead_sec = self.transport.playhead_sec;
+        let playhead = playhead_sec as f32;
+        if !playhead_sec.is_finite() || !playhead.is_finite() {
+            self.status_line = failure.to_string();
+            return;
+        }
+        let locked_tracks = self.locked_track_indices();
+        let targeted_tracks: Option<Vec<usize>> = match action {
+            AddEditKeyAction::AddEditToAllTracks => None,
+            AddEditKeyAction::AddEditToTargetedTracks => {
+                let selection = self.clipboard_selection_indices();
+                if selection.is_empty() {
+                    // Web's empty targeted list: every unlocked track.
+                    None
+                } else {
+                    let mut tracks: Vec<usize> = selection
+                        .iter()
+                        .filter_map(|&index| self.timeline_clips.get(index))
+                        .map(|clip| clip.track)
+                        .collect();
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    Some(tracks)
+                }
+            }
+        };
+        let cut_sec = if playhead_sec > 0.0 { playhead_sec } else { 0.0 };
+        let straddles_playhead = |clip: &timeline::TimelineClip| -> bool {
+            let start_sec = if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+                clip.start_sec as f64
+            } else {
+                0.0
+            };
+            let duration_sec = if clip.duration_sec.is_finite() && clip.duration_sec > 0.0 {
+                clip.duration_sec as f64
+            } else {
+                0.0
+            };
+            start_sec < cut_sec && cut_sec < start_sec + duration_sec
+        };
+        let candidates: Vec<usize> = self
+            .timeline_clips
+            .iter()
+            .enumerate()
+            .filter(|(_, clip)| !locked_tracks.contains(&clip.track))
+            .filter(|(_, clip)| {
+                targeted_tracks
+                    .as_ref()
+                    .is_none_or(|tracks| tracks.contains(&clip.track))
+            })
+            .filter(|(_, clip)| straddles_playhead(clip))
+            .map(|(index, _)| index)
+            .collect();
+        let mut rights: Vec<usize> = Vec::new();
+        let mut inserted: usize = 0;
+        for original in candidates {
+            let current = original + inserted;
+            let pieces = crate::timeline_ops::split_selected_linked(
+                &mut self.timeline_clips,
+                Some(current),
+                playhead,
+                false,
+                &locked_tracks,
+            );
+            if !pieces.is_empty() {
+                rights.extend(pieces);
+                inserted += 1;
+            }
+        }
+        if rights.is_empty() {
+            self.status_line = failure.to_string();
+            return;
+        }
+        self.apply_split_result(&rights, format!("Added edit at {playhead_sec:.2}s"));
+        self.sync_typed_from_mirror();
+        let _ = self.sync_active_sequence_to_store();
+    }
+
     /// Add a marker at the playhead (T2948; web `tools.addMarker`,
     /// `marker-commands.ts:82-92`): the markers panel's manual add
     /// path verbatim — `markers_panel.add_marker_at_playhead` (the
@@ -39184,6 +39424,11 @@ impl eframe::App for NativeEditorApp {
         // T2948 adds plain M add-marker + Shift+Up/Down
         // previous/next-marker jumps on the same poll.
         self.poll_playhead_keys(ctx);
+        // T2952: Shift+K add-edit on the targeted tracks and
+        // Cmd/Ctrl+Shift+K on all tracks (exact modifiers; the poll
+        // gates screen/text-focus itself). No chord conflict: plain
+        // K stays transport shuttle and no app chord binds K.
+        self.poll_add_edit_keys(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -62467,6 +62712,576 @@ mod tests {
         assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
         assert_eq!(app.transport.playhead_sec, 12.0, "Shift+Down must not fire in a text field");
         assert!(!app.dirty && !app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn add_edit_key_classifier_table_incl_text_guard() {
+        // T2952 classifier table (web `keyboard-shortcuts.ts:678-686`
+        // `cmd+shift+k` all-tracks / `:717-726` `shift+k` targeted):
+        // exact-Shift K classifies as the targeted variant, any
+        // command form (Ctrl / Cmd / mac_cmd) + Shift as all-tracks,
+        // and the text-field guard blocks every row. Plain K stays
+        // transport shuttle, Ctrl/Cmd+K without Shift and every Alt
+        // form stay unclassified, as do neighbouring Shift chords.
+        use egui::Modifiers;
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command_shift = Modifiers {
+            shift: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mac_cmd_shift = Modifiers {
+            shift: true,
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt_ctrl_shift = Modifiers {
+            alt: true,
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        for (modifiers, expected) in [
+            (
+                shift,
+                Some(AddEditKeyAction::AddEditToTargetedTracks),
+            ),
+            (ctrl_shift, Some(AddEditKeyAction::AddEditToAllTracks)),
+            (
+                command_shift,
+                Some(AddEditKeyAction::AddEditToAllTracks),
+            ),
+            (
+                mac_cmd_shift,
+                Some(AddEditKeyAction::AddEditToAllTracks),
+            ),
+        ] {
+            assert_eq!(
+                add_edit_key_action_for(egui::Key::K, modifiers, false),
+                expected,
+                "{modifiers:?} + K must classify"
+            );
+            assert_eq!(
+                add_edit_key_action_for(egui::Key::K, modifiers, true),
+                None,
+                "{modifiers:?} + K must not fire while a text field has focus"
+            );
+        }
+        for (key, modifiers) in [
+            (egui::Key::K, Modifiers::NONE),
+            (egui::Key::K, ctrl),
+            (egui::Key::K, command),
+            (egui::Key::K, alt_shift),
+            (egui::Key::K, alt_ctrl_shift),
+            (egui::Key::J, shift),
+            (egui::Key::L, shift),
+            (egui::Key::J, ctrl_shift),
+            (egui::Key::S, ctrl_shift),
+        ] {
+            assert_eq!(
+                add_edit_key_action_for(key, modifiers, false),
+                None,
+                "{key:?} with {modifiers:?} must not classify"
+            );
+            assert_eq!(
+                add_edit_key_action_for(key, modifiers, true),
+                None,
+                "{key:?} with {modifiers:?} must not classify under the text guard either"
+            );
+        }
+        // The modifier-distinct neighbours keep their own handlers:
+        // plain K is the transport shuttle stop, transport leaves
+        // Shift+K unconsumed, and no app chord binds K in any form.
+        assert_eq!(
+            transport::shuttle_key_for(egui::Key::K, Modifiers::NONE),
+            Some(transport::ShuttleKey::Pause)
+        );
+        assert_eq!(transport::shuttle_key_for(egui::Key::K, shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::K, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::K, command_shift), None);
+    }
+
+    #[test]
+    fn add_edit_keys_split_at_playhead_through_poll() {
+        // T2952 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `ripple_trim_keys_trim_to_playhead_and_shift_followers_through_poll`):
+        // Shift+K with no selection splits every unlocked clip
+        // straddling the playhead (web's empty-target fallback),
+        // Shift+K with a selection splits only that selection's
+        // track(s), Cmd/Ctrl+Shift+K splits all tracks regardless of
+        // selection, locked tracks never split, and the sibling
+        // split follow-through lands (clip_media clones, undo stack
+        // cleared + mirror re-synced, dirty). Guards: a playhead on
+        // a clip edge / past every clip / on a selection track with
+        // nothing under it splits nothing with web's failure
+        // message, plain/Ctrl/Alt K forms are inert, and the Welcome
+        // screen and a focused text field ignore both chords.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            // A(0) 0..8, B(1) 0..8, C(2) 0..8 all straddle t=4;
+            // D(1) 8..16 does not.
+            for (track, start, duration, label, id) in [
+                (0, 0.0, 8.0, "A", "clip-a"),
+                (1, 0.0, 8.0, "B", "clip-b"),
+                (2, 0.0, 8.0, "C", "clip-c"),
+                (1, 8.0, 8.0, "D", "clip-d"),
+            ] {
+                app.timeline_clips.push(timeline::TimelineClip::new(
+                    track,
+                    start,
+                    duration,
+                    label,
+                    egui::Color32::RED,
+                ));
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: Some(id.to_string()),
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+            }
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_add_edit_keys(ctx),
+            );
+        }
+
+        fn seed_undo(app: &mut NativeEditorApp) {
+            let clips = app.timeline_clips.clone();
+            app.undo_stack
+                .execute(Box::new(undo::SnapshotCommand::with_replace(
+                    app.undo_clips.clone(),
+                    "seed",
+                    &clips,
+                    &clips,
+                )));
+            assert!(app.undo_stack.can_undo(), "harness: seeded undo entry");
+        }
+
+        fn spans(app: &NativeEditorApp) -> Vec<(f32, f32)> {
+            app.timeline_clips
+                .iter()
+                .map(|clip| (clip.start_sec, clip.end_sec()))
+                .collect()
+        }
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command_shift = Modifiers {
+            shift: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mac_cmd_shift = Modifiers {
+            shift: true,
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let whole = vec![(0.0, 8.0), (0.0, 8.0), (0.0, 8.0), (8.0, 16.0)];
+
+        // Shift+K with no selection: the empty targeted list means
+        // every unlocked track (web `planAddEdit` fallback) — A, B
+        // and C split at t=4, D is untouched, clip_media stays
+        // aligned, the seeded undo entry is cleared (sibling split
+        // semantics) and the undo mirror re-syncs.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        seed_undo(&mut app);
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, shift);
+        assert_eq!(
+            spans(&app),
+            vec![
+                (0.0, 4.0),
+                (4.0, 8.0),
+                (0.0, 4.0),
+                (4.0, 8.0),
+                (0.0, 4.0),
+                (4.0, 8.0),
+                (8.0, 16.0),
+            ],
+            "Shift+K splits every straddling clip on unlocked tracks"
+        );
+        let labels: Vec<&str> = app
+            .timeline_clips
+            .iter()
+            .map(|clip| clip.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["A", "A (2)", "B", "B (2)", "C", "C (2)", "D"],
+            "right pieces carry the sibling split's derived labels"
+        );
+        assert_eq!(
+            split_media_ids(&app),
+            vec![
+                Some("clip-a".to_string()),
+                Some("clip-a".to_string()),
+                Some("clip-b".to_string()),
+                Some("clip-b".to_string()),
+                Some("clip-c".to_string()),
+                Some("clip-c".to_string()),
+                Some("clip-d".to_string()),
+            ],
+            "clip_media stays index-aligned with cloned right pieces"
+        );
+        assert_eq!(app.status_line, "3 clips split");
+        assert!(app.dirty, "add edit marks dirty");
+        assert!(
+            !app.undo_stack.can_undo(),
+            "sibling split semantics: the undo stack is cleared"
+        );
+        assert_eq!(
+            *app.undo_clips.borrow(),
+            app.timeline_clips,
+            "undo clips re-synced from the mirror"
+        );
+
+        // Shift+K with B selected: only B's track (track 1) splits.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.selected_clip = Some(1);
+        app.timeline.selected = Some(1);
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, shift);
+        assert_eq!(
+            spans(&app),
+            vec![(0.0, 8.0), (0.0, 4.0), (4.0, 8.0), (0.0, 8.0), (8.0, 16.0)],
+            "targeted variant splits only the selected clip's track"
+        );
+        assert_eq!(app.status_line, "Added edit at 4.00s");
+        assert!(app.dirty);
+
+        // The targeted set is track-based (web targeted tracks):
+        // selecting D (track 1, 8..16 — nothing under the playhead
+        // itself) still splits B on that track at t=4.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.selected_clip = Some(3);
+        app.timeline.selected = Some(3);
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, shift);
+        assert_eq!(
+            spans(&app),
+            vec![(0.0, 8.0), (0.0, 4.0), (4.0, 8.0), (0.0, 8.0), (8.0, 16.0)],
+            "a selection on track 1 targets track 1, not only itself"
+        );
+
+        // Selection on a track with nothing under the playhead: no
+        // fallback (web's targeted empty-plan failure), nothing
+        // splits, no dirty, seeded undo untouched.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            3,
+            20.0,
+            8.0,
+            "E",
+            egui::Color32::RED,
+        ));
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("clip-e".to_string()),
+            model_media_id: None,
+            path: None,
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(4);
+        app.timeline.selected = Some(4);
+        seed_undo(&mut app);
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, shift);
+        let mut whole_with_e = whole.clone();
+        whole_with_e.push((20.0, 28.0));
+        assert_eq!(spans(&app), whole_with_e, "nothing splits anywhere");
+        assert_eq!(
+            app.status_line,
+            "No clips under the playhead on the targeted tracks."
+        );
+        assert!(!app.dirty && app.undo_stack.can_undo());
+
+        // Cmd/Ctrl+Shift+K (every command form): all unlocked
+        // tracks split regardless of the selection on track 1.
+        for modifiers in [ctrl_shift, command_shift, mac_cmd_shift] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            app.selected_clip = Some(1);
+            app.timeline.selected = Some(1);
+            app.transport.playhead_sec = 4.0;
+            press(&ctx, &mut app, egui::Key::K, modifiers);
+            assert_eq!(app.timeline_clips.len(), 7, "{modifiers:?} splits all tracks");
+            assert_eq!(app.status_line, "3 clips split", "{modifiers:?}");
+            assert!(app.dirty, "{modifiers:?}");
+        }
+
+        // Locked track: C's track never splits (both variants share
+        // the unlocked-only scope for the all-tracks chord here).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.timeline.track_locked.insert(2, true);
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, ctrl_shift);
+        assert_eq!(
+            spans(&app),
+            vec![
+                (0.0, 4.0),
+                (4.0, 8.0),
+                (0.0, 4.0),
+                (4.0, 8.0),
+                (0.0, 8.0),
+                (8.0, 16.0),
+            ],
+            "the locked track's clip stays whole"
+        );
+        assert_eq!(app.status_line, "2 clips split");
+
+        // Nothing strictly under the playhead: exactly on the shared
+        // edge t=8, and past every clip — web's verbatim failures,
+        // timeline/dirty/undo untouched.
+        for (playhead, modifiers, failure) in [
+            (
+                8.0,
+                shift,
+                "No clips under the playhead on the targeted tracks.",
+            ),
+            (30.0, ctrl_shift, "No unlocked clips under the playhead."),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            seed_undo(&mut app);
+            app.transport.playhead_sec = playhead;
+            press(&ctx, &mut app, egui::Key::K, modifiers);
+            assert_eq!(spans(&app), whole, "playhead {playhead}: nothing splits");
+            assert_eq!(app.status_line, failure);
+            assert!(!app.dirty && app.undo_stack.can_undo());
+        }
+
+        // Plain K (transport shuttle), Ctrl+K and Alt+Shift+K never
+        // reach the split through this poll.
+        for modifiers in [Modifiers::NONE, ctrl, alt_shift] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            app.status_line = "sentinel".to_string();
+            app.transport.playhead_sec = 4.0;
+            press(&ctx, &mut app, egui::Key::K, modifiers);
+            assert_eq!(spans(&app), whole, "{modifiers:?} + K is inert here");
+            assert_eq!(app.status_line, "sentinel");
+            assert!(!app.dirty);
+        }
+
+        // Welcome screen: the poll is editor-only.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 4.0;
+        press(&ctx, &mut app, egui::Key::K, shift);
+        press(&ctx, &mut app, egui::Key::K, ctrl_shift);
+        assert_eq!(spans(&app), whole, "Welcome keeps Shift+K inert");
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty);
+
+        // Text-field focus: both chords stay ordinary field input
+        // (the request-focus-then-press harness from the T2915 test).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 4.0;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        for modifiers in [shift, ctrl_shift] {
+            let events = vec![
+                Event::Key {
+                    key: egui::Key::K,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key: egui::Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_add_edit_keys(ctx);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                    });
+                },
+            );
+        }
+        assert_eq!(spans(&app), whole, "K must not fire in a text field");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn add_edit_poll_syncs_typed_model() {
+        // T2952 typed write-back: a Cmd/Ctrl+Shift+K add edit lands
+        // in the typed model through `sync_typed_from_mirror` (the
+        // T2915 pattern), not only on the next save. Split pieces
+        // keep the originating model id (sibling blade semantics),
+        // so each typed clip resolves to its last piece's span —
+        // the shared-id behaviour `sync_typed_from_mirror` documents
+        // (and blade splits already hit on save/autosave).
+        use egui::{Event, Modifiers, RawInput};
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_ids: Vec<String> = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect();
+        for (track_index, id) in [(0usize, "clip-a"), (1usize, "clip-b")] {
+            file.project.timeline.tracks[track_index].clips.push(model_clip_for_pool(
+                id.to_string(),
+                "media-1".to_string(),
+                track_ids[track_index].clone(),
+                id.to_string(),
+                0.0,
+                8.0,
+            ));
+        }
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app.screen = welcome::AppScreen::Editor;
+        app.selected_clip = None;
+        app.timeline.selected = None;
+        app.timeline.selection_set.clear();
+        app.transport.set_duration(60.0);
+        app.transport.playhead_sec = 4.0;
+
+        let ctx = egui::Context::default();
+        let modifiers = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let events = vec![
+            Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
+            Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+        ];
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| app.poll_add_edit_keys(ctx),
+        );
+
+        assert_eq!(app.timeline_clips.len(), 4, "mirror splits on both tracks");
+        assert!(app.dirty);
+        let file = app.project_file.as_ref().expect("typed project");
+        for track in &file.project.timeline.tracks[..2] {
+            assert_eq!(track.clips.len(), 1, "typed fixture shape: one clip per track");
+            assert_eq!(
+                (track.clips[0].start_time, track.clips[0].duration),
+                (4.0, 4.0),
+                "typed write-back ran (shared-id split pieces resolve to the last piece)"
+            );
+        }
     }
 
     #[test]

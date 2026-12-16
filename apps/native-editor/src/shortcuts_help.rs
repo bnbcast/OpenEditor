@@ -75,20 +75,31 @@
 //! - The playhead keys in `app::NativeEditorApp::poll_playhead_keys`
 //!   (classified by `app::playhead_key_action_for`; exact plain
 //!   modifiers only — no Shift/Alt/Ctrl/Cmd, no repeats, editor
-//!   screen only, ignored while a text field has focus): plain
+//!   screen only, ignored while a text field has focus — plus, from
+//!   T2948, the one exact-`Shift`-only exception below): plain
 //!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
 //!   non-timeline widget, like transport's Left/Right), plain
-//!   `I`/`O` mark the loop in/out point at the playhead, and plain
+//!   `I`/`O` mark the loop in/out point at the playhead, plain
 //!   `Q`/`W` ripple-trim the target clip's start/end to the
 //!   playhead (T2915; firing regardless of non-text focus, like
-//!   `I`/`O`). `Shift+I`/`Shift+O`, `Shift+Q`/`Shift+W` and
-//!   `Shift+Up`/`Shift+Down` stay unclassified, and `Ctrl/Cmd+O`
-//!   stays the app-level Open chord above. The arrows share the
-//!   single scoped `Up Arrow`/`Down Arrow` rows below with the
+//!   `I`/`O`), and plain `M` adds a marker at the playhead (T2948;
+//!   likewise firing regardless of non-text focus). T2948 also adds
+//!   exact-`Shift` `Shift+Up`/`Shift+Down` to jump to the
+//!   previous/next marker (a marker exactly at the playhead is
+//!   skipped, and with no marker in that direction nothing moves;
+//!   a found target seeks and stops) — like the plain arrows they
+//!   yield to a focused non-timeline widget, and any Alt/Ctrl/Cmd
+//!   alongside the Shift refuses. `Shift+I`/`Shift+O`,
+//!   `Shift+Q`/`Shift+W`, modified `M` (`Shift+M`, web `Alt+M`
+//!   edit-marker, `Ctrl/Cmd+M`) stay unclassified, and `Ctrl/Cmd+O`
+//!   stays the app-level Open chord above. The plain arrows share
+//!   the single scoped `Up Arrow`/`Down Arrow` rows below with the
 //!   Welcome recents navigation (the History-`Enter` sharing
 //!   precedent: one row per chord, scopes named in the action), so
-//!   only `I`/`O` and `Q`/`W` add rows of their own, in the loop
-//!   cluster after `Shift+L` (`Q`/`W` immediately after `I`/`O`).
+//!   only `I`/`O`, `Q`/`W` and the T2948 `M`/`Shift+Up`/`Shift+Down`
+//!   add rows of their own, in the loop cluster after `Shift+L`
+//!   (`Q`/`W` immediately after `I`/`O`, the marker rows
+//!   immediately after `Q`/`W`).
 //! - This help window itself (T793, D7): plain `?` opens it, via the
 //!   pure classifier [`help_open_key_pressed`] polled by `app` in
 //!   `update` before the help window renders, gated by
@@ -201,7 +212,10 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// editor only, in the loop cluster after `Shift+L`, `Q`/`W`
 /// immediately after `I`/`O`; the same poll's `Up`/`Down` ±5s seeks
 /// share the scoped Welcome rows below rather than duplicating
-/// those chords), and the last six
+/// those chords), plus the T2948 `M` add-marker-at-playhead and
+/// exact-`Shift` `Shift+Up Arrow`/`Shift+Down Arrow` previous/next
+/// marker-jump rows immediately after `Q`/`W` in the same cluster,
+/// and the last six
 /// are scoped handlers whose labels name their panel/scope (the
 /// transcript next-match, Welcome recents, export-dialog, Media
 /// Pool new-bin and History version-name `Enter`s share the
@@ -223,6 +237,9 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("O", "Mark loop out point at playhead (editor only)"),
     ("Q", "Ripple trim start to playhead (editor only)"),
     ("W", "Ripple trim end to playhead (editor only)"),
+    ("M", "Add marker at playhead (editor only)"),
+    ("Shift+Up Arrow", "Go to previous marker (editor only)"),
+    ("Shift+Down Arrow", "Go to next marker (editor only)"),
     ("Alt+[", "Expand loop in point earlier by 0.1s"),
     ("Alt+]", "Expand loop out point later by 0.1s"),
     ("Alt+Shift+[", "Expand loop in point earlier by 1s"),
@@ -1023,24 +1040,27 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 21 transport/playhead (17 pre-T2902 incl. Shift+L /
+        // 24 transport/playhead (17 pre-T2902 incl. Shift+L /
         // Shift+arrows + the 4 Alt-bracket loop-trim rows, + the
         // T2902 `I`/`O` loop-mark rows + the T2915 `Q`/`W`
-        // ripple-trim rows in the loop cluster) + 2
-        // split-edit (Alt+J/Alt+L, T2573) + 12 timeline (4 editing +
-        // 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240
-        // audit, + `B` blade toggle) + 16 app-level (7 pre-existing
-        // file/edit chords incl. both Redo chords + the 3 T2190
-        // chords N/A/J, + the 3 T2535 clipboard chords X/C/V, + the
-        // T793 `?` help opener, + the 2 T2939 fit/import chords
-        // `0`/`I`, editor only) + 9 multicam digit rows (`1`-`9`,
-        // T2456/T2904) + 6 scoped (Escape incl. the timeline
-        // blade-select scope, Up/Down Welcome recents incl. the
-        // T2902 editor ±5s seek scopes, Enter incl. the
-        // transcript/Welcome/export/Media Pool/History scopes,
-        // Shift+Enter transcript prev, Backspace keyframes). The
-        // T2902 arrows add no rows: they share the Up/Down rows.
-        assert_eq!(SHORTCUTS.len(), 66);
+        // ripple-trim rows + the T2948 `M` add-marker and
+        // `Shift+Up`/`Shift+Down` marker-jump rows in the loop
+        // cluster) + 2 split-edit (Alt+J/Alt+L, T2573) + 12
+        // timeline (4 editing + 4 Alt-arrow nudges + `[`/`]`
+        // cycling + `N` snap, T1240 audit, + `B` blade toggle) +
+        // 16 app-level (7 pre-existing file/edit chords incl. both
+        // Redo chords + the 3 T2190 chords N/A/J, + the 3 T2535
+        // clipboard chords X/C/V, + the T793 `?` help opener, + the
+        // 2 T2939 fit/import chords `0`/`I`, editor only) + 9
+        // multicam digit rows (`1`-`9`, T2456/T2904) + 6 scoped
+        // (Escape incl. the timeline blade-select scope, Up/Down
+        // Welcome recents incl. the T2902 editor ±5s seek scopes,
+        // Enter incl. the transcript/Welcome/export/Media
+        // Pool/History scopes, Shift+Enter transcript prev,
+        // Backspace keyframes). The T2902 plain arrows add no rows:
+        // they share the Up/Down rows (the T2948 Shift+arrows are
+        // distinct chords with their own rows).
+        assert_eq!(SHORTCUTS.len(), 69);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1083,11 +1103,14 @@ mod tests {
         // exact-modifier Shift chords (toggle loop, ±1s seek), and the
         // Alt-bracket loop trim (`loop_nudge_key`: Alt required,
         // Shift = x10 expand); plus the T2902 app playhead poll's
-        // plain `I`/`O` loop marks and the T2915 plain `Q`/`W`
-        // ripple trims (`playhead_key_action_for`), which sit in
-        // the loop cluster after `Shift+L` (`Q`/`W` immediately
-        // after `I`/`O`; their ±5s arrow seeks share the scoped
-        // Up/Down rows, asserted below).
+        // plain `I`/`O` loop marks, the T2915 plain `Q`/`W`
+        // ripple trims, and the T2948 plain `M` add-marker plus
+        // exact-Shift `Shift+Up`/`Shift+Down` marker jumps
+        // (`playhead_key_action_for`), which sit in the loop
+        // cluster after `Shift+L` (`Q`/`W` immediately after
+        // `I`/`O`, the marker rows immediately after `Q`/`W`; the
+        // plain ±5s arrow seeks share the scoped Up/Down rows,
+        // asserted below).
         for key in [
             "Left Arrow",
             "Right Arrow",
@@ -1098,6 +1121,9 @@ mod tests {
             "O",
             "Q",
             "W",
+            "M",
+            "Shift+Up Arrow",
+            "Shift+Down Arrow",
             "Alt+[",
             "Alt+]",
             "Alt+Shift+[",
@@ -1459,9 +1485,11 @@ mod tests {
         // arrow seeks share the Up/Down rows), for 62; T2915 then
         // added the plain `Q`/`W` ripple trims on the same playhead
         // poll (after `I`/`O`), for 64; T2939 then added the
-        // `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords, for 66.
-        assert_eq!(SHORTCUTS.len(), 66);
-        assert_eq!(shortcut_count(), 66);
+        // `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords, for 66;
+        // T2948 then added the `M`/`Shift+Up`/`Shift+Down` marker
+        // rows on the same poll, for 69.
+        assert_eq!(SHORTCUTS.len(), 69);
+        assert_eq!(shortcut_count(), 69);
     }
 
     #[test]
@@ -1550,18 +1578,21 @@ mod tests {
             "filter must reach the shared Down Arrow row"
         );
         // Exact-plain-modifier rule: the Shift forms (web
-        // go-to-in/out and prev/next marker) and modified marks
-        // stay unclassified in `playhead_key_action_for` — none may
-        // be advertised as playhead rows. `Ctrl/Cmd+O` remains the
-        // app-level Open chord and `Ctrl/Cmd+I` the T2939 app-level
-        // Import chord, disjoint from plain `I` by modifier.
+        // go-to-in/out) and modified marks stay unclassified in
+        // `playhead_key_action_for` — none may be advertised as
+        // playhead rows. `Ctrl/Cmd+O` remains the app-level Open
+        // chord and `Ctrl/Cmd+I` the T2939 app-level Import chord,
+        // disjoint from plain `I` by modifier. (T2948 superseded
+        // the old blanket rejection of `Shift+Up Arrow`/
+        // `Shift+Down Arrow`: its exact-Shift prev/next-marker
+        // jumps now have their own rows, pinned by
+        // `shortcuts_mirror_t2948_marker_rows`; the Alt forms stay
+        // unclassified.)
         for key in [
             "Shift+I",
             "Shift+O",
             "Alt+I",
             "Alt+O",
-            "Shift+Up Arrow",
-            "Shift+Down Arrow",
             "Alt+Up Arrow",
             "Alt+Down Arrow",
         ] {
@@ -1575,9 +1606,11 @@ mod tests {
         // 60 rows at T2904 + `I`/`O` (arrows share existing rows)
         // = 62 at T2902; T2915 then added `Q`/`W` on the same
         // playhead poll, for 64; T2939 then added the
-        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66.
-        assert_eq!(SHORTCUTS.len(), 66);
-        assert_eq!(shortcut_count(), 66);
+        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66;
+        // T2948 then added the `M`/`Shift+Up`/`Shift+Down` marker
+        // rows on the same poll, for 69.
+        assert_eq!(SHORTCUTS.len(), 69);
+        assert_eq!(shortcut_count(), 69);
     }
 
     #[test]
@@ -1661,9 +1694,11 @@ mod tests {
             "plain `Q`/`W` must not duplicate any existing chord"
         );
         // 62 rows at T2902 + `Q`/`W` = 64; T2939 then added the
-        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66.
-        assert_eq!(SHORTCUTS.len(), 66);
-        assert_eq!(shortcut_count(), 66);
+        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66;
+        // T2948 then added the `M`/`Shift+Up`/`Shift+Down` marker
+        // rows on the same poll, for 69.
+        assert_eq!(SHORTCUTS.len(), 69);
+        assert_eq!(shortcut_count(), 69);
     }
 
     #[test]
@@ -1743,9 +1778,138 @@ mod tests {
             find_shortcut_conflicts(SHORTCUTS).is_empty(),
             "`Ctrl/Cmd+0`/`Ctrl/Cmd+I` must not duplicate any existing chord"
         );
-        // 64 rows at T2915 + the 2 T2939 fit/import chords = 66.
-        assert_eq!(SHORTCUTS.len(), 66);
-        assert_eq!(shortcut_count(), 66);
+        // 64 rows at T2915 + the 2 T2939 fit/import chords = 66;
+        // T2948 then added the `M`/`Shift+Up`/`Shift+Down` marker
+        // rows, for 69.
+        assert_eq!(SHORTCUTS.len(), 69);
+        assert_eq!(shortcut_count(), 69);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t2948_marker_rows() {
+        // T2948 (T2888 audit slice 7, markers): the same app
+        // playhead poll (`playhead_key_action_for` /
+        // `poll_playhead_keys`) adds plain `M` add-marker-at-
+        // playhead (web `tools.addMarker`) and exact-Shift
+        // `Shift+ArrowUp`/`Shift+ArrowDown` previous/next-marker
+        // jumps (web `tools.prevMarker`/`tools.nextMarker`).
+        // Editor screen only and ignored while a text field has
+        // focus, like every playhead key; `M` follows the
+        // exact-plain letters and fires regardless of non-text
+        // focus like `I`/`O`/`Q`/`W`, while the Shift+arrows are
+        // the classifier's one exact-Shift exception (Shift alone,
+        // no Alt/Ctrl/Cmd — `Ctrl+Shift+ArrowUp` and friends never
+        // classify) and yield to a focused non-timeline widget
+        // like the plain arrows. A marker exactly at the playhead
+        // is skipped by the jumps, and with no marker in that
+        // direction nothing moves; a found target seeks and stops.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(action_for("M"), "Add marker at playhead (editor only)");
+        assert_eq!(
+            action_for("Shift+Up Arrow"),
+            "Go to previous marker (editor only)"
+        );
+        assert_eq!(
+            action_for("Shift+Down Arrow"),
+            "Go to next marker (editor only)"
+        );
+        for key in ["M", "Shift+Up Arrow", "Shift+Down Arrow"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Lookup helpers resolve the new chords (trim/case
+        // normalized exactly like the conflict finder), while the
+        // plain arrows still resolve to the shared Welcome rows —
+        // the Shift+arrows are disjoint chords, not scopes on
+        // those rows.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "m"),
+            Some("Add marker at playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " M "),
+            Some("Add marker at playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "shift+up arrow"),
+            Some("Go to previous marker (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " Shift+Down Arrow "),
+            Some("Go to next marker (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "Up Arrow"),
+            Some(
+                "Move Welcome recents selection up (Welcome screen only); seek back 5 seconds and stop (editor only)"
+            )
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "marker"),
+            vec!["M", "Shift+Up Arrow", "Shift+Down Arrow"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "add marker"),
+            vec!["M"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "previous marker"),
+            vec!["Shift+Up Arrow"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "next marker"),
+            vec!["Shift+Down Arrow"]
+        );
+        let marker_keys: Vec<&str> = filter_shortcuts("marker")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(marker_keys, ["M", "Shift+Up Arrow", "Shift+Down Arrow"]);
+        let previous_keys: Vec<&str> = filter_shortcuts("previous marker")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(previous_keys, ["Shift+Up Arrow"]);
+        // Exact-modifier rules: modified `M` stays unclassified in
+        // `playhead_key_action_for` (web `Alt+M` edit-marker and
+        // `Shift+M` never classify here), and the Shift+arrows
+        // classify only with Shift alone — any Alt/Ctrl/Cmd
+        // alongside refuses. None may be advertised.
+        for key in [
+            "Shift+M",
+            "Alt+M",
+            "Ctrl/Cmd+M",
+            "Ctrl/Cmd+Shift+M",
+            "Alt+Up Arrow",
+            "Alt+Down Arrow",
+            "Ctrl/Cmd+Up Arrow",
+            "Ctrl/Cmd+Down Arrow",
+            "Ctrl/Cmd+Shift+Up Arrow",
+            "Ctrl/Cmd+Shift+Down Arrow",
+            "Alt+Shift+Up Arrow",
+            "Alt+Shift+Down Arrow",
+        ] {
+            assert!(
+                !has_key(key),
+                "unclassified marker chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "`M`/`Shift+Up Arrow`/`Shift+Down Arrow` must not duplicate any existing chord"
+        );
+        // 66 rows at T2939 + the 3 T2948 marker chords = 69.
+        assert_eq!(SHORTCUTS.len(), 69);
+        assert_eq!(shortcut_count(), 69);
     }
 
     #[test]
@@ -1757,8 +1921,10 @@ mod tests {
         // first app chord, and the T2273 Alt-bracket loop trim sits in
         // the transport block after `Shift+L`, with the T2902 `I`/`O`
         // loop marks and the T2915 `Q`/`W` ripple trims between them
-        // (same loop cluster; `Q`/`W` immediately after `I`/`O`). The
-        // T2939 `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords sit in
+        // (same loop cluster; `Q`/`W` immediately after `I`/`O`),
+        // and the T2948 `M`/`Shift+Up`/`Shift+Down` marker rows
+        // immediately after `Q`/`W`, before the Alt-bracket trim.
+        // The T2939 `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords sit in
         // the app-level block immediately after the T2535 clipboard
         // chords (classifier tail order: `0` then `I`) and before the
         // multicam digits. The T2902
@@ -1786,8 +1952,20 @@ mod tests {
             "ripple-trim start before ripple-trim end"
         );
         assert!(
-            index_of("W") < index_of("Alt+["),
-            "ripple trims before Alt-bracket loop trim"
+            index_of("W") < index_of("M"),
+            "ripple trims before T2948 add-marker `M`"
+        );
+        assert!(
+            index_of("M") < index_of("Shift+Up Arrow"),
+            "add-marker before T2948 previous-marker jump"
+        );
+        assert!(
+            index_of("Shift+Up Arrow") < index_of("Shift+Down Arrow"),
+            "previous-marker jump before next-marker jump"
+        );
+        assert!(
+            index_of("Shift+Down Arrow") < index_of("Alt+["),
+            "marker jumps before Alt-bracket loop trim"
         );
         assert!(index_of("Alt+[") < index_of("Alt+]"), "`Alt+[` before `Alt+]`");
         assert!(
@@ -1898,10 +2076,13 @@ mod tests {
         // plus the 2 T2915 rows (`Q`/`W` ripple trims on the same
         // playhead poll) plus the 2 T2939 rows (`Ctrl/Cmd+0` fit /
         // `Ctrl/Cmd+I` import, editor only, after the clipboard
-        // chords), pinned exactly by the length asserts above.
+        // chords) plus the 3 T2948 rows (`M` add-marker and
+        // `Shift+Up`/`Shift+Down` marker jumps on the same playhead
+        // poll, after `Q`/`W`), pinned exactly by the length
+        // asserts above.
         assert!(
-            SHORTCUTS.len() > 64,
-            "T1240/T2190/T2273/T2904/T2902/T2915/T2939 additions must grow the list past 64"
+            SHORTCUTS.len() > 66,
+            "T1240/T2190/T2273/T2904/T2902/T2915/T2939/T2948 additions must grow the list past 66"
         );
     }
 
@@ -2074,7 +2255,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 66 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 69 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -2513,9 +2694,11 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 66 SHORTCUTS chord labels by hand
+        // T1800: inspected all 69 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, Shift+L, the T2902 plain
         // `I`/`O` loop marks, the T2915 plain `Q`/`W` ripple trims,
+        // the T2948 plain `M` add-marker and exact-Shift
+        // `Shift+Up Arrow`/`Shift+Down Arrow` marker jumps,
         // Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
@@ -2526,7 +2709,8 @@ mod tests {
         // shared Up/Down Arrow rows (Welcome + editor scopes),
         // Enter, Shift+Enter, Backspace): every label is distinct
         // even after trimming/lowercasing — near-misses such as
-        // `L`/`Shift+L`, `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I` and
+        // `L`/`Shift+L`, `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I`,
+        // `Up Arrow`/`Shift+Up Arrow` and
         // `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ in the chord
         // itself — so the pinned conflict count is 0.
         let conflicts = find_shortcut_conflicts(SHORTCUTS);

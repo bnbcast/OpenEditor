@@ -125,19 +125,34 @@
 //! `call_tool` logic the HTTP handler uses, with one compact JSON
 //! response line (flushed) per request. It takes a borrowed
 //! `&NativeMcpState` snapshot (whose `path_guard` carries the T1663
-//! policy unchanged), so snapshot-only mutating calls
+//! policy unchanged), so locally-dispatched mutating calls
 //! (`seek` / `select_clip` / `delete_clip` / `trim_clip` /
 //! `split_clip`) report `queued: false` honestly (and remain subject
-//! to the confirmation gate). No real stdin thread is spawned in
+//! to the confirmation gate) — in `StdioProxy` mode they instead
+//! queue on the GUI host and its honest `queued` result is relayed
+//! verbatim. No real stdin thread is spawned in
 //! the app yet (follow-up wiring note on [`run_stdio_reader`]).
-//! Endpoint discovery (slice 0, no proxying yet): on entry
-//! `run_stdio_reader` logs to stderr whether the GUI listener's
-//! endpoint file (`endpoint_file_path`) was discovered (see
-//! [`discover_mcp_endpoint`] / [`parse_mcp_endpoint`]) or not, and
-//! either way serves the snapshot only — requests are NOT forwarded
-//! to a discovered endpoint yet. The read-only
-//! `get_mcp_endpoint_status` tool reports the same discovery,
-//! redacted (token presence only, never the token value).
+//! Endpoint discovery + stdio proxy (slice 0 discovery, slice 1
+//! proxying): on entry `run_stdio_reader` logs to stderr whether the
+//! GUI listener's endpoint file (`endpoint_file_path`) was discovered
+//! (see [`discover_mcp_endpoint`] / [`parse_mcp_endpoint`]) or not. A
+//! discovered endpoint selects [`McpTransportMode::StdioProxy`] (see
+//! [`stdio_transport_mode_for`]): `initialize`, `tools/list` and
+//! `tools/call` are then forwarded to the GUI host over a bounded
+//! loopback HTTP POST (see the `McpTransportMode` docs for the
+//! rediscovery-once-and-retry rule, the local-snapshot fallback with
+//! its `proxyFallback` note, and the protocol-error path that never
+//! fabricates `queued`/`applied`); every other method stays local.
+//! POLICY (T2941 item 4, decided for slice 1): forwarded `tools/call`s
+//! still pass this host's local confirmation + path-guard gates
+//! pre-forward, and the GUI host applies its own gates again on
+//! receipt — see the `McpTransportMode` docs for the double-gate
+//! consequence. The self-endpoint guard (discovered port == this
+//! state's own
+//!   `running` port) selects Local instead, so a host never proxies
+//!   to itself. `get_mcp_endpoint_status` is never forwarded: it
+//!   reports this host's transport (redacted; token presence only,
+//!   never the token value).
 //!
 //! Token entropy caveat (audit F1): the bearer token is 32 bytes
 //! hex-encoded (64 lowercase hex chars, same shape as before). On Unix
@@ -252,7 +267,7 @@ use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -305,6 +320,16 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// outcome as a per-read timeout / peer close, with no new response
 /// shape invented.
 const TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stdio-proxy forwarder bounds (proxy slice 1): a forwarded request is
+/// one bounded `TcpStream` POST to the discovered GUI endpoint — finite
+/// connect/write/read timeouts plus an overall deadline for reading the
+/// response, so a hung GUI listener cannot pin a stdio dispatch thread
+/// indefinitely. Response headers/body reuse the server side's caps
+/// ([`MAX_HEADER_BYTES`] / [`MAX_BODY_BYTES`], the 4 MiB body cap).
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -736,9 +761,11 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
              discoveredEndpointBaseUrl, discoveredEndpointPort), whether \
              it carries a bearer token (discoveredTokenPresent; the token \
              value itself is never reported), and the serving mode. \
-             Read-only; discovery only - proxying to a discovered \
-             endpoint is not implemented yet (proxyingEnabled is always \
-             false and tools are served from this host's snapshot).",
+             Read-only; never forwarded. In stdio proxy mode \
+             proxyingEnabled is true (servingMode stdio-proxy; \
+             initialize/tools/list/tools/call forward to the GUI \
+             host); in Local mode it is false and tools are served \
+             from this host's snapshot.",
             NativeToolAnnotations::READ_ONLY,
         ),
     ]
@@ -1599,15 +1626,16 @@ fn write_endpoint_file_to(file: &Path, port: u16, token: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Endpoint discovery (`~/.openreel/mcp-endpoint.json`, slice 0: no proxying)
+// Endpoint discovery (`~/.openreel/mcp-endpoint.json`, slice 0) and
+// the stdio proxy transport mode (slice 1)
 // ---------------------------------------------------------------------------
 
 /// Decoded endpoint descriptor as written by `write_endpoint_file_to`
 /// (`{url, port, token}` JSON at `endpoint_file_path`). This is the
-/// reader half of that file — the stdio shim's discovery input for the
-/// planned proxy-to-GUI slice — plus, in this slice, the honest
-/// startup diagnostic in [`run_stdio_reader`] and the redacted
-/// `get_mcp_endpoint_status` tool. Nothing here proxies yet.
+/// reader half of that file — the stdio shim's discovery input for
+/// the proxy-to-GUI slice ([`McpTransportMode::StdioProxy`]) — plus
+/// the honest startup diagnostic in [`run_stdio_reader`] and the
+/// redacted `get_mcp_endpoint_status` tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpEndpoint {
     /// Loopback MCP URL: the file's `url`, or [`endpoint_url`] of the
@@ -1622,8 +1650,8 @@ pub struct McpEndpoint {
     /// Bearer token from the file (`None` when absent/null). Secret:
     /// never log this value and never return it from a tool result —
     /// diagnostics report presence only (see
-    /// [`mcp_endpoint_status_value`]). The future proxying slice is
-    /// the only intended consumer.
+    /// [`mcp_endpoint_status_value`]). Its only intended use is the
+    /// `Authorization: Bearer` header on a forwarded proxy POST.
     pub token: Option<String>,
 }
 
@@ -1727,19 +1755,164 @@ pub fn discover_mcp_endpoint_at(path: &Path) -> Option<McpEndpoint> {
 
 /// Discover the GUI listener's endpoint at `endpoint_file_path`
 /// (honoring the `OPENREEL_MCP_ENDPOINT_FILE` override): `None` when
-/// no valid descriptor is there. Discovery only — no connection is
-/// made and nothing is proxied in this slice.
+/// no valid descriptor is there. Discovery itself makes no
+/// connection; the stdio proxy dispatch (slice 1) is what connects,
+/// and it re-runs this discovery once on connect failure/401 before
+/// retrying (see [`McpTransportMode`]).
 pub fn discover_mcp_endpoint() -> Option<McpEndpoint> {
     discover_mcp_endpoint_at(&endpoint_file_path())
 }
 
-/// `get_mcp_endpoint_status` result object for a discovery outcome:
-/// where discovery looked, whether a valid endpoint was found, its
-/// base URL/port, and whether it carried a token — presence only,
-/// the token value is never included. `proxyingEnabled` is always
-/// `false` and `servingMode` always `"snapshot"` in this slice: a
-/// discovered endpoint is reported, not forwarded to, so callers are
-/// never misled into thinking stdio requests reach the GUI host.
+/// Explicit dispatch transport threading (proxy slice 1, T2954):
+/// every dispatch entry (`dispatch_payload` / `handle_rpc_message` /
+/// `call_tool`) takes a `&McpTransportMode`; the HTTP host path in
+/// `handle_connection` always passes [`Self::Local`], and
+/// `run_stdio_reader` passes [`Self::StdioProxy`] when discovery found
+/// a GUI endpoint (via [`stdio_transport_mode_for`]).
+///
+/// Forwarding scope (bounded slice 1): in `StdioProxy` mode only
+/// `initialize`, `tools/list` and `tools/call` are forwarded — one
+/// bounded loopback HTTP POST of the original JSON-RPC message to the
+/// endpoint's `base_url` path, `Authorization: Bearer <token>` when
+/// the endpoint carries one (finite connect/read/write timeouts and
+/// an overall response deadline; response headers/body capped at
+/// [`MAX_HEADER_BYTES`] / [`MAX_BODY_BYTES`], the existing 64 KiB /
+/// 4 MiB caps). Every other method (`ping`, `resources/*`,
+/// `prompts/*`, notifications, unknown methods) stays local, and
+/// `get_mcp_endpoint_status` is never forwarded (it reports this
+/// host's transport — see `proxy_endpoint_status_value`).
+///
+/// Failure handling (never fabricate `queued`/`applied`):
+/// - connect failure or HTTP 401: re-run discovery once at
+///   `endpoint_path` ([`discover_mcp_endpoint_at`]) and retry exactly
+///   once with the fresh endpoint/token. A rediscovered endpoint that
+///   is this host's own listener (self-endpoint guard) is not retried
+///   against.
+/// - still failing the same way after that one retry (or no valid
+///   endpoint on rediscovery): fall back to local snapshot dispatch
+///   for this one message and annotate the result with
+///   `proxyFallback: true` + `proxyDetail` (in `structuredContent`
+///   for `tools/call`, in the result object for `tools/list` /
+///   `initialize`; appended to the error message for protocol
+///   errors) so the caller can see the answer did NOT come from —
+///   and did NOT queue anything on — the GUI host.
+/// - any other failure (non-401 non-200 status, timeout, malformed
+///   or oversized response): an honest protocol error
+///   (`-32603` from `handle_rpc_message`; a `PROXY_ERROR` tool error
+///   from a direct `call_tool`) and no local dispatch — never a
+///   fabricated success.
+///
+/// POLICY DECISION (T2941 next-slice item 4, implemented here):
+/// forwarded `tools/call`s still pass this host's LOCAL confirmation
+/// gate ([`McpConfirmationPolicy`]) and path guard
+/// ([`PATH_ARGUMENT_KEYS`] / [`NativeMcpState::guard_path`])
+/// PRE-forward (`pre_dispatch_tool_denial`), and the GUI host applies
+/// its own confirmation/path gates again when it receives the
+/// forwarded call. Double-gate consequence: a mutating or
+/// path-carrying call must pass BOTH hosts' policies — if either
+/// host is `ConfirmMutations` (or deny-all on paths) the call is
+/// blocked (locally pre-forward, with nothing sent, or by the GUI,
+/// whose `CONFIRMATION_REQUIRED` / `PATH_NOT_ALLOWED` tool error is
+/// relayed verbatim). That is deliberate fail-closed defence in
+/// depth; operators running a stdio shim against a GUI host should
+/// align the two policies (the stdio snapshot's policy/roots are
+/// seeded by the stdio launch from the same settings file the GUI
+/// uses — app wiring, out of scope for this file).
+///
+/// Self-endpoint guard: a `StdioProxy` whose endpoint port equals
+/// the dispatching state's own `port` while `running` is downgraded
+/// to local serving (`proxy_target`), so a process hosting both the
+/// HTTP listener and a stdio reader never loops requests into
+/// itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum McpTransportMode {
+    /// Serve from this host's in-process snapshot. The HTTP host path
+    /// (`handle_connection`) always uses this mode.
+    #[default]
+    Local,
+    /// Forward `initialize` / `tools/list` / `tools/call` to the
+    /// discovered GUI endpoint (see the enum docs). `endpoint_path`
+    /// is the file rediscovery re-reads (once, on connect
+    /// failure/401); it is carried explicitly — rather than
+    /// re-deriving `OPENREEL_MCP_ENDPOINT_FILE` per dispatch — so
+    /// `run_stdio_reader` and tests pin the exact file discovery
+    /// read at startup.
+    StdioProxy {
+        endpoint: McpEndpoint,
+        endpoint_path: PathBuf,
+    },
+}
+
+impl McpTransportMode {
+    /// Whether this mode is the stdio-proxy variant (regardless of
+    /// the self-endpoint guard — use `proxy_target` for the
+    /// guard-checked target).
+    pub fn is_proxy(&self) -> bool {
+        matches!(self, Self::StdioProxy { .. })
+    }
+
+    /// The proxy endpoint, when this mode is `StdioProxy` (and
+    /// regardless of the self-endpoint guard).
+    pub fn proxy_endpoint(&self) -> Option<&McpEndpoint> {
+        match self {
+            Self::StdioProxy { endpoint, .. } => Some(endpoint),
+            Self::Local => None,
+        }
+    }
+
+    /// Guard-checked forwarding target for `state`: `Some((endpoint,
+    /// endpoint_path))` only for `StdioProxy` whose port is not this
+    /// state's own running listener port (self-endpoint guard).
+    /// `None` means dispatch locally.
+    fn proxy_target(
+        &self,
+        state: &NativeMcpState,
+    ) -> Option<(&McpEndpoint, &Path)> {
+        match self {
+            Self::StdioProxy {
+                endpoint,
+                endpoint_path,
+            } if !(state.running && state.port == Some(endpoint.port)) => {
+                Some((endpoint, endpoint_path.as_path()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Select the stdio transport from a discovery outcome: a discovered
+/// endpoint proxies, except the self-endpoint guard — an endpoint
+/// whose port equals `state`'s own `port` while `state.running`
+/// selects [`McpTransportMode::Local`] (never proxy into ourselves).
+/// `None` (no valid endpoint file) also selects `Local`.
+pub fn stdio_transport_mode_for(
+    state: &NativeMcpState,
+    discovered: Option<McpEndpoint>,
+    endpoint_path: PathBuf,
+) -> McpTransportMode {
+    match discovered {
+        Some(endpoint)
+            if !(state.running && state.port == Some(endpoint.port)) =>
+        {
+            McpTransportMode::StdioProxy {
+                endpoint,
+                endpoint_path,
+            }
+        }
+        _ => McpTransportMode::Local,
+    }
+}
+
+/// `get_mcp_endpoint_status` result object for a discovery outcome,
+/// in LOCAL mode: where discovery looked, whether a valid endpoint
+/// was found, its base URL/port, and whether it carried a token —
+/// presence only, the token value is never included.
+/// `proxyingEnabled` is `false` and `servingMode` is `"snapshot"`:
+/// in Local mode (the HTTP host path, and stdio with no/self
+/// endpoint) a discovered endpoint is reported, not forwarded to,
+/// so callers are never misled into thinking requests reach the GUI
+/// host. The stdio-proxy variant is `proxy_endpoint_status_value`
+/// below.
 pub fn mcp_endpoint_status_value(endpoint: Option<&McpEndpoint>, endpoint_path: &Path) -> Value {
     json!({
         "endpointFilePath": endpoint_path.display().to_string(),
@@ -1751,32 +1924,75 @@ pub fn mcp_endpoint_status_value(endpoint: Option<&McpEndpoint>, endpoint_path: 
             .is_some_and(|token| !token.trim().is_empty()),
         "proxyingEnabled": false,
         "servingMode": "snapshot",
-        "detail": "Discovery only (no proxying yet): tools are served \
-            from this host's in-process snapshot; a discovered endpoint \
-            is reported redacted (token presence only, never the token \
-            value) but requests are not forwarded to it.",
+        "detail": "Local transport: tools are served from this host's \
+            in-process snapshot; a discovered endpoint is reported \
+            redacted (token presence only, never the token value) but \
+            requests are not forwarded to it in this mode.",
     })
 }
 
+/// `get_mcp_endpoint_status` result object for the stdio-proxy
+/// transport: the [`mcp_endpoint_status_value`] discovery fields for
+/// the proxy endpoint, overridden to report `proxyingEnabled: true`
+/// and `servingMode: "stdio-proxy"` plus the proxied endpoint's
+/// base URL/port. Redacted exactly like the local variant (token
+/// presence only, never the token value, and no `token` field).
+/// This answer is produced locally by the stdio host — the tool is
+/// never forwarded — so it describes the stdio host's own transport,
+/// not the GUI host's view of itself.
+fn proxy_endpoint_status_value(endpoint: &McpEndpoint, endpoint_path: &Path) -> Value {
+    let mut value = mcp_endpoint_status_value(Some(endpoint), endpoint_path);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("proxyingEnabled".to_string(), json!(true));
+        object.insert("servingMode".to_string(), json!("stdio-proxy"));
+        object.insert(
+            "proxiedEndpointBaseUrl".to_string(),
+            json!(endpoint.base_url.clone()),
+        );
+        object.insert(
+            "proxiedEndpointPort".to_string(),
+            json!(endpoint.port),
+        );
+        object.insert(
+            "detail".to_string(),
+            json!(
+                "Stdio proxy: initialize, tools/list and tools/call \
+                 (except this status tool) are forwarded to the \
+                 discovered GUI endpoint over loopback HTTP; this \
+                 host's confirmation + path gates apply pre-forward \
+                 and the GUI host applies its own too. On persistent \
+                 connect/401 failure after one rediscovery + retry \
+                 the request is served from this host's local snapshot \
+                 with proxyFallback noted. The discovered token is \
+                 reported by presence only, never by value."
+            ),
+        );
+    }
+    value
+}
+
 /// One-line stderr diagnostic logged by [`run_stdio_reader`] at
-/// startup. Reports the discovery outcome and the honest
-/// snapshot-only serving mode; never includes the token value.
+/// startup. Reports the selected transport and the honest serving
+/// mode (proxying to the discovered endpoint, or snapshot-only);
+/// never includes the token value.
 fn stdio_startup_endpoint_log_line(
-    endpoint: Option<&McpEndpoint>,
+    transport: &McpTransportMode,
     endpoint_path: &Path,
 ) -> String {
-    match endpoint {
-        Some(endpoint) => format!(
+    match transport {
+        McpTransportMode::StdioProxy { endpoint, .. } => format!(
             "mcp: stdio: discovered endpoint {} at {} (token present: {}); \
-             proxying not implemented yet, serving snapshot-only tools",
+             proxying tools/call, tools/list and initialize to the GUI \
+             host (local snapshot fallback on persistent reconnect \
+             failure)",
             endpoint.base_url,
             endpoint_path.display(),
             endpoint.token.is_some(),
         ),
-        None => format!(
-            "mcp: stdio: no endpoint discovered at {} (missing or malformed \
-             endpoint file); serving snapshot-only tools (proxying not \
-             implemented yet)",
+        McpTransportMode::Local => format!(
+            "mcp: stdio: no proxy endpoint in use at {} (missing or \
+             malformed endpoint file, or it names this host's own \
+             listener); serving snapshot-only tools",
             endpoint_path.display(),
         ),
     }
@@ -2429,7 +2645,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>) {
     // Authenticated and parsed: count this served request (the
     // snapshot clone shares the live state's counter handle).
     snapshot.connections_served.fetch_add(1, Ordering::Relaxed);
-    match dispatch_payload(&parsed, &snapshot, Some(&state)) {
+    // The HTTP host path never proxies: always Local (the forwarded
+    // target, when a stdio shim proxies here, is this very handler).
+    match dispatch_payload(&parsed, &snapshot, Some(&state), &McpTransportMode::Local) {
         None => write_response(&mut stream, 202, ""),
         Some(payload) => write_json(&mut stream, 200, &payload),
     }
@@ -2443,12 +2661,15 @@ fn dispatch_payload(
     payload: &Value,
     state: &NativeMcpState,
     pending_sink: Option<&Mutex<NativeMcpState>>,
+    transport: &McpTransportMode,
 ) -> Option<Value> {
     match payload {
         Value::Array(messages) => {
             let responses: Vec<Value> = messages
                 .iter()
-                .filter_map(|message| handle_rpc_message(message, state, pending_sink))
+                .filter_map(|message| {
+                    handle_rpc_message(message, state, pending_sink, transport)
+                })
                 .collect();
             if responses.is_empty() {
                 None
@@ -2456,7 +2677,7 @@ fn dispatch_payload(
                 Some(Value::Array(responses))
             }
         }
-        Value::Object(_) => handle_rpc_message(payload, state, pending_sink),
+        Value::Object(_) => handle_rpc_message(payload, state, pending_sink, transport),
         _ => Some(json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
@@ -2473,10 +2694,421 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+// ---------------------------------------------------------------------------
+// Stdio-proxy forwarder (slice 1): bounded loopback HTTP POST to the
+// discovered GUI endpoint. See [`McpTransportMode`] for the policy,
+// rediscovery, fallback and protocol-error rules this implements.
+// ---------------------------------------------------------------------------
+
+/// Why one proxy POST did not yield a forwarded JSON-RPC reply.
+enum ProxyFailure {
+    /// `connect_timeout` failed (refused, unreachable, timed out at
+    /// connect): rediscovery-triggering.
+    Connect(String),
+    /// GUI endpoint answered HTTP 401: rediscovery-triggering (the
+    /// endpoint file may have rotated to a fresh token).
+    Unauthorized,
+    /// GUI endpoint answered a non-200, non-401 status.
+    Status(u16),
+    /// Write/read deadline or socket timeout while talking to the GUI.
+    Timeout(String),
+    /// Other socket I/O error.
+    Io(String),
+    /// Response headers/chunking/JSON could not be understood.
+    Malformed(String),
+    /// Declared response body exceeds [`MAX_BODY_BYTES`].
+    TooLarge,
+}
+
+impl ProxyFailure {
+    /// Connect failures and 401s trigger the one rediscovery + retry;
+    /// everything else is terminal for this message.
+    fn triggers_rediscovery(&self) -> bool {
+        matches!(self, Self::Connect(_) | Self::Unauthorized)
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Connect(error) => format!("connect to GUI endpoint failed: {error}"),
+            Self::Unauthorized => "GUI endpoint answered HTTP 401 Unauthorized".to_string(),
+            Self::Status(status) => format!("GUI endpoint answered HTTP {status}"),
+            Self::Timeout(error) => {
+                format!("timed out waiting for GUI endpoint: {error}")
+            }
+            Self::Io(error) => format!("I/O with GUI endpoint failed: {error}"),
+            Self::Malformed(error) => {
+                format!("malformed response from GUI endpoint: {error}")
+            }
+            Self::TooLarge => {
+                "response from GUI endpoint exceeds the 4 MiB body cap".to_string()
+            }
+        }
+    }
+}
+
+/// Outcome of a (possibly rediscovery-retried) proxy attempt for one
+/// JSON-RPC message.
+enum ProxyAttempt {
+    /// The GUI host answered with a well-formed JSON-RPC reply object
+    /// (result or error — relayed verbatim by the caller).
+    Forwarded(Value),
+    /// Persistent connect/401 failure (after the one rediscovery +
+    /// retry, or no valid endpoint on rediscovery, or rediscovery
+    /// found ourselves): serve this message locally and annotate.
+    Fallback(String),
+    /// Terminal failure (non-401 non-200, timeout, malformed,
+    /// oversized): honest protocol error, no local dispatch.
+    ProtocolError(String),
+}
+
+/// HTTP path component of a validated endpoint `base_url` (`/mcp` for
+/// the writer's shape; `/mcp` when the URL carries no path).
+fn endpoint_http_path(base_url: &str) -> String {
+    let Some(scheme_end) = base_url.find("://") else {
+        return MCP_PROTOCOL_PATH.to_string();
+    };
+    let authority_and_path = &base_url[scheme_end + 3..];
+    match authority_and_path.find('/') {
+        Some(index) => authority_and_path[index..].to_string(),
+        None => MCP_PROTOCOL_PATH.to_string(),
+    }
+}
+
+/// Map a read error on the proxy socket to a timeout vs plain I/O
+/// failure (socket read timeouts surface as `WouldBlock`/`TimedOut`).
+fn proxy_read_failure(error: &std::io::Error, phase: &str) -> ProxyFailure {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) {
+        ProxyFailure::Timeout(format!("{phase}: {error}"))
+    } else {
+        ProxyFailure::Io(format!("{phase}: {error}"))
+    }
+}
+
+/// POST one serialized JSON-RPC message to `endpoint` over a bounded
+/// `TcpStream` HTTP/1.1 connection and return the parsed JSON-RPC
+/// reply. Request: request line, `Host`, `Authorization: Bearer`
+/// (only when the endpoint carries a token), `Content-Type`,
+/// `Content-Length`, `Connection: close`. Response reads are capped
+/// (64 KiB headers / 4 MiB body, mirroring the server side) and
+/// bounded by [`PROXY_TOTAL_TIMEOUT`] overall plus per-read/write
+/// socket timeouts; chunked responses are rejected, as server-side.
+fn post_json_rpc_to_endpoint(endpoint: &McpEndpoint, body: &str) -> Result<Value, ProxyFailure> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(ProxyFailure::TooLarge);
+    }
+    // Loopback only: the endpoint was validated loopback by
+    // `parse_mcp_endpoint`, and 127.0.0.1 serves both the
+    // `127.0.0.1` and `localhost` spellings the writer emits.
+    let address = SocketAddr::from(([127, 0, 0, 1], endpoint.port));
+    let mut stream = TcpStream::connect_timeout(&address, PROXY_CONNECT_TIMEOUT)
+        .map_err(|error| ProxyFailure::Connect(error.to_string()))?;
+    let _ = stream.set_read_timeout(Some(PROXY_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let authorization = match endpoint
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => format!("Authorization: Bearer {token}\r\n"),
+        None => String::new(),
+    };
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        endpoint_http_path(&endpoint.base_url),
+        endpoint.port,
+        authorization,
+        body.len(),
+        body,
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| proxy_read_failure(&error, "write"))?;
+    let _ = stream.flush();
+
+    // Response headers first, capped like the server side.
+    let deadline = Instant::now() + PROXY_TOTAL_TIMEOUT;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let (header_end, delimiter_len) = loop {
+        if let Some(found) = find_header_end(&buf) {
+            break found;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(ProxyFailure::Malformed(
+                "response headers too large".to_string(),
+            ));
+        }
+        if !arm_read_deadline(&mut stream, deadline) {
+            return Err(ProxyFailure::Timeout(
+                "overall response deadline expired".to_string(),
+            ));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(ProxyFailure::Io(
+                    "GUI endpoint closed before answering".to_string(),
+                ))
+            }
+            Ok(count) => buf.extend_from_slice(&chunk[..count]),
+            Err(error) => return Err(proxy_read_failure(&error, "read headers")),
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(|| ProxyFailure::Malformed("missing HTTP status".to_string()))?;
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    if status == 401 {
+        return Err(ProxyFailure::Unauthorized);
+    }
+    if status != 200 {
+        return Err(ProxyFailure::Status(status));
+    }
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        return Err(ProxyFailure::Malformed(
+            "chunked response not supported".to_string(),
+        ));
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| ProxyFailure::Malformed("missing Content-Length".to_string()))?;
+    if content_length > MAX_BODY_BYTES {
+        return Err(ProxyFailure::TooLarge);
+    }
+
+    // Response body, counted against the cap under the same deadline.
+    let mut response_body = buf[header_end + delimiter_len..].to_vec();
+    response_body.truncate(content_length);
+    while response_body.len() < content_length {
+        if !arm_read_deadline(&mut stream, deadline) {
+            return Err(ProxyFailure::Timeout(
+                "overall response deadline expired".to_string(),
+            ));
+        }
+        let want = (content_length - response_body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(ProxyFailure::Io(
+                    "GUI endpoint closed mid-response".to_string(),
+                ))
+            }
+            Ok(count) => response_body.extend_from_slice(&chunk[..count]),
+            Err(error) => return Err(proxy_read_failure(&error, "read body")),
+        }
+    }
+    serde_json::from_slice(&response_body)
+        .map_err(|error| ProxyFailure::Malformed(error.to_string()))
+}
+
+/// Attempt to forward `message` to `endpoint`; on connect failure /
+/// 401, rediscover once at `endpoint_path` and retry exactly once
+/// with the fresh endpoint/token (see [`McpTransportMode`] for the
+/// full failure taxonomy). The self-endpoint guard is re-checked
+/// against the rediscovered endpoint before the retry.
+fn attempt_proxy_forward(
+    message: &Value,
+    endpoint: &McpEndpoint,
+    endpoint_path: &Path,
+    state: &NativeMcpState,
+) -> ProxyAttempt {
+    let body = message.to_string();
+    match post_json_rpc_to_endpoint(endpoint, &body) {
+        Ok(reply) => ProxyAttempt::Forwarded(reply),
+        Err(failure) if failure.triggers_rediscovery() => {
+            let detail = failure.describe();
+            let Some(fresh) = discover_mcp_endpoint_at(endpoint_path) else {
+                return ProxyAttempt::Fallback(format!(
+                    "{detail}; endpoint rediscovery at {} found no valid \
+                     endpoint; served from local snapshot",
+                    endpoint_path.display()
+                ));
+            };
+            if state.running && state.port == Some(fresh.port) {
+                return ProxyAttempt::Fallback(format!(
+                    "{detail}; rediscovered endpoint port {} is this host's \
+                     own listener; served locally instead of proxying to \
+                     itself",
+                    fresh.port
+                ));
+            }
+            match post_json_rpc_to_endpoint(&fresh, &body) {
+                Ok(reply) => ProxyAttempt::Forwarded(reply),
+                Err(retry_failure) if retry_failure.triggers_rediscovery() => {
+                    ProxyAttempt::Fallback(format!(
+                        "{detail}; rediscovery found {} but the retry also \
+                         failed ({}); served from local snapshot",
+                        fresh.base_url,
+                        retry_failure.describe()
+                    ))
+                }
+                Err(retry_failure) => {
+                    ProxyAttempt::ProtocolError(retry_failure.describe())
+                }
+            }
+        }
+        Err(failure) => ProxyAttempt::ProtocolError(failure.describe()),
+    }
+}
+
+/// Insert the `proxyFallback` / `proxyDetail` / `servingMode` note
+/// into a tool result or a plain (`tools/list` / `initialize`)
+/// result object. For tool results the note lands in
+/// `structuredContent` (the canonical machine-readable payload) and
+/// is appended to the text content; for plain results it lands in
+/// the result object itself. Never touches `queued` / `applied` —
+/// those keep the local dispatcher's honest values.
+fn insert_proxy_fallback_fields(result: &mut Value, detail: &str) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let structured_is_object = object
+        .get("structuredContent")
+        .is_some_and(Value::is_object);
+    if structured_is_object {
+        if let Some(structured) = object
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            structured.insert("proxyFallback".to_string(), json!(true));
+            structured.insert("proxyDetail".to_string(), json!(detail));
+            structured.insert(
+                "servingMode".to_string(),
+                json!("snapshot-fallback"),
+            );
+        }
+    } else {
+        object.insert("proxyFallback".to_string(), json!(true));
+        object.insert("proxyDetail".to_string(), json!(detail));
+        object.insert(
+            "servingMode".to_string(),
+            json!("snapshot-fallback"),
+        );
+    }
+    if let Some(content) = object.get_mut("content").and_then(Value::as_array_mut) {
+        for item in content.iter_mut() {
+            if let Some(text) = item
+                .get_mut("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                item["text"] = json!(format!("{text}\nProxy fallback: {detail}"));
+            }
+        }
+    }
+}
+
+/// Annotate a locally-dispatched JSON-RPC reply with the proxy
+/// fallback note (see [`insert_proxy_fallback_fields`]); protocol
+/// error replies get the note in the error object and message.
+fn annotate_proxy_fallback_reply(mut reply: Value, detail: &str) -> Value {
+    if let Some(result) = reply.get_mut("result") {
+        insert_proxy_fallback_fields(result, detail);
+    } else if let Some(error) = reply.get_mut("error") {
+        if let Some(object) = error.as_object_mut() {
+            object.insert("proxyFallback".to_string(), json!(true));
+            object.insert("proxyDetail".to_string(), json!(detail));
+            if let Some(message) = object
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                object.insert(
+                    "message".to_string(),
+                    json!(format!("{message} (proxy fallback: {detail})")),
+                );
+            }
+        }
+    }
+    reply
+}
+
+/// Forward one `initialize` / `tools/list` / `tools/call` message
+/// (pre-forward local gates for `tools/call` are the caller's job —
+/// see the `tools/call` arm) and shape the outcome: GUI reply
+/// verbatim (id normalized to the requester's), local dispatch +
+/// `proxyFallback` annotation on persistent connect/401 failure, or
+/// an honest `-32603` protocol error (nothing queued or applied by
+/// this host) on any other failure.
+fn proxy_rpc_message(
+    message: &Value,
+    id: &Value,
+    state: &NativeMcpState,
+    pending_sink: Option<&Mutex<NativeMcpState>>,
+    endpoint: &McpEndpoint,
+    endpoint_path: &Path,
+) -> Value {
+    match attempt_proxy_forward(message, endpoint, endpoint_path, state) {
+        ProxyAttempt::Forwarded(mut reply) => {
+            if !reply.is_object()
+                || (reply.get("result").is_none() && reply.get("error").is_none())
+            {
+                return rpc_error(
+                    id,
+                    -32603,
+                    "proxy to GUI MCP endpoint failed: malformed reply \
+                     (not a JSON-RPC result/error object); nothing was \
+                     queued or applied by this host",
+                );
+            }
+            if reply.get("id") != Some(id) {
+                reply["id"] = id.clone();
+            }
+            reply
+        }
+        ProxyAttempt::Fallback(detail) => {
+            let local = handle_rpc_message(
+                message,
+                state,
+                pending_sink,
+                &McpTransportMode::Local,
+            );
+            match local {
+                Some(reply) => annotate_proxy_fallback_reply(reply, &detail),
+                None => rpc_error(
+                    id,
+                    -32603,
+                    &format!(
+                        "proxy to GUI MCP endpoint failed: {detail}; and \
+                         local fallback produced no reply; nothing was \
+                         queued or applied"
+                    ),
+                ),
+            }
+        }
+        ProxyAttempt::ProtocolError(detail) => rpc_error(
+            id,
+            -32603,
+            &format!(
+                "proxy to GUI MCP endpoint failed: {detail}; nothing was \
+                 queued or applied by this host"
+            ),
+        ),
+    }
+}
+
 fn handle_rpc_message(
     message: &Value,
     state: &NativeMcpState,
     pending_sink: Option<&Mutex<NativeMcpState>>,
+    transport: &McpTransportMode,
 ) -> Option<Value> {
     if !message.is_object() {
         return Some(rpc_error(
@@ -2490,9 +3122,25 @@ fn handle_rpc_message(
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
 
     match method {
-        "initialize" => Some(rpc_reply(
-            &id,
-            json!({
+        "initialize" => {
+            // Stdio-proxy slice 1: forward `initialize` too (the
+            // GUI host's protocol/serverInfo is the one the proxied
+            // tools will actually run under); fall back locally with
+            // a `proxyFallback` note on persistent connect/401
+            // failure. Local/HTTP/self-endpoint dispatch is unchanged.
+            if let Some((endpoint, endpoint_path)) = transport.proxy_target(state) {
+                return Some(proxy_rpc_message(
+                    message,
+                    &id,
+                    state,
+                    pending_sink,
+                    endpoint,
+                    endpoint_path,
+                ));
+            }
+            Some(rpc_reply(
+                &id,
+                json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}, "prompts": {"listChanged": false}},
                 "serverInfo": {
@@ -2516,13 +3164,34 @@ fn handle_rpc_message(
                     (pure static catalogs: tool names, transition kinds, effect \
                     ranges and export presets), and \
                     get_mcp_endpoint_status (redacted GUI-endpoint discovery; \
-                    proxying not implemented yet, snapshot serving only). \
+                    in stdio proxy mode this host forwards initialize, \
+                    tools/list and tools/call to the GUI host — local \
+                    confirmation/path gates pre-forward, GUI gates \
+                    again — and only falls back to its snapshot, with \
+                    proxyFallback noted, after a failed rediscovery \
+                    retry). \
                     The full tool registry arrives in later waves.",
-            }),
-        )),
+                }),
+            ))
+        }
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => Some(rpc_reply(&id, json!({}))),
-        "tools/list" => Some(rpc_reply(&id, json!({"tools": tools_list_value(&state.tools)}))),
+        "tools/list" => {
+            // Proxy slice 1: the GUI registry is authoritative in
+            // StdioProxy mode (the tools about to be called live
+            // there); Local mode lists this host's registry as before.
+            if let Some((endpoint, endpoint_path)) = transport.proxy_target(state) {
+                return Some(proxy_rpc_message(
+                    message,
+                    &id,
+                    state,
+                    pending_sink,
+                    endpoint,
+                    endpoint_path,
+                ));
+            }
+            Some(rpc_reply(&id, json!({"tools": tools_list_value(&state.tools)})))
+        }
         "resources/list" => Some(rpc_reply(
             &id,
             json!({"resources": resources_list_value()}),
@@ -2604,6 +3273,41 @@ fn handle_rpc_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            // `get_mcp_endpoint_status` reports THIS host's transport
+            // and is therefore never forwarded (the GUI host would
+            // only describe itself); `call_tool` answers it from the
+            // transport mode directly.
+            if name == "get_mcp_endpoint_status" {
+                return Some(rpc_reply(
+                    &id,
+                    call_tool(state, name, &arguments, pending_sink, transport),
+                ));
+            }
+            // Stdio-proxy forwarding (slice 1). POLICY (T2941 item 4):
+            // this host's local confirmation + path gates apply
+            // PRE-forward — a denial is answered locally and nothing
+            // is sent — and the GUI host re-applies its own gates on
+            // receipt (double gate, fail-closed; see
+            // [`McpTransportMode`]). The local `get_clip` index
+            // pre-validation below is skipped while forwarding (the
+            // GUI's mirror is authoritative; it answers `-32602`
+            // itself, and a local fallback re-runs this arm in Local
+            // mode, validation included, via `proxy_rpc_message`).
+            if let Some((endpoint, endpoint_path)) = transport.proxy_target(state) {
+                if let Some(denial) =
+                    pre_dispatch_tool_denial(state, name, &arguments)
+                {
+                    return Some(rpc_reply(&id, denial));
+                }
+                return Some(proxy_rpc_message(
+                    message,
+                    &id,
+                    state,
+                    pending_sink,
+                    endpoint,
+                    endpoint_path,
+                ));
+            }
             // `get_clip` index failures are protocol-level invalid
             // params (`-32602`, mirroring `resources/read` unknown-uri
             // and the missing-tool-name error above), not tool errors:
@@ -2632,7 +3336,7 @@ fn handle_rpc_message(
             }
             Some(rpc_reply(
                 &id,
-                call_tool(state, name, &arguments, pending_sink),
+                call_tool(state, name, &arguments, pending_sink, transport),
             ))
         }
         _ => {
@@ -2660,21 +3364,28 @@ fn handle_rpc_message(
 /// flushing after every line so a live client is never left waiting on
 /// a buffered reply.
 ///
-/// `state` is a borrowed snapshot, so dispatch is snapshot-only
-/// (`pending_sink: None`): the mutating tools validate and clamp
-/// exactly as over HTTP but report `queued: false` / `applied: false`
-/// honestly, since there is no live `Mutex` here to queue into. The
-/// snapshot's `path_guard` (T1663) rides along unchanged for any future
-/// path-taking tool.
+/// `state` is a borrowed snapshot, so LOCAL dispatch is
+/// snapshot-only (`pending_sink: None`): locally-served mutating
+/// tools validate and clamp exactly as over HTTP but report
+/// `queued: false` / `applied: false` honestly, since there is no
+/// live `Mutex` here to queue into. The snapshot's `path_guard`
+/// (T1663) and `confirmation_policy` ride along unchanged and gate
+/// locally — including pre-forward in proxy mode (see
+/// [`McpTransportMode`] for the double-gate policy).
 ///
 /// On entry it logs one stderr line (never stdout, so JSON-RPC framing
-/// is unaffected) reporting whether a GUI endpoint was discovered in
-/// the endpoint file at `endpoint_file_path` (see
-/// [`discover_mcp_endpoint`]) — found (base URL + token presence only,
-/// never the token value) or not (missing/malformed). Discovery is
-/// diagnostic only in this slice: found or not, dispatch stays
-/// snapshot-only and nothing is proxied yet. The same outcome is
-/// available live via the `get_mcp_endpoint_status` tool.
+/// is unaffected) reporting the selected transport: discovery in the
+/// endpoint file at `endpoint_file_path` (see
+/// [`discover_mcp_endpoint`]) selects `StdioProxy` (base URL + token
+/// presence only, never the token value) via
+/// [`stdio_transport_mode_for`] — `initialize`, `tools/list` and
+/// `tools/call` then forward to the GUI host, with one
+/// rediscovery + retry on connect failure/401 and a noted local
+/// snapshot fallback on persistent failure — while no discovery (or
+/// the self-endpoint guard: the endpoint is this state's own running
+/// listener) selects Local snapshot serving. The same outcome is
+/// available live via the never-forwarded `get_mcp_endpoint_status`
+/// tool.
 ///
 /// Framing / counting rules:
 /// - blank or whitespace-only lines are skipped (not counted);
@@ -2706,15 +3417,16 @@ pub fn run_stdio_reader<R: BufRead, W: Write>(
     writer: &mut W,
     state: &NativeMcpState,
 ) -> std::io::Result<usize> {
-    // Startup honesty diagnostic (stderr only; stdout is the MCP
-    // protocol channel): report whether the GUI endpoint file was
-    // discovered. Proxying is not implemented yet, so the outcome
-    // changes nothing about dispatch below — it only stops a stdio
-    // launch against a running GUI (or its absence) from being a
-    // silent mystery in logs.
+    // Startup transport selection + honesty diagnostic (stderr only;
+    // stdout is the MCP protocol channel): discover the GUI endpoint
+    // once at entry and select the dispatch transport from it
+    // (StdioProxy, or Local when nothing was discovered / the
+    // endpoint is this state's own running listener — the
+    // self-endpoint guard in `stdio_transport_mode_for`).
     let endpoint_path = endpoint_file_path();
     let discovered = discover_mcp_endpoint_at(&endpoint_path);
-    eprintln!("{}", stdio_startup_endpoint_log_line(discovered.as_ref(), &endpoint_path));
+    let transport = stdio_transport_mode_for(state, discovered, endpoint_path.clone());
+    eprintln!("{}", stdio_startup_endpoint_log_line(&transport, &endpoint_path));
     let mut processed: usize = 0;
     for line in reader.lines() {
         let line = line?;
@@ -2740,7 +3452,7 @@ pub fn run_stdio_reader<R: BufRead, W: Write>(
         // non-object payloads keep `dispatch_payload`'s own filtering.
         let is_notification =
             matches!(&parsed, Value::Object(map) if !map.contains_key("id"));
-        let response = dispatch_payload(&parsed, state, None);
+        let response = dispatch_payload(&parsed, state, None, &transport);
         if is_notification {
             continue;
         }
@@ -3310,6 +4022,34 @@ fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Val
     None
 }
 
+/// Pre-dispatch local gates for `tools/call`, shared by `call_tool`
+/// and by the stdio-proxy pre-forward check in `handle_rpc_message`
+/// (POLICY, T2941 item 4 — see [`McpTransportMode`]): the confirmation
+/// gate first (under [`McpConfirmationPolicy::ConfirmMutations`] a
+/// mutating tool is a `CONFIRMATION_REQUIRED` tool error, queued
+/// nothing — confirmation is flipped out-of-band to `AllowAll`, there
+/// is no per-call flag), then the path guard (any supplied
+/// [`PATH_ARGUMENT_KEYS`] argument outside the allowed roots is a
+/// `PATH_NOT_ALLOWED` tool error). Read-only tools are never
+/// confirmation-gated under either policy.
+fn pre_dispatch_tool_denial(
+    state: &NativeMcpState,
+    name: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    if mcp_tool_requires_confirmation(state.confirmation_policy, name) {
+        return Some(make_tool_error(
+            "CONFIRMATION_REQUIRED",
+            &format!(
+                "confirmation required: tool `{}` is mutating and the MCP confirmation policy is ConfirmMutations",
+                name.trim()
+            ),
+            "Mutating MCP tools are blocked until confirmation is supplied out-of-band by flipping the confirmation policy to AllowAll (app/settings follow-up); read-only tools are unaffected.",
+        ));
+    }
+    path_argument_denial(state, arguments)
+}
+
 /// In-process `tools/call` dispatch over the state snapshot. The read
 /// tools (`get_app_state`, `get_timeline_state`, `get_timeline_summary`,
 /// `get_selected_clip`, `get_project_info`, `get_playback_state`,
@@ -3325,7 +4065,9 @@ fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Val
 /// nothing, but its inputs are not snapshot fields: it re-reads the
 /// endpoint file at call time (see [`discover_mcp_endpoint`]) and
 /// reports the outcome redacted via [`mcp_endpoint_status_value`]
-/// (token presence only; `proxyingEnabled` always `false` here).
+/// (token presence only; `proxyingEnabled` false here in Local mode,
+/// true via `proxy_endpoint_status_value` in guard-checked
+/// `StdioProxy` mode — the status tool is never forwarded).
 /// `seek` validates and clamps its `time_sec` argument (`positionSec`
 /// alias accepted) and `select_clip` validates its non-empty trimmed
 /// `label` argument; both, when `pending_sink` is wired (the
@@ -3363,43 +4105,103 @@ fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Val
 /// registered names are `UNSUPPORTED`, unregistered names `NOT_FOUND`
 /// — both as MCP tool results (`isError`), never JSON-RPC protocol
 /// errors, matching the desktop bridge convention.
+///
+/// Transport (slice 1): after the shared pre-dispatch gates
+/// ([`pre_dispatch_tool_denial`] — so the local confirmation/path
+/// policy applies pre-forward exactly as it applies locally), a
+/// guard-checked `StdioProxy` transport (other than for
+/// `get_mcp_endpoint_status`, which always answers locally about
+/// this host's transport) forwards a synthesized `tools/call` to
+/// the GUI endpoint: its tool result is returned verbatim, a
+/// persistent connect/401 failure falls back to the local branch
+/// below with `proxyFallback` noted in `structuredContent`, and any
+/// other failure is a `PROXY_ERROR` tool error with nothing
+/// fabricated as queued/applied. (Over RPC, `handle_rpc_message`
+/// forwards the original message itself instead of synthesizing
+/// one; this direct-`call_tool` path covers non-RPC callers.)
 fn call_tool(
     state: &NativeMcpState,
     name: &str,
     arguments: &Value,
     pending_sink: Option<&Mutex<NativeMcpState>>,
+    transport: &McpTransportMode,
 ) -> Value {
-    // Confirmation gate (lib-side, before every enqueue branch): under
-    // `ConfirmMutations` a mutating tool is blocked outright — a tool
-    // error result, NOT a JSON-RPC protocol error, mirroring the other
-    // `call_tool` failures — and nothing is queued, on either the sink
-    // path or snapshot-only dispatch. `call_tool` gains no new
-    // parameter for this: confirmation is supplied out-of-band by
-    // flipping `state.confirmation_policy` to `AllowAll` (the
-    // app/settings follow-up owns that flip). Read-only tools are
-    // never gated (`mcp_tool_requires_confirmation` is false for them
-    // under either policy).
-    if mcp_tool_requires_confirmation(state.confirmation_policy, name) {
-        return make_tool_error(
-            "CONFIRMATION_REQUIRED",
-            &format!(
-                "confirmation required: tool `{}` is mutating and the MCP confirmation policy is ConfirmMutations",
-                name.trim()
-            ),
-            "Mutating MCP tools are blocked until confirmation is supplied out-of-band by flipping the confirmation policy to AllowAll (app/settings follow-up); read-only tools are unaffected.",
-        );
+    // Local gates first — confirmation, then path guard (see
+    // `pre_dispatch_tool_denial`). In StdioProxy mode these same
+    // gates have already run pre-forward in `handle_rpc_message`;
+    // running them here too is what makes a direct `call_tool`
+    // proxy caller get identical policy. The GUI host gates again.
+    if let Some(denial) = pre_dispatch_tool_denial(state, name, arguments) {
+        return denial;
     }
-    // Path guard (T2239, before every dispatch branch): a supplied
-    // path-shaped argument (see `PATH_ARGUMENT_KEYS`) outside the
-    // state's allowed roots — or any path at all under the
-    // deny-all default — is a `PATH_NOT_ALLOWED` tool error and
-    // nothing is queued below, on either the sink path or
-    // snapshot-only dispatch. No current branch consumes a path
-    // argument, so path-less calls (every current tool used as
-    // documented) are unaffected.
-    if let Some(error) = path_argument_denial(state, arguments) {
-        return error;
+    if name != "get_mcp_endpoint_status" {
+        if let Some((endpoint, endpoint_path)) = transport.proxy_target(state) {
+            let synthesized = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments.clone()},
+            });
+            match attempt_proxy_forward(&synthesized, endpoint, endpoint_path, state) {
+                ProxyAttempt::Forwarded(reply) => {
+                    if let Some(result) = reply.get("result") {
+                        return result.clone();
+                    }
+                    if let Some(error) = reply.get("error") {
+                        let message = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown GUI error");
+                        return make_tool_error(
+                            "PROXY_ERROR",
+                            &format!(
+                                "GUI endpoint returned a JSON-RPC error for tool `{}`: {message}",
+                                name.trim()
+                            ),
+                            "The GUI host's JSON-RPC error is relayed as this tool error; nothing was queued or applied by this host.",
+                        );
+                    }
+                    return make_tool_error(
+                        "PROXY_ERROR",
+                        &format!(
+                            "proxy to GUI MCP endpoint failed: malformed reply for tool `{}` (not a JSON-RPC result/error object)",
+                            name.trim()
+                        ),
+                        "Nothing was queued or applied by this host. Check the GUI MCP host is running and retry.",
+                    );
+                }
+                ProxyAttempt::Fallback(detail) => {
+                    // `call_tool_local` ignores the transport except
+                    // for the (excluded above) status tool, so this
+                    // cannot re-forward/loops.
+                    let mut local =
+                        call_tool_local(state, name, arguments, pending_sink, transport);
+                    insert_proxy_fallback_fields(&mut local, &detail);
+                    return local;
+                }
+                ProxyAttempt::ProtocolError(detail) => {
+                    return make_tool_error(
+                        "PROXY_ERROR",
+                        &format!("proxy to GUI MCP endpoint failed: {detail}"),
+                        "Nothing was queued or applied by this host. Check the GUI MCP host is running and retry.",
+                    );
+                }
+            }
+        }
     }
+    call_tool_local(state, name, arguments, pending_sink, transport)
+}
+
+/// Local (non-forwarding) `tools/call` branches: the former `call_tool`
+/// body. Gates already ran in [`call_tool`]; `transport` is consulted
+/// only by `get_mcp_endpoint_status` (to report this host's mode).
+fn call_tool_local(
+    state: &NativeMcpState,
+    name: &str,
+    arguments: &Value,
+    pending_sink: Option<&Mutex<NativeMcpState>>,
+    transport: &McpTransportMode,
+) -> Value {
     match name {
         "get_app_state" => make_tool_ok(app_state_snapshot(state)),
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
@@ -3414,13 +4216,24 @@ fn call_tool(
         "get_capabilities" => make_tool_ok(capabilities_snapshot(state)),
         "list_transitions" => make_tool_ok(transitions_snapshot()),
         "get_export_options" => make_tool_ok(export_options_snapshot()),
-        // Discovery only (slice 0): re-read the endpoint file live
-        // and report it redacted; nothing is forwarded or queued.
-        "get_mcp_endpoint_status" => {
-            let endpoint_path = endpoint_file_path();
-            let discovered = discover_mcp_endpoint_at(&endpoint_path);
-            make_tool_ok(mcp_endpoint_status_value(discovered.as_ref(), &endpoint_path))
-        }
+        // Never forwarded: report THIS host's transport. In
+        // guard-checked StdioProxy mode that is the proxy endpoint
+        // captured at stdio startup (rediscovery detail notwithstanding);
+        // otherwise re-read the endpoint file live and report Local.
+        // Either way redacted; nothing is queued.
+        "get_mcp_endpoint_status" => match transport.proxy_target(state) {
+            Some((endpoint, endpoint_path)) => {
+                make_tool_ok(proxy_endpoint_status_value(endpoint, endpoint_path))
+            }
+            None => {
+                let endpoint_path = endpoint_file_path();
+                let discovered = discover_mcp_endpoint_at(&endpoint_path);
+                make_tool_ok(mcp_endpoint_status_value(
+                    discovered.as_ref(),
+                    &endpoint_path,
+                ))
+            }
+        },
         "list_clips" => make_tool_ok(clips_snapshot(state)),
         "get_clip" => match clip_index_arg(arguments)
             .and_then(|index| clip_snapshot(state, index).map(|clip| (index, clip)))
@@ -4334,7 +5147,7 @@ mod tests {
             "method": "initialize",
             "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "test"}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("initialize replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("initialize replies");
         assert_eq!(reply["id"], json!(1));
         // No negotiation in this host (desktop-tauri parity): always latest.
         assert_eq!(reply["result"]["protocolVersion"], json!("2025-11-25"));
@@ -4356,25 +5169,25 @@ mod tests {
         let state = sample_state();
 
         let ping = json!({"jsonrpc": "2.0", "id": "p1", "method": "ping"});
-        let reply = handle_rpc_message(&ping, &state, None).expect("ping replies");
+        let reply = handle_rpc_message(&ping, &state, None, &McpTransportMode::Local).expect("ping replies");
         assert_eq!(reply["result"], json!({}));
 
         let unknown = json!({"jsonrpc": "2.0", "id": 9, "method": "bogus/method"});
-        let reply = handle_rpc_message(&unknown, &state, None).expect("unknown method replies");
+        let reply = handle_rpc_message(&unknown, &state, None, &McpTransportMode::Local).expect("unknown method replies");
         assert_eq!(reply["error"]["code"], json!(-32601));
 
         let unknown_notification = json!({"jsonrpc": "2.0", "method": "bogus/method"});
-        assert!(handle_rpc_message(&unknown_notification, &state, None).is_none());
+        assert!(handle_rpc_message(&unknown_notification, &state, None, &McpTransportMode::Local).is_none());
 
         let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        assert!(handle_rpc_message(&initialized, &state, None).is_none());
+        assert!(handle_rpc_message(&initialized, &state, None, &McpTransportMode::Local).is_none());
     }
 
     #[test]
     fn tools_list_returns_registry() {
         let state = sample_state();
         let message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/list replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/list replies");
         let tools = reply["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], json!("get_app_state"));
@@ -4385,7 +5198,7 @@ mod tests {
     fn tools_list_includes_default_timeline_tools() {
         let state = NativeMcpState::default();
         let message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/list replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/list replies");
         let tools = reply["result"]["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools
             .iter()
@@ -4462,7 +5275,7 @@ mod tests {
         // Pure static table: served identically from a bare default
         // state (no project/mirror needed).
         let state = NativeMcpState::default();
-        let result = call_tool(&state, "list_transitions", &json!({}), None);
+        let result = call_tool(&state, "list_transitions", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
         let types = structured["types"].as_array().expect("types array");
@@ -4499,7 +5312,7 @@ mod tests {
     #[test]
     fn get_export_options_tool_call_returns_presets_resolutions_and_defaults() {
         let state = NativeMcpState::default();
-        let result = call_tool(&state, "get_export_options", &json!({}), None);
+        let result = call_tool(&state, "get_export_options", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
         assert_eq!(structured["formats"], json!(["mp4", "mkv"]));
@@ -4546,7 +5359,7 @@ mod tests {
     #[test]
     fn get_capabilities_tool_call_returns_catalog_summary() {
         let state = NativeMcpState::default();
-        let result = call_tool(&state, "get_capabilities", &json!({}), None);
+        let result = call_tool(&state, "get_capabilities", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
         assert_eq!(structured["toolCount"], json!(18));
@@ -4603,7 +5416,7 @@ mod tests {
         let state = NativeMcpState::default()
             .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
         for name in ["get_capabilities", "list_transitions", "get_export_options"] {
-            let result = call_tool(&state, name, &json!({}), None);
+            let result = call_tool(&state, name, &json!({}), None, &McpTransportMode::Local);
             assert_eq!(result["isError"], json!(false), "{name}");
         }
         assert!(state.pending.is_empty());
@@ -4618,7 +5431,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_timeline_state", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["playheadSec"], json!(12.5));
@@ -4634,7 +5447,7 @@ mod tests {
         // duration_sec 30.0 returned as-is.
         let state = sample_state();
         assert_eq!(state.timeline_track_count, None);
-        let result = call_tool(&state, "get_timeline_summary", &json!({}), None);
+        let result = call_tool(&state, "get_timeline_summary", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
         assert_eq!(structured["track_count"], Value::Null);
@@ -4644,7 +5457,7 @@ mod tests {
         // A reported track count is passed through as a number.
         let mut counted = sample_state();
         counted.timeline_track_count = Some(3);
-        let result = call_tool(&counted, "get_timeline_summary", &json!({}), None);
+        let result = call_tool(&counted, "get_timeline_summary", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["structuredContent"]["track_count"], json!(3));
         assert_eq!(result["structuredContent"]["clip_count"], json!(2));
     }
@@ -4658,7 +5471,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_selected_clip", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["selected"], json!(true));
@@ -4671,7 +5484,7 @@ mod tests {
             selected_clip_label: None,
             ..sample_state()
         };
-        let reply = handle_rpc_message(&message, &unselected, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &unselected, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["selected"], json!(false));
@@ -4687,7 +5500,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_project_info", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["projectName"], json!("Demo"));
@@ -4701,7 +5514,7 @@ mod tests {
             project_name: None,
             ..sample_state()
         };
-        let reply = handle_rpc_message(&message, &unopened, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &unopened, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         assert_eq!(result["structuredContent"]["projectName"], Value::Null);
@@ -4712,7 +5525,7 @@ mod tests {
     fn resources_list_returns_project_info_descriptor() {
         let state = sample_state();
         let message = json!({"jsonrpc": "2.0", "id": 7, "method": "resources/list"});
-        let reply = handle_rpc_message(&message, &state, None).expect("resources/list replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("resources/list replies");
         assert_eq!(reply["id"], json!(7));
         let resources = reply["result"]["resources"].as_array().expect("resources array");
         assert_eq!(resources.len(), 1);
@@ -4737,7 +5550,7 @@ mod tests {
             "params": {"name": "get_project_info", "arguments": {}},
         });
         let tool_reply =
-            handle_rpc_message(&tool_message, &state, None).expect("tools/call replies");
+            handle_rpc_message(&tool_message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &tool_reply["result"]["structuredContent"];
 
         let message = json!({
@@ -4746,7 +5559,7 @@ mod tests {
             "method": "resources/read",
             "params": {"uri": "openeditor://project-info"},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("resources/read replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("resources/read replies");
         assert_eq!(reply["id"], json!(8));
         let contents = reply["result"]["contents"]
             .as_array()
@@ -4769,7 +5582,7 @@ mod tests {
             ..sample_state()
         };
         let reply =
-            handle_rpc_message(&message, &unopened, None).expect("resources/read replies");
+            handle_rpc_message(&message, &unopened, None, &McpTransportMode::Local).expect("resources/read replies");
         let text = reply["result"]["contents"][0]["text"]
             .as_str()
             .expect("text content");
@@ -4790,7 +5603,7 @@ mod tests {
             "method": "resources/read",
             "params": {"uri": "openeditor://nope"},
         });
-        let reply = handle_rpc_message(&unknown, &state, None).expect("resources/read replies");
+        let reply = handle_rpc_message(&unknown, &state, None, &McpTransportMode::Local).expect("resources/read replies");
         assert_eq!(reply["id"], json!(9));
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert!(reply.get("result").is_none(), "reply: {reply}");
@@ -4811,7 +5624,7 @@ mod tests {
                 "params": params,
             });
             let reply =
-                handle_rpc_message(&missing, &state, None).expect("resources/read replies");
+                handle_rpc_message(&missing, &state, None, &McpTransportMode::Local).expect("resources/read replies");
             assert_eq!(reply["error"]["code"], json!(-32602));
             assert!(reply.get("result").is_none(), "reply: {reply}");
         }
@@ -4821,7 +5634,7 @@ mod tests {
     fn prompts_list_returns_summarize_project_descriptor() {
         let state = sample_state();
         let message = json!({"jsonrpc": "2.0", "id": 7, "method": "prompts/list"});
-        let reply = handle_rpc_message(&message, &state, None).expect("prompts/list replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("prompts/list replies");
         assert_eq!(reply["id"], json!(7));
         let prompts = reply["result"]["prompts"].as_array().expect("prompts array");
         assert_eq!(prompts.len(), 1);
@@ -4852,7 +5665,7 @@ mod tests {
             "method": "prompts/get",
             "params": {"name": "summarize_project"},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("prompts/get replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("prompts/get replies");
         assert_eq!(reply["id"], json!(8));
         let result = &reply["result"];
         assert_eq!(
@@ -4883,7 +5696,7 @@ mod tests {
             ..sample_state()
         };
         let reply =
-            handle_rpc_message(&message, &unopened, None).expect("prompts/get replies");
+            handle_rpc_message(&message, &unopened, None, &McpTransportMode::Local).expect("prompts/get replies");
         let text = reply["result"]["messages"][0]["content"]["text"]
             .as_str()
             .expect("text content");
@@ -4903,7 +5716,7 @@ mod tests {
             "method": "prompts/get",
             "params": {"name": "nope_prompt"},
         });
-        let reply = handle_rpc_message(&unknown, &state, None).expect("prompts/get replies");
+        let reply = handle_rpc_message(&unknown, &state, None, &McpTransportMode::Local).expect("prompts/get replies");
         assert_eq!(reply["id"], json!(9));
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert!(reply.get("result").is_none(), "reply: {reply}");
@@ -4921,7 +5734,7 @@ mod tests {
                 "method": "prompts/get",
                 "params": params,
             });
-            let reply = handle_rpc_message(&missing, &state, None).expect("prompts/get replies");
+            let reply = handle_rpc_message(&missing, &state, None, &McpTransportMode::Local).expect("prompts/get replies");
             assert_eq!(reply["error"]["code"], json!(-32602));
             assert_eq!(
                 reply["error"]["message"],
@@ -4930,7 +5743,7 @@ mod tests {
             assert!(reply.get("result").is_none(), "reply: {reply}");
         }
         let no_params = json!({"jsonrpc": "2.0", "id": 11, "method": "prompts/get"});
-        let reply = handle_rpc_message(&no_params, &state, None).expect("prompts/get replies");
+        let reply = handle_rpc_message(&no_params, &state, None, &McpTransportMode::Local).expect("prompts/get replies");
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert!(reply.get("result").is_none(), "reply: {reply}");
     }
@@ -4944,7 +5757,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_playback_state", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
@@ -4966,7 +5779,7 @@ mod tests {
             ..sample_state()
         };
         let reply =
-            handle_rpc_message(&message, &at_end_state, None).expect("tools/call replies");
+            handle_rpc_message(&message, &at_end_state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["positionRatio"], json!(1.0));
         assert_eq!(structured["atEnd"], json!(true));
@@ -4988,7 +5801,7 @@ mod tests {
             duration_sec: 0.0,
             ..sample_state()
         };
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["playheadSec"], json!(0.0));
         assert_eq!(structured["durationSec"], json!(0.0));
@@ -5002,7 +5815,7 @@ mod tests {
             duration_sec: 0.0,
             ..sample_state()
         };
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["positionRatio"], json!(0.0));
         assert_eq!(structured["atEnd"], json!(false));
@@ -5022,7 +5835,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "list_pending_actions", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
@@ -5050,7 +5863,7 @@ mod tests {
 
         // Empty queue peeks as count 0 with no actions.
         let empty = sample_state();
-        let reply = handle_rpc_message(&message, &empty, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &empty, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["count"], json!(0));
         assert_eq!(structured["actions"], json!([]));
@@ -5078,7 +5891,7 @@ mod tests {
         });
         for _ in 0..2 {
             let reply =
-                handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies");
+                handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies");
             let result = &reply["result"];
             assert_eq!(result["isError"], json!(false));
             let structured = &result["structuredContent"];
@@ -5120,7 +5933,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": "seek", "arguments": arguments},
             });
-            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+            handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies")
         };
 
         // In-range target: queued as-is, playhead itself untouched.
@@ -5185,7 +5998,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "seek", "arguments": {"positionSec": 20.0}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["targetSec"], json!(20.0));
         assert_eq!(structured["applied"], json!(false));
@@ -5207,7 +6020,7 @@ mod tests {
                 "params": {"name": "seek", "arguments": arguments},
             });
             let reply =
-                handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies");
+                handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies");
             assert_eq!(reply["result"]["isError"], json!(true));
             assert_eq!(
                 reply["result"]["structuredContent"]["error"]["code"],
@@ -5349,7 +6162,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": "select_clip", "arguments": arguments},
             });
-            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+            handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies")
         };
 
         let reply = call(json!({"label": "  Outro clip  "}));
@@ -5396,7 +6209,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "select_clip", "arguments": {"label": "Outro clip"}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["label"], json!("Outro clip"));
         assert_eq!(structured["applied"], json!(false));
@@ -5421,7 +6234,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
             });
-            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+            handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies")
         };
 
         // delete_clip by snapshot index.
@@ -5516,7 +6329,7 @@ mod tests {
             ("split_clip", json!({"index": 0, "at_sec": 2.0})),
         ] {
             let state = sample_state();
-            let result = call_tool(&state, name, &arguments, None);
+            let result = call_tool(&state, name, &arguments, None, &McpTransportMode::Local);
             assert_eq!(result["isError"], json!(false), "{name}");
             assert_eq!(result["structuredContent"]["applied"], json!(false));
             assert_eq!(result["structuredContent"]["queued"], json!(false));
@@ -5539,7 +6352,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
             });
-            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+            handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies")
         };
 
         for (name, arguments) in [
@@ -5603,7 +6416,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
             });
-            handle_rpc_message(&message, &snapshot, Some(&live)).expect("tools/call replies")
+            handle_rpc_message(&message, &snapshot, Some(&live), &McpTransportMode::Local).expect("tools/call replies")
         };
 
         for (name, arguments) in [
@@ -5646,7 +6459,7 @@ mod tests {
             "params": {"name": "delete_clip", "arguments": {"index": 0}},
         });
         let reply =
-            handle_rpc_message(&message, &flipped, Some(&live)).expect("tools/call replies");
+            handle_rpc_message(&message, &flipped, Some(&live), &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["result"]["isError"], json!(false));
         assert_eq!(reply["result"]["structuredContent"]["queued"], json!(true));
         assert_eq!(
@@ -5671,7 +6484,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "list_pending_actions", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["count"], json!(3));
         assert_eq!(
@@ -5698,7 +6511,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "list_clips", "arguments": {}},
         });
-        let reply = handle_rpc_message(&list_message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&list_message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
@@ -5719,7 +6532,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": "get_clip", "arguments": {"index": index}},
             });
-            let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+            let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
             let result = &reply["result"];
             assert_eq!(result["isError"], json!(false));
             assert_eq!(
@@ -5737,7 +6550,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_clip", "arguments": {"index": 99}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["id"], json!(5));
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert!(reply.get("result").is_none(), "reply: {reply}");
@@ -5760,14 +6573,14 @@ mod tests {
                 "method": "tools/call",
                 "params": {"name": "get_clip", "arguments": arguments},
             });
-            let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+            let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
             assert_eq!(reply["error"]["code"], json!(-32602), "reply: {reply}");
             assert!(reply.get("result").is_none(), "reply: {reply}");
         }
 
         // Direct dispatch (bypassing the protocol layer) keeps the
         // defensive tool-error fallback for the same failures.
-        let direct = call_tool(&state, "get_clip", &json!({"index": 99}), None);
+        let direct = call_tool(&state, "get_clip", &json!({"index": 99}), None, &McpTransportMode::Local);
         assert_eq!(direct["isError"], json!(true));
         assert_eq!(
             direct["structuredContent"]["error"]["code"],
@@ -5780,7 +6593,7 @@ mod tests {
             clips: Vec::new(),
             ..sample_state()
         };
-        let reply = handle_rpc_message(&list_message, &empty, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&list_message, &empty, None, &McpTransportMode::Local).expect("tools/call replies");
         let structured = &reply["result"]["structuredContent"];
         assert_eq!(structured["count"], json!(0));
         assert_eq!(structured["clips"], json!([]));
@@ -5790,7 +6603,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_clip", "arguments": {"index": 0}},
         });
-        let reply = handle_rpc_message(&message, &empty, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &empty, None, &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["error"]["code"], json!(-32602));
         assert_eq!(
             reply["error"]["message"],
@@ -5869,7 +6682,7 @@ mod tests {
         let mut state = NativeMcpState::default();
         state.queue_seek(1.0);
         let message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/list replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/list replies");
         let tools = reply["result"]["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools
             .iter()
@@ -5932,7 +6745,7 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "get_app_state", "arguments": {}},
         });
-        let reply = handle_rpc_message(&message, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&message, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         let result = &reply["result"];
         assert_eq!(result["isError"], json!(false));
 
@@ -5959,7 +6772,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": {"name": "bogus_tool"},
         });
-        let reply = handle_rpc_message(&unknown, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&unknown, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["result"]["isError"], json!(true));
         assert_eq!(
             reply["result"]["structuredContent"]["error"]["code"],
@@ -5970,7 +6783,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
             "params": {"name": "future_tool"},
         });
-        let reply = handle_rpc_message(&unimplemented, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&unimplemented, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["result"]["isError"], json!(true));
         assert_eq!(
             reply["result"]["structuredContent"]["error"]["code"],
@@ -5980,7 +6793,7 @@ mod tests {
         let missing_name = json!({
             "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {},
         });
-        let reply = handle_rpc_message(&missing_name, &state, None).expect("tools/call replies");
+        let reply = handle_rpc_message(&missing_name, &state, None, &McpTransportMode::Local).expect("tools/call replies");
         assert_eq!(reply["error"]["code"], json!(-32602));
     }
 
@@ -6193,7 +7006,7 @@ mod tests {
             &guarded,
             "seek",
             &json!({"time_sec": 1.0, "path": "/tmp/secret/clip.mp4"}),
-            Some(&live),
+            Some(&live), &McpTransportMode::Local,
         );
         assert_eq!(denied["isError"], json!(true));
         assert_eq!(
@@ -6211,7 +7024,7 @@ mod tests {
             &guarded,
             "seek",
             &json!({"time_sec": 1.0, "output_path": "/tmp/foo/../secret/clip.mp4"}),
-            Some(&live),
+            Some(&live), &McpTransportMode::Local,
         );
         assert_eq!(
             escape["structuredContent"]["error"]["code"],
@@ -6223,7 +7036,7 @@ mod tests {
             &guarded,
             "seek",
             &json!({"time_sec": 2.0, "path": "/tmp/foo/clip.mp4"}),
-            Some(&live),
+            Some(&live), &McpTransportMode::Local,
         );
         assert_eq!(allowed["isError"], json!(false));
         assert_eq!(allowed["structuredContent"]["queued"], json!(true));
@@ -6249,7 +7062,7 @@ mod tests {
             &state,
             "delete_clip",
             &json!({"index": 0, "path": "/tmp/foo/clip.mp4"}),
-            Some(&live),
+            Some(&live), &McpTransportMode::Local,
         );
         assert_eq!(
             denied["structuredContent"]["error"]["code"],
@@ -6261,10 +7074,10 @@ mod tests {
         assert!(message.contains("no allowed roots"), "{message}");
         assert!(lock(&live).pending.is_empty(), "denied path must not enqueue");
 
-        let summary = call_tool(&state, "get_timeline_summary", &json!({}), None);
+        let summary = call_tool(&state, "get_timeline_summary", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(summary["isError"], json!(false));
 
-        let deleted = call_tool(&state, "delete_clip", &json!({"index": 0}), Some(&live));
+        let deleted = call_tool(&state, "delete_clip", &json!({"index": 0}), Some(&live), &McpTransportMode::Local);
         assert_eq!(deleted["isError"], json!(false));
         assert_eq!(deleted["structuredContent"]["queued"], json!(true));
         assert_eq!(
@@ -6632,14 +7445,19 @@ mod tests {
         };
         let path = PathBuf::from("mcp-endpoint.json");
 
-        let found = stdio_startup_endpoint_log_line(Some(&endpoint), &path);
+        let proxy = McpTransportMode::StdioProxy {
+            endpoint: endpoint.clone(),
+            endpoint_path: path.clone(),
+        };
+        let found = stdio_startup_endpoint_log_line(&proxy, &path);
         assert!(found.contains(&endpoint_url(43123)), "found line: {found}");
-        assert!(found.contains("snapshot-only"), "found line: {found}");
+        assert!(found.contains("proxying"), "found line: {found}");
         assert!(!found.contains(token), "token leaked into log line: {found}");
 
-        let missing = stdio_startup_endpoint_log_line(None, &path);
+        let missing =
+            stdio_startup_endpoint_log_line(&McpTransportMode::Local, &path);
         assert!(
-            missing.contains("no endpoint discovered"),
+            missing.contains("no proxy endpoint in use"),
             "missing line: {missing}"
         );
         assert!(missing.contains("snapshot-only"), "missing line: {missing}");
@@ -6667,7 +7485,7 @@ mod tests {
         // only their types and the invariant fields are asserted.
         let state = NativeMcpState::default()
             .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
-        let result = call_tool(&state, "get_mcp_endpoint_status", &json!({}), None);
+        let result = call_tool(&state, "get_mcp_endpoint_status", &json!({}), None, &McpTransportMode::Local);
         assert_eq!(result["isError"], json!(false), "{result}");
         let structured = &result["structuredContent"];
         assert_eq!(structured["proxyingEnabled"], json!(false));
@@ -7186,5 +8004,358 @@ mod tests {
             via_builder.with_confirmation_policy(McpConfirmationPolicy::AllowAll),
             NativeMcpState::default()
         );
+    }
+
+    // -- Stdio-proxy slice 1 tests (T2954) --------------------------------
+
+    /// Unique temp endpoint-file path (created dir, file absent) for
+    /// proxy tests: the explicit `endpoint_path` carried by
+    /// `StdioProxy` is the rediscovery source, so tests never depend
+    /// on the process env override racing between parallel tests.
+    fn unique_temp_endpoint_path(label: &str) -> PathBuf {
+        let unique = format!(
+            "openreel-mcp-proxy-{label}-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("mcp-endpoint.json")
+    }
+
+    /// A loopback port with nothing listening (bind then drop): the
+    /// connect-refused fixture.
+    fn free_loopback_port() -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe listener");
+        let port = listener.local_addr().expect("probe port").port();
+        drop(listener);
+        port
+    }
+
+    /// Loopback fake-GUI thread (the `exchange_one` / accept-loop
+    /// pattern above): serves exactly `accepts` connections through
+    /// the real `handle_connection` against a GUI state carrying
+    /// `token`, so forwarded requests queue on the GUI's live state
+    /// exactly as against a real GUI host.
+    fn start_fake_gui(
+        accepts: usize,
+        token: &str,
+        gui: NativeMcpState,
+    ) -> (u16, Arc<Mutex<NativeMcpState>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake GUI");
+        let port = listener.local_addr().expect("fake GUI port").port();
+        let mut initial = gui;
+        initial.token = token.to_string();
+        initial.running = true;
+        initial.port = Some(port);
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            for _ in 0..accepts {
+                let (stream, _peer) = listener.accept().expect("accept proxied client");
+                handle_connection(stream, Arc::clone(&server_live));
+            }
+        });
+        (port, live, server)
+    }
+
+    fn proxy_transport_for(endpoint_path: &Path) -> (McpEndpoint, McpTransportMode) {
+        let endpoint =
+            discover_mcp_endpoint_at(endpoint_path).expect("endpoint file parses");
+        let transport = McpTransportMode::StdioProxy {
+            endpoint: endpoint.clone(),
+            endpoint_path: endpoint_path.to_path_buf(),
+        };
+        (endpoint, transport)
+    }
+
+    fn seek_message(id: u32, sec: f64) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "seek", "arguments": {"time_sec": sec}},
+        })
+    }
+
+    #[test]
+    fn stdio_proxy_forwards_tools_list_and_seek_to_fake_gui() {
+        // Forwarded seek queues on the FAKE GUI's live state (not the
+        // stdio snapshot), and forwarded tools/list returns the GUI
+        // registry (18 default tools) rather than the local snapshot's
+        // 2-tool fixture registry.
+        let token = "a".repeat(64);
+        let (port, gui_live, server) = start_fake_gui(2, &token, stdio_state());
+        let endpoint_path = unique_temp_endpoint_path("forward");
+        write_endpoint_file_to(&endpoint_path, port, &token);
+        let (_endpoint, transport) = proxy_transport_for(&endpoint_path);
+
+        // Transport selection agrees with the helper the stdio reader uses.
+        let local = sample_state();
+        assert_eq!(
+            stdio_transport_mode_for(
+                &local,
+                discover_mcp_endpoint_at(&endpoint_path),
+                endpoint_path.clone()
+            ),
+            transport
+        );
+
+        let list_message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let list_reply = handle_rpc_message(
+            &list_message,
+            &local,
+            None,
+            &transport,
+        )
+        .expect("forwarded tools/list replies");
+        assert_eq!(list_reply["id"], json!(2));
+        let tools = list_reply["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 18, "GUI registry, not local fixture: {list_reply}");
+        assert!(list_reply["result"].get("proxyFallback").is_none());
+
+        let seek = seek_message(3, 20.0);
+        let reply =
+            handle_rpc_message(&seek, &local, None, &transport).expect("forwarded seek replies");
+        assert_eq!(reply["id"], json!(3));
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert_eq!(structured["queued"], json!(true), "{reply}");
+        assert_eq!(structured["applied"], json!(false), "{reply}");
+        assert_eq!(structured["targetSec"], json!(20.0), "{reply}");
+        assert!(structured.get("proxyFallback").is_none(), "{reply}");
+
+        server.join().expect("fake GUI thread");
+        let gui = lock(&gui_live);
+        assert_eq!(
+            gui.pending.iter().collect::<Vec<_>>(),
+            vec![&PendingAction::Seek { position_sec: 20.0 }],
+            "forwarded seek must queue on the fake GUI state"
+        );
+        assert!(local.pending.is_empty(), "nothing queues on the stdio snapshot");
+        drop(gui);
+        if let Some(dir) = endpoint_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn stdio_proxy_401_rediscovers_rotated_endpoint_and_retries_once() {
+        // First POST carries the stale token from the endpoint file
+        // the stdio host discovered at startup. The fake GUI rotates
+        // the endpoint file to its fresh token BEFORE answering 401
+        // (deterministic stand-in for a GUI `rotate_mcp_token`
+        // racing the retry), so the proxy's single rediscovery reads
+        // the fresh token and the retry succeeds — seek queues on the
+        // GUI with no local fallback.
+        let stale_token = "0".repeat(64);
+        let fresh_token = "f".repeat(64);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake GUI");
+        let port = listener.local_addr().expect("fake GUI port").port();
+        let mut gui_initial = stdio_state();
+        gui_initial.token = fresh_token.clone();
+        gui_initial.running = true;
+        gui_initial.port = Some(port);
+        let gui_live = Arc::new(Mutex::new(gui_initial));
+
+        let endpoint_path = unique_temp_endpoint_path("rotate");
+        write_endpoint_file_to(&endpoint_path, port, &stale_token);
+        let (_endpoint, transport) = proxy_transport_for(&endpoint_path);
+
+        let server_path = endpoint_path.clone();
+        let server_token = fresh_token.clone();
+        let server_live = Arc::clone(&gui_live);
+        let server = thread::spawn(move || {
+            // Connection 1: stale token -> rotate file, then 401.
+            let (mut stream, _peer) = listener.accept().expect("accept first POST");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if let HeaderOutcome::Headers(headers) =
+                read_http_headers(&mut stream, deadline)
+            {
+                let _ = read_http_body(
+                    &mut stream,
+                    headers.buffered_body_prefix,
+                    headers.content_length,
+                    deadline,
+                );
+            }
+            write_endpoint_file_to(&server_path, port, &server_token);
+            write_json(&mut stream, 401, &json!({"error": "Unauthorized"}));
+            drop(stream);
+            // Connection 2: rediscovered fresh token -> real dispatch.
+            let (stream, _peer) = listener.accept().expect("accept retry POST");
+            handle_connection(stream, server_live);
+        });
+
+        let local = stdio_state();
+        let seek = seek_message(7, 20.0);
+        let reply =
+            handle_rpc_message(&seek, &local, None, &transport).expect("retry replies");
+        assert_eq!(reply["id"], json!(7));
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert_eq!(structured["queued"], json!(true), "{reply}");
+        assert_eq!(structured["targetSec"], json!(20.0), "{reply}");
+        assert!(structured.get("proxyFallback").is_none(), "{reply}");
+
+        server.join().expect("fake GUI thread");
+        assert_eq!(
+            lock(&gui_live).pending.iter().collect::<Vec<_>>(),
+            vec![&PendingAction::Seek { position_sec: 20.0 }]
+        );
+        // The file the retry rediscovered really was the rotated one.
+        assert_eq!(
+            discover_mcp_endpoint_at(&endpoint_path).map(|e| e.token),
+            Some(Some(fresh_token))
+        );
+        if let Some(dir) = endpoint_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn stdio_proxy_connect_refused_falls_back_to_local_snapshot_with_note() {
+        // Nothing listens at the discovered port: connect fails,
+        // rediscovery finds the same dead endpoint, the one retry
+        // fails too — the seek is then served from the LOCAL snapshot
+        // (honest queued:false from snapshot-only dispatch) with the
+        // proxyFallback/proxyDetail note, never a fabricated queue.
+        let port = free_loopback_port();
+        let endpoint_path = unique_temp_endpoint_path("refused");
+        write_endpoint_file_to(&endpoint_path, port, &"a".repeat(64));
+        let (_endpoint, transport) = proxy_transport_for(&endpoint_path);
+
+        let local = stdio_state();
+        let seek = seek_message(5, 20.0);
+        let reply =
+            handle_rpc_message(&seek, &local, None, &transport).expect("fallback replies");
+        assert_eq!(reply["id"], json!(5));
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert_eq!(structured["queued"], json!(false), "{reply}");
+        assert_eq!(structured["applied"], json!(false), "{reply}");
+        assert_eq!(structured["targetSec"], json!(20.0), "{reply}");
+        assert_eq!(structured["proxyFallback"], json!(true), "{reply}");
+        assert_eq!(structured["servingMode"], json!("snapshot-fallback"), "{reply}");
+        let detail = structured["proxyDetail"].as_str().expect("proxyDetail");
+        assert!(detail.contains("served from local snapshot"), "{detail}");
+        let text = reply["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("Proxy fallback:"), "{text}");
+        assert!(local.pending.is_empty());
+        if let Some(dir) = endpoint_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn stdio_proxy_self_endpoint_guard_never_loops() {
+        // Discovered port == this state's own running port: no proxy
+        // attempt at all (plain local dispatch, no fallback note —
+        // there was no failed POST), and the selection helper picks
+        // Local. The same endpoint against a non-running state does
+        // select StdioProxy (the guard is running+port, not port alone).
+        let mut state = stdio_state();
+        state.running = true;
+        state.port = Some(49123);
+        let endpoint = McpEndpoint {
+            base_url: endpoint_url(49123),
+            port: 49123,
+            token: Some("a".repeat(64)),
+        };
+        let path = PathBuf::from("mcp-endpoint.json");
+        assert_eq!(
+            stdio_transport_mode_for(&state, Some(endpoint.clone()), path.clone()),
+            McpTransportMode::Local
+        );
+
+        let transport = McpTransportMode::StdioProxy {
+            endpoint: endpoint.clone(),
+            endpoint_path: path.clone(),
+        };
+        let seek = seek_message(9, 20.0);
+        let reply = handle_rpc_message(&seek, &state, None, &transport)
+            .expect("self-endpoint dispatch replies locally");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert_eq!(structured["queued"], json!(false), "{reply}");
+        assert!(
+            structured.get("proxyFallback").is_none(),
+            "self-endpoint must be plain local, not a failed-post fallback: {reply}"
+        );
+        assert!(state.pending.is_empty());
+
+        let idle = stdio_state();
+        assert_eq!(
+            stdio_transport_mode_for(&idle, Some(endpoint.clone()), path.clone()),
+            transport,
+            "non-running state must not trip the self-endpoint guard"
+        );
+    }
+
+    #[test]
+    fn stdio_proxy_local_gates_apply_pre_forward_and_status_reports_proxy() {
+        // POLICY (T2941 item 4): local confirmation + path gates run
+        // BEFORE any forward attempt. The endpoint port refuses
+        // connections, so a forward attempt would end as an annotated
+        // snapshot fallback — the gate denials below carry NO
+        // proxyFallback, proving nothing was sent.
+        let port = free_loopback_port();
+        let endpoint_path = unique_temp_endpoint_path("gates");
+        let token = "a".repeat(64);
+        write_endpoint_file_to(&endpoint_path, port, &token);
+        let (_endpoint, transport) = proxy_transport_for(&endpoint_path);
+
+        let mut gated = stdio_state();
+        gated.set_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        let seek = seek_message(11, 20.0);
+        let reply = handle_rpc_message(&seek, &gated, None, &transport)
+            .expect("confirmation gate replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert_eq!(
+            structured["error"]["code"],
+            json!("CONFIRMATION_REQUIRED"),
+            "{reply}"
+        );
+        assert!(structured.get("proxyFallback").is_none(), "{reply}");
+
+        let pathy = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "seek",
+                       "arguments": {"time_sec": 20.0, "path": "/tmp/secret/clip.mp4"}},
+        });
+        let local = stdio_state();
+        let reply = handle_rpc_message(&pathy, &local, None, &transport)
+            .expect("path gate replies");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert_eq!(
+            structured["error"]["code"],
+            json!("PATH_NOT_ALLOWED"),
+            "{reply}"
+        );
+        assert!(structured.get("proxyFallback").is_none(), "{reply}");
+
+        // The status tool is never forwarded and reports this host's
+        // proxy transport (redacted).
+        let result = call_tool(
+            &local,
+            "get_mcp_endpoint_status",
+            &json!({}),
+            None,
+            &transport,
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["proxyingEnabled"], json!(true), "{result}");
+        assert_eq!(structured["servingMode"], json!("stdio-proxy"), "{result}");
+        assert_eq!(structured["proxiedEndpointPort"], json!(port), "{result}");
+        assert_eq!(structured["discoveredTokenPresent"], json!(true), "{result}");
+        assert!(structured.get("token").is_none(), "token leaked: {result}");
+        assert!(!result.to_string().contains(&token), "token leaked: {result}");
+        if let Some(dir) = endpoint_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
