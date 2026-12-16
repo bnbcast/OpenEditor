@@ -8845,14 +8845,14 @@ mod tests {
             cues,
             ..CaptionsPanelState::default()
         };
-        let all_ids: Vec<&str> = state
-            .caption_tracks()
+        let binding = state.caption_tracks();
+        let all_ids: Vec<&str> = binding
             .iter()
             .map(|track| track.id.as_str())
             .collect();
         assert_eq!(all_ids, ["", "en", "es"]);
-        let selectable_ids: Vec<&str> = state
-            .selectable_caption_tracks()
+        let binding = state.selectable_caption_tracks();
+        let selectable_ids: Vec<&str> = binding
             .iter()
             .map(|track| track.id.as_str())
             .collect();
