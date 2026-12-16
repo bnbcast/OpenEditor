@@ -771,8 +771,7 @@ fn truncate_error(message: &str) -> String {
 /// Order matters: exact-secret replacement runs on the full
 /// detail, so a key straddling the 200-char truncation boundary
 /// cannot leak a partial prefix — callers truncate with
-/// [`truncate_error`] only after scrubbing. The result is at
-/// most the 500 chars `sanitize_error_for_log` caps at.
+/// [`truncate_error`] only after scrubbing.
 fn scrub_provider_error_detail(detail: &str, secrets: &[&str]) -> String {
     let sanitized = sanitize_error_for_log(detail, secrets);
     redact_key_param_in_text(&sanitized)
@@ -1362,10 +1361,14 @@ impl SseParser {
 
     /// Record the first provider error (until taken), truncated
     /// to [`ERROR_MESSAGE_MAX_CHARS`] chars like the
-    /// whole-response parsers.
+    /// whole-response parsers, with any secret-shaped values
+    /// scrubbed first (no configured key is available here, so
+    /// only `Bearer …` / `key=…` shapes are redacted).
     fn record_error(&mut self, message: String) {
         if self.error.is_none() {
-            self.error = Some(truncate_error(&message));
+            self.error = Some(truncate_error(&scrub_provider_error_detail(
+                &message, &[],
+            )));
         }
     }
 }

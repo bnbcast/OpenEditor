@@ -66,7 +66,14 @@
 //! a caller-owned `String` to hold the query (see its docs for why
 //! the query is not a [`TemplatesState`] field), or hold a
 //! [`TemplatesGalleryState`] (pill state plus query in one value)
-//! and call [`show_templates_gallery_stateful`].
+//! and call [`show_templates_gallery_stateful`]. A host that paints
+//! its own search field bound to the same query string (the
+//! welcome screen, T3003) instead calls
+//! [`show_templates_gallery_with_search_visibility`] with
+//! `hide_internal_search_row: true`, so the gallery filters by
+//! that string without painting a second, duplicate search row;
+//! standalone hosts (the editor Templates window) keep the
+//! internal row via the plain `show_templates_gallery_with_search`.
 //!
 //! List/detail UI can also use the owned [`TemplateSummary`] projection
 //! ([`summary_for`] / [`summaries_for`]: id, name, duration in seconds,
@@ -138,6 +145,10 @@
 //! panel) or [`render_template_preview_modal`] (top level) each frame
 //! while `state.open` is set; it renders a centred modal (window id
 //! `"openeditor.template-preview"`) with the spec's name, description,
+//! an aspect-true thumbnail in the header (T3001: painted by
+//! [`paint_template_thumbnail`] into a 320x180 slot clamped to the
+//! available width, see [`template_preview_thumb_slot`], so vertical
+//! templates paint tall and the quote card square as in the gallery),
 //! category/tags, dimensions, duration and clip count
 //! ([`template_clip_count`]), plus a text field per text slot. On the
 //! frame the user clicks "Use template" it returns
@@ -2683,6 +2694,26 @@ impl TemplatesState {
     ) -> TemplatesAction {
         show_templates_gallery_with_search(ui, self, search_query)
     }
+
+    /// Render the gallery filtered by `search_query` into `ui`,
+    /// optionally hiding the gallery's internal search row; method
+    /// form of [`show_templates_gallery_with_search_visibility`]
+    /// (T3003: `hide_internal_search_row: true` for hosts like the
+    /// welcome screen that paint their own field for the same
+    /// query string).
+    pub fn show_gallery_with_search_visibility(
+        &mut self,
+        ui: &mut Ui,
+        search_query: &mut String,
+        hide_internal_search_row: bool,
+    ) -> TemplatesAction {
+        show_templates_gallery_with_search_visibility(
+            ui,
+            self,
+            search_query,
+            hide_internal_search_row,
+        )
+    }
 }
 
 impl Default for TemplatesState {
@@ -2858,6 +2889,42 @@ pub fn paint_template_thumbnail(painter: &Painter, spec: &TemplateSpec, slot: Re
     rect
 }
 
+/// Maximum width (points) of the preview modal's thumbnail slot
+/// (T3001): the modal paints the spec's thumbnail (see
+/// [`paint_template_thumbnail`]) into this box in its header area,
+/// the same 16:9 box the T2958 gallery smoke paints into.
+pub const TEMPLATE_PREVIEW_THUMB_WIDTH: f32 = 320.0;
+
+/// Maximum height (points) of the preview modal's thumbnail slot
+/// (T3001): [`TEMPLATE_PREVIEW_THUMB_WIDTH`] at the slot's own 16:9
+/// (320x180).
+pub const TEMPLATE_PREVIEW_THUMB_HEIGHT: f32 = 180.0;
+
+/// Size of the preview modal's thumbnail slot for a given available
+/// width (T3001): [`TEMPLATE_PREVIEW_THUMB_WIDTH`] x
+/// [`TEMPLATE_PREVIEW_THUMB_HEIGHT`] (the 16:9 box the gallery thumb
+/// slot uses), shrunk proportionally when the modal is narrower
+/// than the box so the slot never overflows the window. Pure
+/// arithmetic (no layout reads), like [`template_thumb_aspect_rect`],
+/// so the sizing is unit-testable without a render; the painted
+/// rect inside the slot is aspect-true via [`template_thumb_rect`]
+/// regardless of the slot size. A non-positive `available_width`
+/// yields a zero size (painting it draws nothing); a non-finite one
+/// falls back to the full 320x180 box.
+pub fn template_preview_thumb_slot(available_width: f32) -> Vec2 {
+    if !available_width.is_finite() {
+        return Vec2::new(TEMPLATE_PREVIEW_THUMB_WIDTH, TEMPLATE_PREVIEW_THUMB_HEIGHT);
+    }
+    if available_width <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let width = available_width.min(TEMPLATE_PREVIEW_THUMB_WIDTH);
+    Vec2::new(
+        width,
+        width * (TEMPLATE_PREVIEW_THUMB_HEIGHT / TEMPLATE_PREVIEW_THUMB_WIDTH),
+    )
+}
+
 /// Paint a diagonal (`from_color` top-left -> `to_color` bottom-right)
 /// gradient over `rect` as a few dozen clipped convex bands, each a
 /// solid interpolated colour. Degenerate rects paint nothing.
@@ -2931,7 +2998,7 @@ pub fn gallery_empty_search_label(query: &str) -> Option<String> {
 /// This variant has no search box; see
 /// [`show_templates_gallery_with_search`].
 pub fn show_templates_gallery(ui: &mut Ui, state: &mut TemplatesState) -> TemplatesAction {
-    show_templates_gallery_inner(ui, state, None)
+    show_templates_gallery_inner(ui, state, None, false)
 }
 
 /// Like [`show_templates_gallery`], plus a search box under the
@@ -2949,18 +3016,70 @@ pub fn show_templates_gallery(ui: &mut Ui, state: &mut TemplatesState) -> Templa
 /// struct's `Copy` derive, which existing callers rely on.
 /// `show_templates_gallery` keeps delegating here with no query
 /// buffer, so existing callers are unchanged.
+///
+/// This is the standalone form: it paints the gallery's internal
+/// search row (label, text field and Clear button) under the pill
+/// row. Hosts that already paint their own search field bound to
+/// the same `search_query` string — the welcome screen (T3003,
+/// fixing the duplicate-search-box seam left by T2942) — should
+/// call [`show_templates_gallery_with_search_visibility`] with
+/// `hide_internal_search_row: true` instead, so exactly one search
+/// box is visible while the gallery still filters by that string.
+/// Standalone hosts such as the editor Templates window keep the
+/// internal row by using this function (or the visibility variant
+/// with `hide_internal_search_row: false`).
 pub fn show_templates_gallery_with_search(
     ui: &mut Ui,
     state: &mut TemplatesState,
     search_query: &mut String,
 ) -> TemplatesAction {
-    show_templates_gallery_inner(ui, state, Some(search_query))
+    show_templates_gallery_with_search_visibility(ui, state, search_query, false)
+}
+
+/// Like [`show_templates_gallery_with_search`], but the caller
+/// chooses whether the gallery paints its internal search row:
+/// with `hide_internal_search_row: true` the row (the `"Search:"`
+/// label, the text field and its Clear button, plus the trailing
+/// space after it) is not painted at all, while the grid below
+/// still filters by a snapshot of the same caller-owned
+/// `search_query` string this frame (see [`filter_templates`]) —
+/// the matcher binding is unchanged, only the duplicate widget is
+/// gone. With `false` the render is exactly
+/// [`show_templates_gallery_with_search`]'s.
+///
+/// T3003: the welcome screen paints its own `"Search templates"`
+/// field above the gallery bound to `WelcomeState::templates_query`
+/// and passes that same string here with
+/// `hide_internal_search_row: true` (always, in that context), so
+/// its gallery no longer shows a second search box. Callers with
+/// no search field of their own (standalone contexts, e.g. the
+/// editor Templates window) pass `false` — or keep calling
+/// [`show_templates_gallery_with_search`], which forwards here
+/// with `false` — and keep the internal row.
+///
+/// The empty-result `"Clear search"` button in the grid area is
+/// not part of the internal search row and is unaffected: it
+/// still clears `search_query` in both modes (in the welcome
+/// flow that branch is unreachable, because the welcome filter
+/// paints its own no-match line instead of the gallery).
+pub fn show_templates_gallery_with_search_visibility(
+    ui: &mut Ui,
+    state: &mut TemplatesState,
+    search_query: &mut String,
+    hide_internal_search_row: bool,
+) -> TemplatesAction {
+    show_templates_gallery_inner(ui, state, Some(search_query), hide_internal_search_row)
 }
 
 /// Like [`show_templates_gallery_with_search`], but takes the
 /// bundled [`TemplatesGalleryState`] the app holds (pill filter
 /// plus search query), delegating with `&mut gallery.state` and
-/// `&mut gallery.query`.
+/// `&mut gallery.query`. Standalone form: the gallery's internal
+/// search row is painted (hosts that paint their own search field
+/// for the bundled query use
+/// [`show_templates_gallery_with_search_visibility`] with
+/// `hide_internal_search_row: true` on `gallery.state` /
+/// `gallery.query` instead, T3003).
 pub fn show_templates_gallery_stateful(
     ui: &mut Ui,
     gallery: &mut TemplatesGalleryState,
@@ -2970,11 +3089,18 @@ pub fn show_templates_gallery_stateful(
 
 /// Shared gallery rendering behind [`show_templates_gallery`] and
 /// [`show_templates_gallery_with_search`]; `search_query` is
-/// `Some` only for the latter.
+/// `Some` only for the latter. When it is `Some` and
+/// `hide_internal_search_row` is false (the standalone form) the
+/// internal search row paints and binds the query; when true
+/// (T3003, the welcome context) the row is skipped but the query
+/// is still snapshotted and drives the matcher below, so the
+/// filtering is identical in both modes. The flag is ignored
+/// when `search_query` is `None`.
 fn show_templates_gallery_inner(
     ui: &mut Ui,
     state: &mut TemplatesState,
     mut search_query: Option<&mut String>,
+    hide_internal_search_row: bool,
 ) -> TemplatesAction {
     let mut pending_filter: Option<TemplateCategory> = None;
     let mut pending_id: Option<&'static str> = None;
@@ -2997,21 +3123,33 @@ fn show_templates_gallery_inner(
     // the edit widget runs, so the grid below filters by this
     // frame's text — edits and Clear apply immediately — without
     // holding the `&mut String` borrow across the grid.
+    //
+    // T3003: with `hide_internal_search_row` the row (and its
+    // trailing space) is not painted — the host (welcome) already
+    // paints a search field bound to the same string — but the
+    // snapshot below still runs verbatim, so the grid filters by
+    // the host's query exactly as in the visible-row mode. The
+    // deferred empty-result clear at the end of this fn still
+    // binds `search_query` in both modes.
     let mut query_string = String::new();
     if let Some(query) = &mut search_query {
-        ui.horizontal(|ui| {
-            ui.label("Search:");
-            ui.add(
-                egui::TextEdit::singleline(&mut **query)
-                    .hint_text("Search by name, description, category or tag…")
-                    .desired_width(240.0),
-            );
-            if !query.is_empty() && ui.button("Clear").clicked() {
-                query.clear();
-            }
-        });
-        ui.add_space(6.0);
-        query_string = (**query).clone();
+        if hide_internal_search_row {
+            query_string = (**query).clone();
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut **query)
+                        .hint_text("Search by name, description, category or tag…")
+                        .desired_width(240.0),
+                );
+                if !query.is_empty() && ui.button("Clear").clicked() {
+                    query.clear();
+                }
+            });
+            ui.add_space(6.0);
+            query_string = (**query).clone();
+        }
     }
 
     let filtered = filter_templates(BUILTIN_TEMPLATES, &query_string, Some(state.filter));
@@ -3217,7 +3355,11 @@ pub fn show_templates_gallery_panel(
 
 /// [`show_templates_gallery_panel`] with the search box: thin
 /// wrapper around [`show_templates_gallery_with_search`] (see its
-/// docs for the caller-owned `search_query`).
+/// docs for the caller-owned `search_query`). Standalone form:
+/// the gallery's internal search row is painted (T3003; hosts
+/// with their own search field use
+/// [`show_templates_gallery_with_search_visibility`] with
+/// `hide_internal_search_row: true` in their own panel instead).
 pub fn show_templates_gallery_panel_with_search(
     ctx: &egui::Context,
     state: &mut TemplatesState,
@@ -3417,8 +3559,9 @@ impl TemplatePreviewState {
 }
 
 /// Modal body shared by [`show_template_preview`] and
-/// [`render_template_preview_modal`]: details lines, tag chips, one
-/// labelled text field per text slot (bound into
+/// [`render_template_preview_modal`]: the header thumbnail row
+/// (T3001, see [`template_preview_thumb_slot`]), details lines, tag
+/// chips, one labelled text field per text slot (bound into
 /// `state.placeholder_values`), and the button row. Returns
 /// `(use_clicked, close_clicked)` for this frame.
 fn render_template_preview_content(
@@ -3434,6 +3577,49 @@ fn render_template_preview_content(
         ui.label(spec.description);
     }
     ui.add_space(4.0);
+
+    // T3001 (follow-up to T2958): header thumbnail row above the
+    // fields. The header previously held name/description/metadata
+    // labels only — no slot to paint into — so allocate the preview
+    // slot here (320x180, clamped to the available width by
+    // `template_preview_thumb_slot`) and paint the spec's gradient
+    // into its aspect-true rect (`paint_template_thumbnail`), with
+    // the initials centred on the painted rect, as on the gallery
+    // cards. The slot is centred in the modal like the gallery grid
+    // is centred in its panel (`gallery_grid_leading_space`'s
+    // leading-space pattern); a degenerate slot paints nothing.
+    let available_width = ui.available_width();
+    let thumb_slot_size = template_preview_thumb_slot(available_width);
+    let thumb_leading_space = if available_width.is_finite() {
+        ((available_width - thumb_slot_size.x) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(thumb_leading_space);
+        let (slot, _response) =
+            ui.allocate_exact_size(thumb_slot_size, Sense::hover());
+        let painter = ui.painter();
+        let thumb_rect = paint_template_thumbnail(painter, spec, slot);
+        if thumb_rect.width() > 0.0 && thumb_rect.height() > 0.0 {
+            painter.text(
+                thumb_rect.center() + Vec2::new(1.5, 1.5),
+                Align2::CENTER_CENTER,
+                spec.initials,
+                FontId::proportional(28.0),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            );
+            painter.text(
+                thumb_rect.center(),
+                Align2::CENTER_CENTER,
+                spec.initials,
+                FontId::proportional(28.0),
+                Color32::WHITE,
+            );
+        }
+    });
+    ui.add_space(4.0);
+
     let (width, height) = spec.dimensions();
     ui.label(format!("Category: {}", spec.category_label()));
     ui.label(format!(
@@ -3563,8 +3749,10 @@ fn show_template_preview_window(
 /// Render the template preview modal for `spec` (see
 /// [`TemplatePreviewState`] for holding/arming `state`): a centred
 /// [`egui::Window`] (id `"openeditor.template-preview"`, title
-/// `"Template: {name}"`) with the spec's name, description, category,
-/// tag chips, dimensions, duration and clip count
+/// `"Template: {name}"`) with the spec's name, description, an
+/// aspect-true header thumbnail (T3001; [`paint_template_thumbnail`]
+/// in a [`template_preview_thumb_slot`] box), category, tag chips,
+/// dimensions, duration and clip count
 /// ([`template_clip_count`]), a labelled text field per text slot
 /// bound to `state.placeholder_values`, the required-slot status
 /// line under the fields (T2940, see [`TemplatePreviewState::slot_status`]),
@@ -4914,6 +5102,102 @@ mod tests {
         assert_eq!(square.size(), slot.size());
     }
 
+    #[test]
+    fn template_preview_thumb_slot_clamps_to_320x180_box() {
+        // T3001: the preview modal's header slot is the 320x180 box
+        // at any width at or above it (the modal's 420pt default
+        // width included), shrinks proportionally (16:9) below it,
+        // and is zero-size for a non-positive width; a non-finite
+        // width falls back to the full box.
+        assert_eq!(TEMPLATE_PREVIEW_THUMB_WIDTH, 320.0);
+        assert_eq!(TEMPLATE_PREVIEW_THUMB_HEIGHT, 180.0);
+        let cases: [(f32, [f32; 2]); 8] = [
+            (420.0, [320.0, 180.0]),
+            (320.0, [320.0, 180.0]),
+            (10_000.0, [320.0, 180.0]),
+            (200.0, [200.0, 112.5]),
+            (160.0, [160.0, 90.0]),
+            (0.0, [0.0, 0.0]),
+            (-50.0, [0.0, 0.0]),
+            (f32::INFINITY, [320.0, 180.0]),
+        ];
+        for (available_width, expected_size) in cases {
+            let slot = template_preview_thumb_slot(available_width);
+            assert!(
+                (slot.x - expected_size[0]).abs() < 0.001
+                    && (slot.y - expected_size[1]).abs() < 0.001,
+                "available {available_width}: slot {slot:?}"
+            );
+        }
+        assert_eq!(
+            template_preview_thumb_slot(f32::NAN),
+            Vec2::new(320.0, 180.0)
+        );
+    }
+
+    #[test]
+    fn template_preview_thumb_rect_uses_each_builtins_aspect_in_modal_slot() {
+        // T3001, following the T2958 thumb-test pattern
+        // (`template_thumb_rect_uses_each_builtins_aspect`): in the
+        // modal's 320x180 slot, landscape builtins fill the slot,
+        // vertical ones paint the height-limited 101.25x180
+        // pillarbox and the quote card a 180x180 square — the
+        // aspect-true rect `paint_template_thumbnail` paints in
+        // the preview header.
+        let slot = Rect::from_min_size(
+            Pos2::new(0.0, 0.0),
+            template_preview_thumb_slot(420.0),
+        );
+        assert_eq!(slot.size(), Vec2::new(320.0, 180.0));
+        let wide = [
+            "builtin-youtube-intro",
+            "builtin-lower-third",
+            "builtin-slideshow",
+        ];
+        let tall = [
+            "builtin-tiktok-promo",
+            "builtin-instagram-reel",
+            "builtin-youtube-shorts",
+            "builtin-product-promo",
+            "builtin-countdown",
+        ];
+        for id in wide {
+            let rect = template_thumb_rect(spec(id), slot);
+            assert!(rect.width() > rect.height(), "{id} should paint wide");
+            assert!(
+                (rect.width() / rect.height() - 16.0 / 9.0).abs() < 0.001,
+                "{id}"
+            );
+            assert!(
+                (rect.width() - 320.0).abs() < 0.001
+                    && (rect.height() - 180.0).abs() < 0.001,
+                "{id} fills the modal slot: {rect:?}"
+            );
+            let (w, h) = spec(id).dimensions();
+            assert_eq!(rect, template_thumb_aspect_rect(w, h, slot), "{id}");
+        }
+        for id in tall {
+            let rect = template_thumb_rect(spec(id), slot);
+            assert!(rect.height() > rect.width(), "{id} should paint tall");
+            assert!(
+                (rect.width() / rect.height() - 9.0 / 16.0).abs() < 0.001,
+                "{id}"
+            );
+            // 9:16 in the 320x180 modal slot: height-limited, as in
+            // the T2958 gallery smoke (101.25 x 180).
+            assert!(
+                (rect.width() - 101.25).abs() < 0.001
+                    && (rect.height() - 180.0).abs() < 0.001,
+                "{id} pillarboxes the modal slot: {rect:?}"
+            );
+            let (w, h) = spec(id).dimensions();
+            assert_eq!(rect, template_thumb_aspect_rect(w, h, slot), "{id}");
+        }
+        let square = template_thumb_rect(spec("builtin-quote-card"), slot);
+        assert_eq!(square.width(), square.height());
+        assert_eq!(square.size(), Vec2::new(180.0, 180.0));
+    }
+
     // -- formatting --------------------------------------------------------------
 
     #[test]
@@ -5329,6 +5613,95 @@ mod tests {
         assert_eq!(action, TemplatesAction::None);
         assert_eq!(gallery.query, "promo");
         assert_eq!(gallery.state.filter, TemplateCategory::TikTok);
+    }
+
+    #[test]
+    fn gallery_with_search_internal_row_visible_and_hidden_modes_smoke() {
+        // T3003 headless smoke for both search-row modes (the
+        // `ctx.run` pattern above): the visible mode is the
+        // standalone/editor form — the plain
+        // `show_templates_gallery_with_search` wrapper, which
+        // forwards with `hide_internal_search_row: false` — and
+        // the hidden mode is the welcome form, which paints its
+        // own search field for the same query string.
+        //
+        // Present/absent probe: with no input events, the only
+        // layout difference between the two `promo` renders is
+        // the internal search row (label + text field + trailing
+        // space), so the visible render must consume measurably
+        // more vertical space (`next_widget_position` advance,
+        // the measure `welcome.rs` uses for its consumed-above
+        // gallery budget). The hidden-mode matcher binding is
+        // probed the same way: hidden + `"promo"` (2 matching
+        // builtins) must consume less height than hidden + `""`
+        // (all 9), which only holds if the hidden render still
+        // filters by the caller-owned query string it was handed.
+        let run_mode = |hide_internal_search_row: bool, query_text: &str| {
+            let ctx = egui::Context::default();
+            let mut state = TemplatesState::new();
+            let mut query = query_text.to_string();
+            // Sentinel proves the frame actually assigned the action.
+            let mut action = TemplatesAction::UseTemplate("builtin-sentinel");
+            let mut height = 0.0_f32;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let start_y = ui.next_widget_position().y;
+                    action = show_templates_gallery_with_search_visibility(
+                        ui,
+                        &mut state,
+                        &mut query,
+                        hide_internal_search_row,
+                    );
+                    height = ui.next_widget_position().y - start_y;
+                });
+            });
+            (height, query, state.filter, action)
+        };
+
+        let (visible_height, visible_query, visible_filter, visible_action) =
+            run_mode(false, "promo");
+        let (hidden_height, hidden_query, hidden_filter, hidden_action) =
+            run_mode(true, "promo");
+        let (
+            hidden_empty_height,
+            hidden_empty_query,
+            hidden_empty_filter,
+            hidden_empty_action,
+        ) = run_mode(true, "");
+
+        // No input events: nothing clicked, nothing mutated, in
+        // either mode — the query string the matcher binds is the
+        // caller's verbatim in both.
+        for (label, query, filter, action) in [
+            ("visible", &visible_query, visible_filter, visible_action),
+            ("hidden", &hidden_query, hidden_filter, hidden_action),
+            ("hidden-empty", &hidden_empty_query, hidden_empty_filter, hidden_empty_action),
+        ] {
+            assert_eq!(action, TemplatesAction::None, "{label} action");
+            assert_eq!(filter, TemplateCategory::All, "{label} filter");
+        }
+        assert_eq!(visible_query, "promo");
+        assert_eq!(hidden_query, "promo");
+        assert_eq!(hidden_empty_query, "");
+
+        assert!(visible_height > 0.0, "visible gallery height {visible_height}");
+        assert!(hidden_height > 0.0, "hidden gallery height {hidden_height}");
+        // Internal row present (standalone) vs absent (welcome):
+        // the row plus its trailing 6pt space is the difference.
+        assert!(
+            visible_height > hidden_height + 10.0,
+            "visible row must add height: visible={visible_height}, hidden={hidden_height}"
+        );
+        // Hidden mode still binds the query: filtering to the
+        // `promo` matches paints fewer/shorter cards than the
+        // blank query's full grid.
+        assert!(
+            filter_templates(BUILTIN_TEMPLATES, "promo", Some(TemplateCategory::All)).len() < 9
+        );
+        assert!(
+            hidden_empty_height > hidden_height + 10.0,
+            "hidden mode must still filter by query: empty={hidden_empty_height}, promo={hidden_height}"
+        );
     }
 
     #[test]
@@ -7155,6 +7528,60 @@ mod tests {
                 .map(String::as_str),
             Some("John Smith")
         );
+    }
+
+    #[test]
+    fn template_preview_render_smoke_paints_modal_thumbnail_without_panic() {
+        // T3001 headless smoke (the `ctx.run` pattern of the
+        // neighbouring preview smokes): one case per aspect —
+        // landscape, vertical, square — the modal paints its
+        // header thumbnail (aspect-true rect pinned by
+        // `template_preview_thumb_rect_uses_each_builtins_aspect_in_modal_slot`
+        // above) without panicking; with no input events nothing
+        // is clicked, so the outcome stays `None`, the preview
+        // stays open and the preset edit survives.
+        let cases = [
+            ("builtin-youtube-intro", "channel-name"),
+            ("builtin-tiktok-promo", "cta-text"),
+            ("builtin-quote-card", "quote"),
+        ];
+        for (id, slot_id) in cases {
+            let ctx = egui::Context::default();
+            let template = spec(id);
+            let mut state = TemplatePreviewState::new();
+            state.open_for(template);
+            state
+                .placeholder_values
+                .insert(slot_id.to_string(), "Edited".to_string());
+
+            // Sentinel proves the frame actually assigned the outcome.
+            let mut outcome = Some(*spec("builtin-slideshow"));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outcome = show_template_preview(ui, template, &mut state);
+                });
+            });
+            assert!(outcome.is_none(), "{id}");
+            assert!(state.is_open(), "{id}: no click may close the preview");
+            assert_eq!(
+                state.placeholder_values.get(slot_id).map(String::as_str),
+                Some("Edited"),
+                "{id}"
+            );
+        }
+
+        // The `&Context` entry point paints the same header thumb
+        // top-level (vertical case).
+        let ctx = egui::Context::default();
+        let tall = spec("builtin-tiktok-promo");
+        let mut modal_state = TemplatePreviewState::new();
+        modal_state.open_for(tall);
+        let mut modal_outcome = Some(*spec("builtin-slideshow"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            modal_outcome = render_template_preview_modal(ctx, tall, &mut modal_state);
+        });
+        assert!(modal_outcome.is_none());
+        assert!(modal_state.is_open());
     }
 
     #[test]

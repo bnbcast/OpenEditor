@@ -84,6 +84,29 @@
 //! form. Outcome unchanged: every click path still emits
 //! `WelcomeAction::NewProject(format.spec())`.
 //!
+//! T3002 (DX12 screenshot at a 1454 px window): that row overflowed
+//! right — only the Vertical card was visible, at the far right,
+//! and the hint lines under the heading ran off the right edge.
+//! Two compounding layout defects: the row was a single
+//! non-wrapping `ui.horizontal` whose `leading_space` was computed
+//! from `ui.available_width()` read *inside* the nested
+//! `horizontal`/`vertical_centered`/page-`ScrollArea` placers
+//! (a cursor-derived width, not the viewport width captured
+//! before the scroll area like `page_height`), and each card's
+//! `scope_builder` inherited a `max_rect` spanning all remaining
+//! row width, so its `top_down(Center)` layout centred the
+//! 190 px shape slot within that remaining width and pushed every
+//! successive card further right. The preset hint labels also
+//! used the default non-wrapping label mode. Fix: row math lives
+//! in the pure [`preset_cards_leading_space`] /
+//! [`preset_cards_per_row`] helpers fed by the pre-scroll
+//! `page_width`; cards render in centred chunks of at most
+//! `per_row` (a column when even two cards do not fit) with each
+//! card scope's `max_rect` pinned to [`PRESET_CARD_WIDTH`] at the
+//! row cursor; hints render through `add_wrapped_hint_label`
+//! (`TextWrapMode::Wrap` at the captured width). Card size and
+//! every click path are unchanged.
+//!
 //! Required-slot validation on the welcome template path (T2935,
 //! T2916 follow-up): a template Use never emits
 //! [`WelcomeAction::UseTemplate`] unconditionally — it is gated
@@ -257,12 +280,14 @@
 //! non-blank query also shows a Clear button beside the field
 //! ([`show_templates_clear`], mirroring the recents T2449 / media
 //! pool T2231 pattern). Cards render through
-//! `templates::show_templates_gallery_with_search` binding the same
+//! `templates::show_templates_gallery_with_search_visibility`
+//! with `hide_internal_search_row: true` (T3003) binding the same
 //! query string; its matcher also searches description/tags — a
-//! superset of the welcome filter above — and its in-gallery
-//! search row therefore duplicates the welcome field until a
-//! `templates.rs` follow-up lets callers suppress it (this slice
-//! is welcome-only; the editor Templates window is unchanged).
+//! superset of the welcome filter above — and hiding the
+//! in-gallery search row means the welcome field above the
+//! gallery is the only search box painted in this context (the
+//! standalone editor Templates window keeps the gallery's
+//! internal row, unchanged).
 //!
 //! Recents keyboard navigation (T989) operates on that same
 //! full-list selection: `ArrowDown` / `ArrowUp` move it by one row
@@ -533,6 +558,113 @@ pub fn preset_card_aspect_rect(
         egui::vec2(slot.width(), slot.width() / ratio)
     };
     egui::Rect::from_center_size(slot.center(), size)
+}
+
+/// Total width of a row of `card_count` preset cards (T3002):
+/// `card_count` slots of [`PRESET_CARD_WIDTH`] plus the
+/// `card_count - 1` inter-card gaps of `item_spacing_x`. Pure
+/// arithmetic (no layout reads), mirroring
+/// `templates::gallery_grid_leading_space`'s row-width term. A
+/// non-finite or negative spacing counts as 0 (degenerate style);
+/// zero cards are 0 wide.
+pub fn preset_cards_row_width(card_count: usize, item_spacing_x: f32) -> f32 {
+    if card_count == 0 {
+        return 0.0;
+    }
+    let spacing = if item_spacing_x.is_finite() && item_spacing_x > 0.0 {
+        item_spacing_x
+    } else {
+        0.0
+    };
+    PRESET_CARD_WIDTH * card_count as f32 + spacing * (card_count - 1) as f32
+}
+
+/// Leading space that centres a row of `card_count` preset cards
+/// in `available_width` (T3002): half the slack left after
+/// [`preset_cards_row_width`], clamped at 0. This is the T2384
+/// centred-row math extracted from the render site so the
+/// 1454/900/600 px behaviour is unit-testable without a render —
+/// and so the width fed in is the pre-scroll `page_width`, never
+/// the cursor-derived `available_width()` inside the nested
+/// scroll/centred placers (see the module docs). Any degenerate
+/// width (zero/negative/non-finite, e.g. the headless zero-size
+/// smokes) or zero cards yields 0.0: left-packed, never a huge
+/// or negative space that could push cards off-screen.
+pub fn preset_cards_leading_space(
+    available_width: f32,
+    card_count: usize,
+    item_spacing_x: f32,
+) -> f32 {
+    if card_count == 0 || !available_width.is_finite() || available_width <= 0.0 {
+        return 0.0;
+    }
+    ((available_width - preset_cards_row_width(card_count, item_spacing_x)) / 2.0).max(0.0)
+}
+
+/// Whether `card_count` preset cards fit a single row in
+/// `available_width` (T3002); see [`preset_cards_row_width`].
+/// A degenerate (non-finite/non-positive) width fits nothing —
+/// callers fall back to the one-per-row column.
+pub fn preset_cards_fit_single_row(
+    available_width: f32,
+    card_count: usize,
+    item_spacing_x: f32,
+) -> bool {
+    available_width.is_finite()
+        && available_width >= preset_cards_row_width(card_count, item_spacing_x)
+        && (card_count > 0 || available_width > 0.0)
+}
+
+/// How many of `card_count` preset cards fit side by side in
+/// `available_width` (T3002): the largest `n` in
+/// `1..=card_count` whose [`preset_cards_row_width`] fits, at
+/// least 1 whenever cards exist — so a too-narrow (or degenerate:
+/// zero/non-finite, headless) width renders a centred column of
+/// single cards instead of one overflowing row. The render site
+/// chunks `ProjectFormat::ALL` by this count and centres each
+/// chunk with [`preset_cards_leading_space`].
+pub fn preset_cards_per_row(
+    available_width: f32,
+    card_count: usize,
+    item_spacing_x: f32,
+) -> usize {
+    if card_count == 0 {
+        return 0;
+    }
+    if !available_width.is_finite() || available_width <= 0.0 {
+        return 1;
+    }
+    let mut per_row = 1;
+    while per_row < card_count
+        && preset_cards_row_width(per_row + 1, item_spacing_x) <= available_width
+    {
+        per_row += 1;
+    }
+    per_row
+}
+
+/// Render a weak hint line that wraps at `max_width` (T3002): a
+/// [`egui::Label`] with `TextWrapMode::Wrap` inside a
+/// `max_width`-wide centred allocation, so wrapped lines centre
+/// under the centred heading instead of extending (unwrapped,
+/// the egui default outside a wrapping layout) past the right
+/// edge. A degenerate `max_width` (zero/non-finite — the
+/// headless zero-size smokes) falls back to the plain label.
+fn add_wrapped_hint_label(ui: &mut egui::Ui, text: &str, max_width: f32) {
+    if max_width.is_finite() && max_width > 0.0 {
+        ui.allocate_ui_with_layout(
+            egui::vec2(max_width, 0.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).weak())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            },
+        );
+    } else {
+        ui.label(egui::RichText::new(text).weak());
+    }
 }
 
 /// Minimum height of the templates-gallery scroll viewport on the
@@ -2348,7 +2480,8 @@ fn template_summary_matches_query(summary: &templates::TemplateSummary, needle: 
 /// This is the welcome search semantics: narrower than
 /// `templates::filter_templates` (which also matches
 /// description/source-category/tags and drives the cards the
-/// gallery paints via `show_templates_gallery_with_search`), so a
+/// gallery paints via `show_templates_gallery_with_search_visibility`
+/// with its internal search row hidden, T3003), so a
 /// description/tag-only term finds nothing here — the welcome
 /// panel paints [`no_matching_templates_text`] for that case
 /// instead of the gallery.
@@ -3962,7 +4095,9 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// [`ThumbTextureLoader`]). Below the format cards, a search field
 /// bound to [`WelcomeState::templates_query`] (T2942) sits above
 /// the templates gallery
-/// ([`templates::show_templates_gallery_with_search`], driven by
+/// ([`templates::show_templates_gallery_with_search_visibility`]
+/// with `hide_internal_search_row: true` — T3003, so the gallery
+/// paints no second search box of its own — driven by
 /// [`WelcomeState::templates_state`] and the same query string),
 /// whose click outcome opens the welcome template preview (T2976):
 /// a picked card arms [`WelcomeState::template_preview`] and the
@@ -4079,11 +4214,13 @@ pub fn show_welcome_with_thumb_loader(
     let mut templates_state = state.templates_state;
 
     // The templates search field (T2942) likewise runs on a copy
-    // of `state.templates_query` inside the layout closure — both
-    // the welcome field above the gallery and the gallery's own
-    // search row bind this one string — stored back (capped, and
-    // cleared if its Clear button was clicked) afterwards, like
-    // the pill filter above.
+    // of `state.templates_query` inside the layout closure — the
+    // welcome field above the gallery edits it, and the gallery
+    // call below binds this one string as its matcher query with
+    // its internal search row hidden (T3003), so this copy is the
+    // single search box in the welcome context — stored back
+    // (capped, and cleared if its Clear button was clicked)
+    // afterwards, like the pill filter above.
     let mut templates_query = state.templates_query.clone();
 
     let mut action = WelcomeAction::None;
@@ -4192,6 +4329,16 @@ pub fn show_welcome_with_thumb_loader(
     // inside, from the column top — scroll-offset invariant) at
     // the cap site, preserving the pre-T2401 cap semantics.
     let page_height = ui.available_height();
+    // T3002: capture the page *width* at the same pre-scroll site
+    // for the same reason — the preset-card row fit and the hint
+    // wrap widths below are computed from this viewport width,
+    // not from `ui.available_width()` read inside the scroll
+    // area's `vertical_centered`/`horizontal` placers, whose
+    // cursor-derived width is what pushed the card row off the
+    // right edge in the 1454 px DX12 screenshot. The scroll
+    // bar floats with zero allocated gutter (T2698), so the
+    // content width equals this width.
+    let page_width = ui.available_width();
     // T2698 (T2632 N8): widen this page's scroll bar from the
     // floating default's 2 px at-rest sliver to
     // `WELCOME_SCROLLBAR_WIDTH`, scoped to this `ScrollArea`
@@ -4265,101 +4412,134 @@ pub fn show_welcome_with_thumb_loader(
                 // T2883 (T2730 R1): name the hierarchy the heading
                 // rename only implied — these cards create right away
                 // at the fixed preset, the form above is the typed path.
-                ui.label(egui::RichText::new(NEW_PROJECT_PRESETS_HINT_TEXT).weak());
+                // T3002: wrap at the captured page width — the
+                // plain label extended past the right edge.
+                add_wrapped_hint_label(ui, NEW_PROJECT_PRESETS_HINT_TEXT, page_width);
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    // T2384 (R1): centre the card row under its centred
-                    // heading. The outer `vertical_centered` centres each
-                    // widget, but this `horizontal` row takes the full
-                    // width and left-packs its cards, so the heading
-                    // floated centred over a left-aligned row (and off
-                    // the centred 420 px form column above in the app
-                    // shell). Lead with half the slack: the row's width
-                    // is the cards' width plus the inter-card item
-                    // spacing; when the panel is narrower than the row
-                    // the lead is 0 and the layout is exactly as before.
-                    let card_count = ProjectFormat::ALL.len() as f32;
-                    let cards_width = PRESET_CARD_WIDTH * card_count
-                        + ui.ctx().style().spacing.item_spacing.x * (card_count - 1.0);
-                    let leading_space = ((ui.available_width() - cards_width) / 2.0).max(0.0);
-                    ui.add_space(leading_space);
-                    for format in ProjectFormat::ALL {
-                        let spec = format.spec();
-                        // T2883 (T2730 R13): whole-card scope mirroring
-                        // the templates-gallery card (`templates.rs`
-                        // `show_templates_gallery_inner`): the scope's
-                        // `Sense::click` sits behind its children, so
-                        // the painted shape slot, the labels' gaps and
-                        // the Create button below all create — every
-                        // path emits the identical
-                        // `WelcomeAction::NewProject(spec)` the old
-                        // bare-text `Button` emitted. The button stays
-                        // the keyboard-focusable path inside the card.
-                        let card = ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .layout(egui::Layout::top_down(egui::Align::Center))
-                                .sense(egui::Sense::click()),
-                            |ui| {
-                                let mut create_clicked = false;
-                                let (slot_rect, slot_response) = ui.allocate_exact_size(
-                                    egui::vec2(
-                                        PRESET_CARD_WIDTH,
-                                        PRESET_CARD_ASPECT_SLOT_HEIGHT,
-                                    ),
-                                    egui::Sense::click(),
-                                );
-                                let shape_box = egui::Rect::from_center_size(
-                                    slot_rect.center(),
-                                    egui::vec2(
-                                        PRESET_CARD_ASPECT_MAX_WIDTH,
-                                        PRESET_CARD_ASPECT_MAX_HEIGHT,
-                                    ),
-                                );
-                                let shape_rect =
-                                    preset_card_aspect_rect(spec.width, spec.height, shape_box);
-                                let painter = ui.painter();
-                                painter.rect_filled(
-                                    shape_rect,
-                                    4.0,
-                                    egui::Color32::from_gray(72),
-                                );
-                                painter.rect_stroke(
-                                    shape_rect,
-                                    4.0,
-                                    egui::Stroke::new(1.5, egui::Color32::from_gray(170)),
-                                );
-                                if slot_response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    create_clicked = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(format.label()).strong());
-                                ui.label(format.aspect_label());
-                                ui.label(format!(
-                                    "{} · {} fps",
-                                    format.dimensions_label(),
-                                    spec.fps
-                                ));
-                                ui.label(egui::RichText::new(format.description()).weak());
-                                ui.add_space(4.0);
-                                if ui.button(PRESET_CARD_CREATE_TEXT).clicked() {
-                                    create_clicked = true;
-                                }
-                                create_clicked
-                            },
+                // T3002: chunked centred rows sized from the
+                // captured pre-scroll `page_width`, replacing the
+                // single non-wrapping row whose leading space was
+                // read from the nested placers' cursor-derived
+                // `available_width()` (the 1454 px screenshot put
+                // the Vertical card at the far right and the other
+                // two off-screen). T2384 (R1) centring intent is
+                // kept: each chunk leads with half its slack via
+                // the pure helper; a width fitting only some cards
+                // wraps to further centred rows, and a degenerate
+                // width renders the one-per-row column.
+                let item_spacing_x = ui.ctx().style().spacing.item_spacing.x;
+                let per_row = preset_cards_per_row(
+                    page_width,
+                    ProjectFormat::ALL.len(),
+                    item_spacing_x,
+                );
+                let all_formats = ProjectFormat::ALL;
+                for chunk in all_formats.chunks(per_row) {
+                    ui.horizontal(|ui| {
+                        let leading_space = preset_cards_leading_space(
+                            page_width,
+                            chunk.len(),
+                            item_spacing_x,
                         );
-                        let scope_clicked = !card.inner
-                            && card
-                                .response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked();
-                        if card.inner || scope_clicked {
-                            action = WelcomeAction::NewProject(spec);
+                        ui.add_space(leading_space);
+                        for &format in chunk {
+                            let spec = format.spec();
+                            // T2883 (T2730 R13): whole-card scope mirroring
+                            // the templates-gallery card (`templates.rs`
+                            // `show_templates_gallery_inner`): the scope's
+                            // `Sense::click` sits behind its children, so
+                            // the painted shape slot, the labels' gaps and
+                            // the Create button below all create — every
+                            // path emits the identical
+                            // `WelcomeAction::NewProject(spec)` the old
+                            // bare-text `Button` emitted. The button stays
+                            // the keyboard-focusable path inside the card.
+                            //
+                            // T3002: pin the scope's `max_rect` to one
+                            // card width at the row cursor. Unpinned, the
+                            // scope inherited all remaining row width and
+                            // its `top_down(Center)` layout centred the
+                            // 190 px slot in that remainder, pushing each
+                            // successive card right (the gallery cards
+                            // avoid this via their grid cells). The
+                            // height is not a clip — the placer expands
+                            // past it — it only needs to be finite; the
+                            // width is the constraint that matters.
+                            let card_origin = ui.cursor().min;
+                            let card_max_rect = egui::Rect::from_min_size(
+                                card_origin,
+                                egui::vec2(PRESET_CARD_WIDTH, 512.0),
+                            );
+                            let card = ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(card_max_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Center))
+                                    .sense(egui::Sense::click()),
+                                |ui| {
+                                    let mut create_clicked = false;
+                                    let (slot_rect, slot_response) = ui.allocate_exact_size(
+                                        egui::vec2(
+                                            PRESET_CARD_WIDTH,
+                                            PRESET_CARD_ASPECT_SLOT_HEIGHT,
+                                        ),
+                                        egui::Sense::click(),
+                                    );
+                                    let shape_box = egui::Rect::from_center_size(
+                                        slot_rect.center(),
+                                        egui::vec2(
+                                            PRESET_CARD_ASPECT_MAX_WIDTH,
+                                            PRESET_CARD_ASPECT_MAX_HEIGHT,
+                                        ),
+                                    );
+                                    let shape_rect = preset_card_aspect_rect(
+                                        spec.width,
+                                        spec.height,
+                                        shape_box,
+                                    );
+                                    let painter = ui.painter();
+                                    painter.rect_filled(
+                                        shape_rect,
+                                        4.0,
+                                        egui::Color32::from_gray(72),
+                                    );
+                                    painter.rect_stroke(
+                                        shape_rect,
+                                        4.0,
+                                        egui::Stroke::new(1.5, egui::Color32::from_gray(170)),
+                                    );
+                                    if slot_response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        create_clicked = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(format.label()).strong());
+                                    ui.label(format.aspect_label());
+                                    ui.label(format!(
+                                        "{} · {} fps",
+                                        format.dimensions_label(),
+                                        spec.fps
+                                    ));
+                                    ui.label(egui::RichText::new(format.description()).weak());
+                                    ui.add_space(4.0);
+                                    if ui.button(PRESET_CARD_CREATE_TEXT).clicked() {
+                                        create_clicked = true;
+                                    }
+                                    create_clicked
+                                },
+                            );
+                            let scope_clicked = !card.inner
+                                && card
+                                    .response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked();
+                            if card.inner || scope_clicked {
+                                action = WelcomeAction::NewProject(spec);
+                            }
                         }
-                    }
-                });
+                    });
+                }
 
                 // Templates gallery (T631), below the format cards. It
                 // renders its own heading/pills/grid; a picked template maps
@@ -4391,8 +4571,10 @@ pub fn show_welcome_with_thumb_loader(
                 // Templates search (T2942, T2903 S6(a)): a field
                 // above the gallery viewport (so it stays put while
                 // the gallery itself scrolls), bound to the same
-                // copied `templates_query` the gallery search below
-                // binds. Label/hint mirror the media pool's Search
+                // copied `templates_query` the gallery below binds
+                // as its matcher query (its internal search row
+                // hidden, T3003 — this is the only search box in
+                // this context). Label/hint mirror the media pool's Search
                 // row (`media_pool.rs`: "Search:" / "Filter by
                 // name") and the recents field; the Clear button
                 // beside it (shown only for a non-blank query, see
@@ -4408,7 +4590,9 @@ pub fn show_welcome_with_thumb_loader(
                 // T2976: a card click opens the preview instead of
                 // creating directly (see the module docs), so say
                 // so above the gallery it applies to.
-                ui.label(egui::RichText::new(TEMPLATES_PREVIEW_HINT_TEXT).weak());
+                // T3002: same unwrapped-label overflow as the
+                // presets hint — wrap at the captured page width.
+                add_wrapped_hint_label(ui, TEMPLATES_PREVIEW_HINT_TEXT, page_width);
                 ui.horizontal(|ui| {
                     ui.label("Search:");
                     ui.add(
@@ -4475,8 +4659,8 @@ pub fn show_welcome_with_thumb_loader(
                 // `available_height()` the old formula used, so the
                 // reserve + floor semantics are unchanged. No
                 // `templates.rs` change is needed: the gallery
-                // (`show_templates_gallery_with_search`, T2942)
-                // takes no height parameter and reads no height (only
+                // (`show_templates_gallery_with_search_visibility`,
+                // T2942/T3003) takes no height parameter and reads no height (only
                 // the width, for its column count) — this welcome-side
                 // `ScrollArea::both().max_height(..)` is the sole cap.
                 let consumed_above_gallery =
@@ -4535,19 +4719,26 @@ pub fn show_welcome_with_thumb_loader(
                             // Cards under pill + query (T2942): the
                             // search-aware gallery variant binds the
                             // same copied `templates_query` as the
-                            // welcome field above (its own in-gallery
-                            // search row therefore duplicates that
-                            // field until a `templates.rs` follow-up
-                            // lets callers hide it — see the module
+                            // welcome field above, with its internal
+                            // search row hidden (T3003:
+                            // `hide_internal_search_row: true` —
+                            // always in this welcome context, where
+                            // the welcome field above is already
+                            // painted; standalone contexts such as
+                            // the editor Templates window pass
+                            // `false` via the plain
+                            // `show_templates_gallery_with_search`
+                            // and keep the row — see the module
                             // docs). Its matcher is a superset of
                             // `filter_template_summaries` (it also
                             // searches description/tags), so this
                             // branch can never paint the gallery's
                             // own empty label.
-                            templates::show_templates_gallery_with_search(
+                            templates::show_templates_gallery_with_search_visibility(
                                 ui,
                                 &mut templates_state,
                                 &mut templates_query,
+                                true,
                             )
                         }
                     })
@@ -6378,6 +6569,120 @@ mod tests {
     }
 
     #[test]
+    fn preset_cards_row_fit_table_1454_900_600() {
+        // T3002: pin the pure row-fit math extracted from the
+        // render site (gallery_grid_leading_space's welcome twin).
+        // Row of three 190 px cards + two 8 px gaps = 586 px.
+        let gap = 8.0;
+        assert_eq!(PRESET_CARD_WIDTH, 190.0);
+        assert_eq!(preset_cards_row_width(3, gap), 586.0);
+        assert_eq!(preset_cards_row_width(2, gap), 388.0);
+        assert_eq!(preset_cards_row_width(1, gap), 190.0);
+        assert_eq!(preset_cards_row_width(0, gap), 0.0);
+        // Degenerate spacing counts as 0, never negative width.
+        assert_eq!(preset_cards_row_width(3, f32::NAN), 570.0);
+        assert_eq!(preset_cards_row_width(3, -8.0), 570.0);
+
+        // Leading space: half the slack, clamped at 0; degenerate
+        // widths (incl. the headless zero-size smokes' 0) lead 0.
+        assert_eq!(preset_cards_leading_space(1454.0, 3, gap), 434.0);
+        assert_eq!(preset_cards_leading_space(900.0, 3, gap), 157.0);
+        assert_eq!(preset_cards_leading_space(600.0, 3, gap), 7.0);
+        assert_eq!(preset_cards_leading_space(586.0, 3, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(585.0, 3, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(1454.0, 1, gap), 632.0);
+        assert_eq!(preset_cards_leading_space(1454.0, 0, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(0.0, 3, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(-100.0, 3, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(f32::INFINITY, 3, gap), 0.0);
+        assert_eq!(preset_cards_leading_space(f32::NAN, 3, gap), 0.0);
+
+        // Single-row fit + per-row chunking: three across down to
+        // exactly 586 px, then 2 + 1, then the 1-per-row column;
+        // degenerate widths always fall back to the column.
+        for width in [1454.0, 900.0, 600.0, 586.0] {
+            assert!(
+                preset_cards_fit_single_row(width, 3, gap),
+                "width {width} fits one row"
+            );
+            assert_eq!(preset_cards_per_row(width, 3, gap), 3, "width {width}");
+        }
+        assert!(!preset_cards_fit_single_row(585.0, 3, gap));
+        assert!(!preset_cards_fit_single_row(0.0, 3, gap));
+        assert!(!preset_cards_fit_single_row(f32::INFINITY, 3, gap));
+        assert!(!preset_cards_fit_single_row(f32::NAN, 3, gap));
+        for (width, want) in [
+            (585.0, 2usize),
+            (400.0, 2),
+            (388.0, 2),
+            (387.0, 1),
+            (200.0, 1),
+            (190.0, 1),
+            (100.0, 1),
+            (0.0, 1),
+            (f32::INFINITY, 1),
+            (f32::NAN, 1),
+        ] {
+            assert_eq!(
+                preset_cards_per_row(width, 3, gap),
+                want,
+                "width {width}"
+            );
+        }
+        assert_eq!(preset_cards_per_row(1454.0, 0, gap), 0);
+
+        // Invariant the render relies on: a chunked row never
+        // starts past the point where its own width fits, unless
+        // it is the single-card column in a sub-card width.
+        for width in [1454.0, 900.0, 600.0, 586.0, 585.0, 400.0, 200.0] {
+            let per_row = preset_cards_per_row(width, 3, gap);
+            let row_width = preset_cards_row_width(per_row, gap);
+            let leading = preset_cards_leading_space(width, per_row, gap);
+            assert!(
+                leading + row_width <= width || (per_row == 1 && width < PRESET_CARD_WIDTH),
+                "width {width}: leading {leading} + row {row_width} must fit"
+            );
+        }
+    }
+
+    #[test]
+    fn render_smoke_preset_cards_at_sized_widths_render_without_clicks() {
+        // T3002: sized-viewport counterpart to the zero-size
+        // smoke below — exercises the wrapped-hint allocation,
+        // the chunked centred rows (3 across at 1454/900/600,
+        // wrapping at 400) and the pinned-width card scopes. A
+        // no-input frame at each width emits no action and
+        // leaves the (empty) recents state unchanged: cards
+        // create only on an actual click, at any width.
+        let dir = temp_fixture_dir("preset-cards-sized");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        assert!(state.recent.is_empty());
+
+        let ctx = egui::Context::default();
+        for width in [1454.0, 900.0, 600.0, 400.0] {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = show_welcome_panel(ctx, &mut state);
+                },
+            );
+            assert_eq!(action, WelcomeAction::None, "width {width}");
+            assert!(state.recent.is_empty(), "width {width}");
+            assert_eq!(state.selected, None, "width {width}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn render_smoke_preset_cards_render_without_clicks() {
         // T2883 (T2730 R13/R1) render smoke (mirrors the browse /
         // page-scroll smokes): a no-input frame renders the new
@@ -6386,6 +6691,12 @@ mod tests {
         // emits no action, and leaves state unchanged — the cards
         // create only on an actual click (shape, gap, or their
         // Create button), never as a render side effect.
+        // T3002: at this zero-size viewport the captured page
+        // width is degenerate, so the cards take the
+        // one-per-row column and the hints the plain-label
+        // fallback — both must still render without panicking
+        // (sized-width rendering is covered by
+        // `render_smoke_preset_cards_at_sized_widths_…` above).
         let dir = temp_fixture_dir("preset-cards-render");
         let mut state = WelcomeState::with_dir(&dir);
         poll_until_scanned(&mut state);

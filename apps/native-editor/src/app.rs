@@ -11568,6 +11568,90 @@ fn template_use_gate(
     crate::templates::validate_template_slots(spec, filled)
 }
 
+/// Honest status shown when a chat send is refused in Manual mode
+/// (T3000, T2885 slice 0): nothing was sent, the draft is kept, and
+/// switching to AI is the way to send it.
+const AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE: &str =
+    "Manual mode: nothing was sent. Switch to AI to send this message — your draft is kept.";
+
+/// Chat actions this app must classify before acting (T3000): only
+/// [`Self::BackendSend`] leaves the process (the `ChatSendWorker`
+/// spawn in `spawn_ai_send_from_draft`, the sole backend-send site
+/// in this file). The other two are panel-local state ops owned by
+/// `crate::ai_chat::show_ai_chat` — starter chips only fill the
+/// draft, Regenerate only truncates — so neither sends anything and
+/// Manual mode has nothing to refuse there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiChatGateAction {
+    /// Spawn the worker backend send for the pending draft.
+    BackendSend,
+    /// Starter chip fills the draft (no send).
+    FillDraft,
+    /// Regenerate truncates the tail reply (no backend call).
+    RegenerateTruncate,
+}
+
+/// Manual-mode gate for chat actions (T3000, T2885 slice 0): `Ok`
+/// allows the action, `Err` carries the honest refusal status.
+/// Web parity: Manual hides the AI panel so the user drives edits
+/// themselves (`web: components/editor/Toolbar.tsx:69,321` — clicking
+/// Manual closes `agentChat`); the native reading is documented at
+/// `ai_chat.rs:592-594,631-632` — Manual means "no backend send",
+/// honoured by the host via `effective_chat_mode`. Panel-local ops
+/// (draft fill, truncation) are allowed in both modes because they
+/// spawn no backend send. Captions translate and the settings
+/// connection test are separate explicit actions, not chat turns,
+/// and are deliberately not gated here.
+fn ai_chat_action_gate(
+    mode: crate::ai_chat::ChatMode,
+    action: AiChatGateAction,
+) -> Result<(), &'static str> {
+    use crate::ai_chat::ChatMode;
+    match (mode, action) {
+        (ChatMode::Manual, AiChatGateAction::BackendSend) => {
+            Err(AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE)
+        }
+        (ChatMode::Ai, AiChatGateAction::BackendSend)
+        | (_, AiChatGateAction::FillDraft)
+        | (_, AiChatGateAction::RegenerateTruncate) => Ok(()),
+    }
+}
+
+/// `"provider · model"` header label from raw fields (T3000),
+/// degrading part-by-part exactly like
+/// `ChatState::provider_model_label` (`ai_chat.rs:769-778`) — the
+/// render site inside `show_ai_chat` (`ai_chat.rs:2381`) reads the
+/// `ChatState` fields, so this app-side formatter exists to pin the
+/// same degradation for values synced from `AiSettings` (tests
+/// assert the two formatters agree).
+fn ai_chat_provider_model_label(provider: &str, model: &str) -> String {
+    let provider = provider.trim();
+    let model = model.trim();
+    match (provider.is_empty(), model.is_empty()) {
+        (false, false) => format!("{provider} · {model}"),
+        (false, true) => provider.to_string(),
+        (true, false) => model.to_string(),
+        (true, true) => "No model connected".to_string(),
+    }
+}
+
+/// Mirror the settings panel's live `provider`/`model` into the chat
+/// header state (T3000, T2885 slice 0): the header label renders
+/// from `ChatState` (`ai_chat.rs:2381`), but only `api_key_set` was
+/// mirrored from `AiSettings`, so editing provider/model in the
+/// settings section below the chat left the header showing the stale
+/// defaults while the backend used the edited settings. Returns the
+/// resulting header label (see [`ai_chat_provider_model_label`]);
+/// callers that only need the sync may ignore it.
+fn sync_ai_chat_provider_model(
+    chat: &mut crate::ai_chat::ChatState,
+    settings: &crate::ai_settings::AiSettings,
+) -> String {
+    chat.provider = settings.provider.clone();
+    chat.model = settings.model.clone();
+    ai_chat_provider_model_label(&chat.provider, &chat.model)
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -11938,6 +12022,10 @@ impl NativeEditorApp {
         let present =
             crate::ai_keychain::refresh_api_key_set(&mut self.ai_settings, &self.ai_keychain);
         self.ai_chat_state.api_key_set = present;
+        // T3000: keep the chat header's provider/model mirror in step
+        // wherever `api_key_set` is mirrored (startup here, per frame
+        // in `ai_chat_window`).
+        let _ = sync_ai_chat_provider_model(&mut self.ai_chat_state, &self.ai_settings);
         self.ai_chat_state.send_mode = crate::ai_chat::ChatSendMode::Worker;
     }
 
@@ -21630,6 +21718,15 @@ impl NativeEditorApp {
         // settings-panel set/forget in the same frame.
         self.ai_worker.poll(&mut self.ai_chat_state);
         self.ai_chat_state.api_key_set = self.ai_settings.api_key_set;
+        // T3000: mirror provider/model from settings every frame
+        // (before the open check, like `api_key_set` above) so the
+        // chat header label — rendered from `ChatState` fields —
+        // tracks settings edits instead of the stale defaults. The
+        // settings section renders below the chat, so an edit lands
+        // in the header on the next frame; the post-settings sync
+        // inside the window keeps `ChatState` itself current in the
+        // same frame.
+        let _ = sync_ai_chat_provider_model(&mut self.ai_chat_state, &self.ai_settings);
         if !self.ai_chat_open {
             return;
         }
@@ -21648,6 +21745,11 @@ impl NativeEditorApp {
                     &mut self.ai_settings,
                     &mut self.ai_panel,
                 );
+                // T3000: re-sync after the settings section may have
+                // edited provider/model this frame (next frame's
+                // header render picks it up via the pre-render sync).
+                let _ =
+                    sync_ai_chat_provider_model(&mut self.ai_chat_state, &self.ai_settings);
             });
         self.ai_chat_open = open;
         // Drain the panel's send request AFTER render (T1490): the
@@ -21688,7 +21790,23 @@ impl NativeEditorApp {
     /// keychain `Err` surfaces via `ai_chat_state.ai_error` with the
     /// draft intact and nothing spawned; `Ok(false)` (already
     /// pending) likewise leaves state untouched.
+    ///
+    /// Manual gate (T3000, T2885 slice 0): when the user-facing mode
+    /// (`effective_chat_mode`, the documented host seam) is Manual,
+    /// the spawn is refused BEFORE the keychain is touched — the
+    /// refusal lands in `ai_error`, nothing is sent, and the draft
+    /// stays intact so switching to AI and pressing Send again
+    /// sends the same message. An already in-flight worker reply is
+    /// unaffected: the gate covers new spawns only (toggling Manual
+    /// does not cancel a reply already requested in AI mode).
     fn spawn_ai_send_from_draft(&mut self) {
+        if let Err(message) = ai_chat_action_gate(
+            crate::ai_chat::effective_chat_mode(&self.ai_chat_state),
+            AiChatGateAction::BackendSend,
+        ) {
+            self.ai_chat_state.ai_error = Some(message.to_string());
+            return;
+        }
         let key = match crate::ai_keychain::load_ai_key(&self.ai_keychain) {
             Ok(key) => key,
             Err(message) => {
@@ -55331,6 +55449,92 @@ mod tests {
         assert_eq!(app.audio_programme_generation, 0);
         assert!(app.audio_programme_pending.is_none());
         assert!(!app.audio_programme_awaiting_load);
+    }
+
+    #[test]
+    fn ai_chat_manual_gate_and_label_sync_tables() {
+        // T3000 (T2885 slice 0): Manual gate table — only the backend
+        // send is refused in Manual; panel-local ops (chip draft
+        // fill, truncate-only Regenerate) stay allowed in both modes.
+        use crate::ai_chat::ChatMode;
+        let gate_table: [(ChatMode, AiChatGateAction, bool); 6] = [
+            (ChatMode::Ai, AiChatGateAction::BackendSend, true),
+            (ChatMode::Manual, AiChatGateAction::BackendSend, false),
+            (ChatMode::Ai, AiChatGateAction::FillDraft, true),
+            (ChatMode::Manual, AiChatGateAction::FillDraft, true),
+            (ChatMode::Ai, AiChatGateAction::RegenerateTruncate, true),
+            (ChatMode::Manual, AiChatGateAction::RegenerateTruncate, true),
+        ];
+        for (mode, action, allowed) in gate_table {
+            let result = ai_chat_action_gate(mode, action);
+            assert_eq!(result.is_ok(), allowed, "mode {mode:?} action {action:?}");
+            if !allowed {
+                assert_eq!(result, Err(AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE));
+                assert!(
+                    AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE.contains("Manual mode"),
+                    "refusal must name Manual mode honestly"
+                );
+                assert!(
+                    AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE.contains("nothing was sent"),
+                    "refusal must state nothing was sent"
+                );
+            }
+        }
+
+        // T3000: label format table — mirrors
+        // `ChatState::provider_model_label` degradation part-by-part.
+        let label_table: [(&str, &str, &str); 5] = [
+            ("openai", "gpt-4o", "openai · gpt-4o"),
+            ("anthropic", "", "anthropic"),
+            ("", "gpt-4o", "gpt-4o"),
+            (" ", "  ", "No model connected"),
+            ("  openai  ", " gpt-4o ", "openai · gpt-4o"),
+        ];
+        for (provider, model, expected) in label_table {
+            assert_eq!(
+                ai_chat_provider_model_label(provider, model),
+                expected,
+                "provider {provider:?} model {model:?}"
+            );
+            // Parity pin: the synced ChatState fields must render the
+            // same label through the panel's own formatter.
+            let chat = crate::ai_chat::ChatState::with_connection(provider, model, false);
+            assert_eq!(chat.provider_model_label(), expected);
+        }
+
+        // T3000: sync mirrors live AiSettings into the chat header
+        // state (the stale-defaults bug this fixes).
+        let mut chat = crate::ai_chat::ChatState::default();
+        let mut ai_settings = crate::ai_settings::AiSettings::default();
+        ai_settings.provider = "anthropic".to_string();
+        ai_settings.model = "claude-sonnet-5-5".to_string();
+        let label = sync_ai_chat_provider_model(&mut chat, &ai_settings);
+        assert_eq!(label, "anthropic · claude-sonnet-5-5");
+        assert_eq!(chat.provider, "anthropic");
+        assert_eq!(chat.model, "claude-sonnet-5-5");
+        assert_eq!(chat.provider_model_label(), label);
+        ai_settings.provider = " ".to_string();
+        ai_settings.model = String::new();
+        assert_eq!(
+            sync_ai_chat_provider_model(&mut chat, &ai_settings),
+            "No model connected"
+        );
+
+        // T3000: app-level Manual refusal at the spawn choke point —
+        // draft kept, honest status, nothing spawned, no keychain
+        // load (the gate runs first, so this never touches the OS
+        // keychain in tests either).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.ai_chat_state.mode = ChatMode::Manual;
+        app.ai_chat_state.draft = "Make it vertical".to_string();
+        app.spawn_ai_send_from_draft();
+        assert_eq!(
+            app.ai_chat_state.ai_error.as_deref(),
+            Some(AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE)
+        );
+        assert_eq!(app.ai_chat_state.draft, "Make it vertical");
+        assert!(app.ai_chat_state.messages.is_empty());
+        assert!(!app.ai_worker.is_pending());
     }
 
     #[test]
