@@ -18662,7 +18662,6 @@ mod tests {
             0,
             0,
             0,
-            0,
         ));
         pane.set_captions(vec![test_caption_subtitle("Next", 5.0, 6.0)]);
         assert_eq!(pane.last_grabbed_frame(), Some(7), "cue feed keeps grab tracker");
