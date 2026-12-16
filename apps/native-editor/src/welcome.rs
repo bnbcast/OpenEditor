@@ -30,8 +30,10 @@
 //!
 //! The templates gallery (T631) sits below the format cards: picking
 //! a template opens the welcome preview (T2976, see below), whose
-//! gated Use emits [`WelcomeAction::UseTemplate`] with the gallery's
-//! template id, and `apply_welcome_action` fills the `project` slot
+//! gated Use emits [`WelcomeAction::UseTemplate`] (uncustomized) or
+//! [`WelcomeAction::UseTemplateCustomized`] (valid customized,
+//! T2982) with the gallery's template id/spec, and
+//! `apply_welcome_action` fills the `project` slot
 //! with a [`DefaultProjectState`] for the [`NewProjectSpec`] derived
 //! from that template (see [`new_project_spec_for_template`]), keeping
 //! the id in [`DefaultProjectState::template_id`]. The app shell
@@ -121,16 +123,24 @@
 //! slideshow Use stays blocked with its named missing photos in
 //! the modal. Cancel/Close discards the edits (the preview state
 //! is reset, unlike `TemplatePreviewState::close`, which retains
-//! values until the next open). Emission (T2935 STOP-3): an
-//! *uncustomized* preview emits the existing
-//! [`WelcomeAction::UseTemplate`]; a *customized* preview is
-//! blocked with status ([`TemplatePreviewCustomizedBlock`] in
-//! [`WelcomeState::template_preview_blocked`]) and the honest
-//! [`TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT`] notice rather than
-//! silently creating the unedited builtin — carrying the
-//! customized spec needs the app-shell hunk STOP-reported on
-//! [`WelcomeAction::UseTemplate`]. Format-card `Create project`
-//! is untouched (no template slots).
+//! values until the next open). Emission (T2935 STOP-3, lifted
+//! T2982): a valid *uncustomized* preview emits the existing
+//! [`WelcomeAction::UseTemplate`]; a valid *customized* preview
+//! emits [`WelcomeAction::UseTemplateCustomized`] carrying the
+//! customized [`TemplateSpec`] clone (built via
+//! `templates::apply_placeholder_values`, mirroring the editor
+//! preview), so the edits reach the created project instead of
+//! being silently discarded into the unedited builtin — the app
+//! shell intercepts that variant before its
+//! `apply_welcome_action` delegation and threads the stashed spec
+//! into `new_project_from_welcome` in place of the builtin lookup
+//! (see [`WelcomeAction::UseTemplateCustomized`]). Only an
+//! *invalid* customized preview keeps the blocked-with-status
+//! notice ([`TemplatePreviewCustomizedBlock`] in
+//! [`WelcomeState::template_preview_blocked`], carrying
+//! [`TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT`]); an invalid
+//! uncustomized preview is validation-blocked as before.
+//! Format-card `Create project` is untouched (no template slots).
 //!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
@@ -405,16 +415,18 @@ pub const TEMPLATES_PREVIEW_HINT_TEXT: &str =
     "Select a template to preview and customize it. Use in the preview creates the project when every required slot is filled.";
 
 /// Honest notice for a customized welcome preview Use (T2976,
-/// T2935 STOP-3): [`WelcomeAction::UseTemplate`] carries only a
-/// template id, so preview edits cannot reach the app shell from
-/// welcome today. The customized Use is blocked with status
-/// ([`TemplatePreviewCustomizedBlock`]) carrying this text instead
-/// of silently creating the unedited builtin and discarding the
-/// edits; the user creates the uncustomized template and re-applies
-/// the edits in the editor (whose templates window preview returns
-/// a customized spec the app shell applies directly). See the
-/// STOP-report on [`WelcomeAction::UseTemplate`] for the app-shell
-/// hunk that would lift this block.
+/// T2935 STOP-3; valid customized lifted T2982): a *valid*
+/// customized preview now emits
+/// [`WelcomeAction::UseTemplateCustomized`] carrying the
+/// customized spec, so its edits reach the created project. This
+/// notice is retained only for an *invalid* customized preview,
+/// which is blocked with status
+/// ([`TemplatePreviewCustomizedBlock`]) carrying this text
+/// instead of emitting a spec that failed validation; the user
+/// fixes the named missing slots (or creates the uncustomized
+/// template and re-applies the edits in the editor, whose
+/// templates window preview returns a customized spec the app
+/// shell applies directly).
 pub const TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT: &str =
     "Preview edits apply in editor after creation";
 
@@ -1188,25 +1200,33 @@ pub enum WelcomeAction {
     ///
     /// Welcome-side emission is uncustomized-only (T2976, T2935
     /// STOP-3): the welcome preview's Use emits this variant only
-    /// when no placeholder edit differs from its authored default;
-    /// a customized preview is blocked in welcome with
-    /// [`TemplatePreviewCustomizedBlock`] status (see
-    /// [`welcome_template_preview_use_outcome`]) instead of being
-    /// silently discarded into an unedited project.
+    /// when no placeholder edit differs from its authored default
+    /// and validation passes. A valid customized preview emits
+    /// [`Self::UseTemplateCustomized`] instead (T2982, lifting
+    /// the T2976 STOP-3 block); an invalid customized preview is
+    /// blocked in welcome with [`TemplatePreviewCustomizedBlock`]
+    /// status (see [`welcome_template_preview_use_outcome`]).
+    UseTemplate(String),
+    /// A template in the welcome preview was chosen *with* edits:
+    /// create a project from the customized spec (T2982, lifting
+    /// the T2976/T2935 STOP-3 block on [`Self::UseTemplate`],
+    /// which carries only an id and would silently discard the
+    /// preview edits).
     ///
-    /// STOP-report (app-shell hunk, NOT implemented — this slice is
-    /// confined to `welcome.rs`, no `app.rs` change): to carry
-    /// preview edits into the created project, this variant would
-    /// need a customized-spec form, e.g.
-    /// `UseTemplateCustomized(TemplateSpec)` (or
-    /// `UseTemplate { id, customized: Option<TemplateSpec> }`),
-    /// with `enters_editor()` true for it and
-    /// [`apply_welcome_action`] filling
-    /// `DefaultProjectState::for_template_id(spec.id)`. The app
-    /// shell would intercept it in `handle_welcome_action`
+    /// Welcome-side emission is valid-customized-only: the
+    /// outcome gate (see [`welcome_template_preview_use_outcome`])
+    /// emits this variant, carrying the customized
+    /// [`TemplateSpec`] clone built from the preview's placeholder
+    /// values via `templates::apply_placeholder_values`, only
+    /// when validation passes. `enters_editor()` is true for it
+    /// and [`apply_welcome_action`] fills the project slot with
+    /// `DefaultProjectState::for_template(&spec)` (spec derived
+    /// from the customized spec, id remembered).
+    ///
+    /// The app shell intercepts it in `handle_welcome_action`
     /// (`app.rs`, the `PinToggle`/`BrowseProject` intercept
     /// precedent) *before* the `apply_welcome_action` delegation,
-    /// stash the customized `TemplateSpec`, and thread it into
+    /// stashes the customized `TemplateSpec`, and threads it into
     /// `new_project_from_welcome` at its `template_by_id(template_id)`
     /// lookup so `apply_template` builds from the customized spec
     /// *instead of* the builtin (applying it afterwards via
@@ -1215,7 +1235,7 @@ pub enum WelcomeAction {
     /// for the customized-spec half is `show_template_preview` ->
     /// `apply_template_spec(&customized)` in `app.rs`
     /// `templates_window`.
-    UseTemplate(String),
+    UseTemplateCustomized(TemplateSpec),
     /// A recent row's Pin/Unpin button was clicked for this path.
     /// Notification only (T1652): the welcome render has already
     /// toggled [`WelcomeState::pinned`] itself (the deferred
@@ -1274,7 +1294,10 @@ impl WelcomeAction {
     pub fn enters_editor(&self) -> bool {
         matches!(
             self,
-            Self::NewProject(_) | Self::OpenProject(_) | Self::UseTemplate(_)
+            Self::NewProject(_)
+                | Self::OpenProject(_)
+                | Self::UseTemplate(_)
+                | Self::UseTemplateCustomized(_)
         )
     }
 }
@@ -1621,14 +1644,17 @@ pub fn template_preview_is_customized(
     })
 }
 
-/// A customized welcome preview Use blocked with status (T2976,
-/// T2935 STOP-3): the template that was refused, the preview filled
-/// vector it was refused on (kept so the inline paint can re-derive
-/// the status through [`render_template_slot_status`]), and the
+/// An invalid customized welcome preview Use blocked with status
+/// (T2976, T2935 STOP-3; retained T2982 for invalid only): the
+/// template that was refused, the preview filled vector it was
+/// refused on (kept so the inline paint can re-derive the status
+/// through [`render_template_slot_status`]), and the
 /// [`TemplateSlotStatus`] snapshot. Stored in
-/// [`WelcomeState::template_preview_blocked`] and painted under the
-/// gallery; no `WelcomeAction` is emitted for it, so the edits are
-/// never silently discarded into an unedited project.
+/// [`WelcomeState::template_preview_blocked`] and painted under
+/// the gallery; no `WelcomeAction` is emitted for it, so invalid
+/// edits are never silently discarded into an unedited project
+/// (a *valid* customized preview instead emits
+/// [`WelcomeAction::UseTemplateCustomized`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplatePreviewCustomizedBlock {
     /// Id of the template whose customized preview Use was blocked.
@@ -1664,56 +1690,72 @@ impl TemplatePreviewCustomizedBlock {
     }
 }
 
-/// Outcome of a welcome preview Use click (T2976): emit the
-/// existing [`WelcomeAction::UseTemplate`] for an *uncustomized*,
-/// valid preview; block a validation-refused preview with its
-/// [`TemplateUseValidation`]; or block a valid-but-customized
-/// preview with its [`TemplatePreviewCustomizedBlock`] status.
-/// See [`welcome_template_preview_use_outcome`].
+/// Outcome of a welcome preview Use click (T2976; valid-customized
+/// emission added T2982): emit the existing
+/// [`WelcomeAction::UseTemplate`] for an *uncustomized*, valid
+/// preview; emit [`WelcomeAction::UseTemplateCustomized`] for a
+/// *customized*, valid preview; block an invalid uncustomized
+/// preview with its [`TemplateUseValidation`]; or block an
+/// invalid customized preview with its
+/// [`TemplatePreviewCustomizedBlock`] status (the blocked notice
+/// is kept only for invalid). See
+/// [`welcome_template_preview_use_outcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplatePreviewUseOutcome {
     /// Uncustomized and valid: emit `WelcomeAction::UseTemplate(id)`.
     Emit(String),
-    /// Validation refused (blank required text, or — honestly —
-    /// the slideshow's unfilled required media): emit nothing and
-    /// store the validation for the inline error.
+    /// Customized and valid: emit
+    /// `WelcomeAction::UseTemplateCustomized(spec)`, the spec
+    /// clone built from the preview's placeholder values.
+    EmitCustomized(TemplateSpec),
+    /// Invalid and uncustomized, validation refused (blank
+    /// required text, or — honestly — the slideshow's unfilled
+    /// required media): emit nothing and store the validation
+    /// for the inline error.
     BlockedValidation(TemplateUseValidation),
-    /// Valid but customized: emit nothing (the id-only action would
-    /// discard the edits) and store the blocked-with-status notice.
+    /// Invalid but customized: emit nothing (the customized spec
+    /// failed validation) and store the blocked-with-status
+    /// notice.
     BlockedCustomized(TemplatePreviewCustomizedBlock),
 }
 
-/// Decide a welcome preview Use click (T2976): validate first
-/// ([`validate_welcome_template_preview_use`] — preview placeholder
-/// values, media honestly `false`, so the slideshow is
-/// validation-blocked even when its caption was edited), then
-/// customization ([`template_preview_is_customized`]). Only an
-/// uncustomized valid preview yields
-/// [`TemplatePreviewUseOutcome::Emit`]; see the STOP-report on
-/// [`WelcomeAction::UseTemplate`] for the app-shell hunk that
-/// would let a customized preview emit instead. Pure: mutates
-/// nothing (in particular it never builds the leaking customized
-/// spec `templates::show_template_preview` returns on the Use
-/// frame — the mount compares outcomes from the retained preview
-/// values instead).
+/// Decide a welcome preview Use click (T2976; T2982): validate
+/// ([`validate_welcome_template_preview_use`] — preview
+/// placeholder values, media honestly `false`) and check
+/// customization ([`template_preview_is_customized`]). A valid
+/// uncustomized preview yields [`TemplatePreviewUseOutcome::Emit`]
+/// and a valid customized preview yields
+/// [`TemplatePreviewUseOutcome::EmitCustomized`] carrying the
+/// customized spec clone (built via
+/// `preview.customized_spec(spec)`, i.e.
+/// `templates::apply_placeholder_values` — only on this
+/// valid-customized branch, once per Use click, mirroring the
+/// build `templates::show_template_preview` already returns on
+/// the Use frame). An invalid preview emits nothing: an
+/// uncustomized one is validation-blocked (the slideshow's
+/// unfilled required media included, even though the modal's own
+/// Use is disabled on the same vector) and a customized one
+/// keeps the blocked-with-status notice
+/// ([`TemplatePreviewUseOutcome::BlockedCustomized`] — the
+/// blocked notice is kept only for invalid). Pure: mutates
+/// nothing.
 pub fn welcome_template_preview_use_outcome(
     spec: &TemplateSpec,
     preview: &templates::TemplatePreviewState,
 ) -> TemplatePreviewUseOutcome {
+    let customized = template_preview_is_customized(spec, preview);
     match validate_welcome_template_preview_use(spec, preview) {
-        Err(validation) => TemplatePreviewUseOutcome::BlockedValidation(validation),
-        Ok(id) => {
-            if template_preview_is_customized(spec, preview) {
-                let filled = template_filled_from_preview(spec, preview, None);
-                TemplatePreviewUseOutcome::BlockedCustomized(TemplatePreviewCustomizedBlock {
-                    template_id: id,
-                    status: template_slot_status(spec, &filled),
-                    filled,
-                })
-            } else {
-                TemplatePreviewUseOutcome::Emit(id)
-            }
+        Ok(id) if !customized => TemplatePreviewUseOutcome::Emit(id),
+        Ok(_) => TemplatePreviewUseOutcome::EmitCustomized(preview.customized_spec(spec)),
+        Err(validation) if customized => {
+            let filled = template_filled_from_preview(spec, preview, None);
+            TemplatePreviewUseOutcome::BlockedCustomized(TemplatePreviewCustomizedBlock {
+                template_id: spec.id.to_string(),
+                status: template_slot_status(spec, &filled),
+                filled,
+            })
         }
+        Err(validation) => TemplatePreviewUseOutcome::BlockedValidation(validation),
     }
 }
 
@@ -1789,12 +1831,15 @@ fn show_template_preview_customized_block(
 /// Use was clicked this frame (`templates.rs` has already closed
 /// the preview and retained the placeholder values); the outcome
 /// is then recomputed from those retained values by
-/// [`welcome_template_preview_use_outcome`] — only an uncustomized
-/// preview emits [`WelcomeAction::UseTemplate`], a
-/// validation-refused one stores its
-/// [`WelcomeState::template_validation_error`], and a customized
-/// one stores its [`WelcomeState::template_preview_blocked`]
-/// notice. A Close/Cancel (window close box or Close button) also
+/// [`welcome_template_preview_use_outcome`] — an uncustomized
+/// valid preview emits [`WelcomeAction::UseTemplate`], a
+/// customized valid preview emits
+/// [`WelcomeAction::UseTemplateCustomized`] (T2982), a
+/// validation-refused uncustomized one stores its
+/// [`WelcomeState::template_validation_error`], and an invalid
+/// customized one stores its
+/// [`WelcomeState::template_preview_blocked`] notice. A
+/// Close/Cancel (window close box or Close button) also
 /// lands here with the preview newly closed and no customized
 /// spec: the edits are discarded by resetting the preview state
 /// ([`WelcomeState::close_template_preview`]). While the preview
@@ -1831,6 +1876,12 @@ fn show_welcome_template_preview(ui: &mut egui::Ui, state: &mut WelcomeState) ->
             state.close_template_preview();
             WelcomeAction::UseTemplate(id)
         }
+        TemplatePreviewUseOutcome::EmitCustomized(customized) => {
+            state.template_validation_error = None;
+            state.template_preview_blocked = None;
+            state.close_template_preview();
+            WelcomeAction::UseTemplateCustomized(customized)
+        }
         TemplatePreviewUseOutcome::BlockedValidation(validation) => {
             state.template_validation_error = Some(validation);
             state.close_template_preview();
@@ -1858,6 +1909,13 @@ fn show_welcome_template_preview(ui: &mut egui::Ui, state: &mut WelcomeState) ->
 ///   to the editor. An unknown id changes nothing — no project is
 ///   created and the screen stays put: the gallery only emits
 ///   built-in ids, so this only fires for hand-built actions.
+/// * `UseTemplateCustomized(spec)` (T2982) fills `project` with
+///   `DefaultProjectState::for_template(&spec)` (the spec derived
+///   from the customized spec, default tracks, its id remembered)
+///   and switches to the editor. The app shell additionally
+///   stashes/builds from the customized spec itself (see
+///   [`WelcomeAction::UseTemplateCustomized`]); this arm only
+///   seeds the intermediate default state.
 /// * `PinToggle(path)` changes nothing here and returns `None`:
 ///   a notification that the welcome render already toggled
 ///   [`WelcomeState::pinned`] for `path` (this fn has no
@@ -1890,6 +1948,11 @@ pub fn apply_welcome_action(
                 *project = Some(state);
                 *screen = AppScreen::Editor;
             }
+            None
+        }
+        WelcomeAction::UseTemplateCustomized(spec) => {
+            *project = Some(DefaultProjectState::for_template(&spec));
+            *screen = AppScreen::Editor;
             None
         }
         WelcomeAction::PinToggle(_) => None,
@@ -3110,13 +3173,15 @@ pub struct WelcomeState {
     /// the edits ([`Self::close_template_preview`]). Closed with no
     /// template and no edits initially.
     pub template_preview: templates::TemplatePreviewState,
-    /// Last customized preview Use blocked with status (T2976):
-    /// the inline notice ([`TemplatePreviewCustomizedBlock::notice_text`],
+    /// Last invalid customized preview Use blocked with status
+    /// (T2976; valid customized emits instead, T2982): the inline
+    /// notice ([`TemplatePreviewCustomizedBlock::notice_text`],
     /// carrying [`TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT`]) plus
     /// required-slot status painted under the gallery by
     /// `show_template_preview_customized_block`. `None` initially,
-    /// after a successful (uncustomized) preview Use, and whenever
-    /// a new preview opens. No action is emitted for a block.
+    /// after a successful (uncustomized or customized) preview
+    /// Use, and whenever a new preview opens. No action is
+    /// emitted for a block.
     pub template_preview_blocked: Option<TemplatePreviewCustomizedBlock>,
     /// Crash-recovery offer for a project (see [`RecoveryPrompt`]);
     /// `refresh_recovery` (run by [`Self::with_dir`] and
@@ -3901,8 +3966,10 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// [`WelcomeState::templates_state`] and the same query string),
 /// whose click outcome opens the welcome template preview (T2976):
 /// a picked card arms [`WelcomeState::template_preview`] and the
-/// modal's gated Use emits [`WelcomeAction::UseTemplate`] only for
-/// an uncustomized valid preview (see the module docs); an empty
+/// modal's gated Use emits [`WelcomeAction::UseTemplate`] for an
+/// uncustomized valid preview and
+/// [`WelcomeAction::UseTemplateCustomized`] for a customized
+/// valid one (see the module docs); an empty
 /// pill+search result paints
 /// [`no_matching_templates_text`] instead of the cards. The
 /// gallery renders in its own both-axis `ScrollArea` viewport
@@ -4501,8 +4568,9 @@ pub fn show_welcome_with_thumb_loader(
                 // honestly unfilled — the slideshow opens the modal
                 // with its named missing photos and a disabled Use
                 // instead of the old inline refusal) and emits
-                // `WelcomeAction::UseTemplate` only when
-                // uncustomized. Opening clears a stored inline
+                // `WelcomeAction::UseTemplate` when uncustomized
+                // or `WelcomeAction::UseTemplateCustomized` when
+                // validly customized (T2982). Opening clears a stored inline
                 // validation error (`Some(None)`): the modal paints
                 // its own status now. An unknown id (unreachable
                 // from the gallery, which only emits builtins)
@@ -4700,9 +4768,10 @@ pub fn show_welcome_with_thumb_loader(
     // Template preview (T2976): arm a gallery click recorded this
     // frame, then mount the modal for an open preview (see
     // `show_welcome_template_preview`). A Use click this frame
-    // resolves to `UseTemplate(id)` only when uncustomized and
-    // valid; validation-refused and customized Uses store their
-    // inline snapshots in `state` and emit nothing, and a
+    // resolves to `UseTemplate(id)` when uncustomized and valid
+    // or `UseTemplateCustomized(spec)` when customized and valid
+    // (T2982); invalid Uses store their inline snapshots in
+    // `state` and emit nothing, and a
     // Cancel/Close discards the edits. The mount runs here, after
     // the layout closure, on the panel `ui` (the modal centres on
     // screen from its context alone); a later deferred
@@ -7797,6 +7866,42 @@ mod tests {
     }
 
     #[test]
+    fn apply_welcome_action_use_template_customized_creates_default_project() {
+        // T2982: the customized variant enters the editor and
+        // fills the project slot from the customized spec (id
+        // remembered, spec derived from its id/fps), with no
+        // loader hook — the app shell's stashed-spec build in
+        // `new_project_from_welcome` replaces the builtin template
+        // contents on top of this intermediate state.
+        let lower = builtin_template("builtin-lower-third");
+        let mut preview = crate::templates::TemplatePreviewState::new();
+        preview.open_for(lower);
+        preview
+            .placeholder_values
+            .insert("name".to_string(), "Ada Lovelace".to_string());
+        let customized = preview.customized_spec(lower);
+
+        let mut screen = AppScreen::Welcome;
+        let mut project: Option<DefaultProjectState> = None;
+        let action = WelcomeAction::UseTemplateCustomized(customized);
+        assert!(action.enters_editor());
+        assert!(
+            screen.apply_action(&WelcomeAction::UseTemplateCustomized(customized)),
+            "customized template use enters the editor"
+        );
+        assert!(screen.is_editor());
+
+        let mut screen = AppScreen::Welcome;
+        let hook = apply_welcome_action(&mut screen, &mut project, action);
+        assert_eq!(hook, None);
+        assert!(screen.is_editor());
+        let created = project.expect("project created from customized template");
+        assert_eq!(created.template_id.as_deref(), Some("builtin-lower-third"));
+        assert_eq!(created.spec, NewProjectSpec::horizontal());
+        assert_eq!(created.track_count(), 2);
+    }
+
+    #[test]
     fn welcome_state_carries_templates_gallery_filter() {
         let dir = temp_fixture_dir("templates-state");
         let mut state = WelcomeState::with_dir(&dir);
@@ -8357,11 +8462,14 @@ mod tests {
     }
 
     #[test]
-    fn welcome_preview_outcome_blocks_customized_with_notice_and_status() {
-        // A valid but customized preview must NOT reach the
-        // id-only UseTemplate action (that would silently discard
-        // the edits): it is blocked with the honest notice and its
-        // slot status instead.
+    fn welcome_preview_outcome_emits_customized_with_spec_clone() {
+        // T2982 (lifts the T2976 STOP-3 block): a valid customized
+        // preview must NOT fall back to the id-only UseTemplate
+        // action (that would silently discard the edits): it
+        // emits the customized spec clone instead, carrying the
+        // edited slot text, and that action enters the editor.
+        // The blocked notice text is retained for invalid
+        // customized previews (pinned in the slideshow test below).
         assert_eq!(
             TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT,
             "Preview edits apply in editor after creation"
@@ -8374,20 +8482,30 @@ mod tests {
             .insert("name".to_string(), "Ada Lovelace".to_string());
 
         match welcome_template_preview_use_outcome(lower, &preview) {
-            TemplatePreviewUseOutcome::BlockedCustomized(block) => {
-                assert_eq!(block.template_id, "builtin-lower-third");
-                assert_eq!(block.filled, [true, true]);
-                assert!(block.status.is_complete());
-                assert_eq!(block.status.summary_text(), "Required slots: 1/1 filled");
-                let notice = block.notice_text();
-                assert!(
-                    notice.starts_with(TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT),
-                    "{notice}"
-                );
-                assert!(notice.contains("builtin-lower-third"), "{notice}");
-                assert!(notice.contains("re-apply them in the editor"), "{notice}");
+            TemplatePreviewUseOutcome::EmitCustomized(spec) => {
+                // The emitted clone is exactly the preview's
+                // customized spec: same id, edited name slot,
+                // every other slot's authored default unchanged.
+                assert_eq!(spec, preview.customized_spec(lower));
+                assert_eq!(spec.id, "builtin-lower-third");
+                for (customized_slot, authored_slot) in
+                    spec.text_slots.iter().zip(lower.text_slots.iter())
+                {
+                    if customized_slot.placeholder_id == "name" {
+                        assert_eq!(customized_slot.default_text, "Ada Lovelace");
+                    } else {
+                        assert_eq!(
+                            customized_slot.default_text,
+                            authored_slot.default_text,
+                            "{}",
+                            customized_slot.placeholder_id
+                        );
+                    }
+                }
+                let action = WelcomeAction::UseTemplateCustomized(spec);
+                assert!(action.enters_editor());
             }
-            other => panic!("expected BlockedCustomized, got {other:?}"),
+            other => panic!("expected EmitCustomized, got {other:?}"),
         }
     }
 
@@ -8396,9 +8514,12 @@ mod tests {
         // Media honesty in the preview gate: the slideshow's
         // required photos read honestly unfilled (preview edits
         // text only), so its Use is validation-blocked with the
-        // named missing photos — even when its caption was edited
-        // (validation wins over the customized branch). A blanked
-        // required text edit blocks by name the same way.
+        // named missing photos. When its caption was edited the
+        // preview is customized *and* invalid, so it keeps the
+        // blocked-customized notice/status instead of emitting
+        // (T2982: the blocked notice is kept only for invalid).
+        // A blanked required text edit (also an effective edit,
+        // hence customized) blocks by name the same way.
         let slideshow = builtin_template("builtin-slideshow");
         let mut preview = crate::templates::TemplatePreviewState::new();
         preview.open_for(slideshow);
@@ -8420,10 +8541,23 @@ mod tests {
             .placeholder_values
             .insert("caption".to_string(), "My holiday".to_string());
         assert!(template_preview_is_customized(slideshow, &preview));
-        assert!(matches!(
-            welcome_template_preview_use_outcome(slideshow, &preview),
-            TemplatePreviewUseOutcome::BlockedValidation(_)
-        ));
+        match welcome_template_preview_use_outcome(slideshow, &preview) {
+            TemplatePreviewUseOutcome::BlockedCustomized(block) => {
+                assert_eq!(block.template_id, "builtin-slideshow");
+                assert_eq!(block.status.summary_text(), "Required slots: 0/3 filled");
+                assert_eq!(
+                    block.status.missing_required,
+                    ["image-1 (Photo 1)", "image-2 (Photo 2)", "image-3 (Photo 3)"]
+                );
+                let notice = block.notice_text();
+                assert!(
+                    notice.starts_with(TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT),
+                    "{notice}"
+                );
+                assert!(notice.contains("re-apply them in the editor"), "{notice}");
+            }
+            other => panic!("expected BlockedCustomized, got {other:?}"),
+        }
 
         let lower = builtin_template("builtin-lower-third");
         let mut preview = crate::templates::TemplatePreviewState::new();
@@ -8431,12 +8565,17 @@ mod tests {
         preview
             .placeholder_values
             .insert("name".to_string(), "  ".to_string());
+        // Blanking the required name differs from its authored
+        // default, so this invalid preview is customized too and
+        // keeps the blocked-customized notice/status (T2982).
+        assert!(template_preview_is_customized(lower, &preview));
         match welcome_template_preview_use_outcome(lower, &preview) {
-            TemplatePreviewUseOutcome::BlockedValidation(blocked) => {
-                assert_eq!(blocked.status.summary_text(), "Required slots: 0/1 filled");
-                assert_eq!(blocked.status.missing_required, ["name (Name)"]);
+            TemplatePreviewUseOutcome::BlockedCustomized(block) => {
+                assert_eq!(block.template_id, "builtin-lower-third");
+                assert_eq!(block.status.summary_text(), "Required slots: 0/1 filled");
+                assert_eq!(block.status.missing_required, ["name (Name)"]);
             }
-            other => panic!("expected BlockedValidation, got {other:?}"),
+            other => panic!("expected BlockedCustomized, got {other:?}"),
         }
     }
 
@@ -8477,13 +8616,18 @@ mod tests {
         let dir = temp_fixture_dir("template-preview-blocked-render");
         let mut state = WelcomeState::with_dir(&dir);
         poll_until_scanned(&mut state);
-        let lower = builtin_template("builtin-lower-third");
+        // T2982: the blocked-customized notice is now kept only
+        // for an invalid customized preview — the slideshow with
+        // an edited caption (its required photos stay honestly
+        // unfilled). A valid customized preview emits instead
+        // (see `welcome_preview_outcome_emits_customized_...`).
+        let slideshow = builtin_template("builtin-slideshow");
         let mut preview = crate::templates::TemplatePreviewState::new();
-        preview.open_for(lower);
+        preview.open_for(slideshow);
         preview
             .placeholder_values
-            .insert("name".to_string(), "Ada Lovelace".to_string());
-        match welcome_template_preview_use_outcome(lower, &preview) {
+            .insert("caption".to_string(), "My holiday".to_string());
+        match welcome_template_preview_use_outcome(slideshow, &preview) {
             TemplatePreviewUseOutcome::BlockedCustomized(block) => {
                 state.template_preview_blocked = Some(block);
             }
@@ -8504,7 +8648,7 @@ mod tests {
         assert!(block
             .notice_text()
             .starts_with(TEMPLATE_PREVIEW_CUSTOMIZED_NOTICE_TEXT));
-        assert_eq!(block.status.summary_text(), "Required slots: 1/1 filled");
+        assert_eq!(block.status.summary_text(), "Required slots: 0/3 filled");
         assert!(state.template_preview_blocked.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);

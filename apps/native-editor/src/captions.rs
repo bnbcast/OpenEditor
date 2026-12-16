@@ -2,11 +2,16 @@
 //! add-at-playhead with next-cue clamping, delete, and style-preset state.
 //!
 //! The view model is [`CaptionCueView`] (start/end seconds, text, optional
-//! speaker); [`crate::model::Subtitle`] is the persistence model. Mapping
-//! is field-for-field on those four fields (`start_time`/`end_time`/`text`/
-//! `speaker`); everything else on `Subtitle` (id, style, words, language,
-//! `extra`, ...) is preserved by [`CaptionCueView::apply_to_model`], which
-//! overwrites only the four view fields on a clone of an existing subtitle.
+//! speaker, and the read-only `hidden` flag);
+//! [`crate::model::Subtitle`] is the persistence model. Mapping
+//! is field-for-field on those fields (`start_time`/`end_time`/`text`/
+//! `speaker`/`hidden`); everything else on `Subtitle` (id, style, words,
+//! language, `extra`, ...) is preserved by
+//! [`CaptionCueView::apply_to_model`], which overwrites only the four
+//! panel fields on a clone of an existing subtitle. The carried `hidden`
+//! flag is not panel-editable; it only steers export derivation —
+//! burn-in ASS ([`build_ass_with_style`]) and the CEA-608 SEI schedule
+//! ([`caption_frame_schedule`]) skip hidden cues.
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
 //! `apply_to_model` so ids/styles are not lost. The view carries no
@@ -271,21 +276,34 @@ fn sanitize_sec(sec: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// One caption cue as shown/edited by the panel. Field-for-field mirror of
-/// the subset of [`model::Subtitle`] the panel edits; see the module docs
-/// for how the remaining model fields survive a round trip.
+/// the subset of [`model::Subtitle`] the panel edits, plus the model's
+/// `hidden` flag carried read-only for export derivation (the panel never
+/// toggles it: [`Self::apply_to_model`] preserves the model's value, and
+/// [`Self::from_model`] is the only production constructor that sets it);
+/// see the module docs for how the remaining model fields survive a round
+/// trip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptionCueView {
     pub start_sec: f64,
     pub end_sec: f64,
     pub text: String,
     pub speaker: Option<String>,
+    /// Mirrors `model::Subtitle::hidden`: `Some(true)` maps to `true`,
+    /// `None`/`Some(false)` map to `false` (serde-defaulted so pre-field
+    /// payloads still deserialize as visible). Hidden cues are excluded
+    /// from burn-in ASS ([`build_ass_with_style`]) and from the CEA-608
+    /// SEI schedule ([`caption_frame_schedule`]) — web parity with
+    /// `burnedInSubtitles` (`caption-export.ts:66`, `!cue.hidden`) — but
+    /// remain in the panel list and in the SRT/VTT builders.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl CaptionCueView {
     /// Faithful constructor: fields are stored as given (no sanitizing), so
-    /// a view built from a model value converts back unchanged. Use
-    /// [`make_caption_at_playhead`] for playhead-based creation, which
-    /// sanitizes and clamps.
+    /// a view built from a model value converts back unchanged. The cue is
+    /// visible (`hidden: false`); use [`make_caption_at_playhead`] for
+    /// playhead-based creation, which sanitizes and clamps.
     pub fn new(
         start_sec: f64,
         end_sec: f64,
@@ -297,16 +315,19 @@ impl CaptionCueView {
             end_sec,
             text: text.into(),
             speaker,
+            hidden: false,
         }
     }
 
-    /// View from a persistence-model subtitle (copies the four panel fields).
+    /// View from a persistence-model subtitle (copies the four panel fields
+    /// plus `hidden`, via `subtitle.hidden.unwrap_or(false)`).
     pub fn from_model(subtitle: &model::Subtitle) -> Self {
         Self {
             start_sec: subtitle.start_time,
             end_sec: subtitle.end_time,
             text: subtitle.text.clone(),
             speaker: subtitle.speaker.clone(),
+            hidden: subtitle.hidden.unwrap_or(false),
         }
     }
 
@@ -322,11 +343,15 @@ impl CaptionCueView {
     /// optional fields empty, `extra` empty.
     ///
     /// Limitation (words): `CaptionCueView` has no `words` field — it
-    /// carries only start/end/text/speaker — so there is nothing to map
-    /// from and `words` is hard-coded `None` here; likewise `id` is the
+    /// carries only start/end/text/speaker/hidden — so there is nothing to
+    /// map from and `words` is hard-coded `None` here; likewise `id` is the
     /// caller's, and style/animation/speaker_base/language/
-    /// caption_track_id/hidden/cue_settings/`extra` are all empty. This
-    /// conversion therefore cannot preserve a source subtitle's words.
+    /// caption_track_id/cue_settings/`extra` are all empty. The one
+    /// model-only field that does round-trip is `hidden`, lossily:
+    /// `Some(true)` iff the view is hidden, `None` otherwise (so a visible
+    /// view mints exactly the model value it minted before the field
+    /// existed). This conversion therefore cannot preserve a source
+    /// subtitle's words.
     /// To preserve them, apply onto the existing subtitle instead:
     /// [`Self::apply_to_model`] for one cue, or
     /// [`apply_captions_to_model`] for a whole project vec.
@@ -343,7 +368,7 @@ impl CaptionCueView {
             speaker_base: None,
             language: None,
             caption_track_id: None,
-            hidden: None,
+            hidden: if self.hidden { Some(true) } else { None },
             cue_settings: None,
             extra: BTreeMap::new(),
         }
@@ -632,6 +657,7 @@ pub fn make_caption_at_playhead(
         end_sec: clamped_end_sec(start, existing),
         text: text.into(),
         speaker: None,
+        hidden: false,
     }
 }
 
@@ -928,8 +954,9 @@ pub fn nudge_cue_times(cue: &mut CaptionCueView, edge: CueEdge, delta_sec: f64) 
 /// Split the cue at `index` into two cues at `at_sec`, returning `true`
 /// iff the split happened. The left half keeps `index` (its `end_sec`
 /// becomes `at_sec`); the right half is inserted at `index + 1` with
-/// `start_sec = at_sec`, the original `end_sec`, and the same speaker.
-/// The list is never re-sorted, so all other cues keep their order.
+/// `start_sec = at_sec`, the original `end_sec`, and the same speaker and
+/// `hidden` flag. The list is never re-sorted, so all other cues keep
+/// their order.
 ///
 /// * Guard (reject, don't clamp): `at_sec` must be finite and strictly
 ///   interior (`start_sec < at_sec < end_sec`). An out-of-bounds
@@ -968,11 +995,12 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
     if !fraction.is_finite() {
         return false;
     }
-    let (left_text, right_text, speaker) = {
+    let (left_text, right_text, speaker, hidden) = {
         let words: Vec<&str> = cue.text.split_whitespace().collect();
         let speaker = cue.speaker.clone();
+        let hidden = cue.hidden;
         if words.len() < 2 {
-            (cue.text.clone(), cue.text.clone(), speaker)
+            (cue.text.clone(), cue.text.clone(), speaker, hidden)
         } else {
             let n = words.len();
             let left_count = (fraction * n as f64)
@@ -982,6 +1010,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
                 words[..left_count].join(" "),
                 words[left_count..].join(" "),
                 speaker,
+                hidden,
             )
         }
     };
@@ -994,6 +1023,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
             end_sec,
             text: right_text,
             speaker,
+            hidden,
         },
     );
     true
@@ -2509,6 +2539,7 @@ fn imported_cue(
         end_sec,
         text,
         speaker,
+        hidden: false,
     })
 }
 
@@ -3270,10 +3301,15 @@ pub fn build_ass(cues: &[CaptionCueView]) -> String {
 /// Cue selection and ordering mirror [`build_srt`] exactly (both go
 /// through `exportable_cues`): blank-text cues and cues whose
 /// sanitized end is not strictly after their sanitized start are
-/// skipped, and the rest are sorted by start, then end. With no
-/// selectable cues the result is the bare document (headers and an
-/// empty `[Events]` section) with a trailing newline. Pure; writes no
-/// files (the caller saves the returned UTF-8 string, e.g. as `.ass`).
+/// skipped, and the rest are sorted by start, then end — with one
+/// burn-in-only addition: hidden cues (`cue.hidden`, from
+/// `model::Subtitle::hidden`) are skipped here, mirroring web's
+/// `burnedInSubtitles` (`caption-export.ts:66`), so a hidden
+/// translated/other track is never drawn into the picture. The SRT/VTT
+/// builders do not apply this filter. With no selectable cues the
+/// result is the bare document (headers and an empty `[Events]`
+/// section) with a trailing newline. Pure; writes no files (the caller
+/// saves the returned UTF-8 string, e.g. as `.ass`).
 pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String {
     let style = style.sanitized();
     let mut out = String::new();
@@ -3308,7 +3344,7 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
     out.push_str(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
-    for cue in exportable_cues(cues) {
+    for cue in exportable_cues(cues).into_iter().filter(|cue| !cue.hidden) {
         let body = escape_ass_text(&cue.text);
         let body = match &cue.speaker {
             Some(speaker) if !speaker.trim().is_empty() => {
@@ -4388,7 +4424,10 @@ pub struct SccExportResult {
 /// — a cue slice is a single track already — so this helper returns
 /// every cue in input order for any `caption_track_id`, and callers
 /// must pass only the desired track's cues. The parameter is kept
-/// for call-site parity with web's option. Pure.
+/// for call-site parity with web's option. Hidden cues are *not*
+/// filtered here either: the SEI derivation excludes them in
+/// [`caption_frame_schedule`] (and burn-in in [`build_ass_with_style`]),
+/// while the SCC file encoder keeps web's track-only selection. Pure.
 pub fn pick_caption_track<'a>(
     cues: &'a [CaptionCueView],
     caption_track_id: Option<&str>,
@@ -5618,6 +5657,13 @@ pub fn scc_to_frame_schedule(
 /// cue selection, wrapping/overflow truncation, EOC pre-roll and
 /// delays follow [`encode_scc`] (whose issues this entry does not
 /// return). Empty/blank/degenerate cues simply contribute no pairs.
+/// Hidden cues (`cue.hidden`) contribute no pairs either: the SEI
+/// embed is a flattened, no-track-selection derivation, so — like
+/// burn-in ([`build_ass_with_style`], web `burnedInSubtitles`) — it
+/// must never carry a hidden translated/other track into the stream.
+/// The fps check still runs first, so an all-hidden cue list errors
+/// at an unsupported rate exactly like an empty one, and yields an
+/// empty schedule at a supported rate.
 pub fn caption_frame_schedule(
     cues: &[CaptionCueView],
     fps: f64,
@@ -5633,7 +5679,15 @@ pub fn caption_frame_schedule(
         frame_rate: Some(fps),
         ..SccOptions::default()
     };
-    let enc = encode_scc_slots(cues, &options);
+    // SEI-only hidden filter (see the docs above): clone the visible
+    // cues so `encode_scc_slots` — shared with the SCC file encoder,
+    // which keeps web's track-only selection — stays untouched.
+    let visible: Vec<CaptionCueView> = cues
+        .iter()
+        .filter(|cue| !cue.hidden)
+        .cloned()
+        .collect();
+    let enc = encode_scc_slots(&visible, &options);
     let mut schedule: BTreeMap<u64, Cc608Pair> = BTreeMap::new();
     for (frame, (a, b)) in &enc.slots {
         // Sanitized cues at offset 0 keep frames >= 0; the guard
@@ -6560,6 +6614,13 @@ mod tests {
         CaptionCueView::new(start_sec, end_sec, text, None)
     }
 
+    fn hidden_cue(start_sec: f64, end_sec: f64, text: &str) -> CaptionCueView {
+        CaptionCueView {
+            hidden: true,
+            ..cue(start_sec, end_sec, text)
+        }
+    }
+
     fn model_subtitle() -> model::Subtitle {
         let mut extra: Map<String, serde_json::Value> = Map::new();
         extra.insert(
@@ -6634,6 +6695,36 @@ mod tests {
         assert_eq!(edited.language, original.language);
         assert_eq!(edited.caption_track_id, original.caption_track_id);
         assert_eq!(edited.extra, original.extra);
+    }
+
+    #[test]
+    fn conversion_hidden_flag_maps_between_model_and_view() {
+        // `Some(false)` fixture and `None` both read as visible.
+        assert!(!CaptionCueView::from_model(&model_subtitle()).hidden);
+        let mut hidden_model = model_subtitle();
+        hidden_model.hidden = Some(true);
+        let hidden_view = CaptionCueView::from_model(&hidden_model);
+        assert!(hidden_view.hidden);
+        // Fresh-model round trip: hidden -> `Some(true)`, visible -> `None`
+        // (the pre-field behaviour, so visible-only projects are unchanged).
+        let minted_hidden = hidden_view.to_model_with_id("sub-hidden");
+        assert_eq!(minted_hidden.hidden, Some(true));
+        assert_eq!(CaptionCueView::from_model(&minted_hidden), hidden_view);
+        let visible_view = CaptionCueView::from_model(&model_subtitle());
+        assert_eq!(visible_view.to_model_with_id("sub-vis").hidden, None);
+        let mut unset_model = model_subtitle();
+        unset_model.hidden = None;
+        assert!(!CaptionCueView::from_model(&unset_model).hidden);
+        // `apply_to_model` preserves the model's flag verbatim either way.
+        assert_eq!(hidden_view.apply_to_model(&hidden_model), hidden_model);
+        assert_eq!(
+            visible_view.apply_to_model(&hidden_model).hidden,
+            Some(true)
+        );
+        // Split keeps both halves on the source cue's track visibility.
+        let mut cues = vec![hidden_cue(0.0, 4.0, "one two three four")];
+        assert!(split_cue_at(&mut cues, 0, 2.0));
+        assert!(cues.iter().all(|cue| cue.hidden), "{cues:?}");
     }
 
     // -- project-level write-back: apply_captions_to_model (T1133) -----------
@@ -8429,6 +8520,35 @@ mod tests {
     }
 
     #[test]
+    fn build_ass_with_style_excludes_hidden_cues_visible_only_unchanged() {
+        // Burn-in derivation (web `burnedInSubtitles`, caption-export.ts:66):
+        // a hidden cue — e.g. a translated track — must not reach the ASS
+        // sidecar the ffmpeg `subtitles=` filter burns in.
+        let visible = cue(0.0, 1.5, "Hello");
+        let hidden = hidden_cue(2.0, 3.5, "Bonjour secret");
+        let mixed = vec![hidden.clone(), visible.clone()];
+        let doc = build_ass_with_style(&mixed, &AssStyle::default());
+        assert!(doc.contains("Hello"), "{doc:?}");
+        assert!(!doc.contains("Bonjour"), "{doc:?}");
+        // Visible-only output is byte-identical, with and without the
+        // hidden cue present in the input slice.
+        assert_eq!(doc, build_ass(&[visible.clone()]));
+        assert_eq!(
+            doc,
+            build_ass_with_style(&[visible], &AssStyle::default())
+        );
+        // All-hidden input degrades to the bare (empty-input) document.
+        assert_eq!(
+            build_ass_with_style(&[hidden.clone()], &AssStyle::default()),
+            build_ass(&[])
+        );
+        // Scope pin: the sidecar *file* builders are not burn-in
+        // derivation and keep hidden cues.
+        assert!(build_srt(&[hidden.clone()]).contains("Bonjour secret"));
+        assert!(build_vtt(&[hidden]).contains("Bonjour secret"));
+    }
+
+    #[test]
     fn build_ass_sorts_prefixes_speaker_and_converts_newlines() {
         let cues = vec![
             CaptionCueView::new(
@@ -9441,6 +9561,41 @@ mod tests {
         assert_eq!(dropped.cue_count, 0);
         assert_eq!(dropped.dropped_count, 1);
         assert_eq!(dropped.content, "");
+    }
+
+    #[test]
+    fn caption_frame_schedule_excludes_hidden_cues() {
+        // SEI derivation is flattened with no track selection, so hidden
+        // cues (e.g. a translated track overlapping the visible source)
+        // must contribute no CEA-608 pairs — the schedule is exactly the
+        // visible-only schedule, byte for byte.
+        let visible = cue(1.0, 3.0, "Hello");
+        let hidden = hidden_cue(1.0, 3.0, "Bonjour");
+        let mixed = vec![visible.clone(), hidden.clone()];
+        assert_eq!(
+            caption_frame_schedule(&mixed, 29.97).expect("mixed schedule"),
+            caption_frame_schedule(&[visible], 29.97).expect("visible schedule")
+        );
+        // All-hidden at a supported rate: empty schedule (app/export
+        // empty-gates then fire); at an unsupported rate the verbatim
+        // fps error still precedes cue selection.
+        assert!(caption_frame_schedule(&[hidden.clone()], 29.97)
+            .expect("all-hidden schedule")
+            .is_empty());
+        assert!(caption_frame_schedule(&[hidden.clone()], 24.0).is_err());
+        // Per-track selection case: `pick_caption_track` has the track-id
+        // parameter but ignores it (native single-track view, no
+        // `caption_track_id`) and does not filter hidden cues — hidden
+        // exclusion lives in this SEI derivation, not in track picking.
+        assert_eq!(pick_caption_track(&mixed, Some("es")).len(), 2);
+        assert_eq!(pick_caption_track(&mixed, Some("")).len(), 2);
+        assert_eq!(pick_caption_track(&mixed, None).len(), 2);
+        // Scope pin: the SCC *file* encoder keeps web's track-only
+        // selection (no hidden filter in web `scc.ts` either), so the
+        // same hidden cue still encodes there.
+        let scc = encode_scc(&[hidden], &scc_ndf_options());
+        assert_eq!(scc.cue_count, 1, "{:?}", scc.issues);
+        assert_eq!(scc.dropped_count, 0);
     }
 
     #[test]

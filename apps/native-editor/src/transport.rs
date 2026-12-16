@@ -326,9 +326,13 @@ pub enum LoopNudge {
 /// Only the outward direction is bound here (expand the range); the
 /// inward moves are the direct `nudge_loop_in(+d)` /
 /// `nudge_loop_out(-d)` calls and the playhead setters. Plain `[`/`]`
-/// are deliberately *not* matched: the timeline widget owns them for
-/// selection cycling (exact plain modifiers only), and `Alt+arrows`
-/// already nudge clips there — `Alt+brackets` is the free chord.
+/// are deliberately *not* matched: since T2967 the app poll consumes
+/// every exact-plain bracket press before the timeline widget renders,
+/// seeking to the previous/next edit point instead — the widget's
+/// former plain-bracket cycling was removed in T2974. `Alt+arrows`
+/// already nudge clips in the widget, and `Alt+brackets` (±Shift) are
+/// modifier-distinct from the exact-plain app-poll chords, so they
+/// remain this module's loop-nudge chords.
 /// Key repeats are allowed by the consuming scan in
 /// `handle_shortcuts` (held-press nudging, like the zoom keys), so
 /// this predicate, like [`shuttle_key_for`], says nothing about
@@ -1826,8 +1830,11 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
 /// matching press is consumed even when several land in one frame;
 /// the first one in the frame wins (the `handle_shortcuts`
 /// one-action-per-call rule), the rest are dropped. Plain brackets
-/// never match here — they stay in the input for the timeline
-/// widget's selection cycling — and the text-edit gate in
+/// never match here — exact-plain `[/]` are consumed by the app poll
+/// for previous/next edit-point seeks (T2967; the widget's former
+/// plain-bracket cycling was removed in T2974), while
+/// `Alt+brackets` (±Shift) are modifier-distinct and remain the
+/// loop-nudge chords — and the text-edit gate in
 /// [`handle_shortcuts`] runs before this scan (unchanged).
 fn take_loop_nudge_press(input: &mut InputState) -> Option<LoopNudge> {
     let mut found: Option<LoopNudge> = None;
@@ -1901,11 +1908,14 @@ fn take_loop_nudge_press(input: &mut InputState) -> Option<LoopNudge> {
 /// ([`loop_nudge_key`]), clamped to `>= 0` and a [`MIN_LOOP_SEC`]
 /// minimum range; held repeats keep nudging, like the zoom keys. Only
 /// the expanding direction is bound to a key — shrinking is the
-/// direct nudge/set-at-playhead API. Plain `[`/`]` are untouched
-/// (the timeline widget's selection cycling, exact plain modifiers
-/// only) and `Alt+arrows` stay with that widget's clip nudge; the
-/// bracket chords are free. The press is consumed (`true`) even when
-/// the nudge itself is a no-op (no such endpoint marked), and the
+/// direct nudge/set-at-playhead API. Plain `[`/`]` are untouched here
+/// (exact-plain only: since T2967 the app poll consumes them for
+/// previous/next edit-point seeks, and the timeline widget's former
+/// plain-bracket cycling was removed in T2974), and `Alt+arrows` stay
+/// with that widget's clip nudge; the `Alt+bracket` (±Shift) chords are
+/// modifier-distinct from the exact-plain app-poll chords, so they
+/// remain the loop-trim chords here. The press is consumed (`true`)
+/// even when the nudge itself is a no-op (no such endpoint marked), and the
 /// endpoints move whether or not `loop_enabled` is set — both
 /// mirroring the plain loop setters. Timeline drag-trimming of the
 /// loop range is a follow-up, not done here.
@@ -2006,7 +2016,9 @@ pub fn handle_shortcuts(
         // T1688: Alt+bracket loop trim via one scan (`loop_nudge_key`,
         // Alt required so no other take below can match these chords;
         // repeats allowed, held-press nudging like zoom). Plain
-        // brackets never match and stay for the timeline widget.
+        // brackets never match here: exact-plain `[/]` are the app
+        // poll's edit-point seeks (T2967; widget cycling removed
+        // in T2974), and Alt+brackets are modifier-distinct.
         let loop_nudge = take_loop_nudge_press(input);
         // Focus-sensitive keys (Space/arrows/Home/End, plain *and* Shift
         // chords) are only taken when `should_consume_for_focus` allows
@@ -2845,8 +2857,10 @@ mod tests {
             ))
         );
 
-        // Plain brackets belong to timeline selection cycling; Shift
-        // alone and every Ctrl/Cmd chord are not loop trim.
+        // Plain brackets are not loop trim: exact-plain `[/]` belong
+        // to the app poll's edit-point seeks (T2967; the widget's
+        // former plain-bracket cycling was removed in T2974). Shift
+        // alone and every Ctrl/Cmd chord are not loop trim either.
         for modifiers in [
             Modifiers::NONE,
             shift,
@@ -4736,8 +4750,10 @@ mod tests {
         // looping is enabled (like the plain setters); toggle it on
         // only at the end to re-check Shift+L below.
 
-        // Plain brackets are the timeline widget's selection cycling:
-        // transport neither handles nor consumes them.
+        // Plain brackets are not transport's: exact-plain `[/]` are
+        // consumed by the app poll for edit-point seeks (T2967; the
+        // widget's former plain-bracket cycling was removed in
+        // T2974), so transport neither handles nor consumes them.
         assert!(!press(
             &ctx,
             &mut transport,

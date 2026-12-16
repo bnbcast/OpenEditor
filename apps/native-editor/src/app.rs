@@ -24711,7 +24711,9 @@ impl NativeEditorApp {
                         .collect()
                 })
                 .unwrap_or_default();
-            if cues.is_empty() {
+            // T2983: hidden cues never burn in — all-hidden (or
+            // empty) tracks fail the pre-enqueue gate by name.
+            if cues.iter().all(|cue| cue.hidden) {
                 let error =
                     "The caption track has no captions to burn in.".to_string();
                 self.export_dialog.result = Some(Err(error.clone()));
@@ -25399,7 +25401,9 @@ impl NativeEditorApp {
                         .collect()
                 })
                 .unwrap_or_default();
-            if cues.is_empty() {
+            // T2983: hidden cues never burn in — all-hidden (or
+            // empty) tracks fail the pre-enqueue gate by name.
+            if cues.iter().all(|cue| cue.hidden) {
                 self.status_line = format!(
                     "Queued export {next_id} needs re-export: \
                      The caption track has no captions to burn in."
@@ -26180,6 +26184,24 @@ impl NativeEditorApp {
             }
             return;
         }
+        // T2982 (T2976 STOP-report follow-up): intercept a
+        // customized welcome-template Use BEFORE the
+        // `apply_welcome_action` delegation below (the
+        // `PinToggle`/`BrowseProject` intercept precedent above),
+        // stashing the customized spec so it can be threaded into
+        // `new_project_from_welcome` — there it builds the project
+        // INSTEAD of the builtin `template_by_id` lookup (applying
+        // it afterwards via `apply_template_spec` on top of the
+        // builtin `apply_template` would double-apply). Unlike
+        // the intercepts above this does not return: the action
+        // itself still delegates below, so `apply_welcome_action`
+        // fills `welcome_default` from the customized spec
+        // (template id remembered) and enters the editor. The
+        // `TemplateSpec` is `Copy`, so the stash is a plain copy.
+        let stashed_customized_template = match &action {
+            welcome::WelcomeAction::UseTemplateCustomized(spec) => Some(*spec),
+            _ => None,
+        };
         // T2189 confirm site for a new project: a preset-card click
         // arrives as `NewProject(preset)` (the cards render inside
         // `welcome::show_welcome_with_thumb_loader`); merge it with
@@ -26190,8 +26212,10 @@ impl NativeEditorApp {
         // form's Create button confirms the same way: it sends
         // `NewProject(sanitized_form_spec)`, for which this merge is
         // idempotent (preset == form spec; name re-sanitized).
-        // `UseTemplate` is deliberately untouched: a template keeps
-        // its derived spec.
+        // `UseTemplate`/`UseTemplateCustomized` are deliberately
+        // untouched here: a template keeps its derived spec (the
+        // customized spec itself is stashed above and threaded
+        // into `new_project_from_welcome` below).
         let mut confirmed_new_project_spec: Option<welcome::NewProjectSpec> = None;
         let action = match action {
             welcome::WelcomeAction::NewProject(preset) => {
@@ -26229,13 +26253,19 @@ impl NativeEditorApp {
                             state.spec = spec.clone();
                         }
                     }
-                    self.new_project_from_welcome();
+                    // T2982: thread the stashed customized spec
+                    // (if any) so `new_project_from_welcome` builds
+                    // from it instead of the builtin lookup.
+                    self.new_project_from_welcome(stashed_customized_template.as_ref());
                 }
             }
         }
     }
 
-    fn new_project_from_welcome(&mut self) {
+    fn new_project_from_welcome(
+        &mut self,
+        customized_template: Option<&crate::templates::TemplateSpec>,
+    ) {
         let Some(state) = self.welcome_default.clone() else {
             self.screen = welcome::AppScreen::Welcome;
             self.welcome_recovery_checked_for = None;
@@ -26244,7 +26274,17 @@ impl NativeEditorApp {
         let spec = state.spec.clone();
         let mut file = minimal_project_file(&state);
         if let Some(template_id) = state.template_id.as_deref() {
-            if let Some(template) = crate::templates::template_by_id(template_id) {
+            // T2982: a stashed customized welcome spec for this
+            // same template id builds the project INSTEAD of the
+            // builtin lookup — never in addition to it, or
+            // `apply_template` would double-apply (the editor
+            // templates-window precedent applies a customized
+            // spec exactly once, via `apply_template_spec`).
+            // Without one (the uncustomized path) the builtin
+            // lookup below is unchanged.
+            let customized = customized_template.filter(|spec| spec.id == template_id);
+            let builtin = crate::templates::template_by_id(template_id);
+            if let Some(template) = customized.or(builtin) {
                 file = crate::templates::apply_template(template, file);
             }
         }
@@ -41474,7 +41514,7 @@ mod tests {
             welcome::DefaultProjectState::for_template_id("builtin-slideshow").expect("template");
         assert_eq!(state.template_id.as_deref(), Some("builtin-slideshow"));
         app.welcome_default = Some(state);
-        app.new_project_from_welcome();
+        app.new_project_from_welcome(None);
 
         let file = app.project_file.expect("project file");
         // Slideshow template: 1920x1080, 30s, 5 media placeholder clips
@@ -41535,7 +41575,7 @@ mod tests {
             welcome::DefaultProjectState::for_template_id("builtin-slideshow").expect("template");
         state.template_id = Some("builtin-nope-stale".to_string());
         app.welcome_default = Some(state);
-        app.new_project_from_welcome();
+        app.new_project_from_welcome(None);
 
         let file = app.project_file.expect("project file");
         assert_eq!(file.project.timeline.duration, 0.0);
@@ -41548,6 +41588,64 @@ mod tests {
         );
         assert!(file.project.media_library.items.is_empty());
         assert!(app.timeline_clips.is_empty());
+    }
+
+    #[test]
+    fn handle_welcome_action_customized_template_lands_customized_text_once() {
+        // T2982 (T2976 STOP-report follow-up): a customized
+        // welcome-template Use is intercepted in
+        // `handle_welcome_action`, its stashed spec threaded into
+        // `new_project_from_welcome` so `apply_template` builds
+        // from the customized spec INSTEAD of the builtin lookup.
+        // The slideshow's edited caption therefore lands in the
+        // created project exactly once (5 media placeholders +
+        // 1 text clip — a double-apply would double both), while
+        // the uncustomized id-only path keeps the authored caption.
+        let slideshow =
+            crate::templates::template_by_id("builtin-slideshow").expect("built-in slideshow");
+        let mut preview = crate::templates::TemplatePreviewState::new();
+        preview.open_for(slideshow);
+        preview
+            .placeholder_values
+            .insert("caption".to_string(), "Custom Caption".to_string());
+        let customized = preview.customized_spec(slideshow);
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.handle_welcome_action(welcome::WelcomeAction::UseTemplateCustomized(customized));
+
+        assert!(app.screen.is_editor());
+        let state = app.welcome_default.as_ref().expect("welcome default state");
+        assert_eq!(state.template_id.as_deref(), Some("builtin-slideshow"));
+        let file = app.project_file.as_ref().expect("created project file");
+        let texts = file
+            .project
+            .text_clips
+            .as_deref()
+            .expect("caption text clip");
+        assert_eq!(texts.len(), 1, "customized spec applied exactly once");
+        assert_eq!(texts[0].text, "Custom Caption");
+        assert_eq!(
+            file.project.timeline.tracks[0].clips.len(),
+            5,
+            "media placeholders not double-applied"
+        );
+
+        // Uncustomized path unchanged: the id-only action builds
+        // from the builtin lookup, authored caption included.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.handle_welcome_action(welcome::WelcomeAction::UseTemplate(
+            "builtin-slideshow".to_string(),
+        ));
+        assert!(app.screen.is_editor());
+        let file = app.project_file.as_ref().expect("created project file");
+        let texts = file
+            .project
+            .text_clips
+            .as_deref()
+            .expect("caption text clip");
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].text, "My Photo Album");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 5);
     }
 
     #[test]
