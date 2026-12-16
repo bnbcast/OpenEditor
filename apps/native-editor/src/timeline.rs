@@ -4228,10 +4228,13 @@ pub fn zoom_at_cursor_clamped(
 /// (i.e. clamped to [`MIN_PX_PER_SEC`]..=[`MAX_PX_PER_SEC`], returned
 /// as `f64` from the stored `f32` zoom).
 ///
-/// Unlike `crate::transport::TimelineViewState::zoom_to_fit` — a
+/// This is the sole live zoom-to-fit helper: the former
+/// `crate::transport::TimelineViewState::zoom_to_fit` twin — a
 /// stateful `f32` method on the transport view state with no padding
-/// concept, which delegates here would have to round-trip through —
-/// this is a pure `f64` helper for timeline callers. Sanitization:
+/// concept — was removed in T3010 as dead (0 prod callers). The live
+/// path is [`apply_zoom_to_fit`] here, called from the app's
+/// `apply_timeline_zoom_to_fit`; unlike that twin, this is a pure
+/// `f64` helper for timeline callers. Sanitization:
 /// a non-finite or non-positive `duration_sec` or
 /// `viewport_width_px`, a non-finite or negative `padding_px`, or
 /// padding that consumes the whole viewport (`padding_px >=

@@ -35030,11 +35030,13 @@ impl NativeEditorApp {
             // T2939 (web `timeline.fitTimeline`): editor only — the
             // fit needs the timeline header's panel width, which
             // only exists later this frame in `editor_ui`, so latch
-            // the request for `apply_pending_timeline_fit` there
-            // (the `transport::TimelineViewState::zoom_to_fit` unwired
-            // state the T2888 audit flagged; the timeline-state twin
-            // `timeline::apply_zoom_to_fit` is what the header Fit
-            // button already calls).
+            // the request for `apply_pending_timeline_fit` there.
+            // Live path (T3010 removed the dead
+            // `transport::TimelineViewState::zoom_to_fit` twin the
+            // T2888 audit flagged as unwired):
+            // `timeline::apply_zoom_to_fit`, via this app's
+            // `apply_timeline_zoom_to_fit`, is what the header Fit
+            // button already calls.
             Some(AppShortcut::FitTimeline) => {
                 if self.screen.is_editor() {
                     self.pending_timeline_fit = true;
