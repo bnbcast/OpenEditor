@@ -31821,6 +31821,12 @@ impl NativeEditorApp {
             self.inspector_multi_seed =
                 multi_views.as_ref().map(|_| (multi_indices.clone(), props.clone()));
             let multi_active = multi_views.is_some();
+            // T2928: seed loudness target from persisted settings
+            // (inspector seed is clip-only default −14).
+            if let Some(loud) = props.loudness.as_mut() {
+                loud.target_lufs =
+                    crate::settings::effective_loudness_target_lufs(&self.settings);
+            }
             self.inspector_props = Some(props);
             self.inspector_synced_to = Some(idx);
             self.inspector_seeded_for = identity;
@@ -34730,6 +34736,18 @@ impl NativeEditorApp {
                 });
             if inspector_before != self.inspector_props {
                 self.apply_inspector_to_model_clip();
+                // T2928: persist loudness target edits to settings.
+                let edited_target = self
+                    .inspector_props
+                    .as_ref()
+                    .and_then(|p| p.loudness.as_ref())
+                    .map(|loud| inspector::clamp_target_lufs(loud.target_lufs));
+                if let Some(target) = edited_target {
+                    if crate::settings::effective_loudness_target_lufs(&self.settings) != target {
+                        self.settings.set_loudness_target_lufs(Some(target));
+                        let _ = self.settings.save();
+                    }
+                }
             }
             // T2586: Loudness Measure-button request, consumed
             // post-render at this snapshot-compare site (the

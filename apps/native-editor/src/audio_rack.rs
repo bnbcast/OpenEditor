@@ -1105,7 +1105,7 @@ const PHASER_PARAMS: &[RackParamSpec] = &[
     RackParamSpec::new("mix", "Mix", 0.0, 1.0, 0.01, 0.5, ""),
 ];
 const DISTORTION_PARAMS: &[RackParamSpec] = &[
-    RackParamSpec::new_options("mode", "Mode", 0.0, 2.0, 1.0, 0.0, "", &DISTORTION_MODES[..]),
+    RackParamSpec::new_options("mode", "Mode", 0.0, 2.0, 1.0, 0.0, "", &DISTORTION_MODES),
     RackParamSpec::new("drive", "Drive", 0.0, 40.0, 0.5, 12.0, "dB"),
     RackParamSpec::new("tone", "Tone", 500.0, 20000.0, 10.0, 12000.0, "Hz"),
     RackParamSpec::new("level", "Output", -24.0, 12.0, 0.5, -6.0, "dB"),
@@ -1120,7 +1120,7 @@ const INVERT_POLARITY_PARAMS: &[RackParamSpec] = &[
     RackParamSpec::new_toggle("right", "Right", 0.0, 1.0, 1.0, 1.0, ""),
 ];
 const CHANNEL_MAP_PARAMS: &[RackParamSpec] = &[RackParamSpec::new_options(
-    "mode", "Mode", 0.0, 4.0, 1.0, 0.0, "", &CHANNEL_MAP_MODES[..],
+    "mode", "Mode", 0.0, 4.0, 1.0, 0.0, "", &CHANNEL_MAP_MODES,
 )];
 
 /// The numeric param spec table for `kind`, in web definition order:
@@ -2688,11 +2688,12 @@ pub fn render_audio_rack_effect_params(ui: &mut Ui, effect: &mut AudioRackEffect
                     TextEdit::singleline(&mut text)
                         .hint_text("track:<id> or bus:<id>"),
                 );
+                let changed = response.changed();
                 response.on_hover_text(
                     "Sidechain key source — detects on that track/bus \
                      instead of its own signal (empty = unkeyed)",
                 );
-                if response.changed() {
+                if changed {
                     effect.set_param_text(KEY_SOURCE_PARAM, &text);
                 }
             });
@@ -2763,8 +2764,9 @@ pub fn render_rack_param_control(
                 .speed(spec.step)
                 .suffix(spec.unit),
         );
+        let changed = response.changed();
         response.on_hover_text(format!("{} ({})", spec.key, effect.kind));
-        if response.changed() {
+        if changed {
             effect.set_param_f64(spec, value);
         }
     });
