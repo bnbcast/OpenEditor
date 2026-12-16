@@ -11620,6 +11620,7 @@ const AI_CHAT_MANUAL_SEND_REFUSED_MESSAGE: &str =
 /// draft, Regenerate only truncates — so neither sends anything and
 /// Manual mode has nothing to refuse there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // FillDraft/RegenerateTruncate exercised by tests; prod spawns only BackendSend
 enum AiChatGateAction {
     /// Spawn the worker backend send for the pending draft.
     BackendSend,
@@ -24623,10 +24624,13 @@ impl NativeEditorApp {
                 // captions-window pass (measured-word attach, queued
                 // style cards) single-sited and exactly-once.
                 // The captions selection is cleared (it indexed the old
-                // cue list and would be stale). Empty/invalid-only
-                // segments generate no cues, so captions, the selection,
-                // and `status_line` are all left untouched and the
-                // transcript panel's existing message path (which
+                // cue list and would be stale), and — T3021 (T3015
+                // STOP-3) — the track filter is reset to `None` so the
+                // untagged new cues are not hidden under it (see the
+                // `Ok` arm below). Empty/invalid-only segments
+                // generate no cues, so captions, the selection, the
+                // track filter, and `status_line` are all left untouched,
+                // and the transcript panel's existing message path (which
                 // `apply_transcription` leaves alone when nothing was
                 // added) is preserved verbatim.
                 //
@@ -24663,6 +24667,19 @@ impl NativeEditorApp {
                         })
                         .collect();
                     self.captions_panel.selected = None;
+                    // T3021 (T3015 STOP-3): the generated cues above
+                    // are untagged (`CaptionCueView::new`:
+                    // `caption_track_id: None`, the default track), so
+                    // a track filter retained across this REPLACE
+                    // would hide every new cue from the panel
+                    // (`display_cue_indices` only matches a non-empty
+                    // filter against that exact track id). Reset it
+                    // to `None` (all tracks) as the new cues land.
+                    // One-shot here, no latch: a filter set manually
+                    // afterwards is unaffected, and
+                    // `clear_track_filter` never sets `changed` on its
+                    // own — the flag below is for the cue REPLACE.
+                    self.captions_panel.clear_track_filter();
                     self.captions_panel.changed = true;
                     // T2986: a re-transcription replaces the source
                     // cues wholesale (the direct apply below truncates
@@ -52069,6 +52086,136 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].segment.text, "hello");
         assert_eq!(pending[0].words, vec![("hello".to_string(), 1.0, 2.0)]);
+    }
+
+    #[test]
+    fn poll_transcribe_clears_track_filter_so_new_untagged_cues_show() {
+        // T3021 (T3015 STOP-3): generated cues are untagged
+        // (`CaptionCueView::new` leaves `caption_track_id: None`), so
+        // a track filter retained across the REPLACE in
+        // `poll_transcribe` would hide every new cue from the panel
+        // (`display_cue_indices` matches a non-empty filter only
+        // against that exact track id). Landing new cues therefore
+        // resets the filter to `None`; a filter set manually
+        // afterwards is unaffected by the clear (and by a later
+        // empty completion, which generates no cues).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let mut seeded = crate::captions::CaptionCueView::new(9.0, 10.0, "hola", None);
+        seeded.caption_track_id = Some("es".to_string());
+        app.captions_panel.cues = vec![seeded];
+        app.captions_panel.set_track_filter(Some("es"));
+        assert_eq!(
+            app.captions_panel.sanitized_track_filter().as_deref(),
+            Some("es")
+        );
+        assert_eq!(app.captions_panel.display_cue_indices(), vec![0]);
+
+        fn send_poll(
+            app: &mut NativeEditorApp,
+            payload: Vec<crate::whisper_sidecar::SegmentWithWords>,
+        ) {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<
+                Vec<crate::whisper_sidecar::SegmentWithWords>,
+                crate::transcript::TranscribeError,
+            >>();
+            tx.send(Ok(payload)).expect("send result");
+            app.transcribe_rx = Some(rx);
+            app.transcript_panel.transcribe_pending = true;
+            app.poll_transcribe(&egui::Context::default());
+        }
+        let entry = |start: f64, end: f64, text: &str| {
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(start, end, text, None)
+                    .expect("valid segment"),
+                vec![(text.to_string(), start, end)],
+            )
+        };
+
+        send_poll(
+            &mut app,
+            vec![entry(1.0, 2.0, "hello"), entry(2.0, 3.0, "world")],
+        );
+        assert!(!app.transcript_panel.transcribe_pending);
+        assert_eq!(
+            app.captions_panel.track_filter, None,
+            "filter reset when new cues land"
+        );
+        assert_eq!(app.captions_panel.sanitized_track_filter(), None);
+        assert_eq!(app.captions_panel.cues.len(), 2);
+        assert!(
+            app.captions_panel
+                .cues
+                .iter()
+                .all(|cue| cue.caption_track_id.is_none()),
+            "generated cues stay untagged"
+        );
+        // The panel shows the new cues: every index is displayed.
+        assert_eq!(app.captions_panel.display_cue_indices(), vec![0, 1]);
+        assert_eq!(app.captions_panel.display_cues().len(), 2);
+        assert_eq!(app.captions_panel.display_cues()[0].text, "hello");
+
+        // A filter set manually afterwards sticks (the clear is
+        // one-shot at landing, not a latch) — and hides the
+        // untagged cues again, i.e. filtering still works.
+        app.captions_panel.set_track_filter(Some("es"));
+        assert_eq!(
+            app.captions_panel.track_filter,
+            Some("es".to_string()),
+            "manual filter set afterwards is unaffected"
+        );
+        assert!(app.captions_panel.display_cue_indices().is_empty());
+
+        // A later empty completion generates no cues, so it leaves
+        // the manually set filter (and the cues) untouched.
+        send_poll(&mut app, vec![]);
+        assert_eq!(
+            app.captions_panel.track_filter,
+            Some("es".to_string()),
+            "empty completion must not clear the manual filter"
+        );
+        assert_eq!(app.captions_panel.cues.len(), 2);
+    }
+
+    #[test]
+    fn rebuild_from_project_resets_captions_track_filter() {
+        // T3021 (T3015 STOP-3) pin: `rebuild_from_project` replaces
+        // the panel wholesale — `CaptionsPanelState::default()` at
+        // the reset, then `from_model` (whose `track_filter` is
+        // `sanitize(None) == None`) when a typed project is present
+        // — so a filter picked in the replaced project never leaks
+        // into the new one. Both shapes pinned.
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let mut seeded = crate::captions::CaptionCueView::new(1.0, 2.0, "hola", None);
+        seeded.caption_track_id = Some("es".to_string());
+        file.project.timeline.subtitles.push(seeded.to_model());
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.set_track_filter(Some("es"));
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(
+            app.captions_panel.track_filter, None,
+            "typed-project rebuild resets the filter (from_model seed)"
+        );
+        assert_eq!(app.captions_panel.sanitized_track_filter(), None);
+        assert_eq!(app.captions_panel.cues.len(), 1, "model cue seeded");
+        assert_eq!(
+            app.captions_panel.display_cue_indices(),
+            vec![0],
+            "seeded cue shows under the reset filter"
+        );
+
+        // No typed project: the `default()` reset alone stands.
+        app.project_file = None;
+        app.captions_panel.set_track_filter(Some("es"));
+        app.rebuild_from_project();
+        assert_eq!(
+            app.captions_panel.track_filter, None,
+            "no-project rebuild resets the filter (default seed)"
+        );
+        assert!(app.captions_panel.cues.is_empty());
     }
 
     #[test]
