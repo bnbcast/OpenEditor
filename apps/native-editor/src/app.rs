@@ -3808,6 +3808,44 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
     }
 }
 
+/// Caption cues for one export track pick (T3018): views for
+/// `project_file.project.timeline.subtitles` filtered by
+/// `track_filter` via
+/// [`crate::captions::views_from_model_for_caption_track`]
+/// ([`crate::captions::pick_caption_track`] semantics, T3011):
+/// `None`/`Some("")` keeps every subtitle — exactly
+/// [`crate::captions::views_from_model`] (legacy byte-identical);
+/// a non-empty `Some(id)` keeps only that track's subtitles.
+/// `project_file: None` yields empty (the call sites' former
+/// `unwrap_or_default`). Hidden cues are KEPT here: the burn-in
+/// gate (`all(hidden)`) and the ASS/SEI builders apply their own
+/// hidden rules downstream, on the filtered vec.
+///
+/// `track_filter` is the caller's already-sanitized
+/// `CaptionsPanelState::sanitized_track_filter()` value: the
+/// panel choice lives in panel state only (the T3015 selector),
+/// is deliberately not persisted into export settings this
+/// slice, and is re-read live at each derivation site — at
+/// export start the picked cues freeze into the plan
+/// (`BurnInPlan` carries them verbatim; `write_ass_in` does not
+/// re-derive by track), while the queue drain re-derives from
+/// the then-current filter (documented divergence, consistent
+/// with the drain's existing live cues/style re-derivation).
+/// Pure.
+fn export_caption_cues_for_track(
+    project_file: Option<&model::ProjectFile>,
+    track_filter: Option<&str>,
+) -> Vec<crate::captions::CaptionCueView> {
+    project_file
+        .map(|file| {
+            crate::captions::views_from_model_for_caption_track(
+                &file.project.timeline.subtitles,
+                track_filter,
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Channel preset stamped on a newly imported media item (T2315,
 /// MIGRATION 3.11.2): mirrors the web media-import rule
 /// (`apps/web/src/stores/project/media-slice.ts` — a mono/stereo
@@ -25151,27 +25189,26 @@ impl NativeEditorApp {
         // the extractor's exact cue derivation in
         // `export::run_native_export_with_options`
         // (`timeline.subtitles` -> `CaptionCueView::from_model` ->
-        // `caption_frame_schedule` at `settings.fps`) -- and attach
+        // `caption_frame_schedule_for_caption_track` at
+        // `settings.fps`; T3018: picked to the panel's live
+        // `track_filter` -- `None` is the legacy all-cues
+        // `caption_frame_schedule`, byte-identical; picking the
+        // already-picked vec again inside the schedule builder
+        // is idempotent) -- and attach
         // it to the plan before enqueue. A builder error or an
-        // empty schedule (nothing to embed) fails exactly like the
-        // settings gate above: dialog result + status line, nothing
-        // enqueued or spawned.
+        // empty schedule (nothing to embed on the picked track)
+        // fails exactly like the settings gate above: dialog
+        // result + status line, nothing enqueued or spawned.
         if self.export_dialog.settings.sei_embed {
-            let cues: Vec<crate::captions::CaptionCueView> = self
-                .project_file
-                .as_ref()
-                .map(|f| {
-                    f.project
-                        .timeline
-                        .subtitles
-                        .iter()
-                        .map(crate::captions::CaptionCueView::from_model)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let schedule = crate::captions::caption_frame_schedule(
+            let track_filter = self.captions_panel.sanitized_track_filter();
+            let cues = export_caption_cues_for_track(
+                self.project_file.as_ref(),
+                track_filter.as_deref(),
+            );
+            let schedule = crate::captions::caption_frame_schedule_for_caption_track(
                 &cues,
                 self.export_dialog.settings.fps,
+                track_filter.as_deref(),
             );
             let schedule = match schedule {
                 Ok(schedule) if !schedule.is_empty() => schedule,
@@ -25198,19 +25235,20 @@ impl NativeEditorApp {
         // stays dormant: the toggle is dialog-state-only and not
         // persisted in job settings, so it cannot be recovered
         // there.
+        // T3018: cues are pre-picked to the panel's live
+        // `track_filter` (sanitized on read; `None` = legacy
+        // all-cues, byte-identical) and frozen verbatim into
+        // `BurnInPlan` -- neither the carrier nor `write_ass_in`
+        // re-derives by track. The gate below runs on the FILTERED
+        // cues, hidden included: a pick whose visible cues are all
+        // filtered out (or every picked cue is hidden) fails by
+        // the same named refusal.
         if self.export_dialog.burn_in_captions {
-            let cues: Vec<crate::captions::CaptionCueView> = self
-                .project_file
-                .as_ref()
-                .map(|f| {
-                    f.project
-                        .timeline
-                        .subtitles
-                        .iter()
-                        .map(crate::captions::CaptionCueView::from_model)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let track_filter = self.captions_panel.sanitized_track_filter();
+            let cues = export_caption_cues_for_track(
+                self.project_file.as_ref(),
+                track_filter.as_deref(),
+            );
             // T2983: hidden cues never burn in — all-hidden (or
             // empty) tracks fail the pre-enqueue gate by name.
             if cues.iter().all(|cue| cue.hidden) {
@@ -25853,21 +25891,24 @@ impl NativeEditorApp {
         // plan. A builder error or an empty schedule leaves the job
         // `Queued` (never claimed) under the needs-re-export status
         // line, exactly like the settings/extractor no-starts above.
+        // T3018: the pick re-derives from the panel's CURRENT
+        // `track_filter` (sanitized on read; `None` = legacy
+        // all-cues, byte-identical) -- the documented drain
+        // divergence, consistent with the drain's live cues/style
+        // re-derivation: the filter is not persisted in job
+        // settings, so a queued job enqueued under one filter can
+        // drain under another.
         if next_settings.sei_embed {
-            let cues: Vec<crate::captions::CaptionCueView> = self
-                .project_file
-                .as_ref()
-                .map(|f| {
-                    f.project
-                        .timeline
-                        .subtitles
-                        .iter()
-                        .map(crate::captions::CaptionCueView::from_model)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let schedule =
-                crate::captions::caption_frame_schedule(&cues, next_settings.fps);
+            let track_filter = self.captions_panel.sanitized_track_filter();
+            let cues = export_caption_cues_for_track(
+                self.project_file.as_ref(),
+                track_filter.as_deref(),
+            );
+            let schedule = crate::captions::caption_frame_schedule_for_caption_track(
+                &cues,
+                next_settings.fps,
+                track_filter.as_deref(),
+            );
             let schedule = match schedule {
                 Ok(schedule) if !schedule.is_empty() => schedule,
                 Ok(_) => {
@@ -25888,19 +25929,21 @@ impl NativeEditorApp {
         // T2569: queued re-export re-attaches burn-in from the
         // persisted settings flag (mirrors the sei drain gate:
         // empty cues leave the job Queued, never claimed).
+        // T3018: cues re-derive from the panel's CURRENT
+        // `track_filter` (sanitized on read; `None` = legacy
+        // all-cues, byte-identical) and freeze verbatim into
+        // `BurnInPlan` -- the documented drain divergence (live
+        // panel state, like the cues/style re-derived here and in
+        // the start twin; the filter is not persisted in job
+        // settings). The gate below runs on the FILTERED cues:
+        // a pick with no visible cue leaves the job `Queued`
+        // under the same named refusal.
         if next_settings.burn_in_captions {
-            let cues: Vec<crate::captions::CaptionCueView> = self
-                .project_file
-                .as_ref()
-                .map(|f| {
-                    f.project
-                        .timeline
-                        .subtitles
-                        .iter()
-                        .map(crate::captions::CaptionCueView::from_model)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let track_filter = self.captions_panel.sanitized_track_filter();
+            let cues = export_caption_cues_for_track(
+                self.project_file.as_ref(),
+                track_filter.as_deref(),
+            );
             // T2983: hidden cues never burn in — all-hidden (or
             // empty) tracks fail the pre-enqueue gate by name.
             if cues.iter().all(|cue| cue.hidden) {
@@ -61745,20 +61788,22 @@ mod tests {
             .push(crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model());
         app.export_dialog.settings.sei_embed = true;
         app.export_dialog.settings.fps = 29.97;
-        let cues: Vec<crate::captions::CaptionCueView> = app
-            .project_file
-            .as_ref()
-            .expect("typed project")
-            .project
-            .timeline
-            .subtitles
-            .iter()
-            .map(crate::captions::CaptionCueView::from_model)
-            .collect();
+        // T3018: mirror the start site's derivation -- the shared
+        // pure fn on the sanitized panel filter (default `None`
+        // here, the legacy all-cues path) into the per-track
+        // schedule builder.
+        let cues = export_caption_cues_for_track(
+            app.project_file.as_ref(),
+            app.captions_panel.sanitized_track_filter().as_deref(),
+        );
         assert!(
-            !crate::captions::caption_frame_schedule(&cues, 29.97)
-                .expect("fixture schedule builds")
-                .is_empty(),
+            !crate::captions::caption_frame_schedule_for_caption_track(
+                &cues,
+                29.97,
+                app.captions_panel.sanitized_track_filter().as_deref(),
+            )
+            .expect("fixture schedule builds")
+            .is_empty(),
             "fixture subtitle yields a non-empty SEI schedule"
         );
 
@@ -61898,6 +61943,212 @@ mod tests {
         app.start_export();
 
         let job_id = app.export_job_id.expect("burn-in native job claimed");
+        assert!(
+            app.status_line.contains(", captions burned in"),
+            "start status carries the burn-in clause: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "single enqueue on the burn-in path");
+            assert!(queue.get(job_id).is_some(), "claimed job in queue");
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn export_caption_cues_for_track_table_none_empty_and_picked() {
+        // T3018: the shared start/drain derivation. `None` and
+        // `Some("")` are the legacy all-cues path -- byte-identical
+        // vec to `views_from_model` over the same subtitles
+        // (contents and counts); a non-empty `Some(id)` keeps only
+        // that track, hidden cues included (the burn-in gate and
+        // the builders apply their hidden rules downstream, on
+        // this filtered vec); an unknown id picks nothing; no
+        // project picks nothing under any filter.
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let tagged = |start: f64, text: &str, track: Option<&str>, hidden: bool| {
+            let mut cue =
+                crate::captions::CaptionCueView::new(start, start + 2.0, text, None);
+            cue.caption_track_id = track.map(str::to_string);
+            cue.hidden = hidden;
+            cue.to_model()
+        };
+        file.project.timeline.subtitles = vec![
+            tagged(1.0, "untagged", None, false),
+            tagged(3.0, "hola", Some("es"), false),
+            tagged(5.0, "empty-tagged", Some(""), false),
+            tagged(7.0, "hidden es", Some("es"), true),
+            tagged(9.0, "hello", Some("en"), false),
+        ];
+        let texts = |filter: Option<&str>| -> Vec<String> {
+            export_caption_cues_for_track(Some(&file), filter)
+                .iter()
+                .map(|cue| cue.text.clone())
+                .collect()
+        };
+        let legacy =
+            crate::captions::views_from_model(&file.project.timeline.subtitles);
+        assert_eq!(legacy.len(), 5);
+        for filter in [None, Some("")] {
+            let cues = export_caption_cues_for_track(Some(&file), filter);
+            assert_eq!(
+                cues, legacy,
+                "legacy filter {filter:?} is byte-identical to views_from_model"
+            );
+            assert_eq!(cues.len(), 5, "legacy filter {filter:?} count");
+        }
+        assert_eq!(
+            texts(None),
+            ["untagged", "hola", "empty-tagged", "hidden es", "hello"]
+        );
+        assert_eq!(
+            texts(Some("es")),
+            ["hola", "hidden es"],
+            "picked track keeps its hidden cue for the downstream hidden rules"
+        );
+        assert_eq!(texts(Some("en")), ["hello"]);
+        assert!(
+            texts(Some("fr")).is_empty(),
+            "unknown track picks nothing"
+        );
+        assert!(
+            export_caption_cues_for_track(None, Some("es")).is_empty(),
+            "no project picks nothing"
+        );
+        assert!(
+            export_caption_cues_for_track(None, None).is_empty(),
+            "no project under the legacy filter picks nothing"
+        );
+    }
+
+    #[test]
+    fn start_native_export_burn_in_track_filter_hidden_only_gates_before_enqueue() {
+        // T3018: the burn-in gate runs on the FILTERED cues -- a
+        // visible untagged cue does not rescue a selected `es`
+        // track whose only cue is hidden (visible-filtered empty
+        // -> the same named refusal, nothing enqueued).
+        let (mut app, queue_dir) =
+            native_start_effects_app("burnin-es-hidden", Vec::new());
+        {
+            let subtitles = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .subtitles;
+            subtitles.push(
+                crate::captions::CaptionCueView::new(1.0, 3.0, "hello", None).to_model(),
+            );
+            let mut hidden_es =
+                crate::captions::CaptionCueView::new(3.0, 5.0, "hola", None);
+            hidden_es.caption_track_id = Some("es".to_string());
+            hidden_es.hidden = true;
+            subtitles.push(hidden_es.to_model());
+        }
+        app.captions_panel.set_track_filter(Some("es"));
+        app.export_dialog.burn_in_captions = true;
+
+        app.start_export();
+
+        let expected = "The caption track has no captions to burn in.";
+        assert_eq!(app.export_job_id, None, "no job claimed on the burn-in gate");
+        assert!(app.export_handle.is_none());
+        assert!(app.export_runner.is_none());
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert_eq!(message, expected),
+            other => panic!("expected burn-in gate dialog failure, got {other:?}"),
+        }
+        assert_eq!(app.status_line, format!("Export failed: {expected}"));
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 0, "burn-in gate enqueues nothing");
+        }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_sei_embed_track_filter_without_cues_gates_before_enqueue() {
+        // T3018: the SEI schedule picks the panel track first --
+        // a visible untagged cue contributes nothing under an
+        // `es` filter, so the schedule is empty and the named
+        // gate fires (nothing enqueued).
+        let (mut app, queue_dir) =
+            native_start_effects_app("sei-es-empty", Vec::new());
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(crate::captions::CaptionCueView::new(1.0, 3.0, "hello", None).to_model());
+        app.captions_panel.set_track_filter(Some("es"));
+        app.export_dialog.settings.sei_embed = true;
+        app.export_dialog.settings.fps = 29.97;
+
+        app.start_export();
+
+        let expected = "The caption track has no CEA-608 data to embed.";
+        assert_eq!(app.export_job_id, None, "no job claimed on the sei gate");
+        assert!(app.export_handle.is_none());
+        assert!(app.export_runner.is_none());
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert_eq!(message, expected),
+            other => panic!("expected sei gate dialog failure, got {other:?}"),
+        }
+        assert_eq!(app.status_line, format!("Export failed: {expected}"));
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 0, "sei gate enqueues nothing");
+        }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_burn_in_track_filter_visible_track_claims_native_job() {
+        // T3018 happy path: the panel filter is assigned directly
+        // with edge whitespace (bypassing the setter) -- the
+        // start site sanitizes on read, so `Some("  es  ")` still
+        // picks the visible `es` cue past the gate and the job
+        // claims with the burn-in status clause (plan consumed
+        // by the worker, as in the unfiltered burn-in test).
+        let (mut app, queue_dir) = native_start_effects_app("burnin-es", Vec::new());
+        {
+            let subtitles = &mut app
+                .project_file
+                .as_mut()
+                .expect("typed project")
+                .project
+                .timeline
+                .subtitles;
+            subtitles.push(
+                crate::captions::CaptionCueView::new(1.0, 3.0, "hello", None).to_model(),
+            );
+            let mut visible_es =
+                crate::captions::CaptionCueView::new(3.0, 5.0, "hola", None);
+            visible_es.caption_track_id = Some("es".to_string());
+            subtitles.push(visible_es.to_model());
+        }
+        app.captions_panel.track_filter = Some("  es  ".to_string());
+        app.export_dialog.burn_in_captions = true;
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("filtered burn-in native job claimed");
         assert!(
             app.status_line.contains(", captions burned in"),
             "start status carries the burn-in clause: {}",
@@ -62343,6 +62594,84 @@ mod tests {
             queue.get(second_id).expect("second job").state,
             crate::export_queue::JobState::Queued,
             "sei-gated queued job left queued, never orphan-claimed"
+        );
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn poll_export_job_drain_burn_in_track_filter_without_visible_cues_leaves_job_queued() {
+        // T3018 drain gate + documented divergence: the queued
+        // re-export re-derives burn-in cues from the panel's
+        // CURRENT `track_filter`, not from any filter frozen at
+        // enqueue time (the filter is not persisted in job
+        // settings). With `es` selected and only a visible
+        // untagged cue present, the filtered pick has no visible
+        // cue, so the job stays `Queued` under the same named
+        // refusal the start gate uses. The typed project is
+        // eligible (one bogus-source clip, as in the drain SEI
+        // gate above) so extraction succeeds and the burn-in
+        // gate is the failure that fires.
+        let (mut app, queue_dir, _first_id, second_id) =
+            drain_test_app("burnin-es-drain", true);
+        {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let second = queue
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == second_id)
+                .expect("second job enqueued");
+            second.settings.burn_in_captions = true;
+        }
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let pool_item =
+                media_pool::MediaItem::new("openreel-t3018-no-such-source.mp4");
+            let mut media_item =
+                model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+            media_item.metadata.has_audio = Some(false);
+            file.project.media_library.items.push(media_item);
+            file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+                "clip-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "clip one".to_string(),
+                0.0,
+                4.0,
+            ));
+            file.project.timeline.subtitles.push(
+                crate::captions::CaptionCueView::new(1.0, 3.0, "hello", None).to_model(),
+            );
+        }
+        app.captions_panel.set_track_filter(Some("es"));
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.status_line.contains("needs re-export") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.status_line.contains(&format!(
+                "Queued export {second_id} needs re-export: \
+                 The caption track has no captions to burn in."
+            )),
+            "burn-in gate named on the queued job: {}",
+            app.status_line
+        );
+        assert_eq!(app.export_job_id, None, "burn-in-gated job never claimed");
+        let queue = app
+            .export_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            queue.get(second_id).expect("second job").state,
+            crate::export_queue::JobState::Queued,
+            "burn-in-gated queued job left queued, never orphan-claimed"
         );
         drop(queue);
         let _ = std::fs::remove_dir_all(&queue_dir);
