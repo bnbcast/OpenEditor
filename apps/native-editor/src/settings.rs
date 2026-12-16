@@ -38,7 +38,9 @@
 //! T2448 `"Browse…"` key), plus the
 //! T1755 keys (`"Autosave interval (s)"`, `"Audio output device"`,
 //! `"Default audio channels"`, `"System default"`, `"Use file"`),
-//! plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`), the
+//! plus the T3007 loudness keys (`"Loudness"`, `"Loudness target"`,
+//! `"Custom loudness target"`; `"System default"` is reused from
+//! T1755), plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`), the
 //! T2322 `"Require confirmation for mutating MCP tools"` key, and
 //! the T2323 font keys (`"Fonts"`, `"Install font…"`,
 //! `"User fonts folder"`).
@@ -248,6 +250,51 @@ pub const MAX_LOUDNESS_TARGET_LUFS: f64 = -5.0;
 /// [`effective_loudness_target_lufs`] — not a stored value: the
 /// field itself defaults to `None`.
 pub const DEFAULT_LOUDNESS_TARGET_LUFS: f64 = -14.0;
+
+/// One loudness-target preset offered by the settings window's
+/// loudness combo (T3007): mirrors
+/// `inspector::LoudnessTargetPreset` /
+/// `inspector::LOUDNESS_TARGET_PRESETS` (T2582: the web clip
+/// inspector's `-14` streaming / `-16` podcast / `-23` broadcast
+/// presets); duplicated here so this module stays independent of
+/// the inspector module (as with [`MIN_LOUDNESS_TARGET_LUFS`] /
+/// [`MAX_LOUDNESS_TARGET_LUFS`] / [`DEFAULT_LOUDNESS_TARGET_LUFS`]
+/// above), with a test pinning the equality so the copy cannot
+/// drift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnessTargetPresetOption {
+    /// Stable preset id (`"streaming"` / `"podcast"` / `"broadcast"`).
+    pub id: &'static str,
+    /// Combo-box label, e.g. `"-14 LUFS · streaming"`.
+    pub label: &'static str,
+    /// Integrated-loudness target in LUFS.
+    pub target_lufs: f64,
+}
+
+/// Loudness target presets offered by the settings window's
+/// loudness combo (T3007), in web order: `-14` streaming, `-16`
+/// podcast, `-23` broadcast (see [`LoudnessTargetPresetOption`]).
+/// Picking one stores `Some(target_lufs)` via
+/// [`Settings::set_loudness_target_lufs`] — including `-14`, which
+/// is an explicit pin distinct from the untouched `None` (see
+/// [`loudness_target_combo_label`]).
+pub const LOUDNESS_TARGET_PRESET_OPTIONS: &[LoudnessTargetPresetOption] = &[
+    LoudnessTargetPresetOption {
+        id: "streaming",
+        label: "-14 LUFS · streaming",
+        target_lufs: -14.0,
+    },
+    LoudnessTargetPresetOption {
+        id: "podcast",
+        label: "-16 LUFS · podcast",
+        target_lufs: -16.0,
+    },
+    LoudnessTargetPresetOption {
+        id: "broadcast",
+        label: "-23 LUFS · broadcast",
+        target_lufs: -23.0,
+    },
+];
 
 /// Default persisted window width, pixels. Matches the `1440.0`
 /// fallback inner size in the `app.rs` desktop viewport builders
@@ -676,7 +723,10 @@ pub struct Settings {
     /// [`effective_loudness_target_lufs`]), and an inspector target
     /// edit writes it back here via
     /// [`Settings::set_loudness_target_lufs`] + [`Settings::save`]
-    /// (integrator hunk; the settings window does not edit it).
+    /// (integrator hunk). The settings window's Audio-tab Loudness
+    /// rows edit it the same way (T3007 — a preset/custom pick
+    /// stores `Some(..)`, the System-default entry stores `None`;
+    /// see `show_settings_window`).
     /// `None` (the default, and the missing-field value for older
     /// settings JSON -> `#[serde(default)]`, like sibling
     /// `Option` fields) means no preference saved yet: downstream
@@ -1580,6 +1630,77 @@ pub fn effective_loudness_target_lufs(settings: &Settings) -> f64 {
     }
 }
 
+/// Label of the settings window loudness combo's System-default
+/// entry (T3007): `"System default"` (the T1755 translated key)
+/// plus the downstream default built from
+/// [`DEFAULT_LOUDNESS_TARGET_LUFS`], e.g. `"System default (-14
+/// LUFS)"`. Built from the const (never a hardcoded `-14`) so the
+/// label stays honest if the default ever moves. Shared by
+/// [`loudness_target_combo_label`] and the combo's first entry in
+/// `show_settings_window`.
+fn loudness_system_default_label(translate: &dyn Fn(&str) -> String) -> String {
+    format!(
+        "{} ({:.0} LUFS)",
+        translate("System default"),
+        DEFAULT_LOUDNESS_TARGET_LUFS
+    )
+}
+
+/// Closed-combo label for the settings window's loudness target
+/// (T3007), honest about the stored representation rather than
+/// only the effective value:
+///
+/// - `None` (untouched — no preference saved yet) ->
+///   [`loudness_system_default_label`] (`"System default (-14
+///   LUFS)"`): the `-14` is *followed*, not pinned.
+/// - `Some(v)` finite matching a preset in
+///   [`LOUDNESS_TARGET_PRESET_OPTIONS`] (compared after clamping
+///   to [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`],
+///   the [`effective_loudness_target_lufs`] re-clamp) -> that
+///   preset's label via `translate`. In particular an explicit
+///   `Some(-14.0)` reads `"-14 LUFS · streaming"`, **not** the
+///   System-default label, even though both resolve to `-14`
+///   downstream today: picking the streaming preset in the window
+///   stores `Some(-14.0)` (explicit user intent pins the value;
+///   the System-default entry is the way back to `None`), whereas
+///   leaving the setting untouched keeps `None`. Prefer explicit
+///   `Some` for user intent, except untouched.
+/// - `Some(v)` finite non-preset -> `"{clamped:.1} LUFS (custom)"`
+///   (raw literal, mirroring the inspector's
+///   `loudness_target_label` custom fallback; there is no
+///   persisted custom flag in [`Settings`] as there is in the
+///   inspector's `LoudnessProps`, so custom is shown from the
+///   value itself).
+/// - `Some(non-finite)` (reachable only by direct assignment
+///   bypassing the setter / [`Settings::sanitize_all`], which
+///   clears it to `None` on load) -> the effective fallback value
+///   with the same `(custom)` wording, `"-14.0 LUFS (custom)"`:
+///   a stored `Some` never reads as the System-default label.
+///
+/// Pure: `settings` is not mutated, so a no-input frame leaves
+/// even a programmatically assigned out-of-range/non-finite
+/// stored value untouched (the window only writes through
+/// [`Settings::set_loudness_target_lufs`] on an actual pick/drag).
+pub fn loudness_target_combo_label(
+    settings: &Settings,
+    translate: &dyn Fn(&str) -> String,
+) -> String {
+    match settings.loudness_target_lufs {
+        None => loudness_system_default_label(translate),
+        Some(value) if value.is_finite() => {
+            let clamped = value.clamp(MIN_LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TARGET_LUFS);
+            match LOUDNESS_TARGET_PRESET_OPTIONS
+                .iter()
+                .find(|preset| preset.target_lufs == clamped)
+            {
+                Some(preset) => translate(preset.label),
+                None => format!("{clamped:.1} LUFS (custom)"),
+            }
+        }
+        Some(_) => format!("{:.1} LUFS (custom)", DEFAULT_LOUDNESS_TARGET_LUFS),
+    }
+}
+
 /// Clamp a persisted window width to
 /// [`MIN_WINDOW_WIDTH`]..=[`MAX_WINDOW_WIDTH`]; non-finite ->
 /// [`DEFAULT_WINDOW_WIDTH`]. Unlike the voiceover countdown (where
@@ -2127,9 +2248,10 @@ pub fn apply_theme(ctx: &egui::Context, theme_dark: bool) {
 ///
 /// - the unnamed top block (Language combo, Theme Auto/Dark,
 ///   Automatically save projects + autosave interval) -> `"General"`
-/// - `"Voiceover"` -> `"Audio"` (voiceover device, audio output
-///   device + enumerated summary, default audio channels,
-///   voiceover countdown, mute-while-recording)
+/// - `"Voiceover"` and `"Loudness"` -> `"Audio"` (voiceover
+///   device, audio output device + enumerated summary, default
+///   audio channels, voiceover countdown, mute-while-recording,
+///   plus the T3007 loudness-target preset/custom rows)
 /// - `"Export"` -> `"Export"` (quality, format, last folders)
 /// - `"Whisper"` -> `"AI"` (model / language / CLI paths)
 /// - `"MCP"`, `"Render cache"`, and `"Window"` -> `"System"`
@@ -2167,7 +2289,7 @@ pub const SETTINGS_TABS: &[&str] = &["General", "Audio", "Export", "AI", "System
 /// `< SETTINGS_TABS.len()`.
 pub fn tab_for_group_title(title: &str) -> usize {
     match title.trim() {
-        "Audio" | "Voiceover" => 1,
+        "Audio" | "Voiceover" | "Loudness" => 1,
         "Export" => 2,
         "AI" | "Whisper" => 3,
         "System" | "MCP" | "Render cache" | "Window" | "Fonts" => 4,
@@ -2710,6 +2832,80 @@ fn show_settings_window(
                 &mut settings.voiceover_muted_while_recording,
                 translate("Mute playback while recording"),
             );
+
+            // --- Loudness target (T3007, persisting the T2928
+            // `loudness_target_lufs` field + effective helper) ---
+            ui.separator();
+            ui.label(translate("Loudness"));
+
+            // Preset combo, audio-output-device draft pattern above:
+            // a local `Option<f64>` draft seeded from the field is
+            // pushed through `set_loudness_target_lufs` only when a
+            // pick actually moves it, so a no-input frame leaves the
+            // stored value untouched (including `None`, and any
+            // programmatically assigned out-of-range value the
+            // sanitizer has not cleaned yet). Entries: the
+            // System-default entry stores `None` (untouched — the
+            // `-14` downstream default is followed, honestly
+            // labelled by `loudness_system_default_label`); each
+            // preset in LOUDNESS_TARGET_PRESET_OPTIONS stores
+            // `Some(target)`. Choosing the `-14` streaming preset
+            // therefore stores `Some(-14.0)`: explicit user intent
+            // pins the value (and would survive a future default
+            // change), distinct from untouched `None` — prefer
+            // explicit `Some` for user intent, except untouched;
+            // the System-default entry is the way back to `None`
+            // (see `loudness_target_combo_label`). There is no
+            // `"Custom…"` combo entry: `Settings` has no persisted
+            // custom flag like the inspector's
+            // `LoudnessProps::custom_target`, so a non-preset
+            // stored value shows as `(custom)` from the value
+            // itself and is edited by the DragValue below.
+            let selected_loudness = loudness_target_combo_label(settings, translate);
+            let mut loudness_draft = settings.loudness_target_lufs;
+            egui::ComboBox::from_label(translate("Loudness target"))
+                .selected_text(selected_loudness)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut loudness_draft,
+                        None,
+                        loudness_system_default_label(translate),
+                    );
+                    for preset in LOUDNESS_TARGET_PRESET_OPTIONS {
+                        ui.selectable_value(
+                            &mut loudness_draft,
+                            Some(preset.target_lufs),
+                            translate(preset.label),
+                        );
+                    }
+                });
+            if loudness_draft != settings.loudness_target_lufs {
+                settings.set_loudness_target_lufs(loudness_draft);
+            }
+
+            // Custom DragValue, render-cache GB-row pattern above:
+            // seeded from `effective_loudness_target_lufs` (so
+            // `None` displays the `-14` it resolves to) but pushed
+            // back as `Some(clamped)` through the setter only when
+            // `response.changed()` — a no-input frame never rewrites
+            // untouched `None` (or an unsanitized raw value) into
+            // `Some(-14.0)`. The widget range is the setter clamp
+            // (`MIN..=MAX_LOUDNESS_TARGET_LUFS`, `-40..=-5`,
+            // mirroring `inspector::clamp_target_lufs`), so direct
+            // drags stay inside it.
+            let mut loudness_custom_lufs = effective_loudness_target_lufs(settings);
+            ui.horizontal(|ui| {
+                ui.label(translate("Custom loudness target"));
+                let response = ui.add(
+                    egui::DragValue::new(&mut loudness_custom_lufs)
+                        .range(MIN_LOUDNESS_TARGET_LUFS..=MAX_LOUDNESS_TARGET_LUFS)
+                        .speed(0.5)
+                        .suffix(" LUFS"),
+                );
+                if response.changed() {
+                    settings.set_loudness_target_lufs(Some(loudness_custom_lufs));
+                }
+            });
 
             // Sync note (integrator work, app.rs): the controls above
             // write the Settings fields directly and persist via the
@@ -4555,6 +4751,99 @@ mod tests {
     }
 
     #[test]
+    fn loudness_target_settings_window_presets_and_combo_labels() {
+        // T3007: the settings-window preset list is a deliberate
+        // copy of the inspector's (module independence, like the
+        // T2928 bounds), so pin id/label/target against it and
+        // against the literal web values.
+        assert_eq!(
+            LOUDNESS_TARGET_PRESET_OPTIONS.len(),
+            crate::inspector::LOUDNESS_TARGET_PRESETS.len()
+        );
+        for (option, preset) in LOUDNESS_TARGET_PRESET_OPTIONS
+            .iter()
+            .zip(crate::inspector::LOUDNESS_TARGET_PRESETS.iter())
+        {
+            assert_eq!(option.id, preset.id);
+            assert_eq!(option.label, preset.label);
+            assert_eq!(option.target_lufs, preset.target_lufs);
+        }
+        assert_eq!(
+            LOUDNESS_TARGET_PRESET_OPTIONS
+                .iter()
+                .map(|preset| preset.target_lufs)
+                .collect::<Vec<_>>(),
+            vec![-14.0, -16.0, -23.0]
+        );
+
+        // Combo-label honesty (T3007 documented choice): untouched
+        // `None` reads as the followed System default, while an
+        // explicit `Some(-14.0)` (what picking the streaming
+        // preset stores) reads as that preset — same effective
+        // `-14`, distinct stored value and label.
+        let translate = |key: &str| key.to_owned();
+        let mut settings = Settings::default();
+        assert_eq!(settings.loudness_target_lufs, None);
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "System default (-14 LUFS)"
+        );
+        assert_eq!(
+            effective_loudness_target_lufs(&settings),
+            DEFAULT_LOUDNESS_TARGET_LUFS
+        );
+
+        settings.set_loudness_target_lufs(Some(-14.0));
+        assert_eq!(settings.loudness_target_lufs, Some(-14.0));
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-14 LUFS · streaming"
+        );
+        assert_eq!(effective_loudness_target_lufs(&settings), -14.0);
+
+        settings.set_loudness_target_lufs(Some(-16.0));
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-16 LUFS · podcast"
+        );
+        settings.set_loudness_target_lufs(Some(-23.0));
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-23 LUFS · broadcast"
+        );
+
+        // Non-preset stored values read as custom from the value
+        // itself (no persisted custom flag in Settings).
+        settings.set_loudness_target_lufs(Some(-18.5));
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-18.5 LUFS (custom)"
+        );
+
+        // Back to untouched: the System-default entry's `None`.
+        settings.set_loudness_target_lufs(None);
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "System default (-14 LUFS)"
+        );
+
+        // Direct assignment bypassing the setter: the label shows
+        // the re-clamped effective value as custom, and a
+        // non-finite `Some` keeps the `(custom)` wording at the
+        // `-14` fallback instead of reading as System default.
+        settings.loudness_target_lufs = Some(999.0);
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-5.0 LUFS (custom)"
+        );
+        settings.loudness_target_lufs = Some(f64::NAN);
+        assert_eq!(
+            loudness_target_combo_label(&settings, &translate),
+            "-14.0 LUFS (custom)"
+        );
+    }
+
+    #[test]
     fn voiceover_muted_while_recording_setter() {
         let mut settings = Settings::default();
         assert!(settings.voiceover_muted_while_recording);
@@ -4987,6 +5276,7 @@ mod tests {
             ("No such group", 0, "General"),
             ("Audio", 1, "Audio"),
             ("Voiceover", 1, "Audio"),
+            ("Loudness", 1, "Audio"),
             ("Export", 2, "Export"),
             ("AI", 3, "AI"),
             ("Whisper", 3, "AI"),
@@ -5219,6 +5509,44 @@ mod tests {
             Some("USB Headphones")
         );
         assert_eq!(settings_current_tab(&ctx), 1);
+    }
+
+    #[test]
+    #[ignore = "needs audio device: manual only (cpal output enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored settings_window_smoke_audio_tab_loudness_row_preserves_stored_target"]
+    fn settings_window_smoke_audio_tab_loudness_row_preserves_stored_target() {
+        // T3007 (MIGRATION follow-up to T2928): the Audio-tab
+        // Loudness rows (preset combo + custom DragValue) render
+        // in the same tab block that enumerates output devices,
+        // so this smoke is quarantined like the T2303 picker
+        // smoke above. A no-input frame must leave the stored
+        // target untouched in all three representations: untouched
+        // `None` (the DragValue only *displays* the effective
+        // `-14`, it must not write `Some(-14.0)`), explicit
+        // `Some(-14.0)` (the streaming preset pin), and a custom
+        // `Some(-18.5)` — so `changed == false` and the app does
+        // not save.
+        for stored in [None, Some(-14.0), Some(-18.5)] {
+            let ctx = egui::Context::default();
+            set_settings_current_tab(&ctx, 1);
+            assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "Audio");
+            let mut settings = Settings {
+                loudness_target_lufs: stored,
+                ..Settings::default()
+            };
+            let before = settings.clone();
+            let mut open = true;
+            let mut changed = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                changed = render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                    key.to_owned()
+                });
+            });
+            assert!(open, "rendering without a close click keeps window open");
+            assert!(!changed, "no input events must not change settings");
+            assert_eq!(settings, before);
+            assert_eq!(settings.loudness_target_lufs, stored);
+            assert_eq!(settings_current_tab(&ctx), 1);
+        }
     }
 
     #[test]

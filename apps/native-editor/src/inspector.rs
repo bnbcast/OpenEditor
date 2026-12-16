@@ -572,7 +572,17 @@
 //! ([`crate::audio_rack::render_audio_rack_panel`], 22 known kinds,
 //! state-only — no DSP) under an "Audio effects" heading, and
 //! [`render_inspector`] renders it for audio-carrying kinds from the
-//! [`ClipPropsView::audio_fx`] snapshot. [`model::Clip`] has no rack
+//! [`ClipPropsView::audio_fx`] snapshot. Audit verdict (T3006): the
+//! plain Audio section above it is Mute / Volume / Pan only, but
+//! this section is not Enabled/Bypass-only — the panel's enabled
+//! rows expand to the T2921 per-kind param editors
+//! ([`crate::audio_rack::render_audio_rack_effect_params`], `pub`
+//! in `audio_rack.rs`, reached via
+//! `crate::audio_rack::render_audio_rack_effect_row`), so no
+//! separate inspector hosting or visibility change is needed;
+//! bypassed and unknown-kind rows show no editors. Pinned by
+//! `audio_fx_section_shows_param_editors_and_param_edit_differs`.
+//! [`model::Clip`] has no rack
 //! field (the model rack lives on the track / timeline master), so
 //! the plain `from_model_clip*` seeds start `audio_fx` from the empty
 //! default; the rack-carrying seed variant
@@ -12060,7 +12070,13 @@ fn show_nested_sequence(
 /// 3.5.12 partial): an "Audio effects" collapsing section hosting the
 /// audio-rack panel ([`crate::audio_rack::render_audio_rack_panel`]:
 /// one row per effect slot of the 22 known kinds, stored volume/pan
-/// when present, and the add-effect menu).
+/// when present, and the add-effect menu). Enabled rows expand to
+/// the T2921 per-kind param editors
+/// ([`crate::audio_rack::render_audio_rack_effect_params`] via
+/// `crate::audio_rack::render_audio_rack_effect_row` — both `pub`,
+/// T3006 audit: no visibility change needed); bypassed and
+/// unknown-kind rows show none. This is distinct from the plain
+/// Audio section (Mute / Volume / Pan only).
 ///
 /// Pure pass-through: this fn adds only the section heading and
 /// delegates every widget to the audio-rack panel, which mutates
@@ -17319,6 +17335,122 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.audio_fx, rack_before);
+    }
+
+    #[test]
+    fn audio_fx_section_shows_param_editors_and_param_edit_differs() {
+        // T3006 audit: the plain Audio section is Mute/Volume/Pan
+        // only, but this Audio effects section hosts the rack
+        // panel, whose enabled rows expand to the T2921 param
+        // editors (`render_audio_rack_effect_row` ->
+        // `render_audio_rack_effect_params`, both `pub` in
+        // `audio_rack.rs`, so no visibility change is needed). A
+        // bypassed row shows no editors.
+        fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape_texts(child, texts);
+                    }
+                }
+                egui::Shape::Text(text_shape) => {
+                    texts.push(text_shape.galley.text().to_string());
+                }
+                _ => {}
+            }
+        }
+
+        let clip = sample_model_clip();
+        let model_rack = audio_fx_fixture_model_rack();
+        let state = crate::audio_rack::AudioRackPanelState::from_model(&model_rack);
+        let mut view = ClipPropsView::from_model_clip_with_context_and_rack(
+            &clip,
+            ClipKind::Audio,
+            "take.wav",
+            Some(&state),
+        );
+        // Seeded untouched: no diff against the model rack.
+        assert!(!audio_fx_differ_from_rack(&view.audio_fx, &model_rack));
+        let rack_before = view.audio_fx.clone();
+
+        let make_input = |time: f64| egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        // Several frames with advancing time, accumulating texts:
+        // the first frames settle the default-open collapsing
+        // header (the warp-section test pattern).
+        for frame in 0..3 {
+            let output = ctx.run(make_input(f64::from(frame) * 0.25), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_audio_effects_section(ui, &mut view.audio_fx);
+                });
+            });
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+        }
+
+        // No-click render mutates nothing.
+        assert_eq!(view.audio_fx, rack_before);
+
+        // The heading and every EQ param editor label are present
+        // for the enabled seeded effect.
+        assert!(
+            texts.iter().any(|text| text.as_str() == "Audio effects"),
+            "section heading rendered; texts: {texts:?}"
+        );
+        for spec in
+            crate::audio_rack::rack_effect_param_specs(crate::audio_rack::AudioRackEffectKind::Eq)
+        {
+            assert!(
+                texts.iter().any(|text| text.as_str() == spec.label),
+                "EQ param editor {} ({}) rendered; texts: {texts:?}",
+                spec.key,
+                spec.label
+            );
+        }
+        // The bypassed compressor expands to no editors.
+        for spec in crate::audio_rack::rack_effect_param_specs(
+            crate::audio_rack::AudioRackEffectKind::Compressor,
+        ) {
+            assert!(
+                !texts.iter().any(|text| text.as_str() == spec.label),
+                "bypassed compressor param editor {} ({}) not rendered; texts: {texts:?}",
+                spec.key,
+                spec.label
+            );
+        }
+
+        // Editing a param through the same setter the DragValue
+        // editor writes with (`render_rack_param_control`) makes
+        // the snapshot differ from the model rack.
+        let spec = crate::audio_rack::rack_effect_param_spec(
+            crate::audio_rack::AudioRackEffectKind::Eq,
+            "midFreq",
+        )
+        .expect("EQ midFreq spec");
+        assert_eq!(
+            view.audio_fx.rack.effects[0].set_param_f64(spec, 2500.0),
+            2500.0
+        );
+        assert!(audio_fx_differ_from_rack(&view.audio_fx, &model_rack));
+
+        // And the edited snapshot still renders headlessly without
+        // further mutation.
+        let edited = view.audio_fx.clone();
+        let _ = ctx.run(make_input(1.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_effects_section(ui, &mut view.audio_fx);
+            });
+        });
+        assert_eq!(view.audio_fx, edited);
     }
 
     #[test]
