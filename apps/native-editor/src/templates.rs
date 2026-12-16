@@ -138,6 +138,18 @@
 //! placeholder ids and blank overrides of non-blank defaults, and
 //! [`missing_placeholder_values`] lists slot ids with no provided
 //! value (see their docs for the exact rules and problem strings).
+//!
+//! The preview modal additionally paints the required-slot status
+//! under the text fields ([`TemplatePreviewSlotStatus`]: a
+//! `"Required slots: X/Y filled"` line plus the named missing list,
+//! mirroring `welcome::TemplateSlotStatus`'s text shape — duplicated
+//! here, see that struct's docs) and disables its Use button while
+//! [`validate_template_slots`] refuses the canonical filled vector
+//! built from the preview edits (see
+//! [`TemplatePreviewState::slot_status`]). The preview state carries
+//! text values only, so media slots read honestly unfilled there:
+//! the slideshow cannot be Used from the modal until a media form
+//! supplies real values (see [`preview_template_filled_vector`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -3108,6 +3120,26 @@ impl TemplatePreviewState {
         apply_placeholder_values(spec, &self.placeholder_values)
     }
 
+    /// Canonical filled vector of the current edits (T2940): see
+    /// [`preview_template_filled_vector`]. Media slots read honestly
+    /// unfilled here — this state carries no media values (only
+    /// `open` / `template_id` / `placeholder_values`) — so the
+    /// slideshow's required photos refuse until a media form exists;
+    /// callers that do hold media values use the free builder with
+    /// `media_filled = Some(..)` instead.
+    pub fn filled_vector(&self, spec: &TemplateSpec) -> Vec<bool> {
+        preview_template_filled_vector(spec, &self.placeholder_values, None)
+    }
+
+    /// Required-slot status of the current edits (T2940): see
+    /// [`preview_template_slot_status`] and [`Self::filled_vector`].
+    /// The preview modal paints this status under the text fields
+    /// and disables Use while it is not complete (equivalently,
+    /// while [`validate_template_slots`] refuses the filled vector).
+    pub fn slot_status(&self, spec: &TemplateSpec) -> TemplatePreviewSlotStatus {
+        preview_template_slot_status(spec, &self.filled_vector(spec))
+    }
+
     /// Render the preview modal into `ui`'s context; method form of
     /// [`show_template_preview`].
     pub fn show(&mut self, ui: &mut Ui, spec: &TemplateSpec) -> Option<TemplateSpec> {
@@ -3182,9 +3214,31 @@ fn render_template_preview_content(
         }
     }
 
+    // Required-slot status (T2940): the canonical filled vector from
+    // the preview edits — text resolved against the slot defaults,
+    // media honestly unfilled (the preview state carries no media
+    // values) — painted under the fields, with Use disabled (hover
+    // reason: the exact validation error) while validation refuses.
+    let filled = state.filled_vector(spec);
+    let status = preview_template_slot_status(spec, &filled);
+    let validation = validate_template_slots(spec, &filled);
+    ui.label(egui::RichText::new(status.summary_text()).strong());
+    if !status.missing_required.is_empty() {
+        ui.label(format!(
+            "Missing required: {}",
+            status.missing_required.join(", ")
+        ));
+    }
+
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button("Use template").clicked() {
+        let use_response = match &validation {
+            Ok(()) => ui.button("Use template"),
+            Err(error) => ui
+                .add_enabled(false, egui::Button::new("Use template"))
+                .on_hover_text(error.clone()),
+        };
+        if use_response.clicked() {
             use_clicked = true;
         }
         if ui.button("Close").clicked() {
@@ -3243,8 +3297,11 @@ fn show_template_preview_window(
 /// `"Template: {name}"`) with the spec's name, description, category,
 /// tag chips, dimensions, duration and clip count
 /// ([`template_clip_count`]), a labelled text field per text slot
-/// bound to `state.placeholder_values`, and Close / Use template
-/// buttons.
+/// bound to `state.placeholder_values`, the required-slot status
+/// line under the fields (T2940, see [`TemplatePreviewState::slot_status`]),
+/// and Close / Use template buttons — Use disabled, with the
+/// [`validate_template_slots`] error as its hover reason, while any
+/// required slot is blank.
 ///
 /// Returns `Some(customized_spec)` only on the frame "Use template"
 /// is clicked — the spec with the current placeholder edits applied
@@ -3318,6 +3375,151 @@ pub fn validate_template_slots(template: &TemplateSpec, filled: &[bool]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Required-slot status of a template preview against a canonical
+/// filled vector (T2940, from T2916's `validate_template_slots`
+/// inputs): how many required slots are filled, how many slots are
+/// filled in total, and the named list of required-but-blank slots
+/// (canonical order, each as `"{placeholder_id} ({label})"` — the
+/// same naming `validate_template_slots` uses in its error).
+///
+/// This mirrors `welcome::TemplateSlotStatus` field-for-field and in
+/// text shape, but is duplicated here rather than imported, so the
+/// preview modal's status builder stays self-contained in this
+/// module: welcome already depends on this module for the template
+/// types, and the two shapes are pinned against each other by the
+/// tests (see `preview_template_slot_status` /
+/// [`template_required_flags`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplatePreviewSlotStatus {
+    /// Required slots with a filled value.
+    pub filled_required: usize,
+    /// Total required slots (text plus media).
+    pub required_total: usize,
+    /// Filled slots overall (required plus optional).
+    pub filled: usize,
+    /// Total slots overall (canonical slot count).
+    pub total: usize,
+    /// Required-but-blank slots by name, in canonical order.
+    pub missing_required: Vec<String>,
+}
+
+impl TemplatePreviewSlotStatus {
+    /// Whether every required slot is filled (the gate passes).
+    pub fn is_complete(&self) -> bool {
+        self.missing_required.is_empty()
+    }
+
+    /// Count line, e.g. `"Required slots: 0/3 filled"` — the same
+    /// text shape as `welcome::TemplateSlotStatus::summary_text`.
+    pub fn summary_text(&self) -> String {
+        format!(
+            "Required slots: {}/{} filled",
+            self.filled_required, self.required_total
+        )
+    }
+}
+
+/// `'id' ('label')` display name for one canonical slot (T2940): both
+/// parts when present, whichever one exists otherwise. Anonymous
+/// legacy derived media slots carry neither and are never required,
+/// so they never reach the missing list. Mirrors the welcome-side
+/// helper of the same shape (see [`TemplatePreviewSlotStatus`]).
+fn preview_slot_display_name(placeholder_id: &str, label: &str) -> String {
+    match (placeholder_id.is_empty(), label.is_empty()) {
+        (false, false) => format!("{placeholder_id} ({label})"),
+        (false, true) => placeholder_id.to_string(),
+        (true, false) => label.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Build the canonical `filled` vector for `spec` from preview form
+/// state (T2940): media slots first (from `media_filled`, in order;
+/// a short slice's missing tail and an absent slice both read as
+/// unfilled), then one entry per text slot. A text slot is filled
+/// when its *resolved* copy is non-blank after trimming: the
+/// provided value from `placeholder_values` when present, otherwise
+/// the slot's `default_text` — the web's defaults-fill-before-check
+/// rule that [`validate_placeholder_values`] documents, so an absent
+/// value with a non-blank default counts as filled and a
+/// present-but-blank override counts as blank. The result length is
+/// [`template_slot_count`], parallel to [`template_required_flags`]
+/// and to the `filled` slice [`validate_template_slots`] consumes.
+///
+/// Media honesty (T2940): [`TemplatePreviewState`] carries no media
+/// values (text edits only), so its [`TemplatePreviewState::filled_vector`]
+/// passes `media_filled = None` and every media slot is unfilled —
+/// the truthful input, not a default-true, which is exactly why the
+/// slideshow refuses in the modal until a media form supplies real
+/// values through this builder's `media_filled`. Mirrors
+/// `welcome::template_filled_vector` (see [`TemplatePreviewSlotStatus`]).
+pub fn preview_template_filled_vector(
+    spec: &TemplateSpec,
+    placeholder_values: &HashMap<String, String>,
+    media_filled: Option<&[bool]>,
+) -> Vec<bool> {
+    let mut filled = Vec::with_capacity(template_slot_count(spec));
+    for index in 0..spec.media_placeholder_count() {
+        filled.push(
+            media_filled
+                .and_then(|media| media.get(index).copied())
+                .unwrap_or(false),
+        );
+    }
+    for slot in spec.text_slots {
+        let resolved = placeholder_values
+            .get(slot.placeholder_id)
+            .map(|value| value.as_str())
+            .unwrap_or(slot.default_text);
+        filled.push(!resolved.trim().is_empty());
+    }
+    filled
+}
+
+/// [`TemplatePreviewSlotStatus`] of `spec` against a canonical
+/// `filled` vector (T2940): required/total filled counts plus the
+/// named missing-required list. A short `filled` reads its missing
+/// tail as blank, exactly like [`validate_template_slots`], and
+/// `is_complete` agrees with that fn's `Ok` on the same input (the
+/// tests pin both against [`template_required_flags`] for every
+/// builtin). The missing list is rebuilt from this module's own
+/// canonical slot list (media included) rather than taken from
+/// [`validate_placeholder_values`] / [`missing_placeholder_values`],
+/// which cover text slots only and report provided-vs-absent rather
+/// than resolved-blank.
+pub fn preview_template_slot_status(
+    spec: &TemplateSpec,
+    filled: &[bool],
+) -> TemplatePreviewSlotStatus {
+    let mut status = TemplatePreviewSlotStatus {
+        filled_required: 0,
+        required_total: 0,
+        filled: 0,
+        total: template_slot_count(spec),
+        missing_required: Vec::new(),
+    };
+    for (index, (placeholder_id, label, required)) in
+        canonical_template_slots(spec).iter().enumerate()
+    {
+        let is_filled = filled.get(index).copied().unwrap_or(false);
+        if is_filled {
+            status.filled += 1;
+        }
+        if *required {
+            status.required_total += 1;
+            if is_filled {
+                status.filled_required += 1;
+            } else {
+                status.missing_required.push(preview_slot_display_name(
+                    placeholder_id,
+                    label,
+                ));
+            }
+        }
+    }
+    status
 }
 
 /// Problems with `values` as placeholder overrides for `spec`, in the
@@ -6303,6 +6505,176 @@ mod tests {
                 .get("name")
                 .map(String::as_str),
             Some("John Smith")
+        );
+    }
+
+    #[test]
+    fn preview_filled_and_status_table_slideshow_blocked_text_defaults_pass() {
+        // T2940 pure builders, canonical order (media first, then
+        // text; see `canonical_template_slots`).
+
+        // Slideshow: image-1..5 (Photos 1-3 required, 4-5 optional)
+        // then caption (optional, default "My Photo Album"). The
+        // preview state carries no media values, so from preview
+        // state every photo reads honestly unfilled: blocked at
+        // 0/3 with the full named missing list.
+        let slideshow = spec("builtin-slideshow");
+        let mut preview = TemplatePreviewState::new();
+        preview.open_for(slideshow);
+        let filled = preview.filled_vector(slideshow);
+        assert_eq!(filled, [false, false, false, false, false, true]);
+        let status = preview.slot_status(slideshow);
+        assert_eq!(status.filled_required, 0);
+        assert_eq!(status.required_total, 3);
+        assert_eq!(status.filled, 1);
+        assert_eq!(status.total, 6);
+        assert_eq!(
+            status.missing_required,
+            ["image-1 (Photo 1)", "image-2 (Photo 2)", "image-3 (Photo 3)"]
+        );
+        assert!(!status.is_complete());
+        assert_eq!(status.summary_text(), "Required slots: 0/3 filled");
+        assert_eq!(
+            validate_template_slots(slideshow, &filled),
+            Err("missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'".to_string())
+        );
+
+        // The free builder with caller-supplied media: a short slice
+        // leaves its tail blank (Photo 3 still missing at 2/3); the
+        // three required photos pass, optional 4-5 may stay blank.
+        let short = preview_template_filled_vector(
+            slideshow,
+            &HashMap::new(),
+            Some(&[true, true]),
+        );
+        assert_eq!(short, [true, true, false, false, false, true]);
+        let short_status = preview_template_slot_status(slideshow, &short);
+        assert_eq!(short_status.summary_text(), "Required slots: 2/3 filled");
+        assert_eq!(short_status.missing_required, ["image-3 (Photo 3)"]);
+        let supplied = preview_template_filled_vector(
+            slideshow,
+            &HashMap::new(),
+            Some(&[true, true, true]),
+        );
+        assert_eq!(supplied, [true, true, true, false, false, true]);
+        assert!(preview_template_slot_status(slideshow, &supplied).is_complete());
+        assert_eq!(validate_template_slots(slideshow, &supplied), Ok(()));
+
+        // All-text templates pass on their defaults (absent values
+        // resolve to `default_text`): Lower Third `name` (required,
+        // "John Smith") / `title` (optional), untouched preview and
+        // empty-map free builder agree.
+        let lower = spec("builtin-lower-third");
+        let mut preview = TemplatePreviewState::new();
+        preview.open_for(lower);
+        assert_eq!(preview.filled_vector(lower), [true, true]);
+        assert_eq!(
+            preview_template_filled_vector(lower, &HashMap::new(), None),
+            [true, true]
+        );
+        let status = preview.slot_status(lower);
+        assert!(status.is_complete());
+        assert_eq!(status.summary_text(), "Required slots: 1/1 filled");
+        assert_eq!(validate_template_slots(lower, &preview.filled_vector(lower)), Ok(()));
+
+        // Blanking the required edit overrides the default: that
+        // slot alone un-fills (0/1, named), the optional title
+        // stays filled by its default.
+        preview
+            .placeholder_values
+            .insert("name".to_string(), "  ".to_string());
+        assert_eq!(preview.filled_vector(lower), [false, true]);
+        let status = preview.slot_status(lower);
+        assert_eq!(status.summary_text(), "Required slots: 0/1 filled");
+        assert_eq!(status.missing_required, ["name (Name)"]);
+        assert!(!status.is_complete());
+        assert_eq!(
+            validate_template_slots(lower, &preview.filled_vector(lower)),
+            Err("missing required placeholder 'name' (Name) for template 'builtin-lower-third'".to_string())
+        );
+
+        // Every builtin: the vector parallels the canonical length,
+        // status totalling agrees with `template_required_flags`,
+        // completeness agrees with `validate_template_slots`, and
+        // (absent form, no media) every all-text builtin passes
+        // while only the slideshow blocks.
+        for template in BUILTIN_TEMPLATES {
+            let filled = preview_template_filled_vector(template, &HashMap::new(), None);
+            let flags = template_required_flags(template);
+            assert_eq!(filled.len(), flags.len(), "{}", template.id);
+            let status = preview_template_slot_status(template, &filled);
+            assert_eq!(status.total, template_slot_count(template), "{}", template.id);
+            assert_eq!(
+                status.required_total,
+                flags.iter().filter(|required| **required).count(),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                status.is_complete(),
+                validate_template_slots(template, &filled).is_ok(),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                status.is_complete(),
+                template.id != "builtin-slideshow",
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_preview_render_smoke_slideshow_status_disables_use() {
+        // T2940 headless smoke (same `ctx.run` pattern as the
+        // neighbouring preview smokes): the slideshow modal paints
+        // its status with Use disabled (no media values in preview
+        // state), so a no-input frame can neither close the preview
+        // nor return a spec, and the caption edit survives.
+        let ctx = egui::Context::default();
+        let slideshow = spec("builtin-slideshow");
+        let mut state = TemplatePreviewState::new();
+        state.open_for(slideshow);
+        state
+            .placeholder_values
+            .insert("caption".to_string(), "Custom Caption".to_string());
+
+        let mut outcome = Some(*spec("builtin-quote-card"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = show_template_preview(ui, slideshow, &mut state);
+            });
+        });
+        assert!(outcome.is_none());
+        assert!(state.is_open(), "disabled Use may not close the preview");
+        assert_eq!(
+            state.placeholder_values.get("caption").map(String::as_str),
+            Some("Custom Caption")
+        );
+        let status = state.slot_status(slideshow);
+        assert_eq!(status.summary_text(), "Required slots: 0/3 filled");
+        assert!(!status.is_complete());
+
+        // A blanked required text slot likewise keeps the modal
+        // open on a no-input frame (status 0/1 behind disabled Use).
+        let lower = spec("builtin-lower-third");
+        let mut state = TemplatePreviewState::new();
+        state.open_for(lower);
+        state
+            .placeholder_values
+            .insert("name".to_string(), String::new());
+        let mut outcome = Some(*spec("builtin-quote-card"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = show_template_preview(ui, lower, &mut state);
+            });
+        });
+        assert!(outcome.is_none());
+        assert!(state.is_open());
+        assert_eq!(
+            state.slot_status(lower).summary_text(),
+            "Required slots: 0/1 filled"
         );
     }
 }

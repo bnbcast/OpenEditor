@@ -1,7 +1,7 @@
 //! Premiere-style multicam pure ops on clip metadata values + plain
 //! data structs defined here (seam spec `ci-logs/multicam-seam.md`
-//! §3.1/§3.2, T2414; web model `packages/core/src/multicam/source.ts`
-//! + `fixed-audio.ts`).
+//! §3.1/§3.2, T2414; web model `packages/core/src/multicam/source.ts` +
+//! `fixed-audio.ts`).
 //!
 //! A multicam clip is an *ordinary* clip of one angle's media tagged
 //! `metadata.multicam = {sourceId, angleId}` (`source.ts:11-19`). The
@@ -66,6 +66,7 @@
 //!   [`worst_drift_angle`] / [`drift_table_rows`] format the stored
 //!   drift for dialogs (ms, ms per second). No drift display existed
 //!   before: storage and mappings only (T2524/T2531).
+//!
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
 //! the record/insert-time rebuild invocations
 //! web makes internally (`source.ts:365,486-489`) — those stay an
@@ -1191,7 +1192,7 @@ pub fn flatten_multicam_clips(
         clip.metadata
             .as_ref()
             .and_then(clip_multicam_tag)
-            .filter(|tag| source_id.map_or(true, |id| tag.source_id == id))
+            .filter(|tag| source_id.is_none_or(|id| tag.source_id == id))
     };
     let targeted: Vec<usize> = clips
         .iter()
@@ -1524,20 +1525,18 @@ pub fn set_multicam_angle_offsets(
     let angles: Vec<MulticamAngle> = source
         .angles
         .iter()
-        .map(|angle| {
-            let mut next = angle.clone();
-            if let Some(offset) = offsets.get(&angle.id) {
-                next.offset = *offset;
-            }
-            next
+        .map(|angle| MulticamAngle {
+            offset: offsets.get(&angle.id).copied().unwrap_or(angle.offset),
+            ..angle.clone()
         })
         .collect();
     if multicam_common_range(&angles).is_none() {
         return Err("The synced angles do not overlap in time.".to_string());
     }
-    let mut updated = source.clone();
-    updated.angles = angles;
-    Ok(updated)
+    Ok(MulticamSource {
+        angles,
+        ..source.clone()
+    })
 }
 
 /// `InsertMulticamOptions` (`source.ts:288-298`).
@@ -1744,16 +1743,20 @@ fn split_plain_clip_at(
     let offset = time - clip.start_time;
     let split_in = clip.in_point + offset;
     let metadata = split_piece_metadata(&clip.metadata, &clip.id);
-    let mut left = clip.clone();
-    left.duration = offset;
-    left.out_point = split_in;
-    left.metadata = metadata.clone();
-    let mut right = clip.clone();
-    right.id = right_id;
-    right.start_time = time;
-    right.duration = clip.duration - offset;
-    right.in_point = split_in;
-    right.metadata = metadata;
+    let left = PlainClip {
+        duration: offset,
+        out_point: split_in,
+        metadata: metadata.clone(),
+        ..clip.clone()
+    };
+    let right = PlainClip {
+        id: right_id,
+        start_time: time,
+        duration: clip.duration - offset,
+        in_point: split_in,
+        metadata,
+        ..clip.clone()
+    };
     (left, right)
 }
 
@@ -1783,6 +1786,9 @@ fn split_plain_clips_at(
     }
     work
 }
+
+/// One recorded interval: `(start, end, angle_id)`.
+type RecordedInterval = (f64, f64, String);
 
 /// Apply one live-recording pass (`recordMulticamCuts`,
 /// `source.ts:450-491`): each cut switches the multicam clips under
@@ -1858,7 +1864,7 @@ pub fn record_multicam_cuts(
 
     // (start, end, angle) per cut; zero-length intervals drop out,
     // so of duplicate cuts at one time the last one wins (`:464-466`).
-    let intervals: Vec<(f64, f64, String)> = cuts
+    let intervals: Vec<RecordedInterval> = cuts
         .iter()
         .enumerate()
         .map(|(index, cut)| {
@@ -2254,17 +2260,19 @@ fn fixed_audio_clip_from_run_with_prior(
     index: usize,
     prior: Option<&PlainClip>,
 ) -> PlainClip {
-    let mut clip = fixed_audio_clip_from_run(
-        run,
-        fixed_angle,
-        &track.track_id,
-        track.track_index,
-        source_id,
-        index,
-    );
-    clip.track_locked = track.track_locked;
-    clip.track_kind = track.track_kind.clone();
-    clip.track_name = track.track_name.clone();
+    let mut clip = PlainClip {
+        track_locked: track.track_locked,
+        track_kind: track.track_kind.clone(),
+        track_name: track.track_name.clone(),
+        ..fixed_audio_clip_from_run(
+            run,
+            fixed_angle,
+            &track.track_id,
+            track.track_index,
+            source_id,
+            index,
+        )
+    };
     if let Some(prior) = prior {
         clip.id = prior.id.clone();
         clip.volume = prior.volume;
@@ -2272,6 +2280,9 @@ fn fixed_audio_clip_from_run_with_prior(
     }
     clip
 }
+
+/// One reconcile target: `(source_id, fixed_angle)`.
+type FixedAudioTarget = (String, MulticamAngle);
 
 /// Re-derive every fixed-audio source's derived clips from the
 /// picture clips as they are NOW (`reconcileMulticamAudio`,
@@ -2326,9 +2337,9 @@ pub fn reconcile_multicam_audio(
     // re-checks per source from the evolving project; the stored
     // modes never change during a pass, so resolving here is the
     // same set). Unresolvable fixed angles drop out (skip, `:296`).
-    let targets: Vec<(String, MulticamAngle)> = sources
+    let targets: Vec<FixedAudioTarget> = sources
         .iter()
-        .filter(|source| source_filter.map_or(true, |id| source.id == id))
+        .filter(|source| source_filter.is_none_or(|id| source.id == id))
         .filter_map(|source| match &source.audio {
             MulticamAudioMode::Fixed { angle_id } => source
                 .angles
@@ -2518,9 +2529,12 @@ fn fft_butterflies(real: &mut [f64], imag: &mut [f64]) {
     }
 }
 
+/// `(real, imag)` halves of a forward FFT.
+type FftPair = (Vec<f64>, Vec<f64>);
+
 /// Forward FFT of a power-of-two-length real input (`fft.ts:37-71`),
 /// in `f64` where web uses `f32` (see module deviations).
-fn fft_forward(input: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn fft_forward(input: &[f64]) -> FftPair {
     let n = input.len();
     let mut real = vec![0.0_f64; n];
     let mut imag = vec![0.0_f64; n];
@@ -3226,8 +3240,8 @@ pub struct DriftTableRow {
     /// Stored drift rate (`drift_seconds_per_second` × 1000).
     pub rate_ms_per_s: String,
     /// Stored drift correction at the end of the angle's media:
-    /// `(drift_intercept_seconds
-    /// + drift_seconds_per_second × duration) × 1000`.
+    /// `(drift_intercept_seconds +
+    /// drift_seconds_per_second × duration) × 1000`.
     pub end_offset_ms: String,
 }
 

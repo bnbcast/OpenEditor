@@ -209,6 +209,25 @@
 //! [`filter_recents`] for the match rules); filtering never mutates
 //! the list or the selection.
 //!
+//! Templates search (T2942, T2903 S6(a) welcome half) is likewise
+//! view-only state: the search field above the templates gallery is
+//! bound to [`WelcomeState::templates_query`] (stored verbatim
+//! while editing, capped on store-back — see
+//! [`cap_template_search_query`]), and the gallery paints its cards
+//! only when [`filter_template_summaries`] (active pill AND
+//! sanitized name/id/category-label substring, see
+//! [`sanitize_template_query`]) matches something; an empty result
+//! paints [`no_matching_templates_text`] instead of the cards. A
+//! non-blank query also shows a Clear button beside the field
+//! ([`show_templates_clear`], mirroring the recents T2449 / media
+//! pool T2231 pattern). Cards render through
+//! `templates::show_templates_gallery_with_search` binding the same
+//! query string; its matcher also searches description/tags — a
+//! superset of the welcome filter above — and its in-gallery
+//! search row therefore duplicates the welcome field until a
+//! `templates.rs` follow-up lets callers suppress it (this slice
+//! is welcome-only; the editor Templates window is unchanged).
+//!
 //! Recents keyboard navigation (T989) operates on that same
 //! full-list selection: `ArrowDown` / `ArrowUp` move it by one row
 //! through [`move_recent_selection`] (CLAMP, no wrap; from no
@@ -330,6 +349,26 @@ pub const NO_MATCHING_RECENT_TEXT: &str = "No recent projects match your search.
 /// Hint text of the recents search field in the welcome panel's
 /// recent-projects header (bound to [`WelcomeState::recents_query`]).
 pub const RECENTS_SEARCH_HINT_TEXT: &str = "Search recents";
+
+/// Hint text of the templates search field above the gallery in
+/// the welcome panel (bound to [`WelcomeState::templates_query`],
+/// T2942).
+pub const TEMPLATES_SEARCH_HINT_TEXT: &str = "Search templates";
+
+/// Maximum characters kept from a templates search query (T2942):
+/// [`cap_template_search_query`] bounds the stored
+/// [`WelcomeState::templates_query`] to this many `char`s at
+/// store-back, and [`sanitize_template_query`] applies the same
+/// cap to the sanitized match needle [`filter_template_summaries`]
+/// uses.
+pub const MAX_TEMPLATE_SEARCH_QUERY_CHARS: usize = 64;
+
+/// Text shown in place of the templates gallery when the active
+/// pill selects nothing and the search query is blank (T2942) —
+/// unreachable for the nine built-ins (every pill counts > 0
+/// templates), kept honest for the same case the gallery itself
+/// paints in `templates.rs`.
+pub const NO_TEMPLATES_IN_CATEGORY_TEXT: &str = "No templates in this category.";
 
 /// Heading of the crash-recovery banner shown when
 /// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`].
@@ -1880,6 +1919,114 @@ pub fn show_recents_clear(query: &str) -> bool {
     !query.trim().is_empty()
 }
 
+/// Cap a templates-search query at
+/// [`MAX_TEMPLATE_SEARCH_QUERY_CHARS`] characters (counted in
+/// `char`s, so the cut always lands on a char boundary): the
+/// stored [`WelcomeState::templates_query`] keeps the user's typed
+/// case and spacing verbatim while editing — like
+/// [`WelcomeState::recents_query`] and the media pool's
+/// `filter_query` (T875/T1360), since trimming/lowercasing the
+/// stored string per keystroke would eat a trailing space
+/// mid-query and fight the cursor — so only the length is bounded
+/// here, at store-back time in `show_welcome_with_thumb_loader`.
+/// The match needle is sanitized separately by
+/// [`sanitize_template_query`]. Pure: mutates nothing.
+pub fn cap_template_search_query(query: &str) -> String {
+    query
+        .chars()
+        .take(MAX_TEMPLATE_SEARCH_QUERY_CHARS)
+        .collect()
+}
+
+/// Sanitize a templates-search query into the match needle
+/// [`filter_template_summaries`] applies (T2942): trim, lowercase,
+/// then cap at [`MAX_TEMPLATE_SEARCH_QUERY_CHARS`] characters (the
+/// cap runs on the sanitized text, so lowercasing cannot push it
+/// past the bound). A blank-after-trim query sanitizes to `""`,
+/// which matches every template under the active pill (see
+/// [`filter_template_summaries`]). Pure.
+pub fn sanitize_template_query(query: &str) -> String {
+    cap_template_search_query(&query.trim().to_lowercase())
+}
+
+/// Whether `summary` matches the already-sanitized non-empty
+/// `needle`: a substring test against the summary's name, id, or
+/// category label, each lowercased first (see
+/// [`filter_template_summaries`]).
+fn template_summary_matches_query(summary: &templates::TemplateSummary, needle: &str) -> bool {
+    summary.name.to_lowercase().contains(needle)
+        || summary.id.to_lowercase().contains(needle)
+        || summary.category.label().to_lowercase().contains(needle)
+}
+
+/// Clone the summaries matching BOTH `category` and `query`, in
+/// list order (T2942): `category` uses
+/// [`templates::TemplateCategory::matches`] semantics (`All`
+/// matches every category — the gallery pill AND the search text
+/// must both pass), and `query` is sanitized by
+/// [`sanitize_template_query`] (trim/lowercase/cap) into a plain
+/// substring test against each summary's name, id, and category
+/// label (`"TikTok"`, `"YouTube"`, …). A blank-after-sanitize
+/// query matches every summary under the pill, so query `""` with
+/// pill `All` returns the whole list. Pure and view-only:
+/// `summaries` is never mutated.
+///
+/// This is the welcome search semantics: narrower than
+/// `templates::filter_templates` (which also matches
+/// description/source-category/tags and drives the cards the
+/// gallery paints via `show_templates_gallery_with_search`), so a
+/// description/tag-only term finds nothing here — the welcome
+/// panel paints [`no_matching_templates_text`] for that case
+/// instead of the gallery.
+pub fn filter_template_summaries(
+    summaries: &[templates::TemplateSummary],
+    query: &str,
+    category: templates::TemplateCategory,
+) -> Vec<templates::TemplateSummary> {
+    let needle = sanitize_template_query(query);
+    summaries
+        .iter()
+        .filter(|summary| {
+            category.matches(summary.category)
+                && (needle.is_empty() || template_summary_matches_query(summary, &needle))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether the templates search field shows its Clear button
+/// (T2942): `true` only for a query that is non-blank after
+/// trimming — the same blank-after-trim rule as
+/// [`show_recents_clear`] (T2449), itself mirroring the media
+/// pool's T2231 Clear for a non-blank `filter_query`
+/// (`media_pool.rs`): a whitespace-only query already matches
+/// everything, so there is nothing to clear. Pure: mutates
+/// nothing.
+pub fn show_templates_clear(query: &str) -> bool {
+    !query.trim().is_empty()
+}
+
+/// Honest empty-result line for a templates search with no matches
+/// (T2942): `Some("No templates match \"<query>\"")` exactly when
+/// `query` is non-blank after trimming, with the trimmed query
+/// verbatim (case preserved for display; matching itself is
+/// case-insensitive via [`sanitize_template_query`]); `None` for a
+/// blank query, which matches everything under the pill — an empty
+/// grid then is the category case
+/// ([`NO_TEMPLATES_IN_CATEGORY_TEXT`]), not a search case. Same
+/// text as `templates::gallery_empty_search_label`, repeated here
+/// because the welcome panel paints this line itself when it
+/// skips the gallery viewport on an empty
+/// [`filter_template_summaries`] result. Pure.
+pub fn no_matching_templates_text(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("No templates match \"{trimmed}\""))
+    }
+}
+
 /// Next selection for the recents list after moving by `delta` rows
 /// over a list of `len` entries (T989 keyboard navigation: the
 /// welcome panel feeds `+1` for `ArrowDown` and `-1` for
@@ -2569,8 +2716,10 @@ pub fn recovery_summary(project: &model::ProjectFile) -> String {
 /// the recents search query filtering them (see
 /// [`WelcomeState::visible_recents`]), the directory they were
 /// scanned from, the selected row, the templates gallery's filter
-/// pill, and the crash-recovery offer (plus its pending accepted
-/// path, see [`WelcomeState::take_recovery_accept`]).
+/// pill and search query (see
+/// [`WelcomeState::visible_template_summaries`]), and the
+/// crash-recovery offer (plus its pending accepted path, see
+/// [`WelcomeState::take_recovery_accept`]).
 pub struct WelcomeState {
     /// Recent projects, newest first, de-duplicated by path and
     /// capped at [`MAX_RECENT_PROJECTS`] (see
@@ -2614,6 +2763,22 @@ pub struct WelcomeState {
     pub selected: Option<usize>,
     /// Templates gallery state (the active category pill).
     pub templates_state: TemplatesState,
+    /// Templates search query (T2942): the search field above the
+    /// templates gallery is bound to this string, and the gallery
+    /// paints its cards only when
+    /// [`Self::visible_template_summaries`] (via
+    /// [`filter_template_summaries`]: active pill AND sanitized
+    /// name/id/category substring) is non-empty — an empty result
+    /// paints [`no_matching_templates_text`] instead. Stored
+    /// verbatim while editing (capped at
+    /// [`MAX_TEMPLATE_SEARCH_QUERY_CHARS`] by
+    /// [`cap_template_search_query`] at store-back, like
+    /// [`Self::recents_query`]); the trim/lowercase/cap sanitize
+    /// runs on the match needle, not the stored text. View-only:
+    /// changing it never mutates [`Self::templates_state`]. `""`
+    /// (the default, set by [`Self::with_dir`]) matches every
+    /// template under whatever pill is active.
+    pub templates_query: String,
     /// Last blocked template Use (T2935): the inline validation
     /// error rendered under the gallery when
     /// [`validate_welcome_template_use`] refused a gallery card

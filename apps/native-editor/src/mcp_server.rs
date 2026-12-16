@@ -77,8 +77,8 @@
 //! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
 //! `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
 //! `get_playback_state`, `list_pending_actions`, `list_clips`,
-//! `get_clip`, `get_capabilities`, `list_transitions` and
-//! `get_export_options` are read-only
+//! `get_clip`, `get_capabilities`, `list_transitions`,
+//! `get_export_options` and `get_mcp_endpoint_status` are read-only
 //! reports (`list_pending_actions` peeks at the snapshot's queued
 //! actions without draining them; draining remains the app-side
 //! [`NativeMcpState::take_pending_actions`] consumption point;
@@ -130,6 +130,14 @@
 //! `split_clip`) report `queued: false` honestly (and remain subject
 //! to the confirmation gate). No real stdin thread is spawned in
 //! the app yet (follow-up wiring note on [`run_stdio_reader`]).
+//! Endpoint discovery (slice 0, no proxying yet): on entry
+//! `run_stdio_reader` logs to stderr whether the GUI listener's
+//! endpoint file (`endpoint_file_path`) was discovered (see
+//! [`discover_mcp_endpoint`] / [`parse_mcp_endpoint`]) or not, and
+//! either way serves the snapshot only — requests are NOT forwarded
+//! to a discovered endpoint yet. The read-only
+//! `get_mcp_endpoint_status` tool reports the same discovery,
+//! redacted (token presence only, never the token value).
 //!
 //! Token entropy caveat (audit F1): the bearer token is 32 bytes
 //! hex-encoded (64 lowercase hex chars, same shape as before). On Unix
@@ -159,7 +167,8 @@
 //!   `get_project_info`, `get_playback_state`, `list_pending_actions`,
 //!   `select_clip`, `list_clips`, `get_clip`, `get_timeline_summary`,
 //!   `delete_clip`, `trim_clip`, `split_clip`, `get_capabilities`,
-//!   `list_transitions`, `get_export_options`),
+//!   `list_transitions`, `get_export_options`,
+//!   `get_mcp_endpoint_status`),
 //!   each with its own
 //!   `inputSchema` ([`NativeToolInfo::input_schema`]): `seek` requires
 //!   numeric `time_sec`, `select_clip` requires string `label`,
@@ -719,6 +728,19 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
              shape beyond the defaults.",
             NativeToolAnnotations::READ_ONLY,
         ),
+        NativeToolInfo::new_with_annotations(
+            "get_mcp_endpoint_status",
+            "Report endpoint discovery for the GUI HTTP MCP host: whether \
+             the endpoint file (endpointFilePath) currently describes a \
+             loopback endpoint (discoveredEndpointFound, \
+             discoveredEndpointBaseUrl, discoveredEndpointPort), whether \
+             it carries a bearer token (discoveredTokenPresent; the token \
+             value itself is never reported), and the serving mode. \
+             Read-only; discovery only - proxying to a discovered \
+             endpoint is not implemented yet (proxyingEnabled is always \
+             false and tools are served from this host's snapshot).",
+            NativeToolAnnotations::READ_ONLY,
+        ),
     ]
 }
 
@@ -832,8 +854,10 @@ pub enum McpConfirmationPolicy {
 /// `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
 /// `get_playback_state`, `list_pending_actions`, `list_clips`,
 /// `get_clip`, `get_capabilities`, `list_transitions`,
-/// `get_export_options`) is a read-only snapshot report whose branch enqueues
-/// nothing (`list_pending_actions` only peeks at the queue). These
+/// `get_export_options`, `get_mcp_endpoint_status`) is a read-only
+/// report whose branch enqueues nothing
+/// (`list_pending_actions` only peeks at the queue;
+/// `get_mcp_endpoint_status` only re-reads the endpoint file). These
 /// five are also exactly the tools gated by
 /// [`McpConfirmationPolicy::ConfirmMutations`] in `call_tool`.
 /// (The catalog tools `get_capabilities` / `list_transitions` /
@@ -1272,7 +1296,7 @@ impl NativeMcpState {
     /// `get_playback_state`, `list_pending_actions`, `select_clip`,
     /// `list_clips`, `get_clip`, `get_timeline_summary`, `delete_clip`,
     /// `trim_clip`, `split_clip`, `get_capabilities`, `list_transitions`,
-    /// `get_export_options`) have handlers
+    /// `get_export_options`, `get_mcp_endpoint_status`) have handlers
     /// in this minimal host.
     /// Re-registering an existing name updates only its description (its
     /// annotations and input schema are kept); a newly registered tool
@@ -1571,6 +1595,190 @@ fn write_endpoint_file_to(file: &Path, port: u16, token: &str) {
     if let Err(error) = fs::rename(&tmp, &file) {
         eprintln!("mcp: cannot rename {} to {}: {error}", tmp.display(), file.display());
         let _ = fs::remove_file(&tmp);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint discovery (`~/.openreel/mcp-endpoint.json`, slice 0: no proxying)
+// ---------------------------------------------------------------------------
+
+/// Decoded endpoint descriptor as written by `write_endpoint_file_to`
+/// (`{url, port, token}` JSON at `endpoint_file_path`). This is the
+/// reader half of that file — the stdio shim's discovery input for the
+/// planned proxy-to-GUI slice — plus, in this slice, the honest
+/// startup diagnostic in [`run_stdio_reader`] and the redacted
+/// `get_mcp_endpoint_status` tool. Nothing here proxies yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpEndpoint {
+    /// Loopback MCP URL: the file's `url`, or [`endpoint_url`] of the
+    /// explicit `port` when `url` is absent. Validated loopback-HTTP
+    /// by [`parse_mcp_endpoint`].
+    pub base_url: String,
+    /// TCP port: the explicit `port` field, or the port parsed out of
+    /// `url` when only `url` is present. When both are present they
+    /// must agree (see [`parse_mcp_endpoint`]), so this always matches
+    /// the port embedded in `base_url`. Validated to `1..=65535`.
+    pub port: u16,
+    /// Bearer token from the file (`None` when absent/null). Secret:
+    /// never log this value and never return it from a tool result —
+    /// diagnostics report presence only (see
+    /// [`mcp_endpoint_status_value`]). The future proxying slice is
+    /// the only intended consumer.
+    pub token: Option<String>,
+}
+
+/// Parse an endpoint-file body into an [`McpEndpoint`]. Pure (no I/O,
+/// no environment). Returns `None` for anything malformed — invalid
+/// JSON, a non-object document, or a descriptor whose fields are
+/// present but unusable:
+/// - `url` absent/null: synthesized from a valid `port`; with no
+///   valid `port` either, the descriptor is unusable (`None`).
+/// - `url` present: must be a non-empty, whitespace-free string of
+///   the writer's loopback shape, `http://127.0.0.1:<port>[/...]` or
+///   `http://localhost:<port>[/...]` with port `1..=65535` and nothing
+///   but an optional `/`-path after the port. Non-loopback or
+///   non-HTTP URLs are rejected: a poisoned endpoint file must not be
+///   able to point the future proxy off-loopback.
+/// - `port` present (non-null): must be a JSON integer in
+///   `1..=65535`; when `url` is also present the two ports must agree.
+/// - `token` absent/null: `None`. Present: must be a non-empty string
+///   (stored trimmed); an empty/whitespace or non-string token makes
+///   the whole descriptor malformed (`None`), never silently dropped.
+pub fn parse_mcp_endpoint(contents: &str) -> Option<McpEndpoint> {
+    let parsed: Value = serde_json::from_str(contents).ok()?;
+    let object = parsed.as_object()?;
+
+    let explicit_port = match object.get("port") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let port = raw.as_u64()?;
+            if port == 0 || port > u64::from(u16::MAX) {
+                return None;
+            }
+            Some(port as u16)
+        }
+    };
+    let token = match object.get("token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let token = raw.trim();
+            if token.is_empty() {
+                return None;
+            }
+            Some(token.to_string())
+        }
+        Some(_) => return None,
+    };
+    let (base_url, url_port) = match object.get("url") {
+        None | Some(Value::Null) => (endpoint_url(explicit_port?), None),
+        Some(Value::String(raw)) => {
+            let (url, port) = parse_loopback_endpoint_url(raw.trim())?;
+            (url, Some(port))
+        }
+        Some(_) => return None,
+    };
+    if let (Some(explicit), Some(from_url)) = (explicit_port, url_port) {
+        if explicit != from_url {
+            return None;
+        }
+    }
+    Some(McpEndpoint {
+        base_url,
+        port: explicit_port.or(url_port)?,
+        token,
+    })
+}
+
+/// Validate a trimmed endpoint `url` of the writer's loopback shape
+/// and extract its port (see [`parse_mcp_endpoint`]). Accepts
+/// `http://127.0.0.1:<port>` / `http://localhost:<port>` with an
+/// optional `/`-prefixed path (the writer emits `/mcp`); rejects
+/// anything else, including trailing host/credential junk after the
+/// port digits. Returns the URL unchanged alongside the port.
+fn parse_loopback_endpoint_url(raw: &str) -> Option<(String, u16)> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let rest = raw
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| raw.strip_prefix("http://localhost:"))?;
+    let port_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if port_end == 0 {
+        return None;
+    }
+    let port: u16 = rest[..port_end].parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let remainder = &rest[port_end..];
+    if !remainder.is_empty() && !remainder.starts_with('/') {
+        return None;
+    }
+    Some((raw.to_string(), port))
+}
+
+/// Read and parse the endpoint descriptor at `path`: `None` when the
+/// file is missing/unreadable or its contents are malformed (see
+/// [`parse_mcp_endpoint`]). Never logs the token.
+pub fn discover_mcp_endpoint_at(path: &Path) -> Option<McpEndpoint> {
+    let contents = fs::read_to_string(path).ok()?;
+    parse_mcp_endpoint(&contents)
+}
+
+/// Discover the GUI listener's endpoint at `endpoint_file_path`
+/// (honoring the `OPENREEL_MCP_ENDPOINT_FILE` override): `None` when
+/// no valid descriptor is there. Discovery only — no connection is
+/// made and nothing is proxied in this slice.
+pub fn discover_mcp_endpoint() -> Option<McpEndpoint> {
+    discover_mcp_endpoint_at(&endpoint_file_path())
+}
+
+/// `get_mcp_endpoint_status` result object for a discovery outcome:
+/// where discovery looked, whether a valid endpoint was found, its
+/// base URL/port, and whether it carried a token — presence only,
+/// the token value is never included. `proxyingEnabled` is always
+/// `false` and `servingMode` always `"snapshot"` in this slice: a
+/// discovered endpoint is reported, not forwarded to, so callers are
+/// never misled into thinking stdio requests reach the GUI host.
+pub fn mcp_endpoint_status_value(endpoint: Option<&McpEndpoint>, endpoint_path: &Path) -> Value {
+    json!({
+        "endpointFilePath": endpoint_path.display().to_string(),
+        "discoveredEndpointFound": endpoint.is_some(),
+        "discoveredEndpointBaseUrl": endpoint.map(|endpoint| endpoint.base_url.clone()),
+        "discoveredEndpointPort": endpoint.map(|endpoint| endpoint.port),
+        "discoveredTokenPresent": endpoint
+            .and_then(|endpoint| endpoint.token.as_ref())
+            .is_some_and(|token| !token.trim().is_empty()),
+        "proxyingEnabled": false,
+        "servingMode": "snapshot",
+        "detail": "Discovery only (no proxying yet): tools are served \
+            from this host's in-process snapshot; a discovered endpoint \
+            is reported redacted (token presence only, never the token \
+            value) but requests are not forwarded to it.",
+    })
+}
+
+/// One-line stderr diagnostic logged by [`run_stdio_reader`] at
+/// startup. Reports the discovery outcome and the honest
+/// snapshot-only serving mode; never includes the token value.
+fn stdio_startup_endpoint_log_line(
+    endpoint: Option<&McpEndpoint>,
+    endpoint_path: &Path,
+) -> String {
+    match endpoint {
+        Some(endpoint) => format!(
+            "mcp: stdio: discovered endpoint {} at {} (token present: {}); \
+             proxying not implemented yet, serving snapshot-only tools",
+            endpoint.base_url,
+            endpoint_path.display(),
+            endpoint.token.is_some(),
+        ),
+        None => format!(
+            "mcp: stdio: no endpoint discovered at {} (missing or malformed \
+             endpoint file); serving snapshot-only tools (proxying not \
+             implemented yet)",
+            endpoint_path.display(),
+        ),
     }
 }
 
@@ -2306,7 +2514,9 @@ fn handle_rpc_message(
                     get_timeline_summary (track/clip counts and duration), and \
                     get_capabilities / list_transitions / get_export_options \
                     (pure static catalogs: tool names, transition kinds, effect \
-                    ranges and export presets). \
+                    ranges and export presets), and \
+                    get_mcp_endpoint_status (redacted GUI-endpoint discovery; \
+                    proxying not implemented yet, snapshot serving only). \
                     The full tool registry arrives in later waves.",
             }),
         )),
@@ -2457,6 +2667,15 @@ fn handle_rpc_message(
 /// snapshot's `path_guard` (T1663) rides along unchanged for any future
 /// path-taking tool.
 ///
+/// On entry it logs one stderr line (never stdout, so JSON-RPC framing
+/// is unaffected) reporting whether a GUI endpoint was discovered in
+/// the endpoint file at `endpoint_file_path` (see
+/// [`discover_mcp_endpoint`]) — found (base URL + token presence only,
+/// never the token value) or not (missing/malformed). Discovery is
+/// diagnostic only in this slice: found or not, dispatch stays
+/// snapshot-only and nothing is proxied yet. The same outcome is
+/// available live via the `get_mcp_endpoint_status` tool.
+///
 /// Framing / counting rules:
 /// - blank or whitespace-only lines are skipped (not counted);
 /// - every other line counts as processed, including notifications and
@@ -2487,6 +2706,15 @@ pub fn run_stdio_reader<R: BufRead, W: Write>(
     writer: &mut W,
     state: &NativeMcpState,
 ) -> std::io::Result<usize> {
+    // Startup honesty diagnostic (stderr only; stdout is the MCP
+    // protocol channel): report whether the GUI endpoint file was
+    // discovered. Proxying is not implemented yet, so the outcome
+    // changes nothing about dispatch below — it only stops a stdio
+    // launch against a running GUI (or its absence) from being a
+    // silent mystery in logs.
+    let endpoint_path = endpoint_file_path();
+    let discovered = discover_mcp_endpoint_at(&endpoint_path);
+    eprintln!("{}", stdio_startup_endpoint_log_line(discovered.as_ref(), &endpoint_path));
     let mut processed: usize = 0;
     for line in reader.lines() {
         let line = line?;
@@ -3093,6 +3321,11 @@ fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Val
 /// no snapshot fields beyond the registry names;
 /// `list_pending_actions` peeks at the snapshot's pending copy and
 /// never drains it (draining remains the app-side consumption point).
+/// `get_mcp_endpoint_status` is likewise read-only and enqueues
+/// nothing, but its inputs are not snapshot fields: it re-reads the
+/// endpoint file at call time (see [`discover_mcp_endpoint`]) and
+/// reports the outcome redacted via [`mcp_endpoint_status_value`]
+/// (token presence only; `proxyingEnabled` always `false` here).
 /// `seek` validates and clamps its `time_sec` argument (`positionSec`
 /// alias accepted) and `select_clip` validates its non-empty trimmed
 /// `label` argument; both, when `pending_sink` is wired (the
@@ -3181,6 +3414,13 @@ fn call_tool(
         "get_capabilities" => make_tool_ok(capabilities_snapshot(state)),
         "list_transitions" => make_tool_ok(transitions_snapshot()),
         "get_export_options" => make_tool_ok(export_options_snapshot()),
+        // Discovery only (slice 0): re-read the endpoint file live
+        // and report it redacted; nothing is forwarded or queued.
+        "get_mcp_endpoint_status" => {
+            let endpoint_path = endpoint_file_path();
+            let discovered = discover_mcp_endpoint_at(&endpoint_path);
+            make_tool_ok(mcp_endpoint_status_value(discovered.as_ref(), &endpoint_path))
+        }
         "list_clips" => make_tool_ok(clips_snapshot(state)),
         "get_clip" => match clip_index_arg(arguments)
             .and_then(|index| clip_snapshot(state, index).map(|clip| (index, clip)))
@@ -3474,7 +3714,7 @@ fn call_tool(
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips, get_clip, delete_clip, trim_clip, split_clip, get_capabilities, list_transitions and get_export_options only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips, get_clip, delete_clip, trim_clip, split_clip, get_capabilities, list_transitions, get_export_options and get_mcp_endpoint_status only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -3899,7 +4139,7 @@ mod tests {
         // Field spellings mirror `packages/agent/src/mcp-tools.ts`
         // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
         let tools = default_tools();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
 
         // Struct level, looping over `default_tools()`: every read-only
         // tool has `readOnlyHint` true; the mutating tools do not.
@@ -3947,7 +4187,7 @@ mod tests {
         // with name/inputSchema unchanged (tool count unaffected).
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
-        assert_eq!(array.len(), 17);
+        assert_eq!(array.len(), 18);
         let read_only = json!({
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -4020,7 +4260,8 @@ mod tests {
                 "split_clip",
                 "get_capabilities",
                 "list_transitions",
-                "get_export_options"
+                "get_export_options",
+                "get_mcp_endpoint_status"
             ]
         );
         assert_eq!(state.route, "welcome");
@@ -4077,11 +4318,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 17);
+        assert_eq!(state.tools.len(), 18);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 18);
-        assert_eq!(state.tools[17].name, "other_tool");
+        assert_eq!(state.tools.len(), 19);
+        assert_eq!(state.tools[18].name, "other_tool");
     }
 
     #[test]
@@ -4169,7 +4410,8 @@ mod tests {
                 "split_clip",
                 "get_capabilities",
                 "list_transitions",
-                "get_export_options"
+                "get_export_options",
+                "get_mcp_endpoint_status"
             ]
         );
         // Every listed tool carries a per-tool inputSchema (specific
@@ -4307,7 +4549,7 @@ mod tests {
         let result = call_tool(&state, "get_capabilities", &json!({}), None);
         assert_eq!(result["isError"], json!(false));
         let structured = &result["structuredContent"];
-        assert_eq!(structured["toolCount"], json!(17));
+        assert_eq!(structured["toolCount"], json!(18));
         assert_eq!(
             structured["mutatingTools"],
             json!(["seek", "select_clip", "delete_clip", "trim_clip", "split_clip"])
@@ -5049,6 +5291,7 @@ mod tests {
             "get_capabilities",
             "list_transitions",
             "get_export_options",
+            "get_mcp_endpoint_status",
         ] {
             let schema = &by_name(name)["inputSchema"];
             assert_eq!(schema["properties"], json!({}), "{name} permissive properties");
@@ -5651,7 +5894,8 @@ mod tests {
                 "split_clip",
                 "get_capabilities",
                 "list_transitions",
-                "get_export_options"
+                "get_export_options",
+                "get_mcp_endpoint_status"
             ]
         );
         for tool in tools {
@@ -5886,7 +6130,7 @@ mod tests {
         // tool and removes none).
         let mut state =
             NativeMcpState::default().with_allowed_roots([PathBuf::from("/tmp/foo")]);
-        assert_eq!(state.tools.len(), 17);
+        assert_eq!(state.tools.len(), 18);
         assert_eq!(
             state.path_guard,
             McpPathGuard::new(vec![PathBuf::from("/tmp/foo")])
@@ -6095,7 +6339,8 @@ mod tests {
                 "split_clip",
                 "get_capabilities",
                 "list_transitions",
-                "get_export_options"
+                "get_export_options",
+                "get_mcp_endpoint_status"
             ]
         );
         // The shared per-tool schema rides along over stdio too.
@@ -6211,6 +6456,235 @@ mod tests {
     }
 
     #[test]
+    fn parse_mcp_endpoint_accepts_writer_shape_and_field_fallbacks() {
+        // The exact shape `write_endpoint_file_to` emits.
+        let token = "a".repeat(64);
+        let writer_shape = json!({
+            "url": endpoint_url(43123),
+            "port": 43123,
+            "token": token,
+        })
+        .to_string();
+        assert_eq!(
+            parse_mcp_endpoint(&writer_shape),
+            Some(McpEndpoint {
+                base_url: endpoint_url(43123),
+                port: 43123,
+                token: Some(token.clone()),
+            })
+        );
+
+        // `url` only: port comes from the URL, token is absent.
+        let url_only = json!({"url": "http://localhost:9000/mcp"}).to_string();
+        assert_eq!(
+            parse_mcp_endpoint(&url_only),
+            Some(McpEndpoint {
+                base_url: "http://localhost:9000/mcp".to_string(),
+                port: 9000,
+                token: None,
+            })
+        );
+
+        // `port` only: base_url is synthesized with `endpoint_url`.
+        let port_only = json!({"port": 43124, "token": token}).to_string();
+        assert_eq!(
+            parse_mcp_endpoint(&port_only),
+            Some(McpEndpoint {
+                base_url: endpoint_url(43124),
+                port: 43124,
+                token: Some(token),
+            })
+        );
+
+        // Bare host:port (no path) and a whitespace-padded token value
+        // are accepted (the token is stored trimmed).
+        let bare = r#"{"url":"http://127.0.0.1:43125","token":"  padded  "}"#;
+        assert_eq!(
+            parse_mcp_endpoint(bare),
+            Some(McpEndpoint {
+                base_url: "http://127.0.0.1:43125".to_string(),
+                port: 43125,
+                token: Some("padded".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_mcp_endpoint_rejects_malformed_descriptors() {
+        let cases: Vec<String> = vec![
+            // Not JSON / not an object / nothing usable.
+            String::new(),
+            "not json".to_string(),
+            "[]".to_string(),
+            "123".to_string(),
+            "{}".to_string(),
+            json!({"token": "abc"}).to_string(),
+            // `url` present but unusable.
+            json!({"url": 43123}).to_string(),
+            json!({"url": ""}).to_string(),
+            json!({"url": "   "}).to_string(),
+            json!({"url": "http://127.0.0.1:43123/mcp extra"}).to_string(),
+            // Non-loopback / non-HTTP / bad-port URLs: a poisoned file
+            // must not point future proxying off-loopback.
+            json!({"url": "http://192.168.1.5:43123/mcp"}).to_string(),
+            json!({"url": "https://127.0.0.1:43123/mcp"}).to_string(),
+            json!({"url": "http://127.0.0.1:0/mcp"}).to_string(),
+            json!({"url": "http://127.0.0.1:70000/mcp"}).to_string(),
+            json!({"url": "http://127.0.0.1:43123.evil.test/mcp"}).to_string(),
+            json!({"url": "http://127.0.0.1/mcp"}).to_string(),
+            // `port` present but invalid (0, out of range, negative,
+            // stringly-typed) or disagreeing with `url`.
+            json!({"port": 0}).to_string(),
+            json!({"port": 65536}).to_string(),
+            json!({"port": -1}).to_string(),
+            json!({"port": "43123"}).to_string(),
+            json!({"url": endpoint_url(43124), "port": 43123}).to_string(),
+            // Token present but empty/whitespace/non-string: the whole
+            // descriptor is malformed, never partially accepted.
+            json!({"url": endpoint_url(43123), "token": ""}).to_string(),
+            json!({"url": endpoint_url(43123), "token": "   "}).to_string(),
+            json!({"url": endpoint_url(43123), "token": 42}).to_string(),
+        ];
+        for case in &cases {
+            assert_eq!(
+                parse_mcp_endpoint(case),
+                None,
+                "malformed descriptor must parse to None: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_mcp_endpoint_at_missing_malformed_and_roundtrip() {
+        let unique = format!(
+            "openreel-mcp-discover-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = dir.join("mcp-endpoint.json");
+
+        // Missing file -> None (the no-GUI-running discovery outcome).
+        assert_eq!(discover_mcp_endpoint_at(&endpoint), None);
+        assert_eq!(discover_mcp_endpoint_at(&dir.join("absent-endpoint.json")), None);
+
+        // Roundtrip through the real atomic writer.
+        let token = "b".repeat(64);
+        write_endpoint_file_to(&endpoint, 43123, &token);
+        assert_eq!(
+            discover_mcp_endpoint_at(&endpoint),
+            Some(McpEndpoint {
+                base_url: endpoint_url(43123),
+                port: 43123,
+                token: Some(token),
+            })
+        );
+
+        // Malformed on-disk contents -> None, never a partial success.
+        fs::write(&endpoint, "not json").expect("write malformed endpoint");
+        assert_eq!(discover_mcp_endpoint_at(&endpoint), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_endpoint_status_value_is_redacted_and_honest_about_no_proxying() {
+        let token = "super-secret-token-value";
+        let endpoint = McpEndpoint {
+            base_url: endpoint_url(43123),
+            port: 43123,
+            token: Some(token.to_string()),
+        };
+        let path = PathBuf::from("mcp-endpoint.json");
+
+        let found = mcp_endpoint_status_value(Some(&endpoint), &path);
+        assert_eq!(found["endpointFilePath"], json!("mcp-endpoint.json"));
+        assert_eq!(found["discoveredEndpointFound"], json!(true));
+        assert_eq!(found["discoveredEndpointBaseUrl"], json!(endpoint_url(43123)));
+        assert_eq!(found["discoveredEndpointPort"], json!(43123));
+        assert_eq!(found["discoveredTokenPresent"], json!(true));
+        assert_eq!(found["proxyingEnabled"], json!(false));
+        assert_eq!(found["servingMode"], json!("snapshot"));
+        // The token value (and any token field) never leaks.
+        assert!(!found.to_string().contains(token), "token leaked: {found}");
+        assert!(found.get("token").is_none(), "token field leaked: {found}");
+
+        let missing = mcp_endpoint_status_value(None, &path);
+        assert_eq!(missing["discoveredEndpointFound"], json!(false));
+        assert_eq!(missing["discoveredEndpointBaseUrl"], Value::Null);
+        assert_eq!(missing["discoveredEndpointPort"], Value::Null);
+        assert_eq!(missing["discoveredTokenPresent"], json!(false));
+        assert_eq!(missing["proxyingEnabled"], json!(false));
+        assert_eq!(missing["servingMode"], json!("snapshot"));
+    }
+
+    #[test]
+    fn stdio_startup_endpoint_log_line_reports_outcome_without_token() {
+        let token = "super-secret-token-value";
+        let endpoint = McpEndpoint {
+            base_url: endpoint_url(43123),
+            port: 43123,
+            token: Some(token.to_string()),
+        };
+        let path = PathBuf::from("mcp-endpoint.json");
+
+        let found = stdio_startup_endpoint_log_line(Some(&endpoint), &path);
+        assert!(found.contains(&endpoint_url(43123)), "found line: {found}");
+        assert!(found.contains("snapshot-only"), "found line: {found}");
+        assert!(!found.contains(token), "token leaked into log line: {found}");
+
+        let missing = stdio_startup_endpoint_log_line(None, &path);
+        assert!(
+            missing.contains("no endpoint discovered"),
+            "missing line: {missing}"
+        );
+        assert!(missing.contains("snapshot-only"), "missing line: {missing}");
+    }
+
+    #[test]
+    fn get_mcp_endpoint_status_tool_is_readonly_redacted_and_never_gated() {
+        // Registry: READ_ONLY annotations, not mutating, so the
+        // confirmation policy never gates it (T2628-style read-only
+        // precedent: only MUTATING_MCP_TOOLS require confirmation).
+        let tool = default_tools()
+            .into_iter()
+            .find(|tool| tool.name == "get_mcp_endpoint_status")
+            .expect("get_mcp_endpoint_status must be a default tool");
+        assert_eq!(tool.annotations, NativeToolAnnotations::READ_ONLY);
+        assert!(!is_mutating_mcp_tool("get_mcp_endpoint_status"));
+        assert!(!mcp_tool_requires_confirmation(
+            McpConfirmationPolicy::ConfirmMutations,
+            "get_mcp_endpoint_status"
+        ));
+
+        // Dispatch under ConfirmMutations still answers, queues
+        // nothing, and never reports proxying or a token value. The
+        // found/not-found fields depend on the real endpoint file, so
+        // only their types and the invariant fields are asserted.
+        let state = NativeMcpState::default()
+            .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        let result = call_tool(&state, "get_mcp_endpoint_status", &json!({}), None);
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["proxyingEnabled"], json!(false));
+        assert_eq!(structured["servingMode"], json!("snapshot"));
+        assert!(
+            structured["discoveredEndpointFound"].is_boolean(),
+            "found flag must be bool: {structured}"
+        );
+        assert!(
+            structured["discoveredTokenPresent"].is_boolean(),
+            "token presence must be bool: {structured}"
+        );
+        assert!(structured.get("token").is_none(), "token leaked: {structured}");
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
     fn status_defaults_report_not_running() {
         // Never started: not running, no port/endpoint, tool count
         // mirrors the registry, nothing served yet.
@@ -6220,7 +6694,7 @@ mod tests {
         assert_eq!(status.port, None);
         assert_eq!(status.endpoint_path, None);
         assert_eq!(status.tool_count, state.tools.len());
-        assert_eq!(status.tool_count, 17);
+        assert_eq!(status.tool_count, 18);
         assert_eq!(status.connections_served, 0);
         assert!(!state.running);
         assert!(state.token.is_empty());
@@ -6562,6 +7036,7 @@ mod tests {
             "get_capabilities",
             "list_transitions",
             "get_export_options",
+            "get_mcp_endpoint_status",
         ] {
             assert!(
                 default_names.contains(&name),
@@ -6586,6 +7061,7 @@ mod tests {
             "get_capabilities",
             "list_transitions",
             "get_export_options",
+            "get_mcp_endpoint_status",
         ];
 
         // `AllowAll` (the default): nothing ever requires confirmation.

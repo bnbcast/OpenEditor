@@ -2591,9 +2591,10 @@ impl TimelineState {
     /// painting immediately, so the caller feeds the full current
     /// set every frame (see the module docs' STOP-report for the
     /// app-side `collab_session.peer_selections()` → mirror-index
-    /// resolution). Each entry is a `(name, color, clip_indices)`
-    /// triple — indices, not model clip ids, because the mirror
-    /// clips carry no stable id here (see [`PeerSelectionView`]).
+    /// resolution). Each entry is a [`PeerSelectionInput`]
+    /// `(name, color, clip_indices)` triple — indices, not model
+    /// clip ids, because the mirror clips carry no stable id here
+    /// (see [`PeerSelectionView`]).
     ///
     /// Sanitizing setter (unlike the verbatim playhead feed), mirroring
     /// the collab presence sanitizers: the name goes through
@@ -2612,7 +2613,7 @@ impl TimelineState {
     /// iterator to clear.
     pub fn set_peer_selections(
         &mut self,
-        peers: impl IntoIterator<Item = (String, Option<Color32>, Vec<usize>)>,
+        peers: impl IntoIterator<Item = PeerSelectionInput>,
     ) {
         let mut cleaned: Vec<PeerSelectionView> = Vec::new();
         for (name, color, clip_indices) in peers {
@@ -10081,6 +10082,15 @@ const PEER_SELECTION_CHIP_HEIGHT_PX: f32 = 12.0;
 /// text, in points (T2874): 4.0, web's `px-1` chip padding.
 const PEER_SELECTION_CHIP_PAD_PX: f32 = 4.0;
 
+/// One peer-selection feed entry for
+/// [`TimelineState::set_peer_selections`] (T2850): the peer's
+/// (unsanitized) name, their optional explicit colour (`None`
+/// falls back to the name hash), and the resolved slice indices
+/// of the clips they have selected. A transparent alias, so
+/// callers may keep passing plain `(name, color, indices)`
+/// triples.
+pub type PeerSelectionInput = (String, Option<Color32>, Vec<usize>);
+
 /// One remote collaborator's clip selection as stored on
 /// [`TimelineState::peer_selections`] (T2850): their (sanitized)
 /// name, their resolved paint colour, and the *slice indices* of
@@ -10321,6 +10331,7 @@ pub fn peer_selection_chip_text(name: &str, avail_width_px: f32) -> String {
 ///    below position fits inside the canvas;
 /// 3. clamped into the canvas (the final `y` clamp, which also
 ///    covers a clip rect lying wholly outside the canvas).
+///
 /// Horizontally the chip starts at `clip_rect.min.x`, clamped
 /// so it never leaves the canvas (`x` in
 /// `canvas.min.x..=canvas.max.x - width`; the width itself is
@@ -11299,9 +11310,8 @@ pub fn timeline_ui_readonly(
                     apply_clip_context_action(action, index, &mut outcome);
                 }
             });
-            let dragging_this = state
-                .drag
-                .is_some() && state.drag.map(|drag| drag.clip_index) == Some(index);
+            let dragging_this =
+                state.drag.is_some_and(|drag| drag.clip_index == index);
             if dragging_this && response.dragged() {
                 if let Some(sec) = pointer_sec(ui) {
                     // T1039 (PANIC-WATCHLIST-TRIAGE item 2): graceful
@@ -14099,8 +14109,10 @@ mod tests {
     fn beat_snap_trim_presnap_then_clamp_and_disabled_noop() {
         // Subject clip spans 4..8, previous ends at 2, next at 9.
         let clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 4.0), clip(0, 9.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.snap_to_beats = true;
+        let mut state = TimelineState {
+            snap_to_beats: true,
+            ..Default::default()
+        };
         state.set_beat_snap_targets(&[1.0, 3.0, 5.0, 7.5, 10.0]);
         let window = state.beat_snap_window_sec(DEFAULT_PX_PER_SEC);
         fn presnap(state: &TimelineState, desired: f32, window: f64) -> f32 {
@@ -14145,8 +14157,10 @@ mod tests {
         // Clip spans [2, 6); epsilon at default zoom is 0.1s.
         let subject = clip(0, 2.0, 4.0);
         let epsilon = blade_edge_epsilon_sec(DEFAULT_PX_PER_SEC);
-        let mut state = TimelineState::default();
-        state.snap_to_beats = true;
+        let mut state = TimelineState {
+            snap_to_beats: true,
+            ..Default::default()
+        };
         // Interior beat at 4.0 and an edge beat at 2.05 (within
         // epsilon of the 2.0 start edge).
         state.set_beat_snap_targets(&[2.05, 4.0]);
@@ -16715,16 +16729,18 @@ mod tests {
             clip(1, 4.0, 0.1),
             clip(2, 4.1, 4.0),
         ];
-        let mut state = TimelineState::default();
-        state.peer_selections = vec![
-            PeerSelectionView::new("", vec![0]),
-            PeerSelectionView::new("Ada Lovelace", vec![0, 1, 2, 99]),
-            PeerSelectionView::with_color(
-                "Bob",
-                Some(Color32::from_rgb(52, 211, 153)),
-                vec![0],
-            ),
-        ];
+        let mut state = TimelineState {
+            peer_selections: vec![
+                PeerSelectionView::new("", vec![0]),
+                PeerSelectionView::new("Ada Lovelace", vec![0, 1, 2, 99]),
+                PeerSelectionView::with_color(
+                    "Bob",
+                    Some(Color32::from_rgb(52, 211, 153)),
+                    vec![0],
+                ),
+            ],
+            ..Default::default()
+        };
         let _ = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(
