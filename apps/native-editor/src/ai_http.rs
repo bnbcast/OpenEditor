@@ -36,7 +36,11 @@
 //!   OpenRouter — all `https://`) do not work yet; loopback
 //!   `http://` endpoints (Ollama on `:11434`, custom local servers
 //!   like LM Studio on `:1234`) do. A `ureq`+rustls follow-up is
-//!   the designed path to real `https` (design §6).
+//!   the designed path to real `https` (design §6). Plain `http://`
+//!   to a non-loopback host (`127.0.0.1` / `localhost` / `::1` only)
+//!   is refused before dialing with
+//!   [`NON_LOOPBACK_HTTP_MESSAGE`]: the key would otherwise travel
+//!   in cleartext to a remote host.
 //! - **Chunked transfer coding is supported.** A response with
 //!   `Transfer-Encoding: chunked` (Ollama on loopback replies
 //!   this way) is accumulated until its terminating `0` chunk
@@ -61,8 +65,12 @@
 //! [`HttpAiBackend::api_key`] for the backend's lifetime (fetched by
 //! the integrator from the keychain — never stored in
 //! `AiSettings`/`ChatState`, which hold only the `api_key_set`
-//! bool). Its `Debug` impl is redacted, and error strings never
-//! echo headers, keys, or userinfo. Keys containing CR/LF are
+//! bool). Its `Debug` impl is redacted, as is
+//! [`HttpRequestParts`]'s (sensitive header values show as
+//! `"•••"`), and error strings never echo headers, keys, or
+//! userinfo: a provider error detail is scrubbed of the
+//! configured key material (see `scrub_provider_error_detail`)
+//! before it is truncated and surfaced. Keys containing CR/LF are
 //! rejected rather than sent (header injection must never happen).
 //!
 //! Integrator wiring (`app.rs` owns construction; this call is
@@ -99,6 +107,15 @@ pub const ERROR_MESSAGE_MAX_CHARS: usize = 200;
 /// Exact honest-error message when the base URL is `https://`:
 /// std-only HTTP cannot do TLS (design §6).
 pub const HTTPS_REQUIRES_TLS_MESSAGE: &str = "https requires TLS backend (ureq follow-up)";
+
+/// Exact honest-error message when an `http://` base URL names a
+/// non-loopback host: the API key would travel in cleartext, so
+/// the transport refuses before dialing (the web BYOK path likewise
+/// restricts `http` to loopback). `https://` keeps the typed
+/// TLS error above unchanged.
+pub const NON_LOOPBACK_HTTP_MESSAGE: &str = "http:// base URL must use a loopback host \
+    (127.0.0.1, localhost, or ::1): refusing to send the API key \
+    in cleartext over http to a non-loopback host";
 
 /// Connect timeout for the TCP dial.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -167,13 +184,55 @@ impl AiProviderKind {
 // Pure request builders
 // ---------------------------------------------------------------------------
 
+/// Placeholder shown by [`HttpRequestParts`]'s manual `Debug` for
+/// a non-empty sensitive header value (see
+/// [`headers_for_debug`]).
+const DEBUG_REDACTED_HEADER_VALUE: &str = "•••";
+
+/// Log-safe copy of `headers` for [`HttpRequestParts`]'s `Debug`:
+/// header names, order, and non-sensitive values stay visible,
+/// while a non-empty sensitive value (`authorization` /
+/// `x-api-key` / `api-key`, see `is_sensitive_header_name`) is
+/// replaced with exactly `"•••"`. An empty sensitive value stays
+/// `""` (no material to hide), mirroring
+/// [`redacted_headers_for_log`].
+fn headers_for_debug(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if is_sensitive_header_name(name) && !value.is_empty() {
+                DEBUG_REDACTED_HEADER_VALUE.to_string()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 /// One fully-built HTTP request: target URL, ordered headers, and
 /// the JSON body text. Pure data — building it performs no I/O.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The manual `Debug` impl keeps the structure (URL, header
+/// names/order, body) visible but replaces every non-empty
+/// sensitive header value with `"•••"`, so builder output can
+/// never leak `Authorization` / `x-api-key` material into a log
+/// line (see [`headers_for_debug`]).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequestParts {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+impl fmt::Debug for HttpRequestParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequestParts")
+            .field("url", &self.url)
+            .field("headers", &headers_for_debug(&self.headers))
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Join `base` (trailing `/` stripped, surrounding whitespace
@@ -700,6 +759,57 @@ fn truncate_error(message: &str) -> String {
     message.chars().take(ERROR_MESSAGE_MAX_CHARS).collect()
 }
 
+/// Scrub echoed key material out of a provider error detail
+/// before it is truncated/surfaced, reusing the existing
+/// log-redaction helpers: first [`sanitize_error_for_log`]
+/// replaces every exact occurrence of each configured secret in
+/// `secrets` (longest-first, `"[redacted]"`), then
+/// [`redact_key_param_in_text`] redacts any remaining
+/// secret-shaped values (`Bearer <token>`, `key=` / `api_key=`
+/// parameters) whose token is not the configured key verbatim.
+///
+/// Order matters: exact-secret replacement runs on the full
+/// detail, so a key straddling the 200-char truncation boundary
+/// cannot leak a partial prefix — callers truncate with
+/// [`truncate_error`] only after scrubbing. The result is at
+/// most the 500 chars `sanitize_error_for_log` caps at.
+fn scrub_provider_error_detail(detail: &str, secrets: &[&str]) -> String {
+    let sanitized = sanitize_error_for_log(detail, secrets);
+    redact_key_param_in_text(&sanitized)
+}
+
+/// Collect the secret values carried by request `headers` for use
+/// as `secrets` in [`scrub_provider_error_detail`]: for each
+/// sensitive header (`authorization` / `x-api-key` / `api-key`)
+/// with a non-empty trimmed value, the full value plus — for a
+/// `Bearer <token>` value — the bare token after the scheme, so
+/// a provider echoing either the whole header or just the key is
+/// scrubbed (longest-first matching in
+/// [`sanitize_error_for_log`] handles the overlap).
+fn secret_values_from_headers(headers: &[(String, String)]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for (name, value) in headers {
+        if !is_sensitive_header_name(name) {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        secrets.push(value.to_string());
+        if let (Some(scheme), Some(rest)) = (value.get(..6), value.get(6..)) {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                if let Some(token) = rest.split_whitespace().next() {
+                    if token != value {
+                        secrets.push(token.to_string());
+                    }
+                }
+            }
+        }
+    }
+    secrets
+}
+
 /// Extract a provider error message from a parsed body:
 /// `{error:{message}}`, falling back to `{error:{type}}` or a bare
 /// string `error`. `None` when the body carries no error shape.
@@ -759,11 +869,25 @@ fn content_value_to_text(content: &serde_json::Value) -> Option<String> {
 /// `{error:{message}}` shape maps to
 /// `Transport(message truncated to 200 chars)`; malformed JSON or
 /// a missing `choices[0].message.content` is also `Transport`.
+/// The surfaced error detail is scrubbed of any echoed key
+/// material (see [`scrub_provider_error_detail`]) before
+/// truncation; with no configured secrets supplied, only
+/// secret-shaped values (`Bearer …`, `key=…`) are redacted.
 pub fn parse_openai_response(json: &str) -> Result<String, AiError> {
+    parse_openai_response_with_secrets(json, &[])
+}
+
+/// [`parse_openai_response`] with the request's configured key
+/// material in `secrets`, scrubbed from any surfaced provider
+/// error detail before truncation (see
+/// [`scrub_provider_error_detail`]).
+fn parse_openai_response_with_secrets(json: &str, secrets: &[&str]) -> Result<String, AiError> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| AiError::Transport(format!("invalid JSON response: {e}")))?;
     if let Some(message) = provider_error_message(&value) {
-        return Err(AiError::Transport(truncate_error(&message)));
+        return Err(AiError::Transport(truncate_error(
+            &scrub_provider_error_detail(&message, secrets),
+        )));
     }
     let content = value
         .get("choices")
@@ -788,12 +912,29 @@ pub fn parse_openai_response(json: &str) -> Result<String, AiError> {
 /// blocks such as `tool_use` contribute nothing in this text-only
 /// phase). A provider `{error:{message}}` shape maps to
 /// `Transport(message truncated to 200 chars)`; malformed JSON or
-/// a missing `content` is also `Transport`.
+/// a missing `content` is also `Transport`. The surfaced error
+/// detail is scrubbed of any echoed key material (see
+/// [`scrub_provider_error_detail`]) before truncation; with no
+/// configured secrets supplied, only secret-shaped values
+/// (`Bearer …`, `key=…`) are redacted.
 pub fn parse_anthropic_response(json: &str) -> Result<String, AiError> {
+    parse_anthropic_response_with_secrets(json, &[])
+}
+
+/// [`parse_anthropic_response`] with the request's configured key
+/// material in `secrets`, scrubbed from any surfaced provider
+/// error detail before truncation (see
+/// [`scrub_provider_error_detail`]).
+fn parse_anthropic_response_with_secrets(
+    json: &str,
+    secrets: &[&str],
+) -> Result<String, AiError> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| AiError::Transport(format!("invalid JSON response: {e}")))?;
     if let Some(message) = provider_error_message(&value) {
-        return Err(AiError::Transport(truncate_error(&message)));
+        return Err(AiError::Transport(truncate_error(
+            &scrub_provider_error_detail(&message, secrets),
+        )));
     }
     let content = value.get("content").ok_or_else(|| {
         AiError::Transport("unsupported response: missing content".to_string())
@@ -1784,11 +1925,36 @@ struct ParsedHttpUrl {
     path: String,
 }
 
+/// Whether `host` names a loopback host in canonical form:
+/// `localhost` (ASCII-case-insensitive, optional trailing dot,
+/// `*.localhost` subdomains included) or an IP literal for which
+/// [`std::net::IpAddr::is_loopback`] holds (`127.0.0.0/8`, `::1`,
+/// in either compressed or expanded spelling). The check is
+/// purely textual — no DNS resolution is involved, so a hostname
+/// that merely *resolves* to loopback does not pass, and neither
+/// do non-canonical IP spellings (`127.1`, decimal/hex forms):
+/// both fail closed. `host` is the bracket-stripped connect host
+/// from [`parse_http_url`].
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 /// Parse a built request URL for the plain-`http` transport.
 /// Rejects whitespace/control characters, userinfo (`user@host` —
 /// credentials must never ride in a URL we dial), and
 /// query/fragment (the builders never emit them; a base URL that
 /// smuggles one is a configuration error, not a silent rewrite).
+/// Also rejects a non-loopback host with
+/// [`NON_LOOPBACK_HTTP_MESSAGE`]: plain `http://` would send the
+/// API key in cleartext, so only loopback hosts are dialed (this
+/// parser runs before any dial, in `stream_reply`).
 fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, AiError> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(AiError::Transport(
@@ -1847,6 +2013,11 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, AiError> {
     if connect_host.is_empty() {
         return Err(AiError::Transport("base URL must include a host".to_string()));
     }
+    if !is_loopback_host(&connect_host) {
+        return Err(AiError::Transport(
+            NON_LOOPBACK_HTTP_MESSAGE.to_string(),
+        ));
+    }
     Ok(ParsedHttpUrl {
         connect_host,
         port,
@@ -1863,18 +2034,25 @@ fn parse_port(text: &str) -> Result<u16, AiError> {
 /// Best-effort provider-error extraction for a non-2xx body: the
 /// JSON `{error:{message}}` shape when present, else the trimmed
 /// body itself (local servers often return plain-text errors).
+/// The extracted detail is scrubbed of any echoed key material
+/// in `secrets` (see [`scrub_provider_error_detail`]) before
+/// truncation, so a provider echoing the key cannot surface it.
 /// Always truncated to [`ERROR_MESSAGE_MAX_CHARS`] chars.
-fn extract_body_error(body: &str) -> Option<String> {
+fn extract_body_error(body: &str, secrets: &[&str]) -> Option<String> {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(message) = provider_error_message(&value) {
-            return Some(truncate_error(&message));
+            return Some(truncate_error(&scrub_provider_error_detail(
+                &message, secrets,
+            )));
         }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(truncate_error(trimmed))
+        Some(truncate_error(&scrub_provider_error_detail(
+            trimmed, secrets,
+        )))
     }
 }
 
@@ -1896,8 +2074,25 @@ fn extract_body_error(body: &str) -> Option<String> {
 ///   the key, model ID and provider settings") — never the bare
 ///   `HTTP {status}` this used to degrade to, and never the
 ///   duplicative `HTTP {status}: {reason}`.
+///
+/// Any body detail is scrubbed of echoed key material before
+/// truncation (see [`scrub_provider_error_detail`]); the
+/// no-secrets form below still redacts secret-shaped values
+/// (`Bearer …`, `key=…`).
 fn response_error_message(status: u16, reason: &str, body: &str) -> String {
-    if let Some(detail) = extract_body_error(body) {
+    response_error_message_with_secrets(status, reason, body, &[])
+}
+
+/// [`response_error_message`] with the request's configured key
+/// material in `secrets`, scrubbed from any surfaced body detail
+/// before truncation.
+fn response_error_message_with_secrets(
+    status: u16,
+    reason: &str,
+    body: &str,
+    secrets: &[&str],
+) -> String {
+    if let Some(detail) = extract_body_error(body, secrets) {
         let prefix = format!("HTTP {status}");
         if detail == prefix
             || detail.starts_with(&format!("{prefix} "))
@@ -2136,16 +2331,28 @@ impl AiBackend for HttpAiBackend {
         };
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
+        // Any provider error detail surfaced below (non-2xx body,
+        // or a 2xx error-shaped body) is scrubbed of the key
+        // material this request carried before truncation, so a
+        // provider echoing the key cannot surface it.
+        let secrets = secret_values_from_headers(&parts.headers);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
         if !(200..300).contains(&status) {
-            return Err(AiError::Transport(response_error_message(
-                status, &reason, &body,
+            return Err(AiError::Transport(response_error_message_with_secrets(
+                status,
+                &reason,
+                &body,
+                &secret_refs,
             )));
         }
 
         let text = match self.provider_kind {
-            AiProviderKind::Anthropic => parse_anthropic_response(&body)?,
+            AiProviderKind::Anthropic => {
+                parse_anthropic_response_with_secrets(&body, &secret_refs)?
+            }
             AiProviderKind::OpenAi | AiProviderKind::Compatible => {
-                parse_openai_response(&body)?
+                parse_openai_response_with_secrets(&body, &secret_refs)?
             }
         };
         if !text.is_empty() {
@@ -2233,6 +2440,53 @@ mod tests {
     }
 
     // -- request builders ----------------------------------------------------
+
+    #[test]
+    fn http_request_parts_debug_redacts_sensitive_values_golden() {
+        // Golden: structure (url, header names/order, body) stays
+        // visible; every non-empty sensitive header value is
+        // exactly "•••"; non-sensitive values and an empty
+        // sensitive value are preserved verbatim.
+        let parts = HttpRequestParts {
+            url: "http://localhost:11434/v1/chat/completions".to_string(),
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Authorization".to_string(), "Bearer sk-secret".to_string()),
+                ("x-api-key".to_string(), "sk-ant-secret".to_string()),
+                (
+                    "anthropic-version".to_string(),
+                    "2023-06-01".to_string(),
+                ),
+                ("authorization".to_string(), String::new()),
+            ],
+            body: "body-text".to_string(),
+        };
+        assert_eq!(
+            format!("{parts:?}"),
+            r#"HttpRequestParts { url: "http://localhost:11434/v1/chat/completions", headers: [("Content-Type", "application/json"), ("Authorization", "•••"), ("x-api-key", "•••"), ("anthropic-version", "2023-06-01"), ("authorization", "")], body: "body-text" }"#
+        );
+        // Builder output (both wire shapes) never leaks its key.
+        let openai = build_openai_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            Some("sk-openai-secret"),
+        );
+        let debug = format!("{openai:?}");
+        assert!(!debug.contains("sk-openai-secret"), "Debug: {debug}");
+        assert!(debug.contains("•••"), "Debug: {debug}");
+        assert!(debug.contains("\"Authorization\""), "Debug: {debug}");
+        let anthropic = build_anthropic_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            Some("sk-anthropic-secret"),
+        );
+        let debug = format!("{anthropic:?}");
+        assert!(!debug.contains("sk-anthropic-secret"), "Debug: {debug}");
+        assert!(debug.contains("•••"), "Debug: {debug}");
+        assert!(debug.contains("2023-06-01"), "Debug: {debug}");
+    }
 
     #[test]
     fn ping_chat_messages_is_single_user_ping_turn() {
@@ -3912,6 +4166,98 @@ data: {"type":"message_stop"}
     }
 
     #[test]
+    fn parse_http_url_loopback_table_rejects_non_loopback_http() {
+        // Allowed: canonical loopback hosts only (127/8,
+        // localhost incl. case/trailing-dot/subdomain forms, ::1
+        // compressed or expanded).
+        for url in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://127.0.0.1/v1",
+            "http://127.0.0.2:9/v1",
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:1234/v1",
+            "http://localhost./v1",
+            "http://api.localhost:9999/v1",
+            "http://[::1]:11434/v1",
+            "http://[0:0:0:0:0:0:0:1]/v1",
+        ] {
+            assert!(
+                parse_http_url(url).is_ok(),
+                "loopback url must parse: {url}"
+            );
+            assert!(is_loopback_host(
+                parse_http_url(url).expect("parsed").connect_host.as_str()
+            ));
+        }
+        // Rejected pre-dial with the typed loopback Transport:
+        // remote hostnames, lookalike suffixes, and private/LAN or
+        // public IPs (nothing but loopback may receive the key in
+        // cleartext).
+        for url in [
+            "http://example.com/v1/chat/completions",
+            "http://api.example.com/v1",
+            "http://localhost.evil.com/v1",
+            "http://192.168.1.10:1234/v1",
+            "http://10.0.0.1/v1",
+            "http://8.8.8.8/v1",
+            "http://[2606:4700:4700::1111]/v1",
+            "http://[::2]/v1",
+        ] {
+            assert_eq!(
+                parse_http_url(url).map(|_| ()),
+                Err(AiError::Transport(NON_LOOPBACK_HTTP_MESSAGE.to_string())),
+                "non-loopback url must be refused: {url}"
+            );
+        }
+        assert!(NON_LOOPBACK_HTTP_MESSAGE.contains("loopback"));
+        assert!(NON_LOOPBACK_HTTP_MESSAGE.contains("cleartext"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("localhost"));
+    }
+
+    #[test]
+    fn stream_reply_non_loopback_http_rejected_before_dial_https_unchanged() {
+        // Non-loopback http fails with the typed loopback error
+        // and no chunks — before any DNS/dial (example.com would
+        // otherwise need resolution).
+        for base in ["http://example.com/v1", "http://192.168.1.10:1234/v1"] {
+            let backend = HttpAiBackend::new(
+                base,
+                "m",
+                Some("sk-test".to_string()),
+                AiProviderKind::Compatible,
+            );
+            let mut chunks = Vec::new();
+            assert_eq!(
+                backend.stream_reply(&sample_history(), &mut |c| chunks.push(c)),
+                Err(AiError::Transport(NON_LOOPBACK_HTTP_MESSAGE.to_string())),
+                "base {base}"
+            );
+            assert!(chunks.is_empty(), "nothing may stream: {chunks:?}");
+        }
+        // https is unaffected by the guard: loopback or not, it
+        // keeps its pre-existing typed TLS error.
+        for base in ["https://example.com/v1", "https://127.0.0.1:1234/v1"] {
+            let backend = HttpAiBackend::new(
+                base,
+                "m",
+                Some("sk-test".to_string()),
+                AiProviderKind::Compatible,
+            );
+            let mut chunks = Vec::new();
+            assert_eq!(
+                backend.stream_reply(&sample_history(), &mut |c| chunks.push(c)),
+                Err(AiError::Transport(
+                    "https requires TLS backend (ureq follow-up)".to_string()
+                )),
+                "base {base}"
+            );
+            assert!(chunks.is_empty());
+        }
+    }
+
+    #[test]
     fn blank_model_and_crlf_key_are_rejected_before_any_send() {
         let blank = HttpAiBackend::new(
             "http://127.0.0.1:9/v1",
@@ -4152,6 +4498,172 @@ data: {"type":"message_stop"}
         let message = response_error_message(401, "Unauthorized", &long);
         assert_eq!(message, format!("HTTP 401: {}", "é".repeat(200)));
         assert_eq!(message.chars().count(), "HTTP 401: ".len() + 200);
+    }
+
+    #[test]
+    fn response_error_message_scrubs_echoed_key_before_truncation() {
+        // Secrets are harvested from the built request parts, so
+        // both the full Authorization value and the bare key are
+        // scrubbed from any echoed provider detail.
+        let parts = build_openai_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            Some("sk-secret-123"),
+        );
+        let secrets = secret_values_from_headers(&parts.headers);
+        assert_eq!(
+            secrets,
+            vec![
+                "Bearer sk-secret-123".to_string(),
+                "sk-secret-123".to_string()
+            ]
+        );
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let cases: &[(u16, &str, String, String)] = &[
+            (
+                401,
+                "Unauthorized",
+                r#"{"error":{"message":"bad key sk-secret-123 rejected"}}"#.to_string(),
+                "HTTP 401: bad key [redacted] rejected".to_string(),
+            ),
+            (
+                401,
+                "Unauthorized",
+                "echo Bearer sk-secret-123 end".to_string(),
+                "HTTP 401: echo [redacted] end".to_string(),
+            ),
+            // Unknown bearer / key= shapes are redacted too (via
+            // `redact_key_param_in_text`), even when they are not
+            // the configured key verbatim.
+            (
+                401,
+                "Unauthorized",
+                "echo Bearer other-token end".to_string(),
+                "HTTP 401: echo Bearer [redacted] end".to_string(),
+            ),
+            (
+                400,
+                "Bad Request",
+                "fail key=other-secret end".to_string(),
+                "HTTP 400: fail key=[redacted] end".to_string(),
+            ),
+        ];
+        for (status, reason, body, expected) in cases {
+            let message =
+                response_error_message_with_secrets(*status, reason, body, &secret_refs);
+            assert_eq!(message, *expected, "body {body:?}");
+            assert!(!message.contains("sk-secret-123"), "message: {message}");
+            assert!(!message.contains("other-token"), "message: {message}");
+            assert!(!message.contains("other-secret"), "message: {message}");
+        }
+        // Anthropic shape: the bare x-api-key value is scrubbed.
+        let anthropic = build_anthropic_request(
+            "http://localhost:11434/v1",
+            "m",
+            &sample_history(),
+            Some("sk-ant-999"),
+        );
+        let anthropic_secrets = secret_values_from_headers(&anthropic.headers);
+        assert_eq!(anthropic_secrets, vec!["sk-ant-999".to_string()]);
+        let anthropic_refs: Vec<&str> =
+            anthropic_secrets.iter().map(String::as_str).collect();
+        assert_eq!(
+            response_error_message_with_secrets(
+                401,
+                "Unauthorized",
+                "bad key sk-ant-999 rejected",
+                &anthropic_refs
+            ),
+            "HTTP 401: bad key [redacted] rejected"
+        );
+        // Scrubbing precedes truncation: a key straddling the
+        // 200-char boundary leaves no partial prefix behind.
+        let straddling = format!("{}sk-secret-123{}", "a".repeat(190), "b".repeat(100));
+        let message =
+            response_error_message_with_secrets(401, "Unauthorized", &straddling, &secret_refs);
+        assert_eq!(
+            message,
+            format!("HTTP 401: {}[redacted]", "a".repeat(190))
+        );
+        assert!(!message.contains("sk-secret"), "message: {message}");
+        // 2xx error-shaped bodies take the same scrubbed path.
+        assert_eq!(
+            parse_openai_response_with_secrets(
+                r#"{"error":{"message":"bad sk-secret-123"}}"#,
+                &["sk-secret-123"]
+            ),
+            Err(AiError::Transport("bad [redacted]".to_string()))
+        );
+        assert_eq!(
+            parse_anthropic_response_with_secrets(
+                r#"{"type":"error","error":{"message":"bad sk-ant-999"}}"#,
+                &["sk-ant-999"]
+            ),
+            Err(AiError::Transport("bad [redacted]".to_string()))
+        );
+        // Public parsers (no configured secrets) still redact
+        // secret-shaped Bearer values.
+        assert_eq!(
+            parse_openai_response(
+                r#"{"error":{"message":"bad Bearer other-token here"}}"#
+            ),
+            Err(AiError::Transport(
+                "bad Bearer [redacted] here".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn loopback_non_2xx_error_body_echoing_key_is_scrubbed() {
+        let key = "sk-echo-secret";
+        let body = json!({
+            "error": {"message": format!("invalid key {key} rejected")}
+        })
+        .to_string();
+        let (port, server) = serve_once(canned_response("401 Unauthorized", &body));
+        let backend = HttpAiBackend::new(
+            format!("http://127.0.0.1:{port}/v1"),
+            "m",
+            Some(key.to_string()),
+            AiProviderKind::Compatible,
+        );
+        let mut chunks = Vec::new();
+        match backend.stream_reply(&[ChatMsg::user("hi")], &mut |c| chunks.push(c)) {
+            Err(AiError::Transport(message)) => {
+                assert_eq!(message, "HTTP 401: invalid key [redacted] rejected");
+                assert!(!message.contains(key), "message: {message}");
+            }
+            other => panic!("expected scrubbed 401 Transport, got {other:?}"),
+        }
+        assert!(chunks.is_empty());
+        let _request = server.join().expect("server thread");
+    }
+
+    #[test]
+    fn loopback_2xx_error_shape_echoing_key_is_scrubbed() {
+        let key = "sk-echo-200-secret";
+        let body = json!({
+            "error": {"message": format!("echo Bearer {key} end")}
+        })
+        .to_string();
+        let (port, server) = serve_once(canned_response("200 OK", &body));
+        let backend = HttpAiBackend::new(
+            format!("http://127.0.0.1:{port}/v1"),
+            "m",
+            Some(key.to_string()),
+            AiProviderKind::OpenAi,
+        );
+        let mut chunks = Vec::new();
+        match backend.stream_reply(&[ChatMsg::user("hi")], &mut |c| chunks.push(c)) {
+            Err(AiError::Transport(message)) => {
+                assert_eq!(message, "echo [redacted] end");
+                assert!(!message.contains(key), "message: {message}");
+            }
+            other => panic!("expected scrubbed Transport, got {other:?}"),
+        }
+        assert!(chunks.is_empty());
+        let _request = server.join().expect("server thread");
     }
 
     #[test]

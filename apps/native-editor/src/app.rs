@@ -16009,8 +16009,32 @@ impl NativeEditorApp {
                 .map(|f| f.project.timeline.subtitles.clone())
                 .unwrap_or_default();
             let mut styled_subtitles = 0usize;
+            let mut appended_translated_track = false;
             let applied = {
                 if let Some(f) = self.project_file.as_mut() {
+                    // T2986 tail guard: the panel shows only the
+                    // source cues, so a translated track appended by
+                    // an earlier translate sits BEYOND `cues.len()` —
+                    // and `apply_captions_to_model` would truncate it
+                    // away on any later panel edit. While
+                    // `preserve_hidden_caption_tail` holds (cleared
+                    // on rebuild/restore/import/re-transcription),
+                    // detach that tail (hidden + tracked cues only;
+                    // visible tail cues still truncate as deletions)
+                    // and re-append it after the write-back settles.
+                    let mut preserved_tail: Vec<model::Subtitle> = Vec::new();
+                    if captions_changed && self.preserve_hidden_caption_tail {
+                        let subtitles = &mut f.project.timeline.subtitles;
+                        if subtitles.len() > cues.len() {
+                            preserved_tail = subtitles
+                                .drain(cues.len()..)
+                                .filter(|cue| {
+                                    cue.hidden == Some(true)
+                                        && cue.caption_track_id.is_some()
+                                })
+                                .collect();
+                        }
+                    }
                     if captions_changed {
                         crate::captions::apply_captions_to_model(&mut f.project, &cues);
                         if let Some(segments) = pending_words.as_deref() {
@@ -16023,6 +16047,9 @@ impl NativeEditorApp {
                     styled_subtitles = self
                         .captions_panel
                         .apply_pending_style_cards(&mut f.project.timeline.subtitles);
+                    if !preserved_tail.is_empty() {
+                        f.project.timeline.subtitles.extend(preserved_tail);
+                    }
                     // T2986: append the translated track AFTER the
                     // source write-back (and style cards, so the
                     // clones inherit card styles), pairing each
@@ -16034,12 +16061,18 @@ impl NativeEditorApp {
                             &mut f.project.timeline.subtitles,
                             pending,
                         );
+                        appended_translated_track = true;
                     }
                     true
                 } else {
                     false
                 }
             };
+            if appended_translated_track {
+                // The panel does not show the new track; preserve it
+                // across later panel-edit write-backs (tail guard).
+                self.preserve_hidden_caption_tail = true;
+            }
             // Consumed on every write-back attempt (including the
             // no-project and out-of-bounds-only cases), so stale cards
             // can never restyle a later unrelated cue — same rationale
@@ -16342,7 +16375,7 @@ impl NativeEditorApp {
             return;
         }
         let restored = self.undo_subtitles.borrow().clone();
-        let applied = {
+        {
             let Some(f) = self.project_file.as_mut() else {
                 return;
             };
@@ -16350,10 +16383,6 @@ impl NativeEditorApp {
                 return;
             }
             f.project.timeline.subtitles = restored.clone();
-            true
-        };
-        if !applied {
-            return;
         }
         let len = restored.len();
         let mut cues = crate::captions::views_from_model(&restored);
@@ -16368,6 +16397,9 @@ impl NativeEditorApp {
             .batch_selection
             .retain(|idx| *idx < len);
         self.captions_panel.changed = false;
+        // The panel was reseeded from the restored model (translated
+        // cues included when present), so the tail guard disarms.
+        self.preserve_hidden_caption_tail = false;
         self.pending_caption_translation = None;
         self.captions_translate_undo_label = None;
         self.sync_active_sequence_to_store();
@@ -24476,6 +24508,12 @@ impl NativeEditorApp {
                         .collect();
                     self.captions_panel.selected = None;
                     self.captions_panel.changed = true;
+                    // T2986: a re-transcription replaces the source
+                    // cues wholesale (the direct apply below truncates
+                    // the model to them), so any earlier hidden
+                    // translated track is dropped with the old
+                    // generation and the tail guard disarms.
+                    self.preserve_hidden_caption_tail = false;
                     self.pending_word_segments =
                         Some(word_segments_in_cue_order(segments_with_words));
                     self.status_line = format!("Generated {generated_count} captions");
@@ -27245,7 +27283,10 @@ impl NativeEditorApp {
         // same way (the touched-flag gate in
         // `restore_subtitles_from_undo_mirror` is the real guard; the
         // seed just keeps the handle coherent for the new project).
+        // The panel was reseeded from the model above (translated
+        // cues included when present), so the tail guard disarms.
         self.sync_undo_subtitles_from_model();
+        self.preserve_hidden_caption_tail = false;
 
         let max_end = self
             .timeline_clips
@@ -52854,11 +52895,12 @@ mod tests {
 
     #[test]
     fn captions_translate_writeback_records_one_snapshot_and_flushes_sequence() {
-        // T2630: the window write-back of a translate apply replaces
-        // the model subtitle texts, records exactly ONE undo
-        // `SnapshotCommand` with the latched label, consumes the
-        // latch, dirties, and flushes the active sequence store
-        // (stored seq-a picks up the translated subtitles).
+        // T2630/T2986: the window write-back of a translate apply
+        // materialises the source subtitles unchanged and appends
+        // the translated track after them, records exactly ONE undo
+        // snapshot with the latched label, consumes the latch,
+        // dirties, and flushes the active sequence store (stored
+        // seq-a picks up source + translated subtitles).
         let mut app = t2603_multi_sequence_app();
         app.captions_panel.cues = vec![
             crate::captions::CaptionCueView::new(1.0, 2.0, "Hello", None),
@@ -52894,7 +52936,11 @@ mod tests {
             .iter()
             .map(|s| s.text.as_str())
             .collect();
-        assert_eq!(texts, ["Hola", "Dos"]);
+        assert_eq!(
+            texts,
+            ["Hello", "Second", "Hola", "Dos"],
+            "source cues untouched, translated track appended"
+        );
         let stored = file
             .project
             .get_sequence("seq-a")
@@ -52904,12 +52950,165 @@ mod tests {
             .iter()
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(stored, ["Hola", "Dos"], "active sequence flushed on write-back");
+        assert_eq!(
+            stored,
+            ["Hello", "Second", "Hola", "Dos"],
+            "active sequence flushed on write-back"
+        );
         assert!(app.undo_stack.can_undo(), "one snapshot recorded");
         assert_eq!(
             app.undo_stack.history_labels().last().map(String::as_str),
             Some("Translate captions to Spanish (es)")
         );
+    }
+
+    /// Drive one `captions_window` frame (the write-back path the
+    /// translate tests exercise; T2986).
+    #[cfg(test)]
+    fn run_captions_window_frame(app: &mut NativeEditorApp) {
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+    }
+
+    #[test]
+    fn captions_translate_undo_removes_track_and_redo_restores_it() {
+        // T2986 (audit G3): undoing a translate removes ONLY the
+        // appended hidden track (source subtitles and the panel's
+        // source cues are restored intact); redo brings the track
+        // back. The old timeline-clips snapshot could do neither.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(1.0, 2.0, "Hello", None),
+            crate::captions::CaptionCueView::new(3.0, 4.0, "Second", None),
+        ];
+        // Materialise the source subtitles first (a plain panel
+        // write-back), so the translate snapshot's before-state is
+        // exactly the source track.
+        app.captions_panel.changed = true;
+        run_captions_window_frame(&mut app);
+        let source: Vec<String> = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .iter()
+            .map(|s| s.text.clone())
+            .collect();
+        assert_eq!(source, ["Hello", "Second"]);
+        assert!(!app.undo_stack.can_undo(), "plain edits record no snapshot");
+
+        app.apply_captions_translations(&["Hola".to_string(), "Dos".to_string()]);
+        run_captions_window_frame(&mut app);
+        let texts = |app: &NativeEditorApp| -> Vec<String> {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .subtitles
+                .iter()
+                .map(|s| s.text.clone())
+                .collect()
+        };
+        assert_eq!(texts(&app), ["Hello", "Second", "Hola", "Dos"]);
+        assert!(app.undo_stack.can_undo(), "translate recorded one snapshot");
+
+        app.do_undo();
+        assert_eq!(
+            texts(&app),
+            ["Hello", "Second"],
+            "undo removes the appended track, source untouched"
+        );
+        let panel_texts: Vec<&str> =
+            app.captions_panel.cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(panel_texts, ["Hello", "Second"], "panel reseeded on undo");
+        assert!(app.undo_stack.can_redo());
+
+        app.do_redo();
+        assert_eq!(
+            texts(&app),
+            ["Hello", "Second", "Hola", "Dos"],
+            "redo restores the translated track"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let subs = &file.project.timeline.subtitles;
+        assert_eq!(subs[2].hidden, Some(true));
+        assert_eq!(subs[2].caption_track_id.as_deref(), Some("es"));
+        assert_eq!(subs[3].hidden, Some(true));
+    }
+
+    #[test]
+    fn captions_translate_track_survives_later_panel_edit_and_second_translate_uniques() {
+        // T2986: the appended hidden track sits beyond the panel
+        // cues, so a later panel edit must not truncate it away
+        // (tail guard); a second translate to the same language
+        // appends a SECOND track under a uniquified id (`es-2`,
+        // web `uniqueCaptionTrackId`) instead of overwriting.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(1.0, 2.0, "Hello", None),
+            crate::captions::CaptionCueView::new(3.0, 4.0, "Second", None),
+        ];
+        app.apply_captions_translations(&["Hola".to_string(), "Dos".to_string()]);
+        run_captions_window_frame(&mut app);
+
+        // Later panel edit of a source cue (the common path that
+        // used to truncate the appended track).
+        app.captions_panel.cues[0].text = "Hello!".to_string();
+        app.captions_panel.changed = true;
+        run_captions_window_frame(&mut app);
+        let texts = |app: &NativeEditorApp| -> Vec<String> {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .subtitles
+                .iter()
+                .map(|s| s.text.clone())
+                .collect()
+        };
+        assert_eq!(
+            texts(&app),
+            ["Hello!", "Second", "Hola", "Dos"],
+            "the hidden track survives a later source edit"
+        );
+
+        // Second translate to the same language: new track `es-2`.
+        app.apply_captions_translations(&["Buenas".to_string(), "Dos2".to_string()]);
+        run_captions_window_frame(&mut app);
+        assert_eq!(
+            texts(&app),
+            ["Hello!", "Second", "Hola", "Dos", "Buenas", "Dos2"]
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let subs = &file.project.timeline.subtitles;
+        assert_eq!(subs[2].caption_track_id.as_deref(), Some("es"));
+        assert_eq!(subs[2].id, "tx-es-0");
+        assert_eq!(subs[4].caption_track_id.as_deref(), Some("es-2"));
+        assert_eq!(subs[4].language.as_deref(), Some("es"));
+        assert_eq!(subs[4].hidden, Some(true));
+        assert_eq!(subs[4].id, "tx-es-2-0");
+        assert_eq!(subs[5].caption_track_id.as_deref(), Some("es-2"));
+        assert_eq!(subs[5].id, "tx-es-2-1");
     }
 
     #[test]
