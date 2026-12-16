@@ -3445,10 +3445,8 @@ impl CpalCaptureBackend {
     /// system default).
     pub fn with_device(device_name: impl Into<String>) -> Self {
         let name = device_name.into();
-        let backend = Self {
-            device_name: sanitized_device_name(Some(&name)),
-            ..Self::new()
-        };
+        let mut backend = Self::new();
+        backend.device_name = sanitized_device_name(Some(&name));
         backend
     }
 
