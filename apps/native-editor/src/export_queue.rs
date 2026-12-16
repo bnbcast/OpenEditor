@@ -3934,9 +3934,9 @@ impl ExportRunner {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
         let frame_provider: &mut FrameProviderFn<'_> = match provider {
-                Some(provider) => provider,
-                None => return Err(FRAME_PROVIDER_NOT_WIRED_ERROR.to_string()),
-            };
+            Some(provider) => provider,
+            None => return Err(FRAME_PROVIDER_NOT_WIRED_ERROR.to_string()),
+        };
         let total_frames = self.config.total_frames;
         if total_frames == 0 {
             return Err(
@@ -5316,8 +5316,7 @@ mod tests {
 
     /// One stage-'video' runner-selection row: `(xfade, lut,
     /// burn_in, masks, sectors, expected)`.
-    type NativeVideoRunnerKindCase =
-        (bool, bool, bool, bool, bool, NativeVideoRunnerKind);
+    type NativeVideoRunnerKindCase = (bool, bool, bool, bool, bool, NativeVideoRunnerKind);
 
     /// One mixed-state job lookup expectation: `(id, queue
     /// index, state)`.
@@ -7566,7 +7565,7 @@ mod tests {
         let runner =
             ExportRunner::new(config).with_burn_in_ass(Some(sidecar.to_path_buf()));
 
-        let cases: [(Option<&Path>, bool, &str); 4] = [
+        let cases: [BurnInCtxCase<'_>; 4] = [
             (Some(Path::new("openreel-loudnorm-1-0.wav")), false, "two-pass"),
             (Some(Path::new("mix.wav")), true, "single-pass fallback"),
             (None, false, "no-audio fallback"),
@@ -9594,7 +9593,7 @@ mod tests {
         // pre-T2748 selection verbatim; sectors + a resolved LUT
         // segment is the named unsupported row.
         use NativeVideoRunnerKind::*;
-        let cases: &[(bool, bool, bool, bool, bool, NativeVideoRunnerKind)] = &[
+        let cases: &[NativeVideoRunnerKindCase] = &[
             // Legacy concat rows (no sectors).
             (false, false, false, false, false, ConcatPlain),
             (false, false, true, false, false, ConcatBurnin),
@@ -9640,8 +9639,10 @@ mod tests {
         // key on: a fabricated non-identity spec selects a sector
         // row, absent/identity specs keep the legacy row.
         let mut sector_clip = native_video_clip();
-        let mut sectors = crate::color::HslSectors::default();
-        sectors.hue[0] = 120.0;
+        let sectors = crate::color::HslSectors {
+            hue: [120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         sector_clip.hsl_sectors = Some(sectors);
         assert!(crate::export::clip_uses_hsl_sectors(&sector_clip));
         assert_eq!(
@@ -9729,8 +9730,10 @@ mod tests {
         let queue = shared(queue);
         let runner = Arc::new(native_runner());
         let mut clip = native_video_clip();
-        let mut sectors = crate::color::HslSectors::default();
-        sectors.saturation[1] = 0.5;
+        let sectors = crate::color::HslSectors {
+            saturation: [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         clip.hsl_sectors = Some(sectors);
         assert!(crate::export::clip_uses_hsl_sectors(&clip));
         let plan = NativeExportPlan::new(vec![clip], vec![native_audio_clip()], 2.0);
@@ -9772,8 +9775,10 @@ mod tests {
         let queue = shared(queue);
         let runner = Arc::new(native_runner());
         let mut clip = native_video_clip();
-        let mut sectors = crate::color::HslSectors::default();
-        sectors.hue[2] = -30.0;
+        let sectors = crate::color::HslSectors {
+            hue: [0.0, 0.0, -30.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         clip.hsl_sectors = Some(sectors);
         let plan = NativeExportPlan::new(vec![clip], vec![native_audio_clip()], 2.0)
             .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
@@ -10313,7 +10318,7 @@ mod tests {
         };
         queue.jobs[4].state = JobState::Cancelled;
 
-        let expected: [(ExportJobId, usize, JobState); 5] = [
+        let expected: [JobLookupExpected; 5] = [
             (queued, 0, JobState::Queued),
             (
                 running,

@@ -1090,13 +1090,13 @@ pub fn effects_from_json(json: &str) -> Result<Vec<EffectState>, String> {
                 json_type_name(entry)
             )
         })?;
-        let mut state = EffectState::default();
-        state.brightness =
-            effects_number_field(object, index, "brightness")?.unwrap_or(0.0);
-        state.contrast = effects_number_field(object, index, "contrast")?.unwrap_or(0.0);
-        state.saturation =
-            effects_number_field(object, index, "saturation")?.unwrap_or(0.0);
-        state.blur_px = effects_number_field(object, index, "blur_px")?.unwrap_or(0.0);
+        let mut state = EffectState {
+            brightness: effects_number_field(object, index, "brightness")?.unwrap_or(0.0),
+            contrast: effects_number_field(object, index, "contrast")?.unwrap_or(0.0),
+            saturation: effects_number_field(object, index, "saturation")?.unwrap_or(0.0),
+            blur_px: effects_number_field(object, index, "blur_px")?.unwrap_or(0.0),
+            ..EffectState::default()
+        };
         if let Some(enabled) = object.get("enabled") {
             state.enabled = enabled.as_bool().ok_or_else(|| {
                 format!(
@@ -2465,12 +2465,16 @@ mod tests {
         assert_eq!(s.brightness, MAX_ADJUSTMENT);
     }
 
+    /// One row of the sanitize-field table: the `(input, expected)`
+    /// slider-value quads (brightness, contrast, saturation, blur_px).
+    type SanitizeFieldQuadCase = ([f32; 4], [f32; 4]);
+
     #[test]
     fn sanitize_effect_state_clamps_each_field_table() {
         // (input, expected) per field: brightness/contrast/saturation
         // mirror the builder's -100..=100 slider ranges, blur_px 0..=100;
         // non-finite -> neutral 0.0 per field.
-        let cases: [([f32; 4], [f32; 4]); 4] = [
+        let cases: [SanitizeFieldQuadCase; 4] = [
             (
                 [150.0, -150.0, 101.0, 250.0],
                 [MAX_ADJUSTMENT, MIN_ADJUSTMENT, MAX_ADJUSTMENT, MAX_BLUR_PX],
@@ -3106,6 +3110,11 @@ mod tests {
         assert!(builtin_preset_count() > 0);
     }
 
+    /// One expected built-in preset row (T984): `(name, brightness,
+    /// contrast, saturation, blur_px)` with only the named fields
+    /// differing from neutral.
+    type PresetExpectedCase<'a> = (&'a str, f32, f32, f32, f32);
+
     #[test]
     fn presets_have_the_specified_values() {
         // (name, brightness, contrast, saturation, blur_px): only the
@@ -3116,7 +3125,7 @@ mod tests {
         // color's -40 (was -30), Soft Blur sigma is now Soft Glow's
         // 1.5 (was 6), Dark Moody mirrors Moody's -15/+25, and Faded
         // is Faded Film's exact +8/-18/-20 (was rounded +10/-20/-20).
-        let expected: [(&str, f32, f32, f32, f32); 8] = [
+        let expected: [PresetExpectedCase<'_>; 8] = [
             ("Vivid", 0.0, 15.0, 40.0, 0.0),
             ("Muted", 0.0, 0.0, -40.0, 0.0),
             ("Mono", 0.0, 0.0, -100.0, 0.0),
@@ -3230,9 +3239,13 @@ mod tests {
         }
     }
 
+    /// One preset-name lookup row: `(query, expected index)` for
+    /// [`builtin_preset_index_by_name`] / [`user_preset_by_name`].
+    type PresetNameIndexCase<'a> = (&'a str, Option<usize>);
+
     #[test]
     fn builtin_preset_index_by_name_is_case_insensitive_and_trims() {
-        let cases: &[(&str, Option<usize>)] = &[
+        let cases: &[PresetNameIndexCase<'_>] = &[
             ("Vivid", Some(0)),
             ("vivid", Some(0)),
             ("VIVID", Some(0)),
@@ -3692,6 +3705,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One malformed-user-presets row: `(file contents, expected
+    /// error needle)`.
+    type MalformedPresetCase<'a> = (&'a str, &'a str);
+
     #[test]
     fn user_presets_malformed_is_err_naming_the_path() {
         let dir = temp_dir("user-presets-malformed");
@@ -3699,7 +3716,7 @@ mod tests {
         let path = dir.join(USER_PRESETS_FILE_NAME);
         let path_text = path.display().to_string();
 
-        let cases: &[(&str, &str)] = &[
+        let cases: &[MalformedPresetCase<'_>] = &[
             ("{ not json !!!", "JSON"),
             ("", "JSON"),
             ("{}", "array"),
@@ -3842,13 +3859,17 @@ mod tests {
         assert_eq!(preset_names().len(), EFFECT_PRESETS.len());
     }
 
+    /// One user-preset-names row: `(input names, expected sorted
+    /// names)`.
+    type PresetNamesCase<'a> = (&'a [&'a str], &'a [&'a str]);
+
     #[test]
     fn user_preset_names_sorted_trims_dedupes_first_spelling_and_sorts_lowercase() {
         // (input names, expected sorted names): trimming, blank
         // skipping, case-insensitive de-duplication with the first
         // spelling winning, and lowercase-key ordering (raw spelling
         // order would put "Beta"/"Gamma" before "alpha").
-        let cases: &[(&[&str], &[&str])] = &[
+        let cases: &[PresetNamesCase<'_>] = &[
             (&[], &[]),
             (&["", "   ", "\t\n"], &[]),
             (&["Only"], &["Only"]),
@@ -3894,7 +3915,7 @@ mod tests {
             user_preset("Soft Focus", EffectState::default()),
             user_preset("   ", EffectState::default()),
         ];
-        let cases: &[(&str, Option<usize>)] = &[
+        let cases: &[PresetNameIndexCase<'_>] = &[
             ("Alpha", Some(0)),
             ("  alpha ", Some(0)),
             ("ALPHA", Some(0)),
@@ -3925,9 +3946,12 @@ mod tests {
 
     // --- model::Effect <-> EffectState mapping (T1372) ---------------------
 
+    /// One `(key, value)` model-effect param supplied to [`model_fx`].
+    type ModelFxParam<'a> = (&'a str, serde_json::Value);
+
     fn model_fx(
         effect_type: &str,
-        params: Vec<(&str, serde_json::Value)>,
+        params: Vec<ModelFxParam<'_>>,
         enabled: bool,
     ) -> crate::model::Effect {
         crate::model::Effect {
@@ -4212,9 +4236,12 @@ mod tests {
         );
     }
 
+    /// One clamp-via-sanitize row: `(model effect, expected state)`.
+    type ModelClampCase = (crate::model::Effect, EffectState);
+
     #[test]
     fn model_params_clamp_via_sanitize() {
-        let cases: Vec<(crate::model::Effect, EffectState)> = vec![
+        let cases: Vec<ModelClampCase> = vec![
             (
                 model_fx("brightness", vec![("value", serde_json::json!(999))], true),
                 state(100.0, 0.0, 0.0, 0.0),
@@ -4734,6 +4761,10 @@ mod tests {
         assert_approx(actual.scale, expected.scale, &format!("{what} scale"));
     }
 
+    /// One easing-table row: `(ease, expected progress at the
+    /// sampled times)`.
+    type EaseExpectationsCase = (AnimationEase, [f32; 5]);
+
     #[test]
     fn animation_progress_easing_table() {
         // Duration 2s; times 0 / 0.5 / 1.0 / 1.5 / 2.0 -> raw
@@ -4741,7 +4772,7 @@ mod tests {
         // EaseIn t^3, EaseOut 1-(1-t)^3, EaseInOut 4t^3 below 0.5
         // and 1-(-2t+2)^3/2 at/above it.
         let times = [0.0, 0.5, 1.0, 1.5, 2.0];
-        let table: [(AnimationEase, [f32; 5]); 4] = [
+        let table: [EaseExpectationsCase; 4] = [
             (AnimationEase::Linear, [0.0, 0.25, 0.5, 0.75, 1.0]),
             (AnimationEase::EaseIn, [0.0, 0.015625, 0.125, 0.421875, 1.0]),
             (AnimationEase::EaseOut, [0.0, 0.578125, 0.875, 0.984375, 1.0]),
@@ -4785,11 +4816,20 @@ mod tests {
         }
     }
 
+    /// One sample-endpoints row: `(kind, sample at t=0, sample at
+    /// t=duration/2, settled sample)`.
+    type SampleEndpointsCase = (
+        ClipAnimationKind,
+        AnimationSample,
+        AnimationSample,
+        AnimationSample,
+    );
+
     #[test]
     fn sample_animation_endpoints_and_midpoints_per_kind() {
         // alpha / offset_x_px / offset_y_px / scale at t=0, t=duration/2
         // (Linear, so p=0.5), and t=duration (settled) per kind.
-        let cases: [(ClipAnimationKind, AnimationSample, AnimationSample, AnimationSample); 5] = [
+        let cases: [SampleEndpointsCase; 5] = [
             (
                 ClipAnimationKind::Fade,
                 AnimationSample { alpha: 0.0, offset_x_px: 0.0, offset_y_px: 0.0, scale: 1.0 },
@@ -4840,9 +4880,15 @@ mod tests {
         );
     }
 
+    /// One `(kind, canonical web name)` row.
+    type AnimationKindNameCase<'a> = (ClipAnimationKind, &'a str);
+
+    /// One `(ease, canonical web name)` row.
+    type AnimationEaseNameCase<'a> = (AnimationEase, &'a str);
+
     #[test]
     fn animation_kind_and_ease_web_names_roundtrip_exactly() {
-        let kinds: [(ClipAnimationKind, &str); 5] = [
+        let kinds: [AnimationKindNameCase<'_>; 5] = [
             (ClipAnimationKind::Fade, "fade"),
             (ClipAnimationKind::SlideLeft, "slide-left"),
             (ClipAnimationKind::SlideRight, "slide-right"),
@@ -4874,7 +4920,7 @@ mod tests {
             assert_eq!(ClipAnimationKind::from_web_name(name), None, "{name:?}");
         }
 
-        let eases: [(AnimationEase, &str); 4] = [
+        let eases: [AnimationEaseNameCase<'_>; 4] = [
             (AnimationEase::Linear, "linear"),
             (AnimationEase::EaseIn, "ease-in"),
             (AnimationEase::EaseOut, "ease-out"),
