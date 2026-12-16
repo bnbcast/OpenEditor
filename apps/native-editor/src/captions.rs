@@ -3499,7 +3499,7 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
             _ => body,
         };
         out.push_str(&format!(
-            "Dialogue: 0,{},{style_name},,0,0,0,,{body}\n",
+            "Dialogue: 0,{},{},{style_name},,0,0,0,,{body}\n",
             ass_timecode(cue.start_sec),
             ass_timecode(cue.end_sec),
         ));
