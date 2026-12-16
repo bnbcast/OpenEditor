@@ -102,6 +102,12 @@
 //!   Text clips and shapes are applied to the typed model immediately
 //!   on edit (T1261 / T1211 bridges); transcription runs on a worker
 //!   thread from the selected clip's source (T1293).
+//! - Collab outbound (T2868, T2817 §3b slice 1): `poll_collab`'s
+//!   `collab_outbound_tick` diffs the live mirror projection against
+//!   the confirmed `collab_base` (+ session pending replay) and
+//!   submits validated `clip/add|remove|move` ops through the
+//!   session pending queue; own echoes (`OwnAck`) advance the base
+//!   only, never the live mirror.
 //!   The MCP drain (T731) applies queued `Seek` actions per frame.
 //! - Fonts (T730/T1651, MIGRATION 3.17.5):
 //!   [`NativeEditorApp::new`] spawns
@@ -1235,6 +1241,159 @@ fn collab_follow_seek_target(
         Some(*peer_sec)
     } else {
         None
+    }
+}
+
+/// Trailing throttle for outbound collab ops (T2868, T2817 §3b):
+/// 100 ms, mirroring the presence-push cadence
+/// ([`COLLAB_PRESENCE_MIN_INTERVAL`]). Net-effect coalescing inside
+/// the window is a feature: an add+remove within 100 ms cancels out
+/// of the diff entirely.
+const COLLAB_OUTBOUND_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Which side of the room a sequenced op came from (T2868, T2817
+/// C1): our own submitted ops echo back as the ack (the server has
+/// no ack frame); everything else is foreign. The session's `pump`
+/// maps top-level own echoes to `CollabEvent::OwnAck` (T2865), but
+/// welcome-tail ops arrive unmapped, so the app classifies per op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollabOpOrigin {
+    Own,
+    Foreign,
+}
+
+/// Pure own/foreign classification of one sequenced op against our
+/// stable hello `clientId`: `Own` only for an exact non-empty
+/// match (an empty own id classifies nothing as own, so a blank
+/// server-stamped `clientId` can never spuriously match).
+fn collab_op_origin(
+    op: &crate::collab_ops::SequencedOp,
+    own_client_id: &str,
+) -> CollabOpOrigin {
+    if !own_client_id.is_empty() && op.client_id == own_client_id {
+        CollabOpOrigin::Own
+    } else {
+        CollabOpOrigin::Foreign
+    }
+}
+
+/// Outcome of [`NativeEditorApp::apply_collab_ops_classified`]
+/// (T2868): counts split by destination — `applied_live_actions`
+/// counts only actions applied to the LIVE project (foreign ops;
+/// own ops never touch live and never set the caller's
+/// `model_changed`), `applied_ops` counts every op that advanced
+/// the confirmed sequence (own and foreign), and `stopped` is the
+/// contiguity decision that ended the run early, if any.
+struct CollabClassifiedOutcome {
+    applied_live_actions: usize,
+    applied_ops: usize,
+    stopped: Option<crate::collab_ops::SeqDecision>,
+}
+
+/// Pure outbound gate for one tick (T2868): emit only when
+/// connected, the session role is known-editor (unknown/`viewer`/
+/// blank never send — the server would `readonly`-reject a viewer
+/// anyway, and emitting against an unknown role risks exactly
+/// that), a confirmed base exists (`collab_base` plus a confirmed
+/// seq), no baseline resync is latched, and the 100 ms trailing
+/// throttle since the last attempt has elapsed. `now`/`last` are
+/// injected so the table test never sleeps.
+fn collab_outbound_due(
+    connected: bool,
+    role: Option<&str>,
+    has_base: bool,
+    has_confirmed_seq: bool,
+    resync_needed: bool,
+    last_sent_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !connected || resync_needed || !has_base || !has_confirmed_seq {
+        return false;
+    }
+    if !role.is_some_and(|role| role.eq_ignore_ascii_case("editor")) {
+        return false;
+    }
+    last_sent_at.is_none_or(|t| now.duration_since(t) >= COLLAB_OUTBOUND_MIN_INTERVAL)
+}
+
+/// Pure mirror-projection builder (T2868, T2817 §3b): snapshot the
+/// placement the outbound diff sees from the LIVE mirror
+/// (`timeline_clips` + the index-parallel `clip_media`), mapping
+/// each mirror clip's numeric track index through `track_ids` (the
+/// live project's track ids in order — the same order
+/// `rebuild_from_project` seeds mirror track indices from).
+///
+/// Skips, none of which a wire op can name: text clips (`kind` is
+/// text or a `text_id` is present — seeded text mirror rows carry
+/// a `model_clip_id`, so the kind check is load-bearing), rows
+/// with no/empty `model_clip_id`, and rows whose track index has
+/// no typed track id. The FIRST occurrence of a clip id wins
+/// (mirroring `collab_ops::projection_from_project`); later rows
+/// sharing the id (split/duplicate/freeze clones, T2817 §3b) are
+/// skipped and their ids returned (sorted, de-duplicated) as the
+/// second tuple element so the tick can notice exactly once.
+/// Timing rides the mirror verbatim (`start_sec`/`duration_sec`
+/// f32 cast to `f64`; `in_point` 0, `out_point` = duration — the
+/// mirror carries no in/out, and slice-1 ops never diff timing
+/// fields except as `clip/add` params).
+fn collab_projection_from_mirror(
+    clips: &[timeline::TimelineClip],
+    clip_media: &[ClipMediaRef],
+    track_ids: &[String],
+) -> (crate::collab_ops::CollabProjection, Vec<String>) {
+    let mut projection = crate::collab_ops::CollabProjection::default();
+    let mut skipped_shared: Vec<String> = Vec::new();
+    for (clip, media) in clips.iter().zip(clip_media.iter()) {
+        if media.kind.is_text() || media.text_id.is_some() {
+            continue;
+        }
+        let Some(clip_id) = media
+            .model_clip_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(track_id) = track_ids.get(clip.track) else {
+            continue;
+        };
+        if projection.clips.contains_key(clip_id) {
+            if !skipped_shared.iter().any(|id| id == clip_id) {
+                skipped_shared.push(clip_id.to_string());
+            }
+            continue;
+        }
+        let duration = f64::from(clip.duration_sec);
+        projection.clips.insert(
+            clip_id.to_string(),
+            crate::collab_ops::ProjectionClip {
+                media_id: media.model_media_id.clone().unwrap_or_default(),
+                track_id: track_id.clone(),
+                start_time: f64::from(clip.start_sec),
+                duration,
+                in_point: 0.0,
+                out_point: duration,
+            },
+        );
+    }
+    skipped_shared.sort();
+    (projection, skipped_shared)
+}
+
+/// Cast a typed baseline projection's start/duration through `f32`
+/// and back (T2868): the live mirror stores times as `f32` (seeded
+/// from the typed model by cast in `rebuild_from_project`), so a
+/// raw-baseline f64 start/duration that is not f32-exact would
+/// read as a phantom move/trim on the first tick after a snapshot.
+/// Casting the baseline the same way makes the diff compare
+/// mirror-born values against mirror-born values (T2817 §3b).
+/// Idempotent for values already f32-born (pending replay).
+fn collab_projection_cast_times_to_f32(
+    projection: &mut crate::collab_ops::CollabProjection,
+) {
+    for clip in projection.clips.values_mut() {
+        clip.start_time = clip.start_time as f32 as f64;
+        clip.duration = clip.duration as f32 as f64;
     }
 }
 
@@ -9361,6 +9520,47 @@ pub struct NativeEditorApp {
     /// Last presence push (100 ms trailing throttle gate, T1263 §A7).
     collab_last_presence_at: Option<Instant>,
     collab_last_sent_playhead: f64,
+    /// Confirmed collab base project (T2868, T2817 §3b/C1): the last
+    /// applied snapshot project with every confirmed sequenced op
+    /// applied on top (foreign ops and own acks — NOT our pending
+    /// ops: the pending queue lives in
+    /// `collab_session.pending_ops()` per T2865, and the outbound
+    /// tick replays it onto a clone of this base to form the
+    /// effective diff baseline). `None` until a snapshot applies on
+    /// this connection. Reset points: set on snapshot apply
+    /// (`apply_collab_remote_events`), cleared on disconnect and on
+    /// `rebuild_from_project` (both funnel through
+    /// `collab_disconnect`) so emitting stays disabled until the
+    /// next snapshot; preserved across the internal rebuild inside
+    /// `rebuild_after_remote_apply` (saved/restored there, like the
+    /// confirmed seq).
+    collab_base: Option<model::Project>,
+    /// Monotonic outbound op counter (T2868, C3): minted op ids are
+    /// `{collab_client_id}:{counter}`. Deliberately NEVER reset for
+    /// the app run (not even on disconnect): ids must stay unique
+    /// against ops still sitting in the session pending queue
+    /// awaiting their same-id resend (C5).
+    collab_op_counter: u64,
+    /// Last outbound op attempt (T2868): the 100 ms trailing
+    /// throttle stamp ([`COLLAB_OUTBOUND_MIN_INTERVAL`]), stamped
+    /// on a submitted op and on a validation shortfall so a
+    /// persistently-invalid local change cannot re-notice every
+    /// frame. Cleared on snapshot apply / disconnect.
+    collab_last_outbound_at: Option<Instant>,
+    /// Baseline-resync latch (T2868, C2): set when the session
+    /// surfaces `OpRejected` (and when a snapshot is refused), and
+    /// cleared ONLY by the next applied snapshot. While set, the
+    /// outbound tick stays silent — replaying/re-emitting against
+    /// a base the room has diverged from would re-offer the
+    /// rejected edit forever. (Distinct from the session's own
+    /// `resync_needed`, which drives transport resync plumbing.)
+    collab_outbound_resync_needed: bool,
+    /// Shared-id skip-notice latch (T2868, §3b): set when the tick
+    /// has already status-noticed mirror clips that share a
+    /// `model_clip_id` (split/duplicate clones, left local-only);
+    /// cleared when a tick sees no shared ids (so the next burst
+    /// notices once again), on snapshot apply, and on disconnect.
+    collab_shared_id_noticed: bool,
     /// Latest smoothed remote-playhead snapshot (T2378, gap 3.12.1
     /// remainder): `(name, current_sec)` pairs refreshed by
     /// `poll_collab` every frame from
@@ -10804,6 +11004,11 @@ impl NativeEditorApp {
             collab_client_id: collab_client_id(),
             collab_last_presence_at: None,
             collab_last_sent_playhead: 0.0,
+            collab_base: None,
+            collab_op_counter: 0,
+            collab_last_outbound_at: None,
+            collab_outbound_resync_needed: false,
+            collab_shared_id_noticed: false,
             peer_playheads: Vec::new(),
             collab_follow_peer: None,
             share_state: crate::share::ShareState::default(),
@@ -20436,6 +20641,10 @@ impl NativeEditorApp {
             );
         }
         let identity = self.collab_identity();
+        // T2868/T2865: the session classifies own echoes by this id
+        // (its `client_id` setter is the app wiring T2865 deferred
+        // to this slice); same value the hello identity carries.
+        self.collab_session.set_client_id(&self.collab_client_id);
         self.collab_session.transport = Box::new(
             crate::collab::WebSocketTransport::new().with_identity(identity),
         );
@@ -20443,6 +20652,7 @@ impl NativeEditorApp {
             Ok(()) => {
                 self.collab_active = true;
                 self.collab_last_presence_at = None;
+                self.collab_last_outbound_at = None;
                 // Not "connected" yet: worker flips live only on welcome.
                 self.status_line = "Collaboration connecting…".to_string();
             }
@@ -20460,6 +20670,17 @@ impl NativeEditorApp {
         self.collab_session.disconnect();
         self.collab_active = false;
         self.collab_last_presence_at = None;
+        // T2868 reset point (also reached on every
+        // `rebuild_from_project`, which funnels through here): drop
+        // the confirmed base + throttle and latch resync, so
+        // outbound emitting stays disabled until the next snapshot
+        // re-bases us. `collab_op_counter` deliberately keeps
+        // counting (pending resends reuse their ids, C5). Session
+        // pending ops are retained session-side for that resend.
+        self.collab_base = None;
+        self.collab_last_outbound_at = None;
+        self.collab_outbound_resync_needed = true;
+        self.collab_shared_id_noticed = false;
         if announce {
             self.status_line = "Collaboration disconnected".to_string();
         }
@@ -20505,6 +20726,13 @@ impl NativeEditorApp {
         }
 
         self.collab_presence_tick();
+        // T2868 (§3b tick order): outbound diff AFTER the remote
+        // apply above (so remote changes are already folded into
+        // `collab_base` and can never echo back as our own ops),
+        // beside the presence tick. Local edits made later this
+        // frame are picked up next frame (1-frame latency, zero
+        // echo by construction).
+        self.collab_outbound_tick();
         // T2378 (gap 3.12.1 remainder): advance the smoothed remote
         // playheads once per frame — `pump()` above already observed
         // new targets from `PresenceUpdated`. `dt_sec` mirrors the
@@ -20539,6 +20767,149 @@ impl NativeEditorApp {
         // which calls this every frame after `pump()`, seeks in the
         // same frame the new snapshot lands).
         self.apply_collab_follow_peer();
+    }
+
+    /// Outbound collab op emitter (T2868, T2817 §3b slice 1):
+    /// ctx-free (like [`Self::collab_peer_playheads_tick`]) so
+    /// blank-harness tests drive it without an `egui::Context`.
+    /// Called from `poll_collab` after the remote apply, beside
+    /// the presence tick, behind [`collab_outbound_due`]
+    /// (connected + known-editor role + `collab_base` + confirmed
+    /// seq + no resync latch + 100 ms throttle; unknown/viewer
+    /// roles never send).
+    ///
+    /// The diff baseline is the EFFECTIVE base — the confirmed
+    /// `collab_base` with the session's pending ops (T2865:
+    /// pending lives in the session, never mirrored here)
+    /// replayed onto a clone via
+    /// [`crate::collab_ops::advance_baseline`] — so a
+    /// submitted-but-unacked op is never re-emitted on the next
+    /// tick, while `collab_base` itself stays the confirmed-only
+    /// base that own acks advance (C1). The current side is the
+    /// live MIRROR projection ([`collab_projection_from_mirror`]);
+    /// adds are media-gated on `shared_media_ids(collab_base)`
+    /// (C10, the confirmed library — not the live local one).
+    /// Before anything is sent, the batched op is validated by
+    /// advancing a clone of the effective baseline with it: a
+    /// shortfall (applied < total actions) means the slice-1
+    /// applier would reject part of it on peers, so the op is
+    /// DROPPED with a status notice and the real base is left
+    /// untouched (next tick re-diffs the same placement). Only a
+    /// fully-validated op goes to
+    /// [`crate::collab::CollabSession::submit_op`] (which queues
+    /// it in the session pending queue and flushes to the
+    /// transport when live; ack-lost resend is session-side, C5).
+    /// `collab_base` is NOT advanced at emit time — the ack
+    /// (`OwnAck`) advances it, keeping base == confirmed.
+    fn collab_outbound_tick(&mut self) {
+        let now = Instant::now();
+        if !collab_outbound_due(
+            self.collab_session.is_connected(),
+            self.collab_session.role(),
+            self.collab_base.is_some(),
+            self.collab_session.remote_confirmed_seq().is_some(),
+            self.collab_outbound_resync_needed,
+            self.collab_last_outbound_at,
+            now,
+        ) {
+            return;
+        }
+        // Mirror indices were seeded from the LIVE project's track
+        // order (`rebuild_from_project`), so name them through it.
+        let track_ids: Vec<String> = self
+            .project_file
+            .as_ref()
+            .map(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if track_ids.is_empty() {
+            // No typed track can name a mirror row: never diff
+            // (an empty current projection would mass-remove).
+            return;
+        }
+        let (current, skipped_shared) = collab_projection_from_mirror(
+            &self.timeline_clips,
+            &self.clip_media,
+            &track_ids,
+        );
+        if skipped_shared.is_empty() {
+            self.collab_shared_id_noticed = false;
+        } else if !self.collab_shared_id_noticed {
+            self.collab_shared_id_noticed = true;
+            self.status_line = format!(
+                "Collaboration: {} clip(s) share a model id (split/duplicate clones) — left local-only, not synced",
+                skipped_shared.len()
+            );
+        }
+        let Some(base) = self.collab_base.clone() else {
+            return; // gate above already ensured `Some`; defensive
+        };
+        // Effective baseline: confirmed base + pending replay.
+        let mut effective = base.clone();
+        let pending_ops: Vec<crate::collab_ops::WireOp> = self
+            .collab_session
+            .pending_ops()
+            .iter()
+            .map(|pending| pending.op.clone())
+            .collect();
+        if !pending_ops.is_empty() {
+            let _ = crate::collab_ops::advance_baseline(&mut effective, &pending_ops);
+        }
+        let mut baseline = crate::collab_ops::projection_from_project(&effective);
+        collab_projection_cast_times_to_f32(&mut baseline);
+        let allowed_media_ids = crate::collab_ops::shared_media_ids(&base);
+        let confirmed_seq = self
+            .collab_session
+            .remote_confirmed_seq()
+            .unwrap_or_default();
+        let op_id = format!("{}:{}", self.collab_client_id, self.collab_op_counter);
+        let ops = crate::collab_ops::diff_projection(
+            &baseline,
+            &current,
+            &allowed_media_ids,
+            &op_id,
+            confirmed_seq,
+            now_ms(),
+        );
+        if ops.is_empty() {
+            return;
+        }
+        // Conservative validation on a clone (see fn docs): send
+        // only ops the slice-1 applier accepts wholesale.
+        let total_actions: usize = ops.iter().map(|op| op.actions.len()).sum();
+        let mut validation = effective.clone();
+        let applied = crate::collab_ops::advance_baseline(&mut validation, &ops);
+        if applied != total_actions {
+            self.collab_last_outbound_at = Some(now);
+            self.status_line = format!(
+                "Collaboration: local change not synced — only {applied}/{total_actions} action(s) validated against the room base"
+            );
+            return;
+        }
+        let mut submitted = false;
+        for op in ops {
+            match self.collab_session.submit_op(op) {
+                Ok(()) => {
+                    self.collab_op_counter += 1;
+                    submitted = true;
+                }
+                Err(error) => {
+                    self.status_line = format!(
+                        "Collaboration: local change not synced ({})",
+                        error.message()
+                    );
+                }
+            }
+        }
+        if submitted {
+            self.collab_last_outbound_at = Some(now);
+        }
     }
 
     /// Toggle follow mode for `name` (T2627): following `name` when
@@ -20611,6 +20982,16 @@ impl NativeEditorApp {
     /// transport's tracked seq for resync (no app-level hello
     /// resend exists in slice 1 — the transport trait is
     /// unchanged, spec §4).
+    ///
+    /// Outbound split (T2868, §3b/C1/C2): an applied snapshot
+    /// becomes the confirmed `collab_base` and clears the
+    /// baseline-resync latch; sequenced ops are then classified
+    /// PER OP ([`collab_op_origin`]) — own ops (welcome-tail
+    /// replay, or an `OwnAck` echo the session mapped in `pump`)
+    /// advance the base only with NO live rebuild, foreign ops
+    /// advance live + base together, and `OpRejected` latches
+    /// resync + notices once (the session already spliced the
+    /// pending entry without confirming).
     fn apply_collab_remote_events(&mut self, events: &[crate::collab::CollabEvent]) {
         let mut model_changed = false;
         for event in events {
@@ -20619,8 +21000,13 @@ impl NativeEditorApp {
                     snapshot,
                     ops,
                     needs_init,
+                    role,
                     ..
                 } => {
+                    // Role storage normally happened in the session
+                    // during `pump`; re-asserting here is idempotent
+                    // and keeps direct-drive callers (tests) honest.
+                    self.collab_session.set_role(Some(role.clone()));
                     if *needs_init && snapshot.is_none() {
                         self.status_line =
                             "Collaboration: room is empty — waiting for its creator (presence-only)"
@@ -20638,10 +21024,28 @@ impl NativeEditorApp {
                                 "Collaboration snapshot ignored — unsaved changes (slice 1 refuses to replace a dirty project)",
                                 8,
                             );
+                            // T2868: the base we refused to replace is
+                            // stale — latch resync (app + session) so
+                            // the outbound tick stays silent until a
+                            // snapshot actually applies.
+                            self.collab_outbound_resync_needed = true;
+                            self.collab_session.set_resync_needed(true);
                             continue;
                         }
                         match crate::collab_ops::project_from_snapshot_value(&snap.project) {
                             Some(project) => {
+                                // T2868 reset point: the applied
+                                // snapshot is the new CONFIRMED base
+                                // (welcome-tail ops below advance it
+                                // per-op), and applying a snapshot is
+                                // the ONLY clear of the baseline
+                                // resync latch. The internal rebuild
+                                // at the end of this fn preserves it
+                                // via `rebuild_after_remote_apply`.
+                                self.collab_base = Some(project.clone());
+                                self.collab_outbound_resync_needed = false;
+                                self.collab_shared_id_noticed = false;
+                                self.collab_last_outbound_at = None;
                                 // Pathless on purpose: the room
                                 // project did not come from this
                                 // file, so autosave must never
@@ -20681,8 +21085,13 @@ impl NativeEditorApp {
                         }
                     }
                     if !ops.is_empty() {
-                        let outcome = self.apply_collab_ops_slice(ops, "welcome ops");
-                        if outcome.applied_actions > 0 {
+                        // T2868: split the tail PER OP — own ops in
+                        // the tail (reconnect replay) advance the
+                        // base only and never count as live changes;
+                        // foreign ops apply live + base as before.
+                        let outcome =
+                            self.apply_collab_ops_classified(ops, "welcome ops");
+                        if outcome.applied_live_actions > 0 {
                             model_changed = true;
                         }
                         if snapshot_seq.is_some()
@@ -20698,9 +21107,14 @@ impl NativeEditorApp {
                     }
                 }
                 crate::collab::CollabEvent::RemoteOp(op) => {
-                    let outcome =
-                        self.apply_collab_ops_slice(std::slice::from_ref(op), "remote op");
-                    if outcome.applied_actions > 0 {
+                    // `pump` maps own echoes to `OwnAck` (T2865), so
+                    // this arm is normally foreign-only; the
+                    // classified helper still branches per op, which
+                    // keeps direct-drive (`RemoteOp` with our own
+                    // clientId) honest: own → base only, no rebuild.
+                    let outcome = self
+                        .apply_collab_ops_classified(std::slice::from_ref(op), "remote op");
+                    if outcome.applied_live_actions > 0 {
                         model_changed = true;
                         if outcome.stopped.is_none() {
                             self.status_line = format!(
@@ -20710,6 +21124,56 @@ impl NativeEditorApp {
                         }
                     }
                 }
+                crate::collab::CollabEvent::OwnAck { op, .. } => {
+                    // T2868/T2865 C1: the session already spliced
+                    // the pending entry and advanced the confirmed
+                    // seq (contiguous case) when it mapped this echo
+                    // during `pump`; here we advance the CONFIRMED
+                    // BASE only. The live doc already carries this
+                    // edit optimistically — re-applying it live
+                    // would double-apply (move re-append, add dup) —
+                    // and `model_changed` stays false for this op,
+                    // so no mirror rebuild fires. `advance_baseline`
+                    // applies unconditionally: a duplicate ack's
+                    // re-apply is applier-idempotent (dup add
+                    // rejected, move to same placement, remove of
+                    // an absent clip).
+                    if let Some(base) = self.collab_base.as_mut() {
+                        let _ = crate::collab_ops::advance_baseline(
+                            base,
+                            std::slice::from_ref(&op.op),
+                        );
+                    }
+                }
+                crate::collab::CollabEvent::OpRejected {
+                    op_id,
+                    reason,
+                    detail,
+                    ..
+                } => {
+                    // T2868 item 4 (C2): the session already spliced
+                    // the pending entry WITHOUT advancing the
+                    // confirmed seq. Latch the baseline resync so
+                    // the outbound tick stays silent (the rejected
+                    // edit is still in the live mirror and would
+                    // otherwise be re-offered forever) until the
+                    // next applied snapshot re-bases us; surface
+                    // the honest notice once, here.
+                    self.collab_outbound_resync_needed = true;
+                    let reason = if reason.is_empty() {
+                        "unknown"
+                    } else {
+                        reason.as_str()
+                    };
+                    let detail = if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {detail}")
+                    };
+                    self.set_status_error(format!(
+                        "Collaboration: op {op_id} rejected ({reason}){detail} — local change not synced; outbound paused until next snapshot"
+                    ));
+                }
                 _ => {}
             }
         }
@@ -20718,52 +21182,112 @@ impl NativeEditorApp {
         }
     }
 
-    /// Apply one slice of sequenced ops (a welcome tail or a
-    /// single live op) to `project_file.project` under the
-    /// confirmed seq held in the collab session, recording the
-    /// advancing seq back onto the session. Gap/no-base outcomes
-    /// surface honest status lines; clean applies leave any
-    /// status the caller set. Returns the ops outcome (`stopped`
-    /// is `None` for an empty slice or a missing project).
-    fn apply_collab_ops_slice(
+    /// Apply a slice of sequenced ops (a welcome tail or a single
+    /// live op) PER OP under the confirmed seq held in the collab
+    /// session, splitting by origin (T2868, T2817 C1):
+    ///
+    /// * `Own` (our `collab_client_id` stamped the op): the
+    ///   session bookkeeping runs through
+    ///   `CollabSession::apply_event` on the `RemoteOp` (splices
+    ///   the pending entry, advances the confirmed seq — the same
+    ///   path `pump` uses for top-level echoes; welcome tails
+    ///   reach here unmapped), then the op advances
+    ///   `collab_base` ONLY. It never counts as a live action, so
+    ///   the caller's `model_changed` stays false for it and no
+    ///   mirror rebuild fires.
+    /// * `Foreign`: applied to the live `project_file.project`
+    ///   exactly as slice 1 did, and ALSO advanced onto
+    ///   `collab_base` (when one exists) so the confirmed base
+    ///   tracks the room — otherwise the outbound tick would
+    ///   re-emit the foreign change as our own op.
+    ///
+    /// Contiguity is global across the slice (own ops still hold
+    /// sequence positions): duplicates skip silently, the first
+    /// gap/no-base stops the run with the slice-1 honest status
+    /// lines. Each applied op records the advancing seq back onto
+    /// the session immediately, so `apply_event`'s own-echo
+    /// decision for a later own op sees the right confirmed seq.
+    fn apply_collab_ops_classified(
         &mut self,
         ops: &[crate::collab_ops::SequencedOp],
         context: &str,
-    ) -> crate::collab_ops::WelcomeOpsOutcome {
-        let confirmed = self.collab_session.remote_confirmed_seq();
-        let empty = crate::collab_ops::WelcomeOpsOutcome {
-            confirmed_seq: confirmed,
+    ) -> CollabClassifiedOutcome {
+        let mut outcome = CollabClassifiedOutcome {
+            applied_live_actions: 0,
             applied_ops: 0,
-            applied_actions: 0,
             stopped: None,
         };
-        if ops.is_empty() {
-            return empty;
-        }
-        let Some(file) = self.project_file.as_mut() else {
-            self.set_status_error(
-                "Collaboration: remote op ignored — no project loaded".to_string(),
-            );
-            return empty;
-        };
-        let outcome =
-            crate::collab_ops::apply_ops_in_order(&mut file.project, ops, confirmed);
-        self.collab_session
-            .set_remote_confirmed_seq(outcome.confirmed_seq);
-        match outcome.stopped {
-            Some(crate::collab_ops::SeqDecision::Gap) => {
-                self.set_status_error(format!(
-                    "Collaboration: sequence gap — {context} dropped until resync (confirmed seq {:?})",
-                    outcome.confirmed_seq
-                ));
+        let mut confirmed = self.collab_session.remote_confirmed_seq();
+        for op in ops {
+            match crate::collab_ops::seq_decision(confirmed, op.seq) {
+                crate::collab_ops::SeqDecision::Duplicate => {}
+                crate::collab_ops::SeqDecision::Gap => {
+                    self.set_status_error(format!(
+                        "Collaboration: sequence gap — {context} dropped until resync (confirmed seq {confirmed:?})"
+                    ));
+                    outcome.stopped = Some(crate::collab_ops::SeqDecision::Gap);
+                    return outcome;
+                }
+                crate::collab_ops::SeqDecision::NoBase => {
+                    self.set_status_error(
+                        "Collaboration: remote op ignored — no snapshot applied yet on this connection"
+                            .to_string(),
+                    );
+                    outcome.stopped = Some(crate::collab_ops::SeqDecision::NoBase);
+                    return outcome;
+                }
+                crate::collab_ops::SeqDecision::Apply => {
+                    match collab_op_origin(op, &self.collab_client_id) {
+                        CollabOpOrigin::Own => {
+                            // `collab_connect` normally preset the
+                            // session id; backfill it when unset
+                            // (direct-drive callers) so the session's
+                            // splice/confirm classifies this as own.
+                            if self.collab_session.client_id().is_none() {
+                                self.collab_session
+                                    .set_client_id(&self.collab_client_id);
+                            }
+                            self.collab_session.apply_event(
+                                &crate::collab::CollabEvent::RemoteOp(op.clone()),
+                            );
+                            if let Some(base) = self.collab_base.as_mut() {
+                                let _ = crate::collab_ops::apply_sequenced_op(
+                                    base, op, confirmed,
+                                );
+                            }
+                        }
+                        CollabOpOrigin::Foreign => {
+                            let mut applied_actions = 0usize;
+                            let mut no_project = false;
+                            if let Some(file) = self.project_file.as_mut() {
+                                applied_actions =
+                                    crate::collab_ops::apply_sequenced_op(
+                                        &mut file.project, op, confirmed,
+                                    )
+                                    .applied_actions;
+                            } else {
+                                no_project = true;
+                            }
+                            if no_project {
+                                self.set_status_error(
+                                    "Collaboration: remote op ignored — no project loaded"
+                                        .to_string(),
+                                );
+                                return outcome;
+                            }
+                            outcome.applied_live_actions += applied_actions;
+                            if let Some(base) = self.collab_base.as_mut() {
+                                let _ = crate::collab_ops::apply_sequenced_op(
+                                    base, op, confirmed,
+                                );
+                            }
+                        }
+                    }
+                    confirmed = Some(op.seq);
+                    self.collab_session.set_remote_confirmed_seq(confirmed);
+                    outcome.applied_ops += 1;
+                }
             }
-            Some(crate::collab_ops::SeqDecision::NoBase) => {
-                self.set_status_error(
-                    "Collaboration: remote op ignored — no snapshot applied yet on this connection"
-                        .to_string(),
-                );
-            }
-            _ => {}
         }
         outcome
     }
@@ -20777,7 +21301,8 @@ impl NativeEditorApp {
     /// clears the undo stack, resets `dirty`, resets panels/
     /// playhead, and disconnects collab — so the undo stack, the
     /// live transport, the presence state, the confirmed seq and
-    /// the active flags are swapped out and restored around it,
+    /// the active flags (plus the T2868 outbound baseline state)
+    /// are swapped out and restored around it,
     /// then `mark_dirty()` runs (spec order). Accepted slice-1
     /// costs, documented honestly: peer playhead/smoothing maps
     /// are cleared by the rebuild's disconnect (repopulated by
@@ -20797,6 +21322,16 @@ impl NativeEditorApp {
         let saved_seq = self.collab_session.remote_confirmed_seq();
         let saved_active = self.collab_active;
         let saved_presence_at = self.collab_last_presence_at;
+        // T2868: `rebuild_from_project` disconnects collab (clearing
+        // `collab_base` + latching resync via `collab_disconnect`);
+        // save/restore the outbound baseline state around it like
+        // the seq/active flags, so a remote apply never loses the
+        // base it just advanced. (`collab_op_counter` needs no
+        // save: disconnect deliberately never resets it.)
+        let saved_collab_base = self.collab_base.clone();
+        let saved_outbound_resync = self.collab_outbound_resync_needed;
+        let saved_last_outbound_at = self.collab_last_outbound_at;
+        let saved_shared_noticed = self.collab_shared_id_noticed;
         self.rebuild_from_project();
         self.undo_stack = saved_undo;
         self.collab_session.transport = saved_transport;
@@ -20804,6 +21339,10 @@ impl NativeEditorApp {
         self.collab_session.set_remote_confirmed_seq(saved_seq);
         self.collab_active = saved_active && self.collab_session.is_connected();
         self.collab_last_presence_at = saved_presence_at;
+        self.collab_base = saved_collab_base;
+        self.collab_outbound_resync_needed = saved_outbound_resync;
+        self.collab_last_outbound_at = saved_last_outbound_at;
+        self.collab_shared_id_noticed = saved_shared_noticed;
         self.mark_dirty();
     }
 
@@ -61608,6 +62147,336 @@ mod tests {
         assert_eq!(app.status_line, status_before);
         let file = app.project_file.as_ref().expect("project");
         assert_eq!(file.project.timeline.tracks[0].clips.len(), 1);
+    }
+
+    // -- outbound emitter (T2868) --------------------------------------
+    //
+    // Pure builder / gate / classify tables plus headless drives of
+    // `apply_collab_remote_events` + `collab_outbound_tick` over the
+    // T2234 fixtures above (no `egui::Context`, loopback session).
+
+    #[test]
+    fn collab_mirror_projection_builder_table() {
+        let track_ids = vec!["track-a".to_string(), "track-b".to_string()];
+        let media = |model_clip_id: Option<&str>,
+                     model_media_id: Option<&str>,
+                     kind: inspector::ClipKind,
+                     text_id: Option<&str>| ClipMediaRef {
+            model_clip_id: model_clip_id.map(str::to_string),
+            model_media_id: model_media_id.map(str::to_string),
+            path: None,
+            kind,
+            text_id: text_id.map(str::to_string),
+        };
+        let clip = |track: usize, start: f32, dur: f32| {
+            timeline::TimelineClip::new(track, start, dur, "c", egui::Color32::RED)
+        };
+        let clips = vec![
+            clip(1, 2.5, 4.0), // clip-1 on track-b (index 1 -> typed id)
+            clip(0, 0.0, 1.0), // no model_clip_id -> skip
+            clip(0, 1.0, 1.0), // text row (seeded rows carry an id) -> skip
+            clip(0, 3.0, 2.0), // clip-2 first occurrence wins
+            clip(1, 5.0, 2.0), // clip-2 shared duplicate -> skip + notice
+            clip(9, 0.0, 1.0), // track index with no typed track -> skip
+            clip(0, 6.0, 1.0), // empty clip id -> skip
+        ];
+        let medias = vec![
+            media(Some("clip-1"), Some("media-1"), inspector::ClipKind::Video, None),
+            media(None, Some("media-1"), inspector::ClipKind::Video, None),
+            media(Some("text-1"), None, inspector::ClipKind::Text, Some("text-1")),
+            media(Some("clip-2"), Some("media-2"), inspector::ClipKind::Audio, None),
+            media(Some("clip-2"), Some("media-2"), inspector::ClipKind::Audio, None),
+            media(Some("clip-3"), Some("media-1"), inspector::ClipKind::Video, None),
+            media(Some(""), Some("media-1"), inspector::ClipKind::Video, None),
+        ];
+        let (proj, shared) = collab_projection_from_mirror(&clips, &medias, &track_ids);
+        assert_eq!(proj.len(), 2);
+        let c1 = proj.get("clip-1").expect("clip-1 projected");
+        assert_eq!(c1.track_id, "track-b", "track index mapped via typed order");
+        assert_eq!(c1.media_id, "media-1");
+        assert_eq!(c1.start_time, 2.5);
+        assert_eq!(c1.duration, 4.0);
+        assert_eq!(c1.out_point, 4.0);
+        let c2 = proj.get("clip-2").expect("first clip-2 wins");
+        assert_eq!(c2.track_id, "track-a");
+        assert_eq!(c2.start_time, 3.0);
+        assert!(proj.get("text-1").is_none(), "text clips never projected");
+        assert!(proj.get("clip-3").is_none(), "unresolvable track skipped");
+        assert_eq!(shared, vec!["clip-2".to_string()]);
+    }
+
+    #[test]
+    fn collab_outbound_gate_table() {
+        let now = Instant::now();
+        let due = |connected: bool,
+                   role: Option<&str>,
+                   has_base: bool,
+                   has_confirmed: bool,
+                   resync: bool,
+                   last: Option<Instant>| {
+            collab_outbound_due(connected, role, has_base, has_confirmed, resync, last, now)
+        };
+        assert!(due(true, Some("editor"), true, true, false, None));
+        assert!(
+            due(true, Some("Editor"), true, true, false, None),
+            "role match is case-insensitive"
+        );
+        // 100 ms trailing throttle.
+        assert!(!due(
+            true,
+            Some("editor"),
+            true,
+            true,
+            false,
+            Some(now - Duration::from_millis(50))
+        ));
+        assert!(due(
+            true,
+            Some("editor"),
+            true,
+            true,
+            false,
+            Some(now - Duration::from_millis(100))
+        ));
+        // Every other gate blocks; unknown role never sends (T2868).
+        assert!(!due(false, Some("editor"), true, true, false, None), "disconnected");
+        assert!(!due(true, None, true, true, false, None), "unknown role");
+        assert!(!due(true, Some("viewer"), true, true, false, None), "viewer");
+        assert!(!due(true, Some(""), true, true, false, None), "blank role");
+        assert!(!due(true, Some("editor"), false, true, false, None), "no base");
+        assert!(!due(true, Some("editor"), true, false, false, None), "no confirmed seq");
+        assert!(!due(true, Some("editor"), true, true, true, None), "resync latched");
+    }
+
+    #[test]
+    fn collab_op_origin_classify_table() {
+        let mut op = remote_sequenced_op(
+            1,
+            remote_wire_action(
+                "clip/move",
+                "act-1",
+                serde_json::json!({"clipId": "clip-r", "startTime": 1.0}),
+            ),
+        );
+        op.client_id = "c-me".to_string();
+        assert_eq!(collab_op_origin(&op, "c-me"), CollabOpOrigin::Own);
+        assert_eq!(collab_op_origin(&op, "c-other"), CollabOpOrigin::Foreign);
+        assert_eq!(
+            collab_op_origin(&op, ""),
+            CollabOpOrigin::Foreign,
+            "empty own id classifies nothing as own"
+        );
+        op.client_id = "c-other".to_string();
+        assert_eq!(collab_op_origin(&op, "c-me"), CollabOpOrigin::Foreign);
+    }
+
+    #[test]
+    fn collab_snapshot_sets_base_own_ops_skip_live_foreign_ops_sync_both() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2868-classified-apply");
+        app.collab_active = true;
+        app.collab_outbound_resync_needed = true; // snapshot must clear it
+        let me = app.collab_client_id.clone();
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert!(!app.collab_outbound_resync_needed, "snapshot clears the latch");
+        {
+            let base = app.collab_base.as_ref().expect("snapshot sets base");
+            assert_eq!(base.timeline.tracks[0].clips[0].start_time, 9.0);
+        }
+        app.dirty = false;
+
+        let move_op = |seq: u64, client: &str, start: f64| {
+            let mut op = remote_sequenced_op(
+                seq,
+                remote_wire_action(
+                    "clip/move",
+                    &format!("act-{seq}"),
+                    serde_json::json!({
+                        "clipId": "clip-r", "startTime": start, "trackId": "track-r"
+                    }),
+                ),
+            );
+            op.client_id = client.to_string();
+            crate::collab::CollabEvent::RemoteOp(op)
+        };
+
+        // Own echo driven as a raw RemoteOp (bypassing pump's OwnAck
+        // mapping): base advances only, live model + mirror untouched.
+        app.apply_collab_remote_events(&[move_op(11, &me, 3.0)]);
+        {
+            let live = &app.project_file.as_ref().expect("live").project;
+            assert_eq!(
+                live.timeline.tracks[0].clips[0].start_time, 9.0,
+                "own op never re-applies to live"
+            );
+        }
+        {
+            let base = app.collab_base.as_ref().expect("base");
+            assert_eq!(
+                base.timeline.tracks[0].clips[0].start_time, 3.0,
+                "own ack advances base only"
+            );
+        }
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(11));
+        assert_eq!(
+            app.timeline_clips[0].start_sec, 9.0,
+            "no mirror rebuild on own ack"
+        );
+
+        // Foreign op: live + base both advance, mirror rebuilds.
+        app.apply_collab_remote_events(&[move_op(12, "c-web", 4.0)]);
+        {
+            let live = &app.project_file.as_ref().expect("live").project;
+            assert_eq!(live.timeline.tracks[0].clips[0].start_time, 4.0);
+        }
+        {
+            let base = app.collab_base.as_ref().expect("base");
+            assert_eq!(base.timeline.tracks[0].clips[0].start_time, 4.0);
+        }
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(12));
+        assert_eq!(app.timeline_clips[0].start_sec, 4.0, "mirror rebuilt");
+
+        // Reject: latch + honest notice; next snapshot clears both.
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::OpRejected {
+            op_id: "c-me:0".to_string(),
+            reason: "conflict".to_string(),
+            detail: "track-r moved".to_string(),
+            conflict_seq: Some(12),
+            locked_by: None,
+        }]);
+        assert!(app.collab_outbound_resync_needed, "reject latches resync");
+        assert!(
+            app.status_line.contains("rejected") && app.status_line.contains("c-me:0"),
+            "{}",
+            app.status_line
+        );
+        app.dirty = false;
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 20,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 20,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert!(!app.collab_outbound_resync_needed, "next snapshot clears latch");
+        let base = app.collab_base.as_ref().expect("base re-based");
+        assert_eq!(base.timeline.tracks[0].clips[0].start_time, 9.0);
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn collab_welcome_tail_splits_own_and_foreign_ops_per_op() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2868-welcome-tail");
+        app.collab_active = true;
+        let me = app.collab_client_id.clone();
+        let move_action = |id: &str, start: f64| {
+            remote_wire_action(
+                "clip/move",
+                id,
+                serde_json::json!({
+                    "clipId": "clip-r", "startTime": start, "trackId": "track-r"
+                }),
+            )
+        };
+        let mut own = remote_sequenced_op(21, move_action("act-own", 5.0));
+        own.client_id = me;
+        let mut foreign = remote_sequenced_op(22, move_action("act-foreign", 6.0));
+        foreign.client_id = "c-web".to_string();
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 22,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 20,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: vec![own, foreign],
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        {
+            let live = &app.project_file.as_ref().expect("live").project;
+            assert_eq!(
+                live.timeline.tracks[0].clips[0].start_time, 6.0,
+                "foreign tail op applied live (own tail op did not)"
+            );
+        }
+        {
+            let base = app.collab_base.as_ref().expect("base");
+            assert_eq!(
+                base.timeline.tracks[0].clips[0].start_time, 6.0,
+                "both tail ops advanced the base in seq order"
+            );
+        }
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(22));
+        assert_eq!(app.timeline_clips[0].start_sec, 6.0);
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn collab_outbound_tick_emits_move_once_and_gates_viewer() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2868-tick");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        app.collab_session.set_role(Some("editor".to_string()));
+        assert!(app.collab_session.is_connected());
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(10));
+        assert!(app.collab_base.is_some());
+
+        // Local mirror move -> one validated pending op, minted
+        // `{client_id}:0` against the confirmed seq.
+        app.timeline_clips[0].start_sec = 2.5;
+        app.collab_outbound_tick();
+        assert_eq!(app.collab_session.pending_op_count(), 1);
+        let pending = app.collab_session.pending_ops()[0].op.clone();
+        assert_eq!(pending.op_id, format!("{}:0", app.collab_client_id));
+        assert_eq!(pending.base_seq, 10);
+        assert_eq!(pending.actions.len(), 1);
+        assert_eq!(pending.actions[0].action_type, "clip/move");
+        assert_eq!(pending.actions[0].params["clipId"], serde_json::json!("clip-r"));
+        assert_eq!(pending.actions[0].params["trackId"], serde_json::json!("track-r"));
+        assert_eq!(pending.actions[0].params["startTime"], serde_json::json!(2.5));
+        assert_eq!(app.collab_op_counter, 1);
+        assert!(app.collab_last_outbound_at.is_some());
+
+        // Immediate re-tick is throttled (and the pending op is
+        // already in the effective baseline): no duplicate emit.
+        app.collab_outbound_tick();
+        assert_eq!(app.collab_session.pending_op_count(), 1);
+
+        // Backdated + moved again, but as viewer: gated, no emit.
+        app.collab_last_outbound_at = Some(Instant::now() - Duration::from_secs(1));
+        app.collab_session.set_role(Some("viewer".to_string()));
+        app.timeline_clips[0].start_sec = 4.5;
+        app.collab_outbound_tick();
+        assert_eq!(app.collab_session.pending_op_count(), 1, "viewer never emits");
+
+        app.collab_disconnect(false);
+        assert!(app.collab_base.is_none(), "disconnect drops the base");
     }
 
     #[test]

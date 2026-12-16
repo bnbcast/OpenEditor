@@ -945,10 +945,14 @@ pub enum CollabEvent {
     /// A transport-level problem worth surfacing to the user.
     Error(String),
     /// One sequenced room op (`op` frame), forwarded for the app
-    /// to apply at the model level via `crate::collab_ops`
-    /// (slice 1, inbound only). [`CollabSession::apply_event`]
-    /// leaves presence state untouched; the app intercept in
-    /// `poll_collab` owns sequencing/application.
+    /// to apply at the model level via `crate::collab_ops`.
+    /// Acked own echoes never reach here in `pump` output (mapped
+    /// to [`CollabEvent::OwnAck`], T2865/C1); foreign ops and
+    /// un-acked (gap/no-base) own echoes do -- a directly applied
+    /// `RemoteOp` still does the session bookkeeping.
+    /// [`CollabSession::apply_event`] leaves presence state
+    /// untouched for it; the app intercept in `poll_collab` owns
+    /// sequencing/application.
     RemoteOp(SequencedOp),
     /// The `welcome` payload that matters for doc-sync (slice 1):
     /// the snapshot to replace state with (when the server sent
@@ -972,12 +976,15 @@ pub enum CollabEvent {
     /// Our own submitted op came back sequenced (T2817 C1: the
     /// server has no ack frame -- the broadcast echo IS the ack).
     /// Produced by [`CollabSession::pump`] INSTEAD of a
-    /// [`CollabEvent::RemoteOp`] for the same frame (the session
-    /// splices the pending entry and advances the confirmed seq
-    /// on the contiguous case first; see
-    /// [`CollabSession::apply_event`]), so the app must never
-    /// apply it to the live document -- the next slice applies
-    /// `op` to its confirmed base only. `op_id`/`seq` duplicate
+    /// [`CollabEvent::RemoteOp`] for the same frame, but ONLY
+    /// when the session actually acked it (contiguous `Apply`:
+    /// pending spliced + confirmed seq advanced; or `Duplicate`:
+    /// already confirmed, idempotent re-ack -- see
+    /// [`CollabSession::apply_event`]). A gap/no-base own echo is
+    /// NOT an `OwnAck`: it stays a `RemoteOp` (the app's
+    /// contiguity check drops it; the session flags resync), so
+    /// an `OwnAck` here may unconditionally advance the app's
+    /// confirmed base with `op`. `op_id`/`seq` duplicate
     /// `op.op.op_id`/`op.seq` for convenience.
     OwnAck {
         /// The submitted op's id (`op.op_id`).
@@ -1045,8 +1052,9 @@ pub trait CollabTransport: Send {
     /// `None` asks from scratch. The default is a no-op (stub /
     /// loopback: resync rides their next `connect` hello instead).
     /// [`WebSocketTransport`] posts `WsCmd::Hello`; a request made
-    /// while disconnected or pre-join is dropped there (the
-    /// (re)connect hello already carries the applied-seq hint).
+    /// during a backoff wait is dropped there (the reconnect
+    /// hello already carries the applied-seq hint), while one
+    /// made pre-join on a connecting socket is held until joined.
     fn request_resync(&mut self, last_seq: Option<u64>) {
         let _ = last_seq; // default: no-op (see docs)
     }
@@ -1633,8 +1641,9 @@ enum WsCmd {
     /// Mid-session resync request (T2817 C4): re-send `hello` with
     /// `last_seq` (the session's confirmed seq) on the live socket
     /// so the server re-welcomes with the missing tail/snapshot.
-    /// Dropped while pre-join or in backoff (the (re)connect hello
-    /// carries the worker's applied hint instead).
+    /// Held until joined on the current connection; dropped in
+    /// backoff (the (re)connect hello carries the worker's
+    /// applied hint instead).
     Hello { last_seq: Option<u64> },
     /// Stop: worker sends close 1000 `"left"` (best effort) and exits.
     Disconnect,
@@ -1720,15 +1729,12 @@ struct WebSocketInner {
 ///   connecting elsewhere first disconnects the old worker (close
 ///   1000 `"left"`).
 ///
-/// `hello.lastSeq` MUST stay `null` on every attempt, initial
-/// and reconnects alike (T1086 warning): this presence-only
-/// parser deliberately discards the `welcome` snapshot/`ops`
-/// payloads, so sending the tracked `welcome.seq` back as a
-/// resume point would claim replay state the client threw away
-/// (the server might then send only the log tail, silently
-/// losing the snapshot). This deliberately deviates from design
-/// §5.4's `lastSeq` tracking until snapshot/ops handling lands;
-/// the same identity is always re-sent.
+/// `hello.lastSeq` is `null` on a fresh join, then the worker's
+/// contiguously-forwarded applied seq on reconnects (slice 1
+/// replaced the T1086 keep-null rule once snapshot/ops forwarding
+/// landed -- see `ws_worker`; a bare `welcome.seq` is never
+/// claimed as a resume point). The same identity is always
+/// re-sent.
 ///
 /// Presence: [`Self::send_presence`] sanitizes and posts to the
 /// worker, which keeps only the latest (coalescing bursts,
@@ -3009,7 +3015,18 @@ pub struct PendingOp {
 /// * [`Self::disconnect`] disconnects the transport and drops the
 ///   remote participants/playheads from the state (the local
 ///   participant and server URL are kept, per
-///   [`PresenceState::disconnect`]).
+///   [`PresenceState::disconnect`]). Pending ops are RETAINED
+///   across it (marked unsent for same-id resend, C5); the
+///   confirmed seq and role are dropped (a new connection must
+///   re-base/re-role from its welcome).
+/// * Outbound ops (T2865): [`Self::submit_op`] queues a
+///   [`WireOp`] in [`Self::pending_ops`] and hands it to the
+///   transport when live+confirmed; [`Self::pump`] classifies
+///   own echoes as [`CollabEvent::OwnAck`] (splice + confirm,
+///   never a live `RemoteOp`) and splices server rejects as
+///   [`CollabEvent::OpRejected`] (no confirm, resync flagged); a
+///   (re)welcome re-sends still-pending ops with the same ids
+///   once a confirmed seq is known.
 /// * Rooms can be addressed by raw room id (T998):
 ///   [`Self::loopback_session`] builds an already-connected
 ///   loopback session for a room, and
@@ -3192,6 +3209,11 @@ impl CollabSession {
                 self.state.connected = self.transport.is_connected();
                 self.state.error = None;
                 self.sync_from_state();
+                // Queued ops flush here only if the transport is
+                // already live with a confirmed base (loopback /
+                // instant transports); the websocket path flushes
+                // on its welcome via `pump`/submit instead.
+                self.flush_pending_ops();
                 Ok(())
             }
             Err(error) => {
@@ -3251,6 +3273,16 @@ impl CollabSession {
         self.peer_selections.clear();
         self.smoothed.clear();
         self.remote_confirmed_seq = None;
+        // Outbound ops survive a disconnect/reconnect cycle (C5):
+        // keep the queue (and our run client id), but every entry
+        // is owed a same-id resend once a new base is confirmed,
+        // the per-connection role is gone, and resync is owed
+        // until the new welcome re-bases us.
+        self.role = None;
+        for pending in &mut self.pending_ops {
+            pending.sent_at = None;
+        }
+        self.resync_needed = true;
     }
 
     /// Highest room sequence confirmed (applied) by the app's
@@ -3263,8 +3295,276 @@ impl CollabSession {
     /// Record the contiguous room sequence the app has confirmed
     /// after applying a snapshot/op (the app drives this from
     /// `crate::collab_ops` outcomes; `None` re-bases to no-base).
+    /// A plain setter (no flush): queued ops go out at the next
+    /// [`Self::pump`] end / welcome / submit, so recording a seq
+    /// mid-rebuild (the app's restore trick) cannot send early.
     pub fn set_remote_confirmed_seq(&mut self, seq: Option<u64>) {
         self.remote_confirmed_seq = seq;
+    }
+
+    /// Our hello `client_id` for own-echo classification (C1),
+    /// sanitized via [`sanitize_collab_id`]; `None` until set (see
+    /// the field docs -- without it nothing classifies as own).
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
+    /// Set our hello `client_id` (the app's stable per-run id --
+    /// the same value it puts in the `hello` identity; wiring that
+    /// call is the next slice's app work). Sanitized like a wire
+    /// client id; a blank input stores `"anon"` (the websocket
+    /// default identity's id, so behaviour stays consistent).
+    pub fn set_client_id(&mut self, client_id: impl Into<String>) {
+        self.client_id = Some(sanitize_collab_id(&client_id.into()));
+    }
+
+    /// Our room role from the latest forwarded welcome
+    /// (`"editor"`/`"viewer"`); `None` = unknown (no role-bearing
+    /// welcome forwarded yet, or after disconnect). See the field
+    /// docs for why unknown is a real, expected state.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
+    /// Set/clear our room role explicitly (sanitized like a wire
+    /// token; blank/`None` = unknown). [`Self::apply_event`] does
+    /// this automatically on `RemoteWelcome`; this exists for
+    /// owners/tests that learn the role out of band.
+    pub fn set_role(&mut self, role: Option<String>) {
+        self.role = role.and_then(|role| {
+            let clean = sanitize_wire_token(&role, MAX_PRESENCE_NAME_CHARS);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        });
+    }
+
+    /// Whether this session is flagged as owing a resync (a
+    /// spliced reject, a sequence gap/no-base op, or a disconnect
+    /// whose welcome has not re-based us yet -- see the field
+    /// docs and [`Self::request_resync`]).
+    pub fn resync_needed(&self) -> bool {
+        self.resync_needed
+    }
+
+    /// Set/clear the resync flag explicitly (the app re-marks it
+    /// when it refuses a snapshot or stops at a gap the session
+    /// could not see, and clears it once caught up).
+    pub fn set_resync_needed(&mut self, needed: bool) {
+        self.resync_needed = needed;
+    }
+
+    /// Clear the resync flag (see [`Self::set_resync_needed`]).
+    pub fn clear_resync_needed(&mut self) {
+        self.resync_needed = false;
+    }
+
+    /// Ask the server to re-send from our confirmed seq (C4
+    /// mid-session `hello{lastSeq}`; see
+    /// [`CollabTransport::request_resync`]). Returns whether the
+    /// request was posted to a connected transport. The flag is
+    /// set (a resync is now owed/in flight) and stays set until a
+    /// snapshot welcome, contiguous progress the app confirms, or
+    /// [`Self::clear_resync_needed`] -- posting the hello alone
+    /// does not prove the tail arrived. While disconnected this
+    /// posts nothing and returns `false` (the reconnect hello
+    /// carries our seq instead).
+    pub fn request_resync(&mut self) -> bool {
+        if !self.transport.is_connected() {
+            return false;
+        }
+        self.resync_needed = true;
+        self.transport.request_resync(self.remote_confirmed_seq);
+        true
+    }
+
+    /// The pending (submitted, unacked) ops queue, FIFO.
+    pub fn pending_ops(&self) -> &VecDeque<PendingOp> {
+        &self.pending_ops
+    }
+
+    /// Number of submitted-but-unacked ops.
+    pub fn pending_op_count(&self) -> usize {
+        self.pending_ops.len()
+    }
+
+    /// Whether an op with `op_id` is still pending (verbatim
+    /// comparison -- ids are stored exactly as submitted).
+    pub fn has_pending_op(&self, op_id: &str) -> bool {
+        self.pending_ops.iter().any(|pending| pending.op_id == op_id)
+    }
+
+    /// Queue `op` for the room and hand it to the transport when
+    /// live (see [`Self::flush_pending_ops`]); `Ok(())` means
+    /// QUEUED (sent if the gates below pass), never acked -- acks
+    /// arrive as [`CollabEvent::OwnAck`], rejects as
+    /// [`CollabEvent::OpRejected`], both via [`Self::pump`].
+    ///
+    /// Refusals (`Err`, nothing queued):
+    /// * viewer role: `role == "viewer"` (from the latest welcome,
+    ///   C6 -- the server would reject `readonly` anyway). An
+    ///   UNKNOWN role (`None`: presence-only welcome, loopback, or
+    ///   not yet welcomed) is ALLOWED by default -- there is no
+    ///   role to gate on, presence-only welcomes forward none, and
+    ///   the server remains the authority (its `readonly` reject
+    ///   splices through the normal path). `"editor"` allows.
+    /// * malformed ops the server would call `invalid`: blank
+    ///   `op_id` or empty `actions` (room-core submit checks).
+    /// * a duplicate `op_id` already pending (resend is
+    ///   [`Self::flush_pending_ops`]' job after a drop, not a
+    ///   re-submit -- same id twice in the queue could splice
+    ///   the wrong entry on ack).
+    ///
+    /// Queuing while disconnected / pre-confirmation is allowed:
+    /// the op waits `sent_at == None` and flushes on the next
+    /// `(re)welcome` + confirmed seq (C5 resend, same id).
+    pub fn submit_op(&mut self, op: WireOp) -> CollabResult<()> {
+        if self.role.as_deref().is_some_and(|role| role.eq_ignore_ascii_case("viewer")) {
+            return Err(CollabError::Transport(
+                "readonly: viewer role cannot submit ops".to_string(),
+            ));
+        }
+        if op.op_id.trim().is_empty() {
+            return Err(CollabError::Transport(
+                "invalid: op requires a non-blank opId".to_string(),
+            ));
+        }
+        if op.actions.is_empty() {
+            return Err(CollabError::Transport(
+                "invalid: op requires at least one action".to_string(),
+            ));
+        }
+        if self.has_pending_op(&op.op_id) {
+            return Err(CollabError::Transport(format!(
+                "invalid: opId {} is already pending",
+                op.op_id
+            )));
+        }
+        let op_id = op.op_id.clone();
+        self.pending_ops.push_back(PendingOp {
+            op_id,
+            op,
+            sent_at: None,
+        });
+        self.flush_pending_ops();
+        Ok(())
+    }
+
+    /// Hand every unsent pending op to the transport, in queue
+    /// order, and stamp its `sent_at`; returns how many were newly
+    /// sent. Gates (all must hold, checked once): transport
+    /// connected, role not `viewer` (unknown allowed -- see
+    /// [`Self::submit_op`]), and a confirmed seq is known
+    /// ([`Self::remote_confirmed_seq`] `Some`) -- ops authored
+    /// against no base wait for the welcome that establishes one
+    /// ("once confirmed seq known", C5). Already-sent entries are
+    /// skipped (a resend happens only after their `sent_at` is
+    /// reset by a drop/rejoin -- see [`Self::pump`] /
+    /// `RemoteWelcome` handling). Stamping is "handed to the
+    /// transport": a transport that drops internally (stub /
+    /// loopback defaults) still consumes the send, exactly like
+    /// presence's fire-and-forget path.
+    pub fn flush_pending_ops(&mut self) -> usize {
+        if !self.transport.is_connected()
+            || self.remote_confirmed_seq.is_none()
+            || self
+                .role
+                .as_deref()
+                .is_some_and(|role| role.eq_ignore_ascii_case("viewer"))
+        {
+            return 0;
+        }
+        let mut sent = 0usize;
+        // Index loop (no outstanding borrow of the queue across
+        // the `&mut self.transport` call).
+        for index in 0..self.pending_ops.len() {
+            if self.pending_ops[index].sent_at.is_none() {
+                let op = self.pending_ops[index].op.clone();
+                self.transport.send_op(&op);
+                self.pending_ops[index].sent_at = Some(Instant::now());
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Reset every pending entry to unsent (a resend is owed with
+    /// the same ids). Called on an observed connected->dropped
+    /// transition in [`Self::pump`], on `RemoteWelcome` (a
+    /// (re)join), and by [`Self::disconnect`].
+    fn mark_pending_unsent(&mut self) {
+        for pending in &mut self.pending_ops {
+            pending.sent_at = None;
+        }
+    }
+
+    /// Remove the pending entry with `op_id`, if present.
+    fn splice_pending(&mut self, op_id: &str) -> bool {
+        match self
+            .pending_ops
+            .iter()
+            .position(|pending| pending.op_id == op_id)
+        {
+            Some(index) => {
+                let _ = self.pending_ops.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `client_id` is ours (see [`Self::client_id`]):
+    /// sanitized comparison on both sides; always `false` while
+    /// our id is unknown.
+    pub fn is_own_client_id(&self, client_id: &str) -> bool {
+        match &self.client_id {
+            Some(me) => me == &sanitize_collab_id(client_id),
+            None => false,
+        }
+    }
+
+    /// Whether `op` is an echo of one of ours (C1 classification:
+    /// server stamps the sender's hello `clientId` on the
+    /// sequenced op).
+    pub fn is_own_op(&self, op: &SequencedOp) -> bool {
+        self.is_own_client_id(&op.client_id)
+    }
+
+    /// Session bookkeeping for one sequenced op (the C1/C2/C4 core
+    /// shared by the `RemoteOp` and `OwnAck` arms): own ops splice
+    /// pending and advance the confirmed seq on the contiguous
+    /// (`Apply`) and duplicate (`Duplicate`, idempotent re-ack)
+    /// decisions only -- a gap/no-base own echo splices nothing,
+    /// advances nothing, and flags resync (its seq cannot confirm
+    /// a base it skipped past). Foreign ops never splice and never
+    /// advance here (the app owns foreign sequencing via
+    /// `set_remote_confirmed_seq`); a foreign gap/no-base flags
+    /// resync so the omission is session-visible, not just a
+    /// status line.
+    fn note_sequenced_op(&mut self, op: &SequencedOp) {
+        if !self.is_own_op(op) {
+            if matches!(
+                seq_decision(self.remote_confirmed_seq, op.seq),
+                SeqDecision::Gap | SeqDecision::NoBase
+            ) {
+                self.resync_needed = true;
+            }
+            return;
+        }
+        match seq_decision(self.remote_confirmed_seq, op.seq) {
+            SeqDecision::Apply => {
+                self.splice_pending(&op.op.op_id);
+                self.remote_confirmed_seq = Some(op.seq);
+            }
+            SeqDecision::Duplicate => {
+                self.splice_pending(&op.op.op_id);
+            }
+            SeqDecision::Gap | SeqDecision::NoBase => {
+                self.resync_needed = true;
+            }
+        }
     }
 
     /// The local playhead pushed by [`Self::sync_from_state`]
@@ -3424,14 +3724,62 @@ impl CollabSession {
 
     /// Drain the transport's events, apply them in order (see
     /// [`Self::apply_event`]), re-sync the state's `connected` flag
-    /// from the transport, and return the drained events.
+    /// from the transport, flush any unsent pending ops the gates
+    /// now allow, and return the drained events -- with one
+    /// mapping (T2865/C1): a sequenced op whose `clientId` is ours
+    /// AND whose seq the session acked (contiguous, or duplicate)
+    /// is returned as [`CollabEvent::OwnAck`] instead of
+    /// `RemoteOp`, because the session has already spliced it from
+    /// the pending queue (and advanced the confirmed seq on the
+    /// contiguous case) and the live document already reflects
+    /// it optimistically: re-applying it as a remote op would
+    /// double-apply. A gap/no-base own echo stays `RemoteOp`
+    /// (not acked: nothing spliced/confirmed, resync flagged; the
+    /// app's contiguity check drops it). Foreign ops pass through
+    /// untouched as `RemoteOp` for the app's slice-1 intercept. A direct
+    /// [`Self::apply_event`] of a `RemoteOp` does the same
+    /// bookkeeping without the output mapping (it returns `()`).
     pub fn pump(&mut self) -> Vec<CollabEvent> {
+        // Last pumped connection observation: a drop since then
+        // (websocket auto-reconnect flips `live` off between
+        // pumps) owes every sent-but-unacked op a same-id resend.
+        let was_connected = self.state.connected;
         let events = self.transport.poll_events();
+        let mut drained = Vec::with_capacity(events.len());
         for event in &events {
+            let mapped = match event {
+                // OwnAck only when actually acked (Apply/Duplicate
+                // splice+confirm in `apply_event` below); a
+                // gap/no-base own echo stays RemoteOp (see docs).
+                CollabEvent::RemoteOp(op)
+                    if self.is_own_op(op)
+                        && matches!(
+                            seq_decision(self.remote_confirmed_seq, op.seq),
+                            SeqDecision::Apply | SeqDecision::Duplicate
+                        ) =>
+                {
+                    CollabEvent::OwnAck {
+                        op_id: op.op.op_id.clone(),
+                        seq: op.seq,
+                        op: op.clone(),
+                    }
+                }
+                other => other.clone(),
+            };
             self.apply_event(event);
+            drained.push(mapped);
         }
         self.state.connected = self.transport.is_connected();
-        events
+        if was_connected && !self.state.connected {
+            self.mark_pending_unsent();
+        }
+        // End-of-pump flush: covers the (re)welcome case where the
+        // app recorded the confirmed seq after `pump` returned
+        // last frame (the snapshot-apply ordering), and the
+        // presence-only-welcome reconnect (no `RemoteWelcome`
+        // event, but `is_connected` flipped back on).
+        self.flush_pending_ops();
+        drained
     }
 
     /// Apply one transport event to the participant list. Identity
@@ -3520,12 +3868,51 @@ impl CollabSession {
                     self.state.error = Some(message);
                 }
             }
-            // Doc-sync events (slice 1) carry no presence state:
-            // `pump` returns them to the app, whose `poll_collab`
+            // Doc-sync events carry no presence state: `pump`
+            // returns them to the app, whose `poll_collab`
             // intercept applies them to the project model and
             // records the advancing sequence via
-            // `set_remote_confirmed_seq`.
-            CollabEvent::RemoteOp(_) | CollabEvent::RemoteWelcome { .. } => {}
+            // `set_remote_confirmed_seq`. The session additionally
+            // owns the outbound bookkeeping (T2865): role storage
+            // + pending resend arming on welcome, own-echo
+            // splice/confirm (C1, see `note_sequenced_op` -- the
+            // `OwnAck` output mapping itself happens in `pump`),
+            // and reject splice without confirming (C2).
+            CollabEvent::RemoteWelcome { snapshot, role, .. } => {
+                self.set_role(Some(role.clone()));
+                if snapshot.is_some() {
+                    // The rebase payload was delivered; pre-drop
+                    // gap flags are obsolete (the app re-marks if
+                    // it refuses the snapshot -- next slice).
+                    self.resync_needed = false;
+                }
+                // A (re)join owes every still-pending op a
+                // same-id resend (ack-lost included; the server
+                // dedupes). Flushed now only if a confirmed seq is
+                // already known; the snapshot case -- where the
+                // app records the seq after `pump` returns --
+                // flushes at the next `pump` end instead.
+                self.mark_pending_unsent();
+                self.flush_pending_ops();
+            }
+            CollabEvent::RemoteOp(op) => {
+                self.note_sequenced_op(op);
+            }
+            CollabEvent::OwnAck { op, .. } => {
+                // Direct application (pump maps RemoteOp -> OwnAck
+                // and applies the RemoteOp arm): same bookkeeping.
+                self.note_sequenced_op(op);
+            }
+            CollabEvent::OpRejected { op_id, .. } => {
+                // C2: splice WITHOUT advancing the confirmed seq
+                // (the rejected op never entered the room log for
+                // us; the confirmed base is unchanged) and flag
+                // resync. An unknown op id (already acked/never
+                // ours) is ignored, mirroring the web engine.
+                if self.splice_pending(op_id) {
+                    self.resync_needed = true;
+                }
+            }
         }
     }
 
@@ -3608,8 +3995,9 @@ impl CollabSession {
     /// (lexicographic `String` order); an empty vec when there are
     /// no peers. The local user is identified by the participant's
     /// `is_self` flag (see [`PresenceState::self_participant`]) --
-    /// the session has no separate client-id/own-name field -- and
-    /// every `is_self` entry is excluded. Each returned name is
+    /// the roster is name-keyed, unlike the ops layer's
+    /// [`Self::client_id`] -- and every `is_self` entry is
+    /// excluded. Each returned name is
     /// canonicalized with the same presence-name rules sessions
     /// compare by (`sanitize_presence_name`: controls dropped,
     /// trimmed, capped, blank -> `"Unknown"`), so transport-fed
@@ -3686,6 +4074,10 @@ impl fmt::Debug for CollabSession {
             .field("peer_selections", &self.peer_selections)
             .field("smoothed", &self.smoothed)
             .field("remote_confirmed_seq", &self.remote_confirmed_seq)
+            .field("client_id", &self.client_id)
+            .field("role", &self.role)
+            .field("pending_ops", &self.pending_ops)
+            .field("resync_needed", &self.resync_needed)
             .finish()
     }
 }
@@ -3703,11 +4095,14 @@ impl fmt::Debug for CollabSession {
 // Outbound frames mirror the web `ClientMessage` union field-for-field
 // (`packages/collab/src/protocol.ts:79-86`, design §4.1):
 // `hello {type, clientId, name, color, key, lastSeq}`, `presence
-// {type, presence:{playhead, selection, sequenceId}}`, `ping {type}`.
+// {type, presence:{playhead, selection, sequenceId}}`, `op
+// {type, op:{opId, baseSeq, actions, touches, locks}}` (T2865),
+// `ping {type}`.
 // Inbound mirrors `ServerMessage` (`protocol.ts:88-111`, design §4.2):
-// `welcome` (incl. snapshot/ops, slice 1), `op`, `peers`, `error`,
-// `pong` are handled; every other type (including `reject`/
-// `locks`/`snapshot-request` in slice 1) is preserved as
+// `welcome` (incl. snapshot/ops, slice 1), `op`, `reject`
+// (T2865: parsed since the pending queue it splices exists),
+// `peers`, `error`, `pong` are handled; every other type
+// (`locks`/`snapshot-request`/...) is preserved as
 // [`CollabWireEvent::Unknown`] instead of being dropped silently.
 //
 // Naming note: this layer uses the snake_case conversions of the wire
@@ -3995,6 +4390,47 @@ struct PingWireFrame<'a> {
     type_: &'a str,
 }
 
+/// Serialized shape of the web `op` frame (`protocol.ts:82`):
+/// `{type:"op", op: WireOp}`.
+#[derive(Serialize)]
+struct OpWireFrame<'a> {
+    #[serde(rename = "type")]
+    type_: &'a str,
+    op: &'a WireOp,
+}
+
+/// Web outbound `op` frame for `op`: exactly
+/// `{"type":"op","op":{"opId":…,"baseSeq":…,"actions":[…],
+/// "touches":[…],"locks":[…]}}` -- the client shape of
+/// `protocol.ts:28-38,82`, sent verbatim by the web engine's
+/// flush (`client-engine.ts` `send({type:"op", op:{opId, baseSeq,
+/// actions, touches, locks}})`).
+///
+/// Deliberately NO `clientId`/`seq`/`userId`/`at` on `op`: those
+/// are the SERVER-stamped fields of the inbound
+/// [`SequencedOp`] (`protocol.ts:40-45`; the room constructs it
+/// from the socket's hello identity + its own counter on submit).
+/// Emitting them here would be ignored by the server and would
+/// break the web-shaped golden. `touches`/`locks` always serialize
+/// (possibly empty) because the strict inbound [`SequencedOp`]
+/// parse requires both arrays: after the server stamps the four
+/// sequencer fields, a peer's parser accepts the broadcast frame
+/// exactly as built here plus those stamps. Never panics
+/// (serialization of this fixed shape cannot fail in practice;
+/// the fallback is a static empty-action frame -- which the
+/// server would reject `invalid`, never a malformed broadcast).
+pub fn op_frame(op: &WireOp) -> String {
+    let frame = OpWireFrame {
+        type_: "op",
+        op,
+    };
+    serde_json::to_string(&frame).unwrap_or_else(|_| {
+        "{\"type\":\"op\",\"op\":{\"opId\":\"\",\"baseSeq\":0,\
+         \"actions\":[],\"touches\":[],\"locks\":[]}}"
+            .replace(' ', "")
+    })
+}
+
 /// Web app-level `ping` frame: exactly `{"type":"ping"}` (sent
 /// every 25s while joined; the server replies `pong`, design §6).
 pub fn ping_frame() -> String {
@@ -4181,6 +4617,29 @@ pub enum CollabWireEvent {
     /// transport forwards it as [`CollabEvent::RemoteOp`]; the
     /// app applies it (or drops it on a sequence gap).
     Op { op: SequencedOp },
+    /// `reject` (T2865): the server refused one of our submitted
+    /// ops (`protocol.ts:105`
+    /// `{type:"reject", opId, reason, detail, conflictSeq?,
+    /// lockedBy?}` -- the shape IS in the wire spec, §1.1).
+    /// Parsed only with a non-blank string `opId` (the splice
+    /// key; a reject without one folds to `Unknown`): `reason`/
+    /// `detail` default `""` when absent, `conflict_seq` is
+    /// `None` when absent/non-positive, `locked_by` keeps the raw
+    /// user object. The transport forwards it as
+    /// [`CollabEvent::OpRejected`].
+    Reject {
+        /// The rejected op's id (control chars dropped, trimmed,
+        /// otherwise verbatim -- it must match the pending id).
+        op_id: String,
+        /// Wire `RejectReason` token, sanitized (`""` if absent).
+        reason: String,
+        /// Wire detail text, sanitized (`""` if absent).
+        detail: String,
+        /// Wire `conflictSeq`, when sent.
+        conflict_seq: Option<u64>,
+        /// Raw wire `lockedBy` value, when sent and non-null.
+        locked_by: Option<Value>,
+    },
     /// `peers`: the full peer list, broadcast on every
     /// hello/presence/leave (as sent, order preserved).
     Peers { peers: Vec<WirePeer> },
@@ -4194,9 +4653,10 @@ pub enum CollabWireEvent {
     Pong,
     /// Anything else: malformed JSON, non-object JSON, a
     /// missing/non-string `type`, an `op` frame whose payload is
-    /// not a complete [`SequencedOp`], or an unhandled `type`
-    /// (frames such as `reject`/`locks`/`snapshot-request` land
-    /// here in slice 1). The payload is the raw frame text,
+    /// not a complete [`SequencedOp`], a `reject` frame without a
+    /// usable `opId`, or an unhandled `type`
+    /// (frames such as `locks`/`snapshot-request` land here).
+    /// The payload is the raw frame text,
     /// truncated to [`MAX_UNKNOWN_WIRE_CHARS`] chars. Parsing
     /// never panics and never fails.
     Unknown(String),
@@ -4397,13 +4857,15 @@ fn parse_wire_snapshot(value: Option<&Value>) -> Option<WireSnapshot> {
 /// Parse one inbound text frame into a [`CollabWireEvent`].
 ///
 /// The `"type"` discriminator drives the match (`welcome`
-/// (incl. `snapshot`/`ops`), `op`, `peers`, `error`, `pong` per
-/// design §4.2; `clientId`/`needsInit` snake_case aliases are
-/// also accepted). Missing optional fields default (`seq` -> `0`,
-/// `peers` -> `[]`, `needs_init` -> `false`, `role` -> `""`,
-/// error `code`/`message` -> `""`, snapshot -> `None`, ops ->
-/// `[]` with malformed entries skipped) and unknown fields are
-/// ignored everywhere. A malformed `op` payload, malformed JSON,
+/// (incl. `snapshot`/`ops`), `op`, `reject`, `peers`, `error`,
+/// `pong` per design §4.2; `clientId`/`needsInit` snake_case
+/// aliases are also accepted). Missing optional fields default
+/// (`seq` -> `0`, `peers` -> `[]`, `needs_init` -> `false`,
+/// `role` -> `""`, error `code`/`message` -> `""`, snapshot ->
+/// `None`, ops -> `[]` with malformed entries skipped, reject
+/// `reason`/`detail` -> `""`) and unknown fields are ignored
+/// everywhere. A malformed `op` payload, a `reject` without a
+/// usable `opId`, malformed JSON,
 /// non-object JSON, a missing/non-string `type`, and unknown
 /// `type`s all yield [`CollabWireEvent::Unknown`] with
 /// [`truncate_unknown_wire`] on the raw text. This function
@@ -4437,6 +4899,35 @@ pub fn parse_wire_message(text: &str) -> CollabWireEvent {
             Some(op) => CollabWireEvent::Op { op },
             None => CollabWireEvent::Unknown(truncate_unknown_wire(text)),
         },
+        "reject" => {
+            // `opId` is the splice key: absent/non-string/blank
+            // cannot be routed, so the frame folds to Unknown
+            // (like a malformed `op`) instead of a Reject nobody
+            // can match. Everything else defaults (see variant).
+            let op_id = wire_str(obj, &["opId", "op_id"])
+                .map(|raw| sanitize_wire_token(raw, usize::MAX));
+            match op_id {
+                Some(op_id) if !op_id.is_empty() => CollabWireEvent::Reject {
+                    op_id,
+                    reason: sanitize_wire_token(
+                        wire_str(obj, &["reason"]).unwrap_or(""),
+                        MAX_PRESENCE_NAME_CHARS,
+                    ),
+                    detail: sanitize_error_message(wire_str(obj, &["detail"]).unwrap_or("")),
+                    conflict_seq: obj
+                        .get("conflictSeq")
+                        .or_else(|| obj.get("conflict_seq"))
+                        .map(value_to_seq)
+                        .filter(|seq| *seq > 0),
+                    locked_by: obj
+                        .get("lockedBy")
+                        .or_else(|| obj.get("locked_by"))
+                        .filter(|value| !value.is_null())
+                        .cloned(),
+                },
+                _ => CollabWireEvent::Unknown(truncate_unknown_wire(text)),
+            }
+        }
         "peers" => CollabWireEvent::Peers {
             peers: parse_wire_peers(obj.get("peers")),
         },
@@ -8976,5 +9467,464 @@ mod tests {
         for key in &invalid {
             assert!(!is_valid_room_key(key), "expected invalid: {key:?}");
         }
+    }
+
+    // -- outbound ops plumbing (T2865, T2817 slice 0) -------------------
+
+    fn wire_op_fixture(op_id: &str, base_seq: u64) -> WireOp {
+        WireOp {
+            op_id: op_id.to_string(),
+            base_seq,
+            actions: vec![crate::collab_ops::WireAction::new(
+                "clip/remove",
+                format!("{op_id}:0"),
+                1_700_000_000_000,
+                serde_json::json!({"clipId": "clip-1"}),
+            )],
+            touches: vec!["clip:clip-1".to_string(), "track:track-1".to_string()],
+            locks: Vec::new(),
+        }
+    }
+
+    fn sequenced_fixture(op: &WireOp, seq: u64, client_id: &str) -> SequencedOp {
+        SequencedOp {
+            op: op.clone(),
+            seq,
+            client_id: client_id.to_string(),
+            user_id: "u-x".to_string(),
+            at: 1_700_000_000_001,
+        }
+    }
+
+    #[test]
+    fn op_frame_golden_web_shape_and_server_stamp_round_trip() {
+        let op = wire_op_fixture("c-me:7:lz9", 41);
+        let frame = op_frame(&op);
+        // Exact web client shape (`protocol.ts:82` WireOp +
+        // `client-engine` flush): no sequencer fields outbound.
+        assert_eq!(
+            frame,
+            r##"{"type":"op","op":{"opId":"c-me:7:lz9","baseSeq":41,"actions":[{"type":"clip/remove","id":"c-me:7:lz9:0","timestamp":1700000000000,"params":{"clipId":"clip-1"}}],"touches":["clip:clip-1","track:track-1"],"locks":[]}}"##
+        );
+        let frame_json: Value = serde_json::from_str(&frame).expect("op frame is JSON");
+        assert_eq!(frame_json["type"], serde_json::json!("op"));
+        for sequencer_field in ["clientId", "seq", "userId", "at"] {
+            assert!(
+                frame_json["op"].get(sequencer_field).is_none(),
+                "outbound op carries no {sequencer_field} (server stamps it)"
+            );
+        }
+        // Server-stamped round trip: adding exactly the fields the
+        // room stamps on submit makes the frame parse as the strict
+        // inbound SequencedOp peers accept.
+        let mut stamped = frame_json.clone();
+        let stamped_op = stamped["op"].as_object_mut().expect("op object");
+        stamped_op.insert("seq".to_string(), serde_json::json!(42));
+        stamped_op.insert("clientId".to_string(), serde_json::json!("c-me"));
+        stamped_op.insert("userId".to_string(), serde_json::json!("u-me"));
+        stamped_op.insert("at".to_string(), serde_json::json!(1_700_000_000_500_i64));
+        match parse_wire_message(&stamped.to_string()) {
+            CollabWireEvent::Op { op: decoded } => {
+                assert_eq!(decoded.op, op);
+                assert_eq!((decoded.seq, decoded.client_id.as_str()), (42, "c-me"));
+            }
+            other => panic!("expected stamped Op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_wire_message_reject_full_minimal_and_missing_op_id() {
+        // Full protocol.ts:105 shape.
+        let full = r##"{"type":"reject","opId":"c-me:1:a","reason":"conflict","detail":"Grace Hopper changed the same item since your last sync.","conflictSeq":11,"lockedBy":{"id":"u-grace","name":"Grace Hopper","color":"#30a46c"}}"##;
+        assert_eq!(
+            parse_wire_message(full),
+            CollabWireEvent::Reject {
+                op_id: "c-me:1:a".to_string(),
+                reason: "conflict".to_string(),
+                detail: "Grace Hopper changed the same item since your last sync.".to_string(),
+                conflict_seq: Some(11),
+                locked_by: Some(serde_json::json!({
+                    "id": "u-grace", "name": "Grace Hopper", "color": "#30a46c"
+                })),
+            }
+        );
+        // Minimal: only the splice key is required; the rest defaults.
+        assert_eq!(
+            parse_wire_message(r#"{"type":"reject","opId":"c-me:2:b"}"#),
+            CollabWireEvent::Reject {
+                op_id: "c-me:2:b".to_string(),
+                reason: String::new(),
+                detail: String::new(),
+                conflict_seq: None,
+                locked_by: None,
+            }
+        );
+        // No usable opId -> Unknown (unroutable), raw preserved.
+        for raw in [
+            r#"{"type":"reject","reason":"conflict"}"#,
+            r#"{"type":"reject","opId":"  "}"#,
+            r#"{"type":"reject","opId":7}"#,
+        ] {
+            assert_eq!(
+                parse_wire_message(raw),
+                CollabWireEvent::Unknown(raw.to_string()),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    /// Shared recording-transport state for session-layer tests.
+    #[derive(Default)]
+    struct RecordingState {
+        connected: bool,
+        events: VecDeque<CollabEvent>,
+        sent_ops: Vec<WireOp>,
+        resync_requests: Vec<Option<u64>>,
+    }
+
+    struct RecordingTransport {
+        state: Arc<Mutex<RecordingState>>,
+    }
+
+    impl RecordingTransport {
+        fn new() -> (Self, Arc<Mutex<RecordingState>>) {
+            let state = Arc::new(Mutex::new(RecordingState::default()));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl CollabTransport for RecordingTransport {
+        fn connect(&mut self, _url: &str) -> Result<(), CollabError> {
+            lock_unpoisoned(&self.state).connected = true;
+            Ok(())
+        }
+        fn disconnect(&mut self) {
+            lock_unpoisoned(&self.state).connected = false;
+        }
+        fn poll_events(&mut self) -> Vec<CollabEvent> {
+            lock_unpoisoned(&self.state).events.drain(..).collect()
+        }
+        fn send_presence(&mut self, _p: &PresenceUpdate) {}
+        fn send_op(&mut self, op: &WireOp) {
+            lock_unpoisoned(&self.state).sent_ops.push(op.clone());
+        }
+        fn request_resync(&mut self, last_seq: Option<u64>) {
+            lock_unpoisoned(&self.state)
+                .resync_requests
+                .push(last_seq);
+        }
+        fn is_connected(&self) -> bool {
+            lock_unpoisoned(&self.state).connected
+        }
+    }
+
+    /// Connected session on a recording transport, our id set,
+    /// confirmed base at seq 10 (the gates `submit_op` flushes on).
+    fn recording_session() -> (CollabSession, Arc<Mutex<RecordingState>>) {
+        let (transport, state) = RecordingTransport::new();
+        let mut session = CollabSession::from_transport(transport);
+        session.set_client_id("c-me");
+        session.set_remote_confirmed_seq(Some(10));
+        assert_eq!(session.connect("recording://room"), Ok(()));
+        (session, state)
+    }
+
+    fn enqueue(state: &Arc<Mutex<RecordingState>>, event: CollabEvent) {
+        lock_unpoisoned(state).events.push_back(event);
+    }
+
+    #[test]
+    fn session_submit_then_own_ack_splices_and_confirms() {
+        let (mut session, state) = recording_session();
+        let op = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(op.clone()), Ok(()));
+        assert_eq!(session.pending_op_count(), 1);
+        assert!(session.pending_ops()[0].sent_at.is_some(), "live: sent at once");
+        assert_eq!(lock_unpoisoned(&state).sent_ops, vec![op.clone()]);
+
+        // Own echo (C1): pump maps it to OwnAck (never RemoteOp),
+        // splices pending, and advances the confirmed seq.
+        let sequenced = sequenced_fixture(&op, 11, "c-me");
+        enqueue(&state, CollabEvent::RemoteOp(sequenced.clone()));
+        assert_eq!(
+            session.pump(),
+            vec![CollabEvent::OwnAck {
+                op_id: "c-me:1:a".to_string(),
+                seq: 11,
+                op: sequenced,
+            }]
+        );
+        assert_eq!(session.pending_op_count(), 0, "ack spliced the pending entry");
+        assert_eq!(session.remote_confirmed_seq(), Some(11));
+        assert!(!session.resync_needed());
+    }
+
+    #[test]
+    fn session_foreign_op_passes_through_without_splice_or_confirm() {
+        let (mut session, state) = recording_session();
+        let mine = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(mine), Ok(()));
+        let foreign = sequenced_fixture(&wire_op_fixture("c-web:9:z", 10), 11, "c-web");
+        enqueue(&state, CollabEvent::RemoteOp(foreign.clone()));
+        assert_eq!(session.pump(), vec![CollabEvent::RemoteOp(foreign)]);
+        assert_eq!(session.pending_op_count(), 1, "foreign ops never splice ours");
+        assert_eq!(
+            session.remote_confirmed_seq(),
+            Some(10),
+            "session does not confirm foreign ops (app owns that)"
+        );
+        assert!(!session.resync_needed(), "contiguous foreign op: no resync");
+        assert_eq!(
+            lock_unpoisoned(&state).sent_ops.len(),
+            1,
+            "no resend triggered by a foreign op"
+        );
+    }
+
+    #[test]
+    fn session_own_echo_gap_sets_resync_without_splice_or_confirm() {
+        let (mut session, state) = recording_session();
+        let op = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(op.clone()), Ok(()));
+        // Seq 12 while confirmed is 10: a predecessor is missing, so
+        // the echo cannot confirm a base it skipped past.
+        enqueue(
+            &state,
+            CollabEvent::RemoteOp(sequenced_fixture(&op, 12, "c-me")),
+        );
+        let out = session.pump();
+        assert!(
+            matches!(out.as_slice(), [CollabEvent::RemoteOp(op) if op.seq == 12]),
+            "gap own echo is NOT acked: stays RemoteOp for the \
+             app's contiguity drop, got {out:?}"
+        );
+        assert_eq!(session.pending_op_count(), 1, "gap echo splices nothing");
+        assert_eq!(session.remote_confirmed_seq(), Some(10));
+        assert!(session.resync_needed());
+    }
+
+    #[test]
+    fn session_reject_splices_without_confirm_and_flags_resync() {
+        let (mut session, state) = recording_session();
+        let op = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(op), Ok(()));
+        let reject = CollabEvent::OpRejected {
+            op_id: "c-me:1:a".to_string(),
+            reason: "conflict".to_string(),
+            detail: "changed same item".to_string(),
+            conflict_seq: Some(11),
+            locked_by: None,
+        };
+        enqueue(&state, reject.clone());
+        assert_eq!(session.pump(), vec![reject]);
+        assert_eq!(session.pending_op_count(), 0, "reject spliced the pending entry");
+        assert_eq!(
+            session.remote_confirmed_seq(),
+            Some(10),
+            "reject must NOT advance the confirmed seq"
+        );
+        assert!(session.resync_needed());
+
+        // A reject for an unknown op id is ignored (web parity):
+        // no splice (nothing to splice) and no fresh flag.
+        session.clear_resync_needed();
+        enqueue(
+            &state,
+            CollabEvent::OpRejected {
+                op_id: "c-me:9:nope".to_string(),
+                reason: "stale".to_string(),
+                detail: String::new(),
+                conflict_seq: None,
+                locked_by: None,
+            },
+        );
+        let _ = session.pump();
+        assert!(!session.resync_needed(), "unknown reject ignored");
+    }
+
+    #[test]
+    fn session_reconnect_welcome_resends_same_op_id() {
+        let (mut session, state) = recording_session();
+        let op = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(op.clone()), Ok(()));
+        assert_eq!(lock_unpoisoned(&state).sent_ops.len(), 1);
+
+        // Socket drops (auto-reconnect pending): the next pump
+        // observes connected->dropped and owes a resend.
+        lock_unpoisoned(&state).connected = false;
+        let _ = session.pump();
+        assert_eq!(session.pending_op_count(), 1, "pending survives the drop");
+        assert!(
+            session.pending_ops()[0].sent_at.is_none(),
+            "drop reset the entry to unsent"
+        );
+        assert_eq!(lock_unpoisoned(&state).sent_ops.len(), 1, "nothing sent while down");
+
+        // Reconnect welcome (confirmed seq still known): the same
+        // op goes out again with the SAME op id (server dedupes).
+        lock_unpoisoned(&state).connected = true;
+        enqueue(
+            &state,
+            CollabEvent::RemoteWelcome {
+                seq: 10,
+                snapshot: None,
+                ops: Vec::new(),
+                role: "editor".to_string(),
+                needs_init: false,
+            },
+        );
+        let _ = session.pump();
+        let sent = lock_unpoisoned(&state).sent_ops.clone();
+        assert_eq!(sent.len(), 2, "exactly one resend: {sent:?}");
+        assert_eq!(sent[0].op_id, "c-me:1:a");
+        assert_eq!(sent[1], op, "resend is byte-identical (same opId/baseSeq)");
+        assert!(session.pending_ops()[0].sent_at.is_some());
+        assert_eq!(session.role(), Some("editor"));
+    }
+
+    #[test]
+    fn session_viewer_role_gate_and_unknown_role_default_allow() {
+        let (mut session, state) = recording_session();
+        // Role learned from a welcome: viewer refuses at submit.
+        session.apply_event(&CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: None,
+            ops: Vec::new(),
+            role: "viewer".to_string(),
+            needs_init: false,
+        });
+        assert_eq!(session.role(), Some("viewer"));
+        match session.submit_op(wire_op_fixture("c-me:1:a", 10)) {
+            Err(CollabError::Transport(message)) => {
+                assert!(message.contains("readonly"), "got: {message}");
+            }
+            other => panic!("expected readonly refusal, got {other:?}"),
+        }
+        assert_eq!(session.pending_op_count(), 0, "refused ops are not queued");
+        assert!(lock_unpoisoned(&state).sent_ops.is_empty());
+
+        // Editor role (via the setter) allows again.
+        session.set_role(Some("editor".to_string()));
+        assert_eq!(session.submit_op(wire_op_fixture("c-me:1:a", 10)), Ok(()));
+
+        // Unknown role (no welcome yet) defaults to ALLOW: there is
+        // no role to gate on and the server remains the authority.
+        let (mut fresh, fresh_state) = recording_session();
+        assert_eq!(fresh.role(), None);
+        assert_eq!(fresh.submit_op(wire_op_fixture("c-me:1:a", 10)), Ok(()));
+        assert_eq!(lock_unpoisoned(&fresh_state).sent_ops.len(), 1);
+    }
+
+    #[test]
+    fn session_submit_op_validation_refuses_malformed_and_duplicate() {
+        let (mut session, _state) = recording_session();
+        let mut blank = wire_op_fixture("c-me:1:a", 10);
+        blank.op_id = "  ".to_string();
+        assert!(session.submit_op(blank).is_err(), "blank opId refused");
+        let mut empty = wire_op_fixture("c-me:1:a", 10);
+        empty.actions.clear();
+        assert!(session.submit_op(empty).is_err(), "empty actions refused");
+        let op = wire_op_fixture("c-me:1:a", 10);
+        assert_eq!(session.submit_op(op.clone()), Ok(()));
+        assert!(session.submit_op(op).is_err(), "duplicate pending opId refused");
+        assert_eq!(session.pending_op_count(), 1);
+    }
+
+    #[test]
+    fn session_request_resync_posts_confirmed_seq() {
+        let (mut session, state) = recording_session();
+        assert!(session.request_resync());
+        assert!(session.resync_needed(), "requesting marks resync in flight");
+        assert_eq!(
+            lock_unpoisoned(&state).resync_requests,
+            vec![Some(10)],
+            "hello carries the confirmed seq (C4)"
+        );
+        // While disconnected nothing posts (the reconnect hello
+        // carries the seq instead).
+        lock_unpoisoned(&state).connected = false;
+        assert!(!session.request_resync());
+    }
+
+    #[test]
+    fn websocket_transport_op_queued_before_welcome_flushes_after_join_and_reject_forwards() {
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<String>();
+        let op = wire_op_fixture("c-me:1:a", 10);
+        let server_op = op.clone();
+        let (port, server) = spawn_ws_test_server(move |socket| {
+            if ws_server_read_text(socket, ws_test_deadline()).is_none() {
+                return; // hello
+            }
+            let welcome = r#"{"type":"welcome","clientId":"c-me","role":"editor","seq":10,"ops":[],"peers":[],"locks":[]}"#;
+            if socket
+                .send(tungstenite::Message::Text(welcome.to_string()))
+                .is_err()
+            {
+                return;
+            }
+            // The op queued before welcome arrives once joined.
+            let Some(frame) = ws_server_read_text(socket, ws_test_deadline()) else {
+                return;
+            };
+            let _ = frames_tx.send(frame);
+            // Reject it like a conflicted server would.
+            let reject = format!(
+                r##"{{"type":"reject","opId":"{}","reason":"conflict","detail":"changed same item","conflictSeq":11}}"##,
+                server_op.op_id
+            );
+            if socket
+                .send(tungstenite::Message::Text(reject))
+                .is_err()
+            {
+                return;
+            }
+            let deadline = ws_test_deadline();
+            while std::time::Instant::now() < deadline {
+                match socket.read() {
+                    Ok(tungstenite::Message::Close(_)) => return,
+                    Ok(_) => {}
+                    Err(error) => {
+                        if super::ws_err_is_would_block(&error) {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        let identity = CollabIdentity::new("c-me", "", "Ada Lovelace", "#e5484d");
+        let mut transport = WebSocketTransport::new().with_identity(identity);
+        let url = format!("ws://127.0.0.1:{port}/v1/collab/rooms/r_ops/ws");
+        assert_eq!(transport.connect(&url), Ok(()));
+        // Posted immediately -- racing the handshake/welcome: the
+        // worker must retain it and flush after joining.
+        transport.send_op(&op);
+
+        let events = ws_poll_until(&mut transport, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CollabEvent::OpRejected { .. }))
+        });
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                CollabEvent::OpRejected { op_id, reason, conflict_seq: Some(11), .. }
+                    if op_id == "c-me:1:a" && reason == "conflict"
+            )),
+            "reject forwarded, got {events:?}"
+        );
+        let frame = frames_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server received the op frame");
+        assert_eq!(frame, op_frame(&op), "exact web op shape on the socket");
+
+        transport.disconnect();
+        let _ = server.join();
     }
 }
