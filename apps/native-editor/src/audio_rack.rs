@@ -2,10 +2,15 @@
 //! checkbox, bypass) and an add-effect menu, as pure view state over
 //! [`crate::model::AudioRack`] / [`crate::model::AudioRackEffect`].
 //!
-//! **State only — no DSP.** This module runs no audio processing: no
-//! nodes, filters, worklets or export wiring. The panel (and the
-//! [`STATE_ONLY_NOTE`] it shows) edits rack state in place only. When
-//! the preview/export audio path lands, feed it
+//! **State only in the panel — no DSP here.** This module runs no
+//! audio processing itself (no nodes, filters or worklets): the
+//! panel (and the [`STATE_ONLY_NOTE`] it shows) edits rack state in
+//! place only, and no live-preview consumer is claimed. The one
+//! export consumer is `audio_mixdown` (S1, T2887 audit): its
+//! extractor snapshots track/master racks through
+//! [`audio_fx_filter_chain`] into the mixdown `-af` graph (string
+//! building only — see that builder's docs for the mapped subset
+//! and limits). Feed an audio path via
 //! [`AudioRackPanelState::apply_to_model`] /
 //! [`AudioRackView::to_model`] output; the web engine's live/offline
 //! rack (`packages/core/src/audio/track-audio-rack.ts`) is where the
@@ -43,8 +48,12 @@
 //! `label` fields of `AUDIO_RACK_EFFECT_DEFINITIONS` there (repair
 //! labels from `audio/repair/repair-definitions.ts`, creative labels
 //! from `audio/creative/creative-fx-definitions.ts`). Per-kind
-//! parameter defaults are *not* ported: effects added from the menu
-//! carry empty `params`.
+//! parameter defaults *are* ported for effects added from the menu
+//! ([`default_rack_effect_params`]): new slots are seeded with the
+//! web spec defaults, including `noiseReduction.focus =
+//! "balanced"`. The one documented-default omission is compressor
+//! `keySource`, which has no web default and stays absent (=
+//! unkeyed); no known kind seeds empty `params`.
 //!
 //! Wire-up in the app crate: hold an [`AudioRackPanelState`] (seeded
 //! with [`AudioRackPanelState::from_model`] from a track's
@@ -473,9 +482,162 @@ pub fn unique_effect_id(kind_wire: &str, existing: &[AudioRackEffectView]) -> St
     }
 }
 
-/// A fresh, enabled view for `kind` with empty `params`, minted
-/// against `existing` so its id is unique among current slots.
-/// Per-kind default params are not ported (see the module docs).
+/// Web per-kind parameter defaults seeded when an effect is added,
+/// mirroring core's `defaultRackEffectParams` /
+/// `defaultRepairParams` / `defaultCreativeParams`: the spec
+/// `default` of every documented param for `kind` (built-ins in
+/// `track-audio-rack.ts` `AUDIO_RACK_EFFECT_DEFINITIONS`, repair in
+/// `audio/repair/repair-definitions.ts`, creative in
+/// `audio/creative/creative-fx-definitions.ts`; T2887 audit parity
+/// table). Every one of the 22 known kinds has documented
+/// defaults, so no kind returns an empty map.
+///
+/// Two string params are the exceptions to "every param seeded",
+/// exactly as on the web: `noiseReduction.focus` *is* seeded
+/// (`"balanced"`, web's `defaultRackEffectParams` addition), while
+/// compressor `keySource` has no web default and is deliberately
+/// omitted — absent means unkeyed (see the builder's sidechain
+/// skip). Numeric toggle/select params seed as numbers (`0`/`1`,
+/// mode indices), matching the web specs. Pure: a fresh map each
+/// call.
+pub fn default_rack_effect_params(
+    kind: AudioRackEffectKind,
+) -> BTreeMap<String, Value> {
+    use serde_json::json;
+    match kind {
+        AudioRackEffectKind::Gain => {
+            BTreeMap::from([("gainDb".to_string(), json!(0))])
+        }
+        AudioRackEffectKind::Eq => BTreeMap::from([
+            ("lowGain".to_string(), json!(0)),
+            ("midGain".to_string(), json!(0)),
+            ("midFreq".to_string(), json!(1000)),
+            ("midQ".to_string(), json!(1)),
+            ("highGain".to_string(), json!(0)),
+        ]),
+        AudioRackEffectKind::Compressor => BTreeMap::from([
+            ("threshold".to_string(), json!(-24)),
+            ("ratio".to_string(), json!(4)),
+            ("attack".to_string(), json!(0.003)),
+            ("release".to_string(), json!(0.25)),
+            ("knee".to_string(), json!(30)),
+            ("makeupGain".to_string(), json!(0)),
+            ("keyHpf".to_string(), json!(20)),
+            // No `keySource`: web gives it no default; absent = unkeyed.
+        ]),
+        AudioRackEffectKind::Limiter => BTreeMap::from([
+            ("ceiling".to_string(), json!(-1)),
+            ("release".to_string(), json!(0.1)),
+        ]),
+        AudioRackEffectKind::Reverb => BTreeMap::from([
+            ("roomSize".to_string(), json!(0.5)),
+            ("damping".to_string(), json!(0.5)),
+            ("wetLevel".to_string(), json!(0.3)),
+            ("dryLevel".to_string(), json!(1)),
+        ]),
+        AudioRackEffectKind::Delay => BTreeMap::from([
+            ("time".to_string(), json!(0.3)),
+            ("feedback".to_string(), json!(0.3)),
+            ("wetLevel".to_string(), json!(0.3)),
+        ]),
+        AudioRackEffectKind::NoiseReduction => BTreeMap::from([
+            ("threshold".to_string(), json!(-40)),
+            ("reduction".to_string(), json!(0.5)),
+            ("attack".to_string(), json!(10)),
+            ("release".to_string(), json!(100)),
+            ("focus".to_string(), json!("balanced")),
+        ]),
+        AudioRackEffectKind::DeHum => BTreeMap::from([
+            ("frequency".to_string(), json!(60)),
+            ("harmonics".to_string(), json!(4)),
+            ("q".to_string(), json!(30)),
+            ("depth".to_string(), json!(1)),
+        ]),
+        AudioRackEffectKind::DeClick => BTreeMap::from([
+            ("sensitivity".to_string(), json!(0.5)),
+            ("maxWidth".to_string(), json!(24)),
+        ]),
+        AudioRackEffectKind::DeClip => BTreeMap::from([
+            ("threshold".to_string(), json!(-0.5)),
+            ("maxRun".to_string(), json!(64)),
+        ]),
+        AudioRackEffectKind::DeEss => BTreeMap::from([
+            ("frequency".to_string(), json!(6500)),
+            ("bandwidthQ".to_string(), json!(1.5)),
+            ("threshold".to_string(), json!(-30)),
+            ("ratio".to_string(), json!(6)),
+            ("attack".to_string(), json!(0.001)),
+            ("release".to_string(), json!(0.05)),
+            ("listen".to_string(), json!(0)),
+        ]),
+        AudioRackEffectKind::DeReverb => BTreeMap::from([
+            ("amount".to_string(), json!(0.6)),
+            ("rt60".to_string(), json!(0.8)),
+            ("floor".to_string(), json!(-18)),
+        ]),
+        AudioRackEffectKind::Gate => BTreeMap::from([
+            ("threshold".to_string(), json!(-50)),
+            ("range".to_string(), json!(-30)),
+            ("attack".to_string(), json!(0.002)),
+            ("hold".to_string(), json!(0.05)),
+            ("release".to_string(), json!(0.15)),
+        ]),
+        AudioRackEffectKind::BrickwallLimiter => BTreeMap::from([
+            ("ceiling".to_string(), json!(-1)),
+            ("release".to_string(), json!(0.1)),
+        ]),
+        AudioRackEffectKind::LowPass => BTreeMap::from([
+            ("frequency".to_string(), json!(12000)),
+            ("slope".to_string(), json!(12)),
+        ]),
+        AudioRackEffectKind::Chorus => BTreeMap::from([
+            ("rate".to_string(), json!(0.8)),
+            ("depth".to_string(), json!(0.5)),
+            ("delay".to_string(), json!(12)),
+            ("feedback".to_string(), json!(0)),
+            ("spread".to_string(), json!(0.5)),
+            ("mix".to_string(), json!(0.5)),
+        ]),
+        AudioRackEffectKind::Flanger => BTreeMap::from([
+            ("rate".to_string(), json!(0.25)),
+            ("depth".to_string(), json!(0.7)),
+            ("delay".to_string(), json!(2)),
+            ("feedback".to_string(), json!(0.5)),
+            ("spread".to_string(), json!(0.25)),
+            ("mix".to_string(), json!(0.5)),
+        ]),
+        AudioRackEffectKind::Phaser => BTreeMap::from([
+            ("rate".to_string(), json!(0.5)),
+            ("depth".to_string(), json!(0.8)),
+            ("frequency".to_string(), json!(800)),
+            ("feedback".to_string(), json!(0.4)),
+            ("stages".to_string(), json!(4)),
+            ("mix".to_string(), json!(0.5)),
+        ]),
+        AudioRackEffectKind::Distortion => BTreeMap::from([
+            ("mode".to_string(), json!(0)),
+            ("drive".to_string(), json!(12)),
+            ("tone".to_string(), json!(12000)),
+            ("level".to_string(), json!(-6)),
+            ("mix".to_string(), json!(1)),
+        ]),
+        AudioRackEffectKind::StereoWidth => BTreeMap::from([
+            ("width".to_string(), json!(1)),
+            ("midGain".to_string(), json!(0)),
+        ]),
+        AudioRackEffectKind::InvertPolarity => BTreeMap::from([
+            ("left".to_string(), json!(1)),
+            ("right".to_string(), json!(1)),
+        ]),
+        AudioRackEffectKind::ChannelMap => {
+            BTreeMap::from([("mode".to_string(), json!(0))])
+        }
+    }
+}
+
+/// A fresh, enabled view for `kind`, minted against `existing` so
+/// its id is unique among current slots, with `params` seeded from
+/// [`default_rack_effect_params`] (the web defaults for the kind).
 /// Pure.
 pub fn make_effect_view(
     kind: AudioRackEffectKind,
@@ -485,7 +647,7 @@ pub fn make_effect_view(
         id: unique_effect_id(kind.as_str(), existing),
         kind: kind.as_str().to_string(),
         enabled: true,
-        params: BTreeMap::new(),
+        params: default_rack_effect_params(kind),
     }
 }
 
@@ -573,9 +735,10 @@ impl AudioRackView {
         self.effects.len() - self.enabled_count()
     }
 
-    /// Append a fresh enabled effect of `kind` (empty params, unique
-    /// id) and return it. `None` — rack unchanged — when the rack is
-    /// already at [`MAX_RACK_EFFECTS`].
+    /// Append a fresh enabled effect of `kind` (params seeded from
+    /// [`default_rack_effect_params`], unique id) and return it.
+    /// `None` — rack unchanged — when the rack is already at
+    /// [`MAX_RACK_EFFECTS`].
     pub fn add_effect(
         &mut self,
         kind: AudioRackEffectKind,
@@ -723,11 +886,18 @@ pub fn rack_effect_index_by_kind(rack: &AudioRackView, kind: &str) -> Option<usi
 /// entries with finite numeric values (integers/floats kept exactly
 /// as stored; strings — numeric-looking ones included — bools,
 /// nulls, arrays and objects, and any non-finite number, are
-/// dropped). Nothing else changes: effect order, ids, kinds,
-/// `enabled` toggles, and the rack `volume`/`pan` are untouched.
+/// dropped), with one narrow exception: a `noiseReduction`
+/// effect's `focus` entry is retained when it is one of web's
+/// seven focus strings (`balanced`, `speech`, `whiteNoise`,
+/// `music`, `heavy`, `wind`, `hum`), so the web-seeded default
+/// `focus = "balanced"` survives this cleanup (the T2887 audit's
+/// sanitize trap). Any other string — a compressor `keySource`
+/// included — is still dropped here; nothing else changes: effect
+/// order, ids, kinds, `enabled` toggles, and the rack
+/// `volume`/`pan` are untouched.
 ///
 /// Dropped entries are not replaced with defaults — they are simply
-/// removed. That is safe for downstream consumers because the
+/// removed. That is safe for the numeric params because the
 /// filter-chain builders sanitize on the fly and default missing
 /// params (`rack_param_f64`: a missing, non-numeric or non-finite
 /// value falls back to the core spec default), so a removed entry
@@ -736,17 +906,33 @@ pub fn rack_effect_index_by_kind(rack: &AudioRackView, kind: &str) -> Option<usi
 /// builders' job).
 pub fn sanitize_rack_params(rack: &mut AudioRackView) {
     for effect in &mut rack.effects {
-        effect
-            .params
-            .retain(|_, value| value.as_f64().is_some_and(f64::is_finite));
+        let is_noise_reduction = effect.kind == "noiseReduction";
+        effect.params.retain(|key, value| {
+            value.as_f64().is_some_and(f64::is_finite)
+                || (is_noise_reduction
+                    && key == "focus"
+                    && matches!(
+                        value.as_str(),
+                        Some(
+                            "balanced"
+                                | "speech"
+                                | "whiteNoise"
+                                | "music"
+                                | "heavy"
+                                | "wind"
+                                | "hum"
+                        )
+                    ))
+        });
     }
 }
 
 /// Clone `rack`, then [`sanitize_rack_params`] the clone: the result
-/// carries only finite numeric param entries (see that function for
-/// exactly what is dropped and why removal needs no default). The
-/// input rack is not modified; `enabled` toggles and all other
-/// fields carry over unchanged.
+/// carries only finite numeric param entries (plus a valid
+/// `noiseReduction.focus` string; see that function for exactly
+/// what is dropped and why removal needs no default). The input
+/// rack is not modified; `enabled` toggles and all other fields
+/// carry over unchanged.
 pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
     let mut sanitized = rack.clone();
     sanitize_rack_params(&mut sanitized);
@@ -1084,7 +1270,7 @@ pub fn rack_panel_state_for_master(
 }
 
 // ---------------------------------------------------------------------------
-// Export filter chain (pure builder — no DSP, no export wiring)
+// Export filter chain (pure builder — no DSP itself; consumed by audio_mixdown)
 // ---------------------------------------------------------------------------
 
 /// Format a finite ffmpeg numeric value compactly: up to 4 decimal
@@ -1275,11 +1461,18 @@ fn rack_effect_filter_segment(effect: &AudioRackEffectView) -> Option<String> {
 
 /// Build the ffmpeg `-af` filter chain for a rack, e.g.
 /// `"volume=1.9953,acompressor=threshold=-24:ratio=4:attack=3:release=250:knee=20:makeup=0"`.
-/// Pure: `state` is never mutated, nothing is run and no export or
-/// preview path consumes the result yet — an integrator appends it
-/// to an `-af` graph when the audio export path lands (the builder
-/// produces strings only, like `effects::ffmpeg_filter_chain`).
-/// Returns `None` when no enabled effect contributes a segment.
+/// Pure: `state` is never mutated and nothing is run here — the
+/// builder produces strings only, like `effects::ffmpeg_filter_chain`.
+/// An export consumer now exists (S1, T2887 audit):
+/// `audio_mixdown`'s extractor snapshots each track rack through
+/// this builder onto `MixdownClip::track_fx_chain` (spliced into
+/// that clip's segment) and the master rack onto every clip's
+/// `master_fx_chain` (spliced once after `amix`), via its
+/// `extractor_rack_fx_chain` helper over
+/// `rack_view_from_model`. That is a mixdown/export consumer only:
+/// no live-preview consumer is claimed, and the panel itself still
+/// runs no DSP. Returns `None` when no enabled effect contributes
+/// a segment.
 ///
 /// Enabled effects contribute in rack (signal-chain) order, joined
 /// with `,`. Disabled (bypassed) slots, unknown kinds and the
@@ -2677,7 +2870,11 @@ mod tests {
         assert_eq!(added.kind, "eq");
         assert_eq!(added.name(), "Parametric EQ");
         assert!(added.enabled && !added.is_bypassed());
-        assert!(added.params.is_empty(), "per-kind defaults not ported");
+        assert_eq!(
+            added.params,
+            default_rack_effect_params(AudioRackEffectKind::Eq),
+            "add seeds the web defaults for the kind"
+        );
         assert!(!state.is_add_menu_open(), "selection closes the menu");
         assert_eq!(state.rack.len(), 1);
         assert_eq!(state.rack.effects[0], added);

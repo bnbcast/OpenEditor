@@ -67,6 +67,21 @@
 //!   digit `N` switches the multicam clip's active angle to angle `N`
 //!   (while a live-cut recording pass is open, it instead appends a
 //!   cut to that angle). Each digit has its own row below.
+//! - The playhead keys in `app::NativeEditorApp::poll_playhead_keys`
+//!   (classified by `app::playhead_key_action_for`; exact plain
+//!   modifiers only — no Shift/Alt/Ctrl/Cmd, no repeats, editor
+//!   screen only, ignored while a text field has focus): plain
+//!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
+//!   non-timeline widget, like transport's Left/Right) and plain
+//!   `I`/`O` mark the loop in/out point at the playhead (firing
+//!   regardless of non-text focus). `Shift+I`/`Shift+O` and
+//!   `Shift+Up`/`Shift+Down` stay unclassified, and `Ctrl/Cmd+O`
+//!   stays the app-level Open chord above. The arrows share the
+//!   single scoped `Up Arrow`/`Down Arrow` rows below with the
+//!   Welcome recents navigation (the History-`Enter` sharing
+//!   precedent: one row per chord, scopes named in the action), so
+//!   only `I`/`O` add rows of their own, in the loop cluster after
+//!   `Shift+L`.
 //! - This help window itself (T793, D7): plain `?` opens it, via the
 //!   pure classifier [`help_open_key_pressed`] polled by `app` in
 //!   `update` before the help window renders, gated by
@@ -98,7 +113,10 @@
 //!   only; `keyframes::delete_key_pressed`, plain `Delete` there too
 //!   but that label is the timeline clip row above), and plain
 //!   `Up`/`Down` arrows move the Welcome recents selection (Welcome
-//!   screen only; `welcome::show_welcome_with_thumb_loader`).
+//!   screen only; `welcome::show_welcome_with_thumb_loader`) and
+//!   seek ∓5s and stop in the editor (editor only;
+//!   `app::poll_playhead_keys`, T2902) — both scopes share the
+//!   single `Up Arrow`/`Down Arrow` rows.
 //!
 //! Add entries here only together with the handler that implements them.
 //!
@@ -168,11 +186,16 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// polled there, so the help close has no row of its own); the
 /// `Alt+J`/`Alt+L` rows mirror `app::poll_split_edit_key` (T2573),
 /// the plain `1`-`9` rows mirror `app::poll_multicam_angle_key`
-/// (T2456, Multicam tab only), and the last six are scoped handlers
-/// whose labels name their panel/scope (the transcript next-match,
-/// Welcome recents, export-dialog, Media Pool new-bin and History
-/// version-name `Enter`s share the AI-chat `Enter` row, and the
-/// timeline blade-select `Escape` shares the voiceover row). Timeline rows also cover the
+/// (T2456, Multicam tab only), the `I`/`O` loop-mark rows mirror
+/// `app::playhead_key_action_for`/`poll_playhead_keys` (T2902,
+/// editor only, in the loop cluster after `Shift+L`; the same
+/// poll's `Up`/`Down` ±5s seeks share the scoped Welcome rows
+/// below rather than duplicating those chords), and the last six
+/// are scoped handlers whose labels name their panel/scope (the
+/// transcript next-match, Welcome recents, export-dialog, Media
+/// Pool new-bin and History version-name `Enter`s share the
+/// AI-chat `Enter` row, and the timeline blade-select `Escape`
+/// shares the voiceover row). Timeline rows also cover the
 /// Alt-arrow nudge, `[`/`]` selection cycling, `N` snap toggle and `B`
 /// blade toggle dispatched by the same timeline widget key block. See
 /// the module docs for the modifier-exact and gating rules behind
@@ -185,6 +208,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+J", "Extend outgoing edit to playhead"),
     ("Alt+L", "Extend incoming edit to playhead"),
     ("Shift+L", "Toggle loop"),
+    ("I", "Mark loop in point at playhead (editor only)"),
+    ("O", "Mark loop out point at playhead (editor only)"),
     ("Alt+[", "Expand loop in point earlier by 0.1s"),
     ("Alt+]", "Expand loop out point later by 0.1s"),
     ("Alt+Shift+[", "Expand loop in point earlier by 1s"),
@@ -251,10 +276,13 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
         "Escape",
         "Cancel voiceover countdown/recording (voiceover panel only); return timeline tool to Select (timeline only)",
     ),
-    ("Up Arrow", "Move Welcome recents selection up (Welcome screen only)"),
+    (
+        "Up Arrow",
+        "Move Welcome recents selection up (Welcome screen only); seek back 5 seconds and stop (editor only)",
+    ),
     (
         "Down Arrow",
-        "Move Welcome recents selection down (Welcome screen only)",
+        "Move Welcome recents selection down (Welcome screen only); seek forward 5 seconds and stop (editor only)",
     ),
     (
         "Enter",
@@ -980,19 +1008,22 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 17 transport (13 pre-T2273 incl. Shift+L / Shift+arrows + the
-        // 4 Alt-bracket loop-trim rows) + 2 split-edit (Alt+J/Alt+L,
-        // T2573) + 12 timeline (4 editing + 4 Alt-arrow nudges +
-        // `[`/`]` cycling + `N` snap, T1240 audit, + `B` blade
-        // toggle) + 14 app-level (7 pre-existing file/edit chords
-        // incl. both Redo chords + the 3 T2190 chords N/A/J, + the
-        // 3 T2535 clipboard chords X/C/V, + the T793 `?` help opener)
-        // + 9 multicam digit rows (`1`-`9`, T2456/T2904) + 6 scoped
-        // (Escape incl. the timeline blade-select scope, Up/Down
-        // Welcome recents, Enter incl. the
+        // 19 transport/playhead (17 pre-T2902 incl. Shift+L /
+        // Shift+arrows + the 4 Alt-bracket loop-trim rows, + the
+        // T2902 `I`/`O` loop-mark rows in the loop cluster) + 2
+        // split-edit (Alt+J/Alt+L, T2573) + 12 timeline (4 editing +
+        // 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240
+        // audit, + `B` blade toggle) + 14 app-level (7 pre-existing
+        // file/edit chords incl. both Redo chords + the 3 T2190
+        // chords N/A/J, + the 3 T2535 clipboard chords X/C/V, + the
+        // T793 `?` help opener) + 9 multicam digit rows (`1`-`9`,
+        // T2456/T2904) + 6 scoped (Escape incl. the timeline
+        // blade-select scope, Up/Down Welcome recents incl. the
+        // T2902 editor ±5s seek scopes, Enter incl. the
         // transcript/Welcome/export/Media Pool/History scopes,
-        // Shift+Enter transcript prev, Backspace keyframes).
-        assert_eq!(SHORTCUTS.len(), 60);
+        // Shift+Enter transcript prev, Backspace keyframes). The
+        // T2902 arrows add no rows: they share the Up/Down rows.
+        assert_eq!(SHORTCUTS.len(), 62);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1034,13 +1065,18 @@ mod tests {
         // transport::handle_shortcuts: frame step, Home/End, zoom, the
         // exact-modifier Shift chords (toggle loop, ±1s seek), and the
         // Alt-bracket loop trim (`loop_nudge_key`: Alt required,
-        // Shift = x10 expand).
+        // Shift = x10 expand); plus the T2902 app playhead poll's
+        // plain `I`/`O` loop marks (`playhead_key_action_for`), which
+        // sit in the loop cluster after `Shift+L` (their ±5s arrow
+        // seeks share the scoped Up/Down rows, asserted below).
         for key in [
             "Left Arrow",
             "Right Arrow",
             "Shift+Left Arrow",
             "Shift+Right Arrow",
             "Shift+L",
+            "I",
+            "O",
             "Alt+[",
             "Alt+]",
             "Alt+Shift+[",
@@ -1163,6 +1199,39 @@ mod tests {
             escape_action.contains("return timeline tool to Select (timeline only)"),
             "Escape row must name the timeline blade-select scope: {escape_action:?}"
         );
+        // T2902: the editor ±5s arrow seeks share the single scoped
+        // Up/Down rows with the Welcome recents navigation (the
+        // History-`Enter` sharing precedent), so each arrow chord
+        // appears exactly once and names both scopes.
+        for (key, seek_scope) in [
+            (
+                "Up Arrow",
+                "seek back 5 seconds and stop (editor only)",
+            ),
+            (
+                "Down Arrow",
+                "seek forward 5 seconds and stop (editor only)",
+            ),
+        ] {
+            let arrow_action = SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing scoped `{key}` row"));
+            assert!(
+                arrow_action.contains(seek_scope),
+                "{key} row must name the editor seek scope {seek_scope:?}: {arrow_action:?}"
+            );
+            assert!(
+                arrow_action.contains("(Welcome screen only)"),
+                "{key} row must keep its Welcome recents scope: {arrow_action:?}"
+            );
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "editor arrow seek must share the single scoped {key} row"
+            );
+        }
         // No-op modifier variants must not be advertised as rows; the
         // window's footnotes explain that they do nothing instead.
         // `Alt+arrows` are real timeline nudge rows (above), so Alt is
@@ -1265,13 +1334,15 @@ mod tests {
             action_for("Backspace"),
             "Delete selected keyframe (Keyframes panel only)"
         );
+        // T2902 appended the editor ±5s seek clause to each shared
+        // row (Welcome clause first, `; `-joined like Enter/Escape).
         assert_eq!(
             action_for("Up Arrow"),
-            "Move Welcome recents selection up (Welcome screen only)"
+            "Move Welcome recents selection up (Welcome screen only); seek back 5 seconds and stop (editor only)"
         );
         assert_eq!(
             action_for("Down Arrow"),
-            "Move Welcome recents selection down (Welcome screen only)"
+            "Move Welcome recents selection down (Welcome screen only); seek forward 5 seconds and stop (editor only)"
         );
         assert_eq!(
             action_for("Enter"),
@@ -1346,9 +1417,122 @@ mod tests {
             "Enter row must name the History scope: {:?}",
             action_for("Enter")
         );
-        // 48 pre-T2904 rows + 3 clipboard + 9 multicam digits.
-        assert_eq!(SHORTCUTS.len(), 60);
-        assert_eq!(shortcut_count(), 60);
+        // 48 pre-T2904 rows + 3 clipboard + 9 multicam digits = 60
+        // at T2904; T2902 then added the `I`/`O` loop marks (its
+        // arrow seeks share the Up/Down rows), for 62.
+        assert_eq!(SHORTCUTS.len(), 62);
+        assert_eq!(shortcut_count(), 62);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t2902_playhead_rows() {
+        // T2902 (T2888 audit slices 1-2): the app playhead poll
+        // (`playhead_key_action_for` / `poll_playhead_keys`) —
+        // plain `Up`/`Down` seek ∓5s and stop in the editor,
+        // plain `I`/`O` mark the loop in/out point at the playhead.
+        // Exact plain modifiers only, editor screen only, ignored
+        // while a text field has focus; the arrows additionally
+        // yield to a focused non-timeline widget.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(
+            action_for("I"),
+            "Mark loop in point at playhead (editor only)"
+        );
+        assert_eq!(
+            action_for("O"),
+            "Mark loop out point at playhead (editor only)"
+        );
+        // The arrow seeks share the single Welcome-scoped rows
+        // (History-`Enter` precedent): no duplicate chord rows,
+        // each row names both scopes, Welcome clause first.
+        assert_eq!(
+            action_for("Up Arrow"),
+            "Move Welcome recents selection up (Welcome screen only); seek back 5 seconds and stop (editor only)"
+        );
+        assert_eq!(
+            action_for("Down Arrow"),
+            "Move Welcome recents selection down (Welcome screen only); seek forward 5 seconds and stop (editor only)"
+        );
+        for key in ["Up Arrow", "Down Arrow", "I", "O"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "i"),
+            Some("Mark loop in point at playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " O "),
+            Some("Mark loop out point at playhead (editor only)")
+        );
+        // Loop-cluster lookup order: mark rows precede the
+        // Alt-bracket expand rows for the same endpoint.
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "loop in point"),
+            vec!["I", "Alt+[", "Alt+Shift+["]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "loop out point"),
+            vec!["O", "Alt+]", "Alt+Shift+]"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "5 seconds"),
+            vec!["Up Arrow", "Down Arrow"]
+        );
+        // Filter hits: the mark rows together, and each shared
+        // arrow row by its editor clause.
+        let mark_keys: Vec<&str> = filter_shortcuts("mark loop")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(mark_keys, ["I", "O"]);
+        for query in ["seek back 5", "SEEK FORWARD 5"] {
+            let filtered = filter_shortcuts(query);
+            assert_eq!(filtered.len(), 1, "query {query:?}");
+        }
+        assert_eq!(
+            filter_shortcuts("seek back 5")[0].0,
+            "Up Arrow",
+            "filter must reach the shared Up Arrow row"
+        );
+        assert_eq!(
+            filter_shortcuts("seek forward 5")[0].0,
+            "Down Arrow",
+            "filter must reach the shared Down Arrow row"
+        );
+        // Exact-plain-modifier rule: the Shift forms (web
+        // go-to-in/out and prev/next marker) and modified marks
+        // stay unclassified in `playhead_key_action_for`, and
+        // `Ctrl/Cmd+O` remains Open — none may be advertised.
+        for key in [
+            "Shift+I",
+            "Shift+O",
+            "Ctrl/Cmd+I",
+            "Alt+I",
+            "Alt+O",
+            "Shift+Up Arrow",
+            "Shift+Down Arrow",
+            "Alt+Up Arrow",
+            "Alt+Down Arrow",
+        ] {
+            assert!(
+                !has_key(key),
+                "unclassified playhead chord {key:?} must have no row"
+            );
+        }
+        assert_eq!(action_for("Ctrl/Cmd+O"), "Open project");
+        // 60 rows at T2904 + `I`/`O` (arrows share existing rows).
+        assert_eq!(SHORTCUTS.len(), 62);
+        assert_eq!(shortcut_count(), 62);
     }
 
     #[test]
@@ -1358,7 +1542,11 @@ mod tests {
         // timeline additions (and the T2273 `B` blade toggle) sit inside
         // the timeline block, after the editing keys and before the
         // first app chord, and the T2273 Alt-bracket loop trim sits in
-        // the transport block right after `Shift+L`.
+        // the transport block after `Shift+L`, with the T2902 `I`/`O`
+        // loop marks between them (same loop cluster). The T2902
+        // arrow seeks add no rows: they share the scoped Welcome
+        // `Up Arrow`/`Down Arrow` rows further down, whose position
+        // is pinned at the end of this test.
         let index_of = |key: &str| {
             SHORTCUTS
                 .iter()
@@ -1367,8 +1555,13 @@ mod tests {
         };
         assert!(index_of("Space") < index_of("Delete"), "transport before timeline");
         assert!(
-            index_of("Shift+L") < index_of("Alt+["),
-            "loop toggle before Alt-bracket loop trim"
+            index_of("Shift+L") < index_of("I"),
+            "loop toggle before T2902 loop-in mark"
+        );
+        assert!(index_of("I") < index_of("O"), "loop-in mark before loop-out mark");
+        assert!(
+            index_of("O") < index_of("Alt+["),
+            "loop marks before Alt-bracket loop trim"
         );
         assert!(index_of("Alt+[") < index_of("Alt+]"), "`Alt+[` before `Alt+]`");
         assert!(
@@ -1465,11 +1658,13 @@ mod tests {
         // Count grew from the pre-audit 27 by the 8 T1240 rows plus
         // the 3 T2190 app chords plus the 8 T2273 rows (4 Alt-bracket
         // loop trim, `B`, Backspace, Welcome Up/Down) plus the 12
-        // T2904 rows (3 T2535 clipboard chords + 9 multicam digits;
-        // also pinned by the exact-length assert above).
+        // T2904 rows (3 T2535 clipboard chords + 9 multicam digits)
+        // plus the 2 T2902 rows (`I`/`O` loop marks; the ±5s arrow
+        // seeks share the Welcome Up/Down rows, so add no rows),
+        // pinned exactly by the length asserts above.
         assert!(
-            SHORTCUTS.len() > 38,
-            "T1240/T2190/T2273/T2904 additions must grow the list"
+            SHORTCUTS.len() > 60,
+            "T1240/T2190/T2273/T2904/T2902 additions must grow the list past 60"
         );
     }
 
@@ -1642,7 +1837,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 60 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 62 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -2079,17 +2274,20 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 60 SHORTCUTS chord labels by hand
-        // (Space, J/K/L, Alt+J/Alt+L, Shift+L, Alt(+Shift)+`[`/`]`, the
+        // T1800: inspected all 62 SHORTCUTS chord labels by hand
+        // (Space, J/K/L, Alt+J/Alt+L, Shift+L, the T2902 plain
+        // `I`/`O` loop marks, Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
         // Ctrl/Cmd+Y, the T2190 Ctrl/Cmd+N/A/J and the T2535
         // Ctrl/Cmd+X/C/V, the plain multicam digits `1`-`9`,
-        // Alt(+Shift)+arrows, `[`/`]`, N, B, `?`, Escape, Up/Down
-        // Arrow, Enter, Shift+Enter, Backspace): every label is
-        // distinct even after trimming/lowercasing — near-misses such
-        // as `L`/`Shift+L` and `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ
-        // in the chord itself — so the pinned conflict count is 0.
+        // Alt(+Shift)+arrows, `[`/`]`, N, B, `?`, Escape, the single
+        // shared Up/Down Arrow rows (Welcome + editor scopes),
+        // Enter, Shift+Enter, Backspace): every label is distinct
+        // even after trimming/lowercasing — near-misses such as
+        // `L`/`Shift+L`, `Ctrl/Cmd+O`/`O` and
+        // `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ in the chord
+        // itself — so the pinned conflict count is 0.
         let conflicts = find_shortcut_conflicts(SHORTCUTS);
         assert_eq!(
             conflicts.len(),

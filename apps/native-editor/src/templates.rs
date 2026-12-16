@@ -138,6 +138,36 @@ const CARD_MIN_WIDTH: f32 = 230.0;
 /// Horizontal/vertical gap between gallery cards, in points.
 const GRID_SPACING: f32 = 12.0;
 
+/// Leading space that centres the gallery grid row in `available_width`
+/// (T2909, T2903 audit slice S1/N11): half the slack left after a row of
+/// `columns` cards of `card_width` each, separated by `gap`:
+/// `((available_width - (card_width * columns + gap * (columns - 1))) / 2)`
+/// clamped at 0. Mirrors the welcome presets row in `welcome.rs`, which
+/// leads its centred card row with half the slack the same way. Pure
+/// arithmetic (no layout reads), so the centring is unit-testable without
+/// a render: a row that exactly fills or overflows the available width
+/// (and any degenerate input — zero columns, a non-positive or
+/// non-finite width/gap) yields `0.0`, i.e. the old left-packed layout.
+pub fn gallery_grid_leading_space(
+    available_width: f32,
+    columns: usize,
+    card_width: f32,
+    gap: f32,
+) -> f32 {
+    if columns == 0
+        || !available_width.is_finite()
+        || available_width <= 0.0
+        || !card_width.is_finite()
+        || card_width <= 0.0
+        || !gap.is_finite()
+        || gap < 0.0
+    {
+        return 0.0;
+    }
+    let row_width = card_width * columns as f32 + gap * (columns - 1) as f32;
+    ((available_width - row_width) / 2.0).max(0.0)
+}
+
 // ---------------------------------------------------------------------------
 // Gallery categories (the web platform pills, plus the `All` filter)
 // ---------------------------------------------------------------------------
@@ -2284,131 +2314,145 @@ fn show_templates_gallery_inner(
                 .clamp(120.0, 280.0);
         let thumb_height = (cell_width * 9.0 / 16.0).clamp(56.0, 180.0);
 
-        egui::Grid::new("templates_gallery_grid")
-            .num_columns(columns)
-            .spacing([GRID_SPACING, GRID_SPACING])
-            .show(ui, |ui| {
-                let card_count = filtered.len();
-                for (index, template) in filtered.into_iter().enumerate() {
-                    // Whole-card click: the scope's `Sense::click` is
-                    // registered behind its children (egui `UiBuilder::sense`
-                    // docs), so thumbnail/name/button keep their own clicks
-                    // and the card only fires on gaps between them when no
-                    // child was clicked. `num_columns` alone does not wrap:
-                    // without `end_row` every card stays in row 0.
-                    let card = ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .layout(egui::Layout::top_down(egui::Align::Min))
-                            .sense(Sense::click()),
-                        |ui| {
-                            let mut child_clicked = false;
-                            let (rect, response) = ui.allocate_exact_size(
-                                Vec2::new(cell_width, thumb_height),
-                                Sense::click(),
-                            );
-                            let painter = ui.painter();
-                            paint_diagonal_gradient(
-                                painter,
-                                rect,
-                                template.from_color,
-                                template.to_color,
-                            );
-                            painter.text(
-                                rect.center() + Vec2::new(1.5, 1.5),
-                                Align2::CENTER_CENTER,
-                                template.initials,
-                                FontId::proportional(28.0),
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                            );
-                            painter.text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                template.initials,
-                                FontId::proportional(28.0),
-                                Color32::WHITE,
-                            );
-                            if response
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                child_clicked = true;
-                                if pending_id.is_none() {
-                                    pending_id = Some(template.id);
+        // T2909 (T2903 S1/N11): centre the grid block in the full-width
+        // scroll area instead of left-packing it — at wide widths the
+        // clamped cell width leaves void on the right. Lead the row
+        // with half the slack, as the welcome presets row does
+        // (`welcome.rs`); `gallery_grid_leading_space` is 0 when the
+        // row fills or overflows `available_width`, leaving the
+        // previous left-packed layout exactly as it was. Centring is
+        // per grid block (full `columns` row width), so a partial
+        // last row stays left-aligned within the block, as grids do.
+        let leading_space =
+            gallery_grid_leading_space(available_width, columns, cell_width, GRID_SPACING);
+        ui.horizontal(|ui| {
+            ui.add_space(leading_space);
+            egui::Grid::new("templates_gallery_grid")
+                .num_columns(columns)
+                .spacing([GRID_SPACING, GRID_SPACING])
+                .show(ui, |ui| {
+                    let card_count = filtered.len();
+                    for (index, template) in filtered.into_iter().enumerate() {
+                        // Whole-card click: the scope's `Sense::click` is
+                        // registered behind its children (egui `UiBuilder::sense`
+                        // docs), so thumbnail/name/button keep their own clicks
+                        // and the card only fires on gaps between them when no
+                        // child was clicked. `num_columns` alone does not wrap:
+                        // without `end_row` every card stays in row 0.
+                        let card = ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .sense(Sense::click()),
+                            |ui| {
+                                let mut child_clicked = false;
+                                let (rect, response) = ui.allocate_exact_size(
+                                    Vec2::new(cell_width, thumb_height),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter();
+                                paint_diagonal_gradient(
+                                    painter,
+                                    rect,
+                                    template.from_color,
+                                    template.to_color,
+                                );
+                                painter.text(
+                                    rect.center() + Vec2::new(1.5, 1.5),
+                                    Align2::CENTER_CENTER,
+                                    template.initials,
+                                    FontId::proportional(28.0),
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                                );
+                                painter.text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    template.initials,
+                                    FontId::proportional(28.0),
+                                    Color32::WHITE,
+                                );
+                                if response
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    child_clicked = true;
+                                    if pending_id.is_none() {
+                                        pending_id = Some(template.id);
+                                    }
                                 }
-                            }
 
-                            ui.add_space(4.0);
-                            if ui
-                                .selectable_label(false, template.name)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                child_clicked = true;
-                                if pending_id.is_none() {
-                                    pending_id = Some(template.id);
+                                ui.add_space(4.0);
+                                if ui
+                                    .selectable_label(false, template.name)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    child_clicked = true;
+                                    if pending_id.is_none() {
+                                        pending_id = Some(template.id);
+                                    }
                                 }
-                            }
-                            ui.label(template.description);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(template.duration_label()).small(),
-                                );
-                                ui.label("·");
-                                ui.label(
-                                    egui::RichText::new(template.editable_label()).small(),
-                                );
-                                ui.label("·");
-                                ui.label(
-                                    egui::RichText::new(template.category_label()).small(),
-                                );
-                            });
-                            if !template.tags.is_empty() {
+                                ui.label(template.description);
                                 ui.horizontal(|ui| {
-                                    for tag in template.tags.iter().take(2) {
-                                        ui.label(
-                                            egui::RichText::new(format!("#{tag}"))
+                                    ui.label(
+                                        egui::RichText::new(template.duration_label()).small(),
+                                    );
+                                    ui.label("·");
+                                    ui.label(
+                                        egui::RichText::new(template.editable_label()).small(),
+                                    );
+                                    ui.label("·");
+                                    ui.label(
+                                        egui::RichText::new(template.category_label()).small(),
+                                    );
+                                });
+                                if !template.tags.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        for tag in template.tags.iter().take(2) {
+                                            ui.label(
+                                                egui::RichText::new(format!("#{tag}"))
+                                                    .small()
+                                                    .color(Color32::from_gray(160)),
+                                            );
+                                        }
+                                        if template.tags.len() > 2 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "+{}",
+                                                    template.tags.len() - 2
+                                                ))
                                                 .small()
                                                 .color(Color32::from_gray(160)),
-                                        );
-                                    }
-                                    if template.tags.len() > 2 {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "+{}",
-                                                template.tags.len() - 2
-                                            ))
-                                            .small()
-                                            .color(Color32::from_gray(160)),
-                                        );
-                                    }
-                                });
-                            }
-                            if ui.button("Use template").clicked() {
-                                child_clicked = true;
-                                if pending_id.is_none() {
-                                    pending_id = Some(template.id);
+                                            );
+                                        }
+                                    });
                                 }
-                            }
-                            child_clicked
-                        },
-                    );
-                    if card
-                        .response
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                        && !card.inner
-                        && pending_id.is_none()
-                    {
-                        pending_id = Some(template.id);
+                                if ui.button("Use template").clicked() {
+                                    child_clicked = true;
+                                    if pending_id.is_none() {
+                                        pending_id = Some(template.id);
+                                    }
+                                }
+                                child_clicked
+                            },
+                        );
+                        if card
+                            .response
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                            && !card.inner
+                            && pending_id.is_none()
+                        {
+                            pending_id = Some(template.id);
+                        }
+                        if (index + 1) % columns == 0 {
+                            ui.end_row();
+                        }
                     }
-                    if (index + 1) % columns == 0 {
+                    if card_count % columns != 0 {
                         ui.end_row();
                     }
-                }
-                if card_count % columns != 0 {
-                    ui.end_row();
-                }
-            });
+                });
+        });
     }
 
     if clear_search {
@@ -4069,6 +4113,51 @@ mod tests {
         }
         // The table's no-match query really matches nothing.
         assert!(filter_templates(BUILTIN_TEMPLATES, "zzz-no-match", Some(TemplateCategory::All)).is_empty());
+    }
+
+    #[test]
+    fn gallery_grid_leading_space_table() {
+        // T2909 (T2903 S1/N11): (available_width, columns, card_width,
+        // gap, expected). The 280 px card width is the ceiling
+        // `cell_width` is clamped to in `show_templates_gallery_inner`
+        // (widths below it, where the unclamped cell already fills the
+        // row, are the exact-fit cases); row width is
+        // `card_width * columns + gap * (columns - 1)`.
+        let cases: [(f32, usize, f32, f32, f32); 18] = [
+            // Slack is halved: 1400 - (4*280 + 3*12) = 244 -> 122.
+            (1400.0, 4, 280.0, 12.0, 122.0),
+            // Odd slack halves exactly.
+            (1157.0, 4, 280.0, 12.0, 0.5),
+            // Exact fit: no leading space.
+            (1156.0, 4, 280.0, 12.0, 0.0),
+            (572.0, 2, 280.0, 12.0, 0.0),
+            // Overflow (the clamped-minimum cell at a narrow width):
+            // 0, never negative — the old left-packed layout.
+            (1000.0, 4, 280.0, 12.0, 0.0),
+            (500.0, 2, 280.0, 12.0, 0.0),
+            (180.0, 1, 280.0, 12.0, 0.0),
+            // Single column: no gap is counted.
+            (300.0, 1, 280.0, 12.0, 10.0),
+            // Zero gap is allowed.
+            (1200.0, 4, 280.0, 0.0, 40.0),
+            // Degenerate inputs all yield 0.
+            (0.0, 4, 280.0, 12.0, 0.0),
+            (-100.0, 4, 280.0, 12.0, 0.0),
+            (1000.0, 0, 280.0, 12.0, 0.0),
+            (1000.0, 4, 0.0, 12.0, 0.0),
+            (1000.0, 4, -280.0, 12.0, 0.0),
+            (1000.0, 4, 280.0, -12.0, 0.0),
+            (f32::NAN, 4, 280.0, 12.0, 0.0),
+            (f32::INFINITY, 4, 280.0, 12.0, 0.0),
+            (1000.0, 4, f32::NAN, 12.0, 0.0),
+        ];
+        for (available_width, columns, card_width, gap, expected) in cases {
+            assert_eq!(
+                gallery_grid_leading_space(available_width, columns, card_width, gap),
+                expected,
+                "available={available_width}, columns={columns}, card_width={card_width}, gap={gap}"
+            );
+        }
     }
 
     #[test]

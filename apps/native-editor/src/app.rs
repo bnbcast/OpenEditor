@@ -31877,6 +31877,18 @@ impl NativeEditorApp {
     /// `transitions_state` + `write_back_transition_edits_if_changed`
     /// (the T2303 guards/clamp apply; `mark_dirty` inside it lands
     /// after both writes when combined with a clip edit).
+    ///
+    /// T2907: the Audio effects snapshot (`audio_fx`, seeded in
+    /// `reconcile_inspector` from the owning track's rack) persists
+    /// here too, at the track level (the clip has no rack field):
+    /// diffed against the owning track's stored rack via
+    /// `inspector::audio_fx_differ_from_rack` and, on a diff, written
+    /// with `AudioRackPanelState::apply_to_model` (preserving the
+    /// rack/slot `extra` and per-slot automation) into
+    /// `track.audio_rack` (created when absent). Differ-clean
+    /// (including panel-only preset/menu edits) never writes or
+    /// dirties, and multi-clip mode never reaches that block (the
+    /// batch path above does not persist `audio_fx`).
     fn apply_inspector_to_model_clip(&mut self) -> bool {
         let Some(idx) = self.selected_clip else {
             return false;
@@ -31949,91 +31961,159 @@ impl NativeEditorApp {
         let mut hsl_sectors_applied = false;
         let mut greenscreen_applied = false;
         let mut blend_applied = false;
+        let mut audio_fx_applied = false;
+        // T2907: audio-FX write-back guard, the effects/speed
+        // multi-clip precedent (`write_back_effects_if_changed`):
+        // active multi-clip mode diverted to `apply_inspector_multi`
+        // above (which never persists `audio_fx`), so this is false
+        // on every path that reaches the mut block — kept explicit
+        // so the rack write below stays safe if that diversion moves.
+        let multi_active = self.inspector_multi_active(&multi_indices);
         {
             let Some(f) = self.project_file.as_mut() else {
                 return false;
             };
-            let Some(clip) = f
+            // T2907: resolve the owning track by clip id (the
+            // `transition_snapshot_for_model_clip` precedent, and the
+            // same first-match flat_map-by-id semantics for shared
+            // ids) so the audio-FX block below can reach
+            // `track.audio_rack` after the clip writes.
+            let Some(track) = f
                 .project
                 .timeline
                 .tracks
                 .iter_mut()
-                .flat_map(|t| t.clips.iter_mut())
-                .find(|c| c.id == cid)
+                .find(|t| t.clips.iter().any(|c| c.id == cid))
             else {
                 return false;
             };
-            if inspector::has_unsynced_changes(&view, clip) {
-                view.apply_to_model_clip(clip);
-                clip_changed = true;
-            }
-            // T2549: Crop section writes at the same mut-clip
-            // boundary (unconditional — crop is excluded from
-            // `has_unsynced_changes` by design).
-            if let Some(p) = &view.crop {
-                if inspector::crop_props_differ_from_model(p, clip) {
-                    let mut next = p.to_model_crop_option();
-                    if let (Some(n), Some(old)) = (next.as_mut(), clip.transform.crop.as_mut()) {
-                        n.extra = old.extra.clone();
+            let Some(clip_pos) = track.clips.iter().position(|c| c.id == cid) else {
+                return false;
+            };
+            {
+                let clip = &mut track.clips[clip_pos];
+                if inspector::has_unsynced_changes(&view, clip) {
+                    view.apply_to_model_clip(clip);
+                    clip_changed = true;
+                }
+                // T2549: Crop section writes at the same mut-clip
+                // boundary (unconditional — crop is excluded from
+                // `has_unsynced_changes` by design).
+                if let Some(p) = &view.crop {
+                    if inspector::crop_props_differ_from_model(p, clip) {
+                        let mut next = p.to_model_crop_option();
+                        if let (Some(n), Some(old)) =
+                            (next.as_mut(), clip.transform.crop.as_mut())
+                        {
+                            n.extra = old.extra.clone();
+                        }
+                        clip.transform.crop = next;
+                        crop_applied = true;
                     }
-                    clip.transform.crop = next;
-                    crop_applied = true;
+                }
+                // T2615: Green Screen writes at the same mut-clip
+                // boundary (unconditional, like crop). NOTE: export
+                // still rejects chroma_key at extract until the
+                // colorkey builder lands — the write is persistence,
+                // not a silent drop.
+                if let Some(p) = &view.greenscreen {
+                    if inspector::greenscreen_props_differ_from_model(p, clip) {
+                        clip.chroma_key = p.to_model_chroma_key_option();
+                        greenscreen_applied = true;
+                    }
+                }
+                // T2624: Blending + Anchor writes AFTER
+                // `apply_to_model_clip` (it back-solves transform.opacity
+                // from the stored blend factor — writing blend first
+                // would silently re-derive it).
+                if let Some(p) = &view.blend {
+                    if inspector::blend_props_differ_from_model(p, clip) {
+                        clip.blend_mode = p.to_model_blend_mode_option();
+                        clip.blend_opacity = p.to_model_blend_opacity_option();
+                        blend_applied = true;
+                    }
+                }
+                if let Some(p) = &view.anchor {
+                    if inspector::anchor_props_differ_from_model(p, clip) {
+                        let (ax, ay) = p.to_model_anchor_pair();
+                        clip.transform.anchor.x = ax;
+                        clip.transform.anchor.y = ay;
+                        blend_applied = true;
+                    }
+                }
+                // T2710: Warp settings write at the same mut-clip
+                // boundary (after `apply_to_model_clip`, like crop;
+                // the merge rewrites only the nested `warp` key,
+                // preserving the legacy subset + `warpAnalysis`).
+                // NOTE: no native preview/export consumer reads warp
+                // settings yet — persistence only, like crop.
+                if let Some(p) = &view.warp {
+                    if inspector::warp_props_differ_from_model(p, clip) {
+                        clip.stabilization =
+                            Some(inspector::merge_warp_into_stabilization_value(
+                                clip.stabilization.as_ref(),
+                                p,
+                            ));
+                        warp_applied = true;
+                    }
+                }
+                // T2784: per-sector HSL write-back (after Warp, last
+                // clip-local section in the mut block — sector merge
+                // must land after any scalar grade merge this apply,
+                // since scalar broadcasting would overwrite sectors).
+                if let Some(p) = &view.hsl_sectors {
+                    if inspector::hsl_sectors_differ_from_model(p, clip) {
+                        let existing = clip.color_grading.clone().unwrap_or_default();
+                        clip.color_grading =
+                            Some(crate::color::with_hsl_sectors(&existing, p));
+                        hsl_sectors_applied = true;
+                    }
                 }
             }
-            // T2615: Green Screen writes at the same mut-clip
-            // boundary (unconditional, like crop). NOTE: export
-            // still rejects chroma_key at extract until the
-            // colorkey builder lands — the write is persistence,
-            // not a silent drop.
-            if let Some(p) = &view.greenscreen {
-                if inspector::greenscreen_props_differ_from_model(p, clip) {
-                    clip.chroma_key = p.to_model_chroma_key_option();
-                    greenscreen_applied = true;
-                }
-            }
-            // T2624: Blending + Anchor writes AFTER
-            // `apply_to_model_clip` (it back-solves transform.opacity
-            // from the stored blend factor — writing blend first
-            // would silently re-derive it).
-            if let Some(p) = &view.blend {
-                if inspector::blend_props_differ_from_model(p, clip) {
-                    clip.blend_mode = p.to_model_blend_mode_option();
-                    clip.blend_opacity = p.to_model_blend_opacity_option();
-                    blend_applied = true;
-                }
-            }
-            if let Some(p) = &view.anchor {
-                if inspector::anchor_props_differ_from_model(p, clip) {
-                    let (ax, ay) = p.to_model_anchor_pair();
-                    clip.transform.anchor.x = ax;
-                    clip.transform.anchor.y = ay;
-                    blend_applied = true;
-                }
-            }
-            // T2710: Warp settings write at the same mut-clip
-            // boundary (after `apply_to_model_clip`, like crop;
-            // the merge rewrites only the nested `warp` key,
-            // preserving the legacy subset + `warpAnalysis`).
-            // NOTE: no native preview/export consumer reads warp
-            // settings yet — persistence only, like crop.
-            if let Some(p) = &view.warp {
-                if inspector::warp_props_differ_from_model(p, clip) {
-                    clip.stabilization = Some(inspector::merge_warp_into_stabilization_value(
-                        clip.stabilization.as_ref(),
-                        p,
-                    ));
-                    warp_applied = true;
-                }
-            }
-            // T2784: per-sector HSL write-back (after Warp, last
-            // in the mut block — sector merge must land after any
-            // scalar grade merge this apply, since scalar
-            // broadcasting would overwrite sectors).
-            if let Some(p) = &view.hsl_sectors {
-                if inspector::hsl_sectors_differ_from_model(p, clip) {
-                    let existing = clip.color_grading.clone().unwrap_or_default();
-                    clip.color_grading = Some(crate::color::with_hsl_sectors(&existing, p));
-                    hsl_sectors_applied = true;
+            // T2907: Audio effects rack write-back (after Warp/HSL,
+            // last in the mut block; the rack lives on the owning
+            // track resolved above by clip id — the
+            // `transition_snapshot_for_model_clip` precedent — since
+            // `model::Clip` has no rack field). Differ-gated exactly
+            // like crop: an untouched seeded snapshot (and any
+            // panel-only preset/menu edit) canonicalizes to the
+            // stored rack via `apply_to_model`, so it never writes
+            // or dirties; a real edit lands via `apply_to_model`
+            // (NOT `to_model`), preserving the base rack's `extra`
+            // and per-slot `automation`/`extra`, and creates the
+            // rack when the track has none (the mixer
+            // `get_or_insert_with` precedent in
+            // `mixer.rs::apply_track_mixer_state_to_model_track` —
+            // only after the differ fires, so a clean apply never
+            // fabricates an empty rack).
+            //
+            // Mixer conflict (last-writer-wins): `apply_to_model`
+            // overwrites the rack `volume`/`pan` from this snapshot,
+            // and the mixer writes those same fields from its own
+            // fader/pan state. Neither surface syncs live — the
+            // inspector snapshot is the seed-time rack, so a mixer
+            // edit after seeding can be clobbered here (and a mixer
+            // write clobbers inspector volume/pan until the next
+            // reseed). TODO sync: re-seed the other surface from the
+            // model after a write (or hold shared live state).
+            if !multi_active {
+                let base = track.audio_rack.clone().unwrap_or_else(|| model::AudioRack {
+                    effects: Vec::new(),
+                    volume: None,
+                    pan: None,
+                    extra: BTreeMap::new(),
+                });
+                if inspector::audio_fx_differ_from_rack(&view.audio_fx, &base) {
+                    let applied = view.audio_fx.apply_to_model(&base);
+                    *track
+                        .audio_rack
+                        .get_or_insert_with(|| model::AudioRack {
+                            effects: Vec::new(),
+                            volume: None,
+                            pan: None,
+                            extra: BTreeMap::new(),
+                        }) = applied;
+                    audio_fx_applied = true;
                 }
             }
         }
@@ -32178,11 +32258,12 @@ impl NativeEditorApp {
                 }
             }
         }
-        // T2549: crop-only edits (no clip/transition change) still
+        // T2549/T2907: section-only edits (crop/greenscreen/blend/
+        // warp/hsl_sectors/audio_fx, no clip/transition change) still
         // sync undo + dirty here; when either fired above their
-        // autosave snapshots already include the crop write (it ran
-        // inside the mut block, before both).
-        if (crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied)
+        // autosave snapshots already include the section writes (they
+        // ran inside the mut block, before both).
+        if (crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied)
             && !clip_changed
             && !transition_applied
             && !multicam_applied
@@ -32190,7 +32271,7 @@ impl NativeEditorApp {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -39957,6 +40038,296 @@ mod tests {
         assert!(
             !app.apply_inspector_to_model_clip(),
             "in-sync view must not re-apply"
+        );
+    }
+
+    /// Fixture model rack for the T2907 inspector audio-FX tests:
+    /// two slots (the first enabled, carrying automation + a slot
+    /// `extra`; the second bypassed), rack volume/pan, and a
+    /// rack-level `extra` key the view cannot represent.
+    fn inspector_audio_fx_fixture_rack() -> model::AudioRack {
+        model::AudioRack {
+            effects: vec![
+                model::AudioRackEffect {
+                    id: "fx-eq".to_string(),
+                    effect_type: "eq".to_string(),
+                    params: std::collections::BTreeMap::from([(
+                        "lowShelfGain".to_string(),
+                        serde_json::json!(2.0),
+                    )]),
+                    bypassed: false,
+                    automation: Some(std::collections::BTreeMap::from([(
+                        "lowShelfGain".to_string(),
+                        vec![model::AutomationPoint {
+                            time: 1.5,
+                            value: 6.0,
+                            extra: std::collections::BTreeMap::new(),
+                        }],
+                    )])),
+                    extra: std::collections::BTreeMap::from([(
+                        "note".to_string(),
+                        serde_json::json!("keep me"),
+                    )]),
+                },
+                model::AudioRackEffect {
+                    id: "fx-comp".to_string(),
+                    effect_type: "compressor".to_string(),
+                    params: std::collections::BTreeMap::new(),
+                    bypassed: true,
+                    automation: None,
+                    extra: std::collections::BTreeMap::new(),
+                },
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+            extra: std::collections::BTreeMap::from([(
+                "futureRackKey".to_string(),
+                serde_json::json!(true),
+            )]),
+        }
+    }
+
+    /// Blank app rebuilt from a typed project with one track clip
+    /// (`clip-audiofx` on track 0) and, when `with_rack`, the T2907
+    /// fixture rack on that track — mirroring
+    /// `app_with_inspector_model_clip` (T1817).
+    fn app_with_inspector_audio_rack_clip(with_rack: bool) -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let clip = model_clip_for_pool(
+            "clip-audiofx".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "AudioFx".to_string(),
+            0.0,
+            4.0,
+        );
+        file.project.timeline.tracks[0].clips.push(clip);
+        if with_rack {
+            file.project.timeline.tracks[0].audio_rack =
+                Some(inspector_audio_fx_fixture_rack());
+        }
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    /// The model track-0 rack of an app built by the T2907 fixtures.
+    fn inspector_audio_fx_model_rack(app: &NativeEditorApp) -> Option<model::AudioRack> {
+        app.project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .audio_rack
+            .clone()
+    }
+
+    #[test]
+    fn inspector_audio_fx_seed_assigns_track_rack() {
+        // T2907 (seed landed T2898): reconcile seeds the view's
+        // `audio_fx` snapshot from the owning track's rack — slots,
+        // bypass inversion, volume and pan — without dirtying.
+        let mut app = app_with_inspector_audio_rack_clip(true);
+        let track_id = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .id
+            .clone();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(
+            props.audio_fx,
+            crate::audio_rack::rack_panel_state_for_track(
+                app.project_file.as_ref().expect("typed project"),
+                &track_id,
+            )
+            .expect("track rack panel state"),
+            "seeded audio_fx is the track rack panel state"
+        );
+        assert_eq!(props.audio_fx.rack.effects.len(), 2);
+        assert_eq!(props.audio_fx.rack.effects[0].id, "fx-eq");
+        assert_eq!(props.audio_fx.rack.effects[0].kind, "eq");
+        assert!(props.audio_fx.rack.effects[0].enabled);
+        assert!(
+            !props.audio_fx.rack.effects[1].enabled,
+            "model bypassed seeds as disabled, never inverted"
+        );
+        assert_eq!(props.audio_fx.rack.volume, Some(1.25));
+        assert_eq!(props.audio_fx.rack.pan, Some(-0.5));
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn inspector_audio_fx_write_back_applies_preserves_and_dirties() {
+        // T2907: an audio-fx-only edit (toggle slot 0) persists to
+        // the owning track's rack via `apply_to_model` — the toggle
+        // lands (bypassed), while slot automation/`extra` and the
+        // rack-level `extra` survive — and dirties; a second pump
+        // is differ-clean (no rewrite, no dirty churn).
+        let mut app = app_with_inspector_audio_rack_clip(true);
+        let before = inspector_audio_fx_model_rack(&app).expect("fixture rack");
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            assert!(props.audio_fx.toggle_effect_enabled(0));
+        }
+        assert!(
+            app.apply_inspector_to_model_clip(),
+            "audio-fx-only edit must apply"
+        );
+        assert!(app.dirty, "audio-fx write-back must dirty");
+        let after = inspector_audio_fx_model_rack(&app).expect("written rack");
+        assert!(after.effects[0].bypassed, "toggle landed as bypassed");
+        assert_eq!(after.effects[0].id, before.effects[0].id);
+        assert_eq!(
+            after.effects[0].automation, before.effects[0].automation,
+            "per-slot automation preserved"
+        );
+        assert_eq!(
+            after.effects[0].extra, before.effects[0].extra,
+            "per-slot extra preserved"
+        );
+        assert_eq!(after.effects[1], before.effects[1], "untouched slot intact");
+        assert_eq!(after.extra, before.extra, "rack-level extra preserved");
+        assert_eq!(after.volume, before.volume, "seeded volume carried over");
+        assert_eq!(after.pan, before.pan, "seeded pan carried over");
+        app.dirty = false;
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "in-sync snapshot must not re-apply"
+        );
+        assert!(!app.dirty, "differ-clean re-apply must not dirty");
+    }
+
+    #[test]
+    fn inspector_audio_fx_write_back_creates_rack_when_absent() {
+        // T2907: a differing snapshot on a rack-less track creates
+        // `track.audio_rack` (the mixer `get_or_insert_with`
+        // precedent) instead of dropping the edit.
+        let mut app = app_with_inspector_audio_rack_clip(false);
+        assert!(
+            inspector_audio_fx_model_rack(&app).is_none(),
+            "fixture track starts rack-less"
+        );
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            assert!(props.audio_fx.rack.effects.is_empty(), "absent rack seeds empty");
+            props.audio_fx.rack.volume = Some(2.0);
+        }
+        assert!(app.apply_inspector_to_model_clip(), "rack create must apply");
+        assert!(app.dirty, "rack creation must dirty");
+        let rack = inspector_audio_fx_model_rack(&app).expect("rack created on track");
+        assert_eq!(rack.volume, Some(2.0));
+        assert_eq!(rack.pan, None);
+        assert!(rack.effects.is_empty());
+        app.dirty = false;
+        assert!(!app.apply_inspector_to_model_clip(), "now differ-clean");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn inspector_audio_fx_differ_clean_apply_is_noop() {
+        // T2907: an untouched seeded snapshot (rack present, or
+        // absent) never writes, never dirties, and never fabricates
+        // an empty rack on a rack-less track.
+        let mut app = app_with_inspector_audio_rack_clip(true);
+        let before = inspector_audio_fx_model_rack(&app).expect("fixture rack");
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "unchanged snapshot must not apply"
+        );
+        assert!(!app.dirty, "unchanged apply must not dirty");
+        assert_eq!(
+            inspector_audio_fx_model_rack(&app),
+            Some(before),
+            "stored rack untouched"
+        );
+
+        let mut app = app_with_inspector_audio_rack_clip(false);
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "empty snapshot on rack-less track must not apply"
+        );
+        assert!(!app.dirty);
+        assert!(
+            inspector_audio_fx_model_rack(&app).is_none(),
+            "clean apply must not fabricate a rack"
+        );
+    }
+
+    #[test]
+    fn inspector_audio_fx_write_back_skipped_in_multi_mode() {
+        // T2907: in active multi-clip mode an `audio_fx` edit never
+        // persists (the batch path owns apply there and does not
+        // write the rack), while an eligible batch edit (volume)
+        // still applies to every selected clip.
+        let mut app = app_with_inspector_multi_clips();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .audio_rack = Some(inspector_audio_fx_fixture_rack());
+        let before = inspector_audio_fx_model_rack(&app).expect("fixture rack");
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        assert!(
+            app.inspector_multi_seed.is_some(),
+            "multi mode seeded for the selection set"
+        );
+        {
+            let props = app.inspector_props.as_mut().expect("merged view");
+            assert_eq!(
+                props.audio_fx.rack.effects.len(),
+                2,
+                "multi seed loop seeded each member's track rack"
+            );
+            assert!(props.audio_fx.toggle_effect_enabled(0));
+            props.volume = 0.25;
+        }
+        assert!(
+            app.apply_inspector_to_model_clip(),
+            "eligible batch edit still applies"
+        );
+        assert!(app.dirty, "batch apply must dirty");
+        let clips = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips;
+        for clip in clips {
+            assert!(
+                (clip.volume - 0.25).abs() < 1e-6,
+                "batch volume landed on every clip: {}",
+                clip.volume
+            );
+        }
+        assert_eq!(
+            inspector_audio_fx_model_rack(&app),
+            Some(before),
+            "audio_fx edit must not reach the track rack in multi mode"
         );
     }
 
