@@ -2132,6 +2132,16 @@ fn split_edit_direction_for_chord(
 /// before the timeline widget renders (see `poll_playhead_keys`),
 /// so in the running app `[/]` seek the playhead instead and never
 /// cycle the selection.
+/// T3028 (T2888 audit divergence) adds exact-`Alt+Shift`
+/// `ArrowLeft`/`ArrowRight` five-frame seeks: web's
+/// `alt+shift+arrowleft/right` chords are the five-frame nudge-edits
+/// (`editing.nudgeLeftLarge`/`nudgeRightLarge`,
+/// `keyboard-shortcuts.ts:567-586`; `NUDGE_FRAMES_LARGE = 5`,
+/// `packages/core/src/editing/timeline-tool-nudge.ts:16`), and the
+/// native decision is to seek the playhead by those five frames at
+/// the project rate instead of the former native `Alt+Shift` ±1s
+/// clip nudge (the poll consumes the press, superseding it in the
+/// running app — see `poll_playhead_keys`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -2174,11 +2184,23 @@ enum PlayheadKeyAction {
     /// strictly after the playhead, across all tracks) and stop
     /// (web `playback.nextClip`, T2967).
     JumpToNextEditPoint,
+    /// `Alt+Shift+ArrowLeft`: seek back five frames and stop
+    /// (T3028).
+    SeekBack5Frames,
+    /// `Alt+Shift+ArrowRight`: seek forward five frames and stop
+    /// (T3028).
+    SeekForward5Frames,
 }
 
 /// Seconds jumped by the `ArrowUp`/`ArrowDown` playhead seeks
 /// (T2902; web `playback.jump5Back`/`jump5Forward`).
 const PLAYHEAD_JUMP_SEC: f64 = 5.0;
+
+/// Frames jumped by the `Alt+Shift+ArrowLeft`/`ArrowRight`
+/// playhead seeks (T3028; web `NUDGE_FRAMES_LARGE`). The seek
+/// delta in seconds is this count times the transport's
+/// `frame_seconds()` (`1 / fps` at the effective project rate).
+const PLAYHEAD_ALT_SHIFT_STEP_FRAMES: f64 = 5.0;
 
 /// Classify a key press as a playhead key action, or `None` (T2902).
 ///
@@ -2227,6 +2249,16 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// classified press (see [`NativeEditorApp::poll_playhead_keys`]),
 /// so the widget never sees it in the running app.
 ///
+/// T3028 adds the exact-`Alt+Shift` exception: `Alt+Shift+ArrowLeft`/
+/// `ArrowRight` classify only with Alt and Shift together and no
+/// Ctrl/Cmd/mac_cmd alongside, as five-frame playhead seeks. The
+/// neighbouring chords stay disjoint and unclassified here: plain
+/// `Alt+ArrowLeft`/`Right` remain the timeline widget's one-frame
+/// clip nudges, exact-`Shift` (no Alt) `ArrowLeft`/`Right` remain
+/// transport's ±1s seeks, and exact-`Shift` `ArrowUp`/`ArrowDown`
+/// remain the T2948 marker jumps above (`Alt+Shift` on the vertical
+/// arrows never classifies).
+///
 /// `text_field_focused` is the text-edit guard: while a text field
 /// wants the keyboard the press is ordinary field input (arrow
 /// caret movement, typed `i`/`o`/`q`/`w`/`m`/`[`/`]`), never a
@@ -2252,7 +2284,12 @@ fn playhead_key_action_for(
         && !modifiers.ctrl
         && !modifiers.command
         && !modifiers.mac_cmd;
-    if !exact_plain && !exact_shift_only && !exact_alt_only {
+    let exact_alt_shift_only = modifiers.alt
+        && modifiers.shift
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd;
+    if !exact_plain && !exact_shift_only && !exact_alt_only && !exact_alt_shift_only {
         return None;
     }
     match key {
@@ -2275,6 +2312,12 @@ fn playhead_key_action_for(
         }
         egui::Key::CloseBracket if exact_plain => {
             Some(PlayheadKeyAction::JumpToNextEditPoint)
+        }
+        egui::Key::ArrowLeft if exact_alt_shift_only => {
+            Some(PlayheadKeyAction::SeekBack5Frames)
+        }
+        egui::Key::ArrowRight if exact_alt_shift_only => {
+            Some(PlayheadKeyAction::SeekForward5Frames)
         }
         _ => None,
     }
@@ -35443,6 +35486,22 @@ impl NativeEditorApp {
     /// cycling cannot resurface on a miss or a repeat. `Alt+[`/`]`
     /// (transport loop nudges) are
     /// modifier-distinct and stay unconsumed for transport.
+    ///
+    /// T3028: exact-`Alt+Shift` `ArrowLeft`/`ArrowRight` seek back/
+    /// forward five frames at the project rate (`5 *
+    /// transport.frame_seconds()`, i.e. `5 / fps` — 1/6s at 30fps)
+    /// and stop, like the marker jumps. Like the other arrow seeks
+    /// they yield to a focused non-timeline widget. When they may
+    /// dispatch (a timeline widget focused, or nothing focused)
+    /// their press IS consumed — every exact-`Alt+Shift`
+    /// Left/Right press, OS repeats included, mirroring the T2967
+    /// bracket consumption — so the timeline widget's former
+    /// `Alt+Shift` ±1s clip nudge
+    /// (`timeline::keyboard_alt_nudge_delta_sec`; the pure helper
+    /// and its tests stay untouched) cannot also fire on the same
+    /// press in the running app. Plain `Alt+Left`/`Right` (the
+    /// one-frame clip nudge) are modifier-distinct and stay
+    /// unconsumed for the widget, as do yielded presses.
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -35472,7 +35531,18 @@ impl NativeEditorApp {
         // text guard keeps typed brackets in fields intact.
         // Running on no-action frames too removes cycling on
         // hits, no-boundary misses, and held-key repeats alike.
+        // T3028: exact-`Alt+Shift` Left/Right presses are consumed
+        // the same way (repeats included, no-action frames too)
+        // when the five-frame seek may dispatch — a timeline widget
+        // focused or nothing focused — so the timeline widget's
+        // former `Alt+Shift` ±1s clip nudge cannot also fire in the
+        // running app. A focused non-timeline widget keeps the
+        // press (the arrow yield below), and plain `Alt+Left`/
+        // `Right` stays unconsumed for the widget's one-frame nudge.
         if !text_field_focused {
+            let alt_shift_arrows_on_timeline = focused.map_or(true, |id| {
+                is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
+            });
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     !matches!(
@@ -35482,9 +35552,17 @@ impl NativeEditorApp {
                             pressed: true,
                             modifiers,
                             ..
-                        } if (*key == egui::Key::OpenBracket
+                        } if ((*key == egui::Key::OpenBracket
                             || *key == egui::Key::CloseBracket)
-                            && modifiers.is_none()
+                            && modifiers.is_none())
+                            || (alt_shift_arrows_on_timeline
+                                && (*key == egui::Key::ArrowLeft
+                                    || *key == egui::Key::ArrowRight)
+                                && modifiers.alt
+                                && modifiers.shift
+                                && !modifiers.ctrl
+                                && !modifiers.command
+                                && !modifiers.mac_cmd)
                     )
                 });
             });
@@ -35496,13 +35574,16 @@ impl NativeEditorApp {
         // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X, and
         // T2967's plain brackets) fire regardless of non-text
         // focus, like transport's J/K/L. T2948's Shift+arrows
-        // marker jumps yield with the plain arrows.
+        // marker jumps yield with the plain arrows, as do T3028's
+        // Alt+Shift+Left/Right five-frame seeks.
         if matches!(
             action,
             PlayheadKeyAction::SeekBack5Sec
                 | PlayheadKeyAction::SeekForward5Sec
                 | PlayheadKeyAction::JumpToPreviousMarker
                 | PlayheadKeyAction::JumpToNextMarker
+                | PlayheadKeyAction::SeekBack5Frames
+                | PlayheadKeyAction::SeekForward5Frames
         ) {
             let timeline_focused = focused.map_or(true, |id| {
                 is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
@@ -35518,6 +35599,18 @@ impl NativeEditorApp {
             }
             PlayheadKeyAction::SeekForward5Sec => {
                 self.transport.seek_by(PLAYHEAD_JUMP_SEC);
+                self.transport.stop();
+            }
+            PlayheadKeyAction::SeekBack5Frames => {
+                self.transport.seek_by(
+                    -PLAYHEAD_ALT_SHIFT_STEP_FRAMES * self.transport.frame_seconds(),
+                );
+                self.transport.stop();
+            }
+            PlayheadKeyAction::SeekForward5Frames => {
+                self.transport.seek_by(
+                    PLAYHEAD_ALT_SHIFT_STEP_FRAMES * self.transport.frame_seconds(),
+                );
                 self.transport.stop();
             }
             PlayheadKeyAction::MarkLoopIn => {
@@ -40684,6 +40777,9 @@ impl eframe::App for NativeEditorApp {
         // T2967 adds plain [ / ] previous/next edit-point jumps on
         // the same poll (consumed there, superseding the timeline
         // widget's former plain-bracket selection cycling).
+        // T3028 adds exact-Alt+Shift ArrowLeft/Right five-frame
+        // seeks on the same poll (consumed there, superseding the
+        // timeline widget's former Alt+Shift ±1s clip nudge).
         self.poll_playhead_keys(ctx);
         // T2952: Shift+K add-edit on the targeted tracks and
         // Cmd/Ctrl+Shift+K on all tracks (exact modifiers; the poll
@@ -64428,7 +64524,12 @@ mod tests {
         // timeline selection (the app poll now consumes the press
         // so the widget cycling never fires; see the poll test
         // below); every modified bracket form never classifies
-        // here (Alt+[ / ] stay transport loop nudges).
+        // here (Alt+[ / ] stay transport loop nudges). T3028 rows:
+        // Alt+Shift+Left/Right classify ONLY as the five-frame
+        // seeks — plain Alt arrows (timeline one-frame clip nudge),
+        // Shift-only arrows (transport ±1s seeks) and every
+        // Ctrl/Cmd-bearing form, plus Alt+Shift on the vertical
+        // arrows, never classify here.
         use egui::Modifiers;
 
         let ctrl = Modifiers {
@@ -64469,6 +64570,18 @@ mod tests {
         };
         let alt_command = Modifiers {
             alt: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift_ctrl = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift_command = Modifiers {
+            alt: true,
+            shift: true,
             command: true,
             ..Modifiers::NONE
         };
@@ -64566,6 +64679,30 @@ mod tests {
             (egui::Key::CloseBracket, alt),
             (egui::Key::CloseBracket, shift_ctrl),
             (egui::Key::CloseBracket, alt_command),
+            // T3028: Left/Right classify only exact-Alt+Shift (see
+            // the positive rows below). Plain arrows stay transport
+            // frame steps, Shift-only arrows stay transport ±1s
+            // seeks, plain Alt arrows stay the timeline widget's
+            // one-frame clip nudge, and every Ctrl/Cmd-bearing form
+            // never classifies. Alt+Shift on the vertical arrows
+            // never classifies either (Shift+Up/Down alone are the
+            // T2948 marker jumps).
+            (egui::Key::ArrowLeft, Modifiers::NONE),
+            (egui::Key::ArrowRight, Modifiers::NONE),
+            (egui::Key::ArrowLeft, shift),
+            (egui::Key::ArrowRight, shift),
+            (egui::Key::ArrowLeft, alt),
+            (egui::Key::ArrowRight, alt),
+            (egui::Key::ArrowLeft, ctrl),
+            (egui::Key::ArrowRight, command),
+            (egui::Key::ArrowLeft, alt_ctrl),
+            (egui::Key::ArrowRight, alt_command),
+            (egui::Key::ArrowLeft, shift_ctrl),
+            (egui::Key::ArrowRight, shift_command),
+            (egui::Key::ArrowLeft, alt_shift_ctrl),
+            (egui::Key::ArrowRight, alt_shift_command),
+            (egui::Key::ArrowUp, shift_alt),
+            (egui::Key::ArrowDown, alt_shift_ctrl),
             // T2915: Q/W are exact-plain only, like I/O.
             (egui::Key::Q, ctrl),
             (egui::Key::Q, command),
@@ -64631,6 +64768,31 @@ mod tests {
                 playhead_key_action_for(key, modifiers, true),
                 None,
                 "{modifiers:?} + {key:?} must not fire while a text field has focus"
+            );
+        }
+        // T3028 positive rows: exact-Alt+Shift Left/Right are the
+        // five-frame seeks (distinct from plain Alt's one-frame
+        // clip nudge and Shift-only's ±1s transport seek above);
+        // the text guard blocks them too.
+        for (key, expected) in [
+            (
+                egui::Key::ArrowLeft,
+                Some(PlayheadKeyAction::SeekBack5Frames),
+            ),
+            (
+                egui::Key::ArrowRight,
+                Some(PlayheadKeyAction::SeekForward5Frames),
+            ),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, shift_alt, false),
+                expected,
+                "exact-Alt+Shift {key:?} must classify as a five-frame seek"
+            );
+            assert_eq!(
+                playhead_key_action_for(key, shift_alt, true),
+                None,
+                "exact-Alt+Shift {key:?} must not fire while a text field has focus"
             );
         }
         // The modifier-distinct neighbours still classify in their
@@ -64754,6 +64916,348 @@ mod tests {
         assert_eq!(app.transport.playhead_sec, 10.0);
         press(&ctx, &mut app, egui::Key::I, Modifiers::NONE);
         assert_eq!(app.transport.loop_in_sec, None);
+    }
+
+    #[test]
+    fn alt_shift_arrow_keys_step_five_frames_through_poll() {
+        // T3028 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `playhead_keys_seek_and_mark_through_poll` and the T2967
+        // consumption probe): exact-Alt+Shift Left/Right seek ∓five
+        // frames at the transport (project) rate — 5/30s at 30fps,
+        // 5/25s at 25fps — and stop like the marker jumps (playing
+        // off, shuttle rate reset), setting no status, moving no
+        // clip and dirtying nothing. BEHAVIOR CHANGE pinned here:
+        // the press is consumed when the seek may dispatch, so the
+        // timeline widget's former Alt+Shift ±1s clip nudge cannot
+        // also fire on the same press in the running app; plain
+        // Alt arrows stay unconsumed for its one-frame nudge.
+        // Guards: repeats never seek (but are consumed), Shift-only
+        // / plain / Ctrl-bearing forms are inert in this poll, the
+        // Welcome screen is inert, a text field keeps the press as
+        // ordinary input, and a focused non-timeline widget keeps
+        // the arrows (yield, unconsumed).
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            app.transport.set_fps(30.0);
+            app.transport.playhead_sec = 10.0;
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                2.0,
+                4.0,
+                "A",
+                egui::Color32::RED,
+            ));
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: None,
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+            app.selected_clip = Some(0);
+            app.timeline.selected = Some(0);
+            app.dirty = false;
+            app.status_line = "sentinel".to_string();
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        /// Press through the poll, then report whether the press is
+        /// still visible to later same-frame readers (the timeline
+        /// widget's `key_pressed`): a dispatched Alt+Shift arrow
+        /// must be gone (consumed), a plain Alt arrow must remain.
+        fn press_and_see_after_poll(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+            repeat: bool,
+        ) -> bool {
+            let mut events = Vec::new();
+            if !repeat {
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            });
+            let mut seen_after_poll = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_playhead_keys(ctx);
+                    seen_after_poll = ctx.input(|input| input.key_pressed(key));
+                },
+            );
+            seen_after_poll
+        }
+
+        let near = |actual: f64, expected: f64| (actual - expected).abs() < 1e-9;
+        let shift_alt = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift_ctrl = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Main step table at 30fps: five frames is 5/30s = 1/6s.
+        // Each seek stops (playing off, shuttle rate reset to 1.0,
+        // like a marker jump) and touches nothing else.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playing = true;
+        app.transport.rate = 2.0;
+        press(&ctx, &mut app, egui::Key::ArrowRight, shift_alt);
+        assert!(
+            near(app.transport.playhead_sec, 10.0 + 5.0 / 30.0),
+            "Alt+Shift+Right from 10 @30fps lands 10 + 1/6, got {}",
+            app.transport.playhead_sec
+        );
+        assert!(!app.transport.playing, "five-frame seek stops, like a marker jump");
+        assert_eq!(app.transport.rate, 1.0, "stop resets the shuttle rate");
+        press(&ctx, &mut app, egui::Key::ArrowLeft, shift_alt);
+        assert!(
+            near(app.transport.playhead_sec, 10.0),
+            "Alt+Shift+Left steps back the same five frames, got {}",
+            app.transport.playhead_sec
+        );
+        // Clamps at both timeline ends.
+        app.transport.playhead_sec = 0.1;
+        press(&ctx, &mut app, egui::Key::ArrowLeft, shift_alt);
+        assert_eq!(app.transport.playhead_sec, 0.0, "back-seek clamps at 0");
+        app.transport.playhead_sec = 59.95;
+        press(&ctx, &mut app, egui::Key::ArrowRight, shift_alt);
+        assert_eq!(app.transport.playhead_sec, 60.0, "forward-seek clamps at duration");
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0, "the seek never nudges the selected clip");
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.status_line, "sentinel", "five-frame seeks set no status");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // The step follows the project rate, not a hardcoded 30fps:
+        // five frames at 25fps is 0.2s.
+        app.transport.set_fps(25.0);
+        app.transport.playhead_sec = 10.0;
+        press(&ctx, &mut app, egui::Key::ArrowRight, shift_alt);
+        assert!(
+            near(app.transport.playhead_sec, 10.2),
+            "Alt+Shift+Right @25fps lands 10 + 5/25, got {}",
+            app.transport.playhead_sec
+        );
+
+        // Consumption: a dispatched Alt+Shift arrow is removed from
+        // the frame input inside the poll, so the timeline widget
+        // rendered later in `update()` cannot also apply its former
+        // ±1s clip nudge; plain Alt+Right stays unconsumed for the
+        // widget's one-frame nudge and never seeks here. A held-key
+        // repeat never seeks a second step but is consumed too.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        let seen = press_and_see_after_poll(&ctx, &mut app, egui::Key::ArrowRight, shift_alt, false);
+        assert!(!seen, "Alt+Shift+Right consumed by the poll before the timeline widget sees it");
+        assert!(near(app.transport.playhead_sec, 10.0 + 5.0 / 30.0));
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0, "no ±1s clip nudge on the consumed press");
+        app.transport.playhead_sec = 10.0;
+        app.transport.playing = true;
+        let seen = press_and_see_after_poll(&ctx, &mut app, egui::Key::ArrowRight, alt, false);
+        assert!(seen, "plain Alt+Right stays unconsumed for the timeline one-frame nudge");
+        assert_eq!(app.transport.playhead_sec, 10.0, "plain Alt+Right never seeks in this poll");
+        assert!(app.transport.playing);
+        let seen = press_and_see_after_poll(&ctx, &mut app, egui::Key::ArrowRight, shift_alt, true);
+        assert!(!seen, "a held-key Alt+Shift+Right repeat is consumed too (no nudge leak)");
+        assert_eq!(app.transport.playhead_sec, 10.0, "a repeat never dispatches the seek");
+        assert!(app.transport.playing, "a repeat leaves playback untouched");
+
+        // Disjoint neighbours are inert in this poll: Shift-only
+        // arrows are transport's ±1s seeks, plain arrows its frame
+        // steps, plain Alt its clip nudge (widget), Alt+Shift on
+        // the vertical arrows nothing, and any Ctrl alongside
+        // Alt+Shift nothing.
+        app.transport.playing = true;
+        for (key, modifiers) in [
+            (egui::Key::ArrowRight, shift),
+            (egui::Key::ArrowLeft, shift),
+            (egui::Key::ArrowRight, Modifiers::NONE),
+            (egui::Key::ArrowLeft, Modifiers::NONE),
+            (egui::Key::ArrowRight, alt),
+            (egui::Key::ArrowUp, shift_alt),
+            (egui::Key::ArrowDown, shift_alt),
+            (egui::Key::ArrowRight, alt_shift_ctrl),
+        ] {
+            press(&ctx, &mut app, key, modifiers);
+        }
+        assert_eq!(app.transport.playhead_sec, 10.0, "disjoint neighbours never seek here");
+        assert!(app.transport.playing);
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Welcome screen: the poll is editor-only, so the chord is
+        // inert there.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowRight, shift_alt);
+        assert_eq!(app.transport.playhead_sec, 10.0, "Welcome: Alt+Shift+Right is inert");
+        assert!(app.transport.playing);
+
+        // Text-field focus: the press stays ordinary field input —
+        // no seek, and the poll leaves it unconsumed. (Fresh ctx,
+        // mirroring the T2967 bracket text guard.)
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playing = true;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        let events = vec![
+            Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: shift_alt,
+            },
+            Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift_alt,
+            },
+        ];
+        let mut seen_after_poll = false;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_playhead_keys(ctx);
+                seen_after_poll = ctx.input(|input| input.key_pressed(egui::Key::ArrowRight));
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert!(seen_after_poll, "Alt+Shift+Right must stay ordinary input in a text field");
+        assert_eq!(app.transport.playhead_sec, 10.0, "no seek while a text field has focus");
+        assert!(app.transport.playing);
+        assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Focused non-timeline widget (a button): the arrow seek
+        // yields like the other playhead arrows — no seek, and the
+        // press stays unconsumed for the widget.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playing = true;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("seek");
+                response.request_focus();
+            });
+        });
+        let events = vec![
+            Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: shift_alt,
+            },
+            Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift_alt,
+            },
+        ];
+        let mut seen_after_poll = false;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_playhead_keys(ctx);
+                seen_after_poll = ctx.input(|input| input.key_pressed(egui::Key::ArrowRight));
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("seek");
+                });
+            },
+        );
+        assert!(seen_after_poll, "a yielded Alt+Shift+Right stays unconsumed for the focused widget");
+        assert_eq!(app.transport.playhead_sec, 10.0, "no seek while a non-timeline widget has focus");
+        assert!(app.transport.playing);
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
     }
 
     #[test]

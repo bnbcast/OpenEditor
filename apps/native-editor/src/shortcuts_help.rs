@@ -24,8 +24,11 @@
 //!   duplicate), and `Alt` on these chords is a no-op. The same widget
 //!   key block also dispatches (T1240 audit of the T900/T1044/T1067
 //!   wiring): `Alt+Left`/`Alt+Right` nudge the selected clip by one
-//!   frame and `Alt+Shift+Left`/`Alt+Shift+Right` by one second
-//!   (`timeline::keyboard_alt_nudge_delta_sec`; plain/`Shift` arrows
+//!   frame (`timeline::keyboard_alt_nudge_delta_sec`; since T3028
+//!   the `Alt+Shift+Left`/`Alt+Shift+Right` forms are no longer a
+//!   ±1s nudge here — the app playhead poll consumes them as
+//!   five-frame playhead seeks, see the playhead bullet below, and
+//!   their rows are reworded in place; plain/`Shift` arrows
 //!   nudge likewise when transport yields them, their rows above
 //!   describing the transport step/seek), plain `N` toggles snap
 //!   (`timeline::snap_toggle_requested`; plain `[`/`]` no longer
@@ -34,8 +37,9 @@
 //!   `B` toggles the Select <-> Blade tool (`blade_toggle_requested` /
 //!   `tool_after_blade_key`), and plain `Escape` returns the tool to
 //!   Select (`select_tool_requested` / `tool_after_escape_key`; the
-//!   `Escape` row below names this scope). The Alt nudge requires a
-//!   selection; snap and the blade keys do not.
+//!   `Escape` row below names this scope). The plain Alt nudge
+//!   requires a selection; snap and the blade keys do not (nor does
+//!   the T3028 `Alt+Shift` seek below).
 //! - The app-level chords in `app::NativeEditorApp::handle_app_shortcuts`
 //!   (classified by `app::app_shortcut_for`; ignored while a text field
 //!   wants keyboard input): `Ctrl`/`Cmd+O` open, `Ctrl`/`Cmd+S` save,
@@ -77,8 +81,9 @@
 //!   modifiers only — no Shift/Alt/Ctrl/Cmd, no repeats, editor
 //!   screen only, ignored while a text field has focus — plus, from
 //!   T2948, exact-`Shift`-only marker jumps and, from T2957,
-//!   exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out and
-//!   exact-`Alt` `Alt+X` clear-loop exceptions below): plain
+//!   exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out,
+//!   exact-`Alt` `Alt+X` clear-loop and, from T3028, exact-
+//!   `Alt+Shift` five-frame arrow-seek exceptions below): plain
 //!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
 //!   non-timeline widget, like transport's Left/Right), plain
 //!   `I`/`O` mark the loop in/out point at the playhead, plain
@@ -110,7 +115,21 @@
 //!   (`Alt+[`/`]` ±Shift stay transport's loop-nudge chords), and
 //!   the poll consumes every exact-plain bracket press before the
 //!   timeline widget renders, so the widget's former plain-bracket
-//!   selection cycling never fires in the running app.
+//!   selection cycling never fires in the running app. T3028 adds
+//!   exact-`Alt+Shift` `Alt+Shift+Left`/`Alt+Shift+Right` five-frame
+//!   seeks to the same poll (web's five-frame
+//!   `alt+shift+arrowleft/right` nudge-edits, taken natively as
+//!   playhead seeks): they seek ∓five frames at the project rate
+//!   (`5 / fps`, 1/6s at 30fps) and stop, like the marker jumps —
+//!   editor screen only, ignored while a text field has focus, and
+//!   like the other playhead arrows yielding to a focused
+//!   non-timeline widget. When the seek may dispatch the poll
+//!   consumes the press (repeats included), superseding the
+//!   timeline widget's former `Alt+Shift` ±1s clip-nudge rows in
+//!   the timeline block above (reworded in place below, keeping
+//!   their position); plain `Alt+Left`/`Right` keep their
+//!   one-frame clip-nudge rows and Shift-only arrows keep
+//!   transport's ±1s seeks, all disjoint by exact modifier.
 //!   `Shift+Q`/`Shift+W`, modified `M` (`Shift+M`, web `Alt+M`
 //!   edit-marker, `Ctrl/Cmd+M`) stay unclassified, and `Ctrl/Cmd+O`
 //!   stays the app-level Open chord above. The plain arrows share
@@ -124,8 +143,12 @@
 //!   immediately after them, the marker rows immediately after
 //!   `Q`/`W`); the T2967 bracket jumps add no row — their
 //!   pre-existing `[`/`]` rows keep their timeline-block position
-//!   below, reworded to the edit-point actions. The T2952 add-edit
-//!   rows (next bullet) sit immediately after the marker jumps.
+//!   below, reworded to the edit-point actions. T3028 likewise adds
+//!   no row: its `Alt+Shift+Left Arrow`/`Alt+Shift+Right Arrow`
+//!   rows are the pre-existing timeline-block rows reworded in
+//!   place to the five-frame seeks (count unchanged). The T2952
+//!   add-edit rows (next bullet) sit immediately after the marker
+//!   jumps.
 //! - The add-edit chords in `app::NativeEditorApp::poll_add_edit_keys`
 //!   (classified by `app::add_edit_key_action_for`; Shift required,
 //!   Alt never, editor screen only, no repeats, ignored while a text
@@ -261,7 +284,11 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// share the scoped Welcome rows below rather than duplicating
 /// those chords, and the T2967 plain `[`/`]` previous/next
 /// edit-point jump rows — pre-existing rows reworded in place,
-/// keeping their timeline-block position below), plus the T2948 `M` add-marker-at-playhead and
+/// keeping their timeline-block position below; the T3028
+/// exact-`Alt+Shift` five-frame seek rows likewise reword the
+/// pre-existing `Alt+Shift+Left Arrow`/`Alt+Shift+Right Arrow`
+/// timeline-block rows in place, immediately after the plain Alt
+/// nudges), plus the T2948 `M` add-marker-at-playhead and
 /// exact-`Shift` `Shift+Up Arrow`/`Shift+Down Arrow` previous/next
 /// marker-jump rows immediately after `Q`/`W` in the same cluster,
 /// plus the T2952 `Shift+K` targeted-tracks and
@@ -274,9 +301,10 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// Pool new-bin and History version-name `Enter`s share the
 /// AI-chat `Enter` row, and the timeline blade-select `Escape`
 /// shares the voiceover row). Timeline rows also cover the
-/// Alt-arrow nudge, `N` snap toggle and `B`
+/// plain Alt-arrow nudge, `N` snap toggle and `B`
 /// blade toggle dispatched by the same timeline widget key block
-/// (the `[`/`]` rows between the nudges and `N` mirror the T2967
+/// (the `Alt+Shift`+arrow rows after the plain nudges and the
+/// `[`/`]` rows between them and `N` mirror the T3028/T2967
 /// playhead poll instead — see above). See
 /// the module docs for the modifier-exact and gating rules behind
 /// these rows.
@@ -332,11 +360,11 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "Alt+Shift+Left Arrow",
-        "Nudge selected clip back 1 second (timeline only)",
+        "Seek back five frames and stop (editor only)",
     ),
     (
         "Alt+Shift+Right Arrow",
-        "Nudge selected clip forward 1 second (timeline only)",
+        "Seek forward five frames and stop (editor only)",
     ),
     ("[", "Jump to previous edit point (editor only)"),
     ("]", "Jump to next edit point (editor only)"),
@@ -1113,7 +1141,9 @@ mod tests {
         // the loop cluster + the 2 T2952 add-edit rows (`Shift+K`
         // targeted tracks, `Ctrl/Cmd+Shift+K` every unlocked track,
         // editor only) after the marker jumps) + 2 split-edit (Alt+J/Alt+L, T2573) + 12
-        // timeline-block (4 editing + 4 Alt-arrow nudges + `[`/`]`
+        // timeline-block (4 editing + 2 plain Alt-arrow nudges + 2
+        // T3028 Alt+Shift five-frame seeks — pre-existing rows
+        // reworded in place, count unchanged — + `[`/`]`
         // T2967 edit-point jumps, formerly selection cycling, + `N`
         // snap, T1240 audit, + `B` blade toggle) +
         // 16 app-level (7 pre-existing file/edit chords incl. both
@@ -1227,8 +1257,13 @@ mod tests {
             assert!(has_key(key), "missing split-edit shortcut {key:?}");
         }
         // timeline.rs widget key block (T900/T1044/T1067, T1240 audit):
-        // Alt-arrow nudges (Alt+Shift = ±1s), plain `N` snap toggle,
-        // and plain `B` blade toggle (`blade_toggle_requested`).
+        // plain Alt-arrow nudges; the Alt+Shift rows in this same
+        // list now mirror the T3028 app playhead poll's five-frame
+        // seeks instead (consumed there, superseding the widget's
+        // former Alt+Shift ±1s nudge — pinned exactly by
+        // `shortcuts_mirror_t3028_alt_shift_five_frame_rows`); plain
+        // `N` snap toggle, and plain `B` blade toggle
+        // (`blade_toggle_requested`).
         for key in [
             "Alt+Left Arrow",
             "Alt+Right Arrow",
@@ -2286,6 +2321,162 @@ mod tests {
         // 72 rows at T2957; T2967 rewords the pre-existing `[`/`]`
         // rows in place, so that change alone left the count at 72;
         // T2952 then added the 2 add-edit rows, for 74.
+        assert_eq!(SHORTCUTS.len(), 74);
+        assert_eq!(shortcut_count(), 74);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t3028_alt_shift_five_frame_rows() {
+        // T3028 (T2888 audit divergence; catalogued here): the same
+        // app playhead poll (`playhead_key_action_for` /
+        // `poll_playhead_keys`) rebinds exact-`Alt+Shift`
+        // `ArrowLeft`/`ArrowRight` from the timeline widget's ±1s
+        // clip nudge to five-frame playhead seeks (web's five-frame
+        // `alt+shift+arrowleft/right` chords,
+        // `editing.nudgeLeftLarge`/`nudgeRightLarge`): the seek is
+        // ∓five frames at the project rate (`5 / fps`, 1/6s at
+        // 30fps) and stops, like the marker jumps — editor screen
+        // only, ignored while a text field has focus, and like the
+        // other playhead arrows yielding to a focused non-timeline
+        // widget. When the seek may dispatch the poll CONSUMES the
+        // press (repeats included) before the timeline widget
+        // renders, so the former ±1s nudge never fires in the
+        // running app. The neighbouring chords are disjoint by
+        // exact modifier and keep their rows/actions: plain
+        // `Alt+Left`/`Right` stay the widget's one-frame clip
+        // nudges, Shift-only arrows stay transport's ±1s seeks,
+        // and `Shift+Up`/`Shift+Down` stay the T2948 marker jumps.
+        // The rows are reworded in place (timeline-block position
+        // kept, immediately after the plain Alt nudges): no row
+        // added, removed or moved.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(
+            action_for("Alt+Shift+Left Arrow"),
+            "Seek back five frames and stop (editor only)"
+        );
+        assert_eq!(
+            action_for("Alt+Shift+Right Arrow"),
+            "Seek forward five frames and stop (editor only)"
+        );
+        for key in ["Alt+Shift+Left Arrow", "Alt+Shift+Right Arrow"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Disjoint neighbours keep their pre-existing actions.
+        assert_eq!(
+            action_for("Alt+Left Arrow"),
+            "Nudge selected clip one frame back (timeline only)"
+        );
+        assert_eq!(
+            action_for("Alt+Right Arrow"),
+            "Nudge selected clip one frame forward (timeline only)"
+        );
+        assert_eq!(action_for("Shift+Left Arrow"), "Seek back 1 second and stop");
+        assert_eq!(
+            action_for("Shift+Right Arrow"),
+            "Seek forward 1 second and stop"
+        );
+        assert_eq!(
+            action_for("Shift+Up Arrow"),
+            "Go to previous marker (editor only)"
+        );
+        assert_eq!(
+            action_for("Shift+Down Arrow"),
+            "Go to next marker (editor only)"
+        );
+        // Lookup helpers resolve the Alt+Shift chords (trim/case
+        // normalized exactly like the conflict finder), and the
+        // stale ±1s-nudge wording is gone.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "alt+shift+left arrow"),
+            Some("Seek back five frames and stop (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " Alt+Shift+Right Arrow "),
+            Some("Seek forward five frames and stop (editor only)")
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "five frames"),
+            vec!["Alt+Shift+Left Arrow", "Alt+Shift+Right Arrow"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "seek back five frames"),
+            vec!["Alt+Shift+Left Arrow"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "seek forward five frames"),
+            vec!["Alt+Shift+Right Arrow"]
+        );
+        assert!(
+            shortcut_chords_for_action(SHORTCUTS, "nudge selected clip back 1 second").is_empty(),
+            "stale T1044 ±1s-nudge wording must not survive on the Alt+Shift+Left row"
+        );
+        assert!(
+            shortcut_chords_for_action(SHORTCUTS, "nudge selected clip forward 1 second").is_empty(),
+            "stale T1044 ±1s-nudge wording must not survive on the Alt+Shift+Right row"
+        );
+        let seek_keys: Vec<&str> = filter_shortcuts("five frames")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(seek_keys, ["Alt+Shift+Left Arrow", "Alt+Shift+Right Arrow"]);
+        let back_keys: Vec<&str> = filter_shortcuts("SEEK BACK FIVE")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(back_keys, ["Alt+Shift+Left Arrow"]);
+        // Position kept: immediately after the plain Alt nudges,
+        // before the `[`/`]` edit-point jumps.
+        let index_of = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .position(|(k, _)| *k == key)
+                .unwrap_or_else(|| panic!("missing shortcut entry for {key:?}"))
+        };
+        assert!(
+            index_of("Alt+Left Arrow") < index_of("Alt+Shift+Left Arrow"),
+            "plain Alt nudge before T3028 back-seek"
+        );
+        assert!(
+            index_of("Alt+Shift+Left Arrow") < index_of("Alt+Shift+Right Arrow"),
+            "T3028 back-seek before forward-seek"
+        );
+        assert!(
+            index_of("Alt+Shift+Right Arrow") < index_of("["),
+            "T3028 seeks before `[`/`]` edit-point jumps"
+        );
+        // Exact-Alt+Shift rule: Alt+Shift on the vertical arrows
+        // and every Ctrl/Cmd-bearing Alt+Shift form stay
+        // unclassified in `playhead_key_action_for` — none may be
+        // advertised as a five-frame row.
+        for key in [
+            "Alt+Shift+Up Arrow",
+            "Alt+Shift+Down Arrow",
+            "Ctrl/Cmd+Alt+Shift+Left Arrow",
+            "Ctrl/Cmd+Alt+Shift+Right Arrow",
+        ] {
+            assert!(
+                !has_key(key),
+                "unclassified five-frame chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "`Alt+Shift+Left Arrow`/`Alt+Shift+Right Arrow` must not duplicate any existing chord"
+        );
+        // Recounted at edit time (T3028): the catalog already held
+        // 74 rows (72 at T2957/T2967 + the 2 T2952 add-edit rows);
+        // T3028 rewords the pre-existing Alt+Shift rows in place,
+        // so the count stays 74 — no rows added or removed.
         assert_eq!(SHORTCUTS.len(), 74);
         assert_eq!(shortcut_count(), 74);
     }
