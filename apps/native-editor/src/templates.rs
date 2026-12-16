@@ -6922,10 +6922,11 @@ mod tests {
             validate_template_slots(slideshow, &[false, true, true, true, true, true]),
             Err("missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'".to_string())
         );
-        // A text-only-length slice leaves the media slots blank.
+        // A one-true slice fills image-1 (media-first canonical
+        // order); the short tail leaves image-2.. blank.
         assert_eq!(
             validate_template_slots(slideshow, &[true]),
-            Err("missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'".to_string())
+            Err("missing required placeholder 'image-2' (Photo 2) for template 'builtin-slideshow'".to_string())
         );
 
         // Single-slot and later-slot refusals name that slot.

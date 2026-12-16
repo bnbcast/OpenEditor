@@ -31526,7 +31526,8 @@ mod tests {
 
     #[test]
     fn export_specs_nested_rack_fx_chains_survive_range_trim() {
-        // T2969: the range (2, 6) exactly covers the nest; the
+        // T2969: the range (2, 8) exactly covers the nest (start 2 +
+        // duration 6); the
         // composed chains are time-invariant, so the ranged
         // trim rebases times without touching them.
         let eq_chain = "lowshelf=frequency=120:gain=3,equalizer=frequency=800:\
@@ -31538,7 +31539,7 @@ mod tests {
             &export_spec_fx_paths,
             1280,
             720,
-            Some((2.0, 6.0)),
+            Some((2.0, 8.0)),
         )
         .expect("ranged rack nest extracts");
         let nested_audio = audio

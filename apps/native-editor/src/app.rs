@@ -64254,22 +64254,26 @@ mod tests {
             modifiers: Modifiers,
             repeat: bool,
         ) -> bool {
-            let events = vec![
-                Event::Key {
+            // A held-key repeat has no preceding release in its
+            // own frame (the key stayed down across frames);
+            // releasing first makes egui synthesize a fresh press.
+            let mut events = Vec::new();
+            if !repeat {
+                events.push(Event::Key {
                     key,
                     physical_key: None,
                     pressed: false,
                     repeat: false,
                     modifiers,
-                },
-                Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat,
-                    modifiers,
-                },
-            ];
+                });
+            }
+            events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            });
             let mut seen_after_poll = false;
             let _ = ctx.run(
                 RawInput {

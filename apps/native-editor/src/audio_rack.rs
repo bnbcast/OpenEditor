@@ -4785,7 +4785,7 @@ mod tests {
         let stages_spec = rack_effect_param_spec(AudioRackEffectKind::Phaser, "stages")
             .expect("stages spec");
         let mut phaser = make_effect_view(AudioRackEffectKind::Phaser, &[]);
-        assert_eq!(phaser.set_param_f64(stages_spec, 5.3), 6.0);
+        assert_eq!(phaser.set_param_f64(stages_spec, 5.3), 5.0, "web discrete sanitize rounds whole (Math.round), not to step");
 
         // Checkbox flavour: stored 0/1 round-trips through the model.
         let listen_spec = rack_effect_param_spec(AudioRackEffectKind::DeEss, "listen")
