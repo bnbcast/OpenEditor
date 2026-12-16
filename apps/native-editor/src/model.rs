@@ -4848,7 +4848,7 @@ mod tests {
             duration: f64::NAN,
             ..test_timeline(vec![test_track(vec![
                 nan_clip, inf_clip, tiny_clip, nan_duration,
-            ]])
+            ])])
         };
 
         sanitize_timeline_times(&mut timeline);
