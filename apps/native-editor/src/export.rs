@@ -468,9 +468,12 @@
 //! splice the baked affine beside the transform segment in the
 //! shared per-input chains (stage `'video'`; no new stage), so
 //! plain/masked/HSL/LUT/burn-in and xfade/overlay argv all carry
-//! it; an identity bake emits no segment. Crop framings
-//! (`stabilizeCrop` / `stabilizeCropAutoScale`, T2795/T2835)
-//! reach parity with preview/web: [`segment_warp_specs`]
+//! it; an identity bake (identity matrix with
+//! `crop_fraction >= 1`) emits no segment, while an identity
+//! matrix carrying `crop_fraction < 1` emits only the
+//! crop-clear segment below. Crop framings (`stabilizeCrop` /
+//! `stabilizeCropAutoScale`, T2795/T2835, `cropFraction` clear
+//! T2875) reach parity with preview/web: [`segment_warp_specs`]
 //! solves ONE plan-global `(strength, zoom)` per pending spec
 //! (per clip at extractor shape: its specs share the pending
 //! analysis and canvas) via
@@ -489,17 +492,26 @@
 //! `1.05 + 0.45*cropLessSmoothMore/100`; full strength when
 //! the closed-form required zoom max over all analysed frames
 //! fits, else strength traded for coverage) rather than
-//! rendering as `stabilizeOnly` -- the solved zoom is
-//! intrinsic to each baked segment's affine scale, with its
-//! centre displacement zoom-magnified exactly as web
-//! `rowMatrix`. Remaining divergences from the web plan
-//! (documented, matching the preview subset it samples):
-//! `stabilizeCrop`'s web `cropFraction` clear outside the
-//! centred crop rect is zoom-approximated (the solved zoom is
-//! applied for both crop framings, with no crop-rect/clear
-//! channel, as preview); borders are black (opaque on overlay
-//! specs, the T2677 precedent), and ffmpeg integer rounding
-//! shifts by <= 1 px.
+//! rendering as `stabilizeOnly`; how the solved zoom `z` is
+//! realised follows web `withCrop` and preview (T2875):
+//! `stabilizeCropAutoScale` folds `z` into each bake's affine
+//! scale -- centre displacement zoom-magnified exactly as web
+//! `rowMatrix` -- with `crop_fraction = 1`, so its argv stays
+//! byte-identical to the T2835 goldens; `stabilizeCrop` keeps
+//! the matrix at zoom `1` (strength-scaled, unmagnified) and
+//! carries `crop_fraction = 1/z` on each
+//! [`WarpBakedAffine`] (copied by `warp_affine_to_baked`), and
+//! the builders then append the centred crop + pad-back-black
+//! segment after the geometry-restore window (see
+//! [`warp_affine_filter_segment`]) -- the export spelling of
+//! preview/web clearing outside the centred crop rect, so
+//! both crop framings now have `cropFraction`-clear parity in
+//! geometry (preview clears transparent, export pads opaque
+//! black, the T2677 border precedent). Remaining divergences
+//! from the web plan (documented, matching the preview subset
+//! it samples): the rounded integer crop rect can differ from
+//! preview's pixel-centre kept range by <= 1 px per edge, and
+//! ffmpeg integer rounding shifts by <= 1 px.
 //!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
@@ -2871,6 +2883,10 @@ impl KeyframedTransform {
 /// builders render it at their scale target with the pixel
 /// values verbatim (the keyframed-transform precedent; extractor
 /// projects build at the canvas size, so they agree).
+/// `crop_fraction` (T2875) rides beside the decomposition: it is
+/// not part of the matrix, but the post-warp centred-rect clear
+/// the builders render when it is `< 1` (see
+/// [`warp_affine_filter_segment`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WarpBakedAffine {
     /// Uniform scale multiplier (`1` = neutral; always `> 0` when
@@ -2882,25 +2898,48 @@ pub struct WarpBakedAffine {
     pub centre_dx: f64,
     /// Vertical centre displacement in canvas pixels.
     pub centre_dy: f64,
+    /// Centred visible-rect fraction, copied verbatim from
+    /// `crate::preview::WarpAffine2d::crop_fraction` by
+    /// [`warp_affine_to_baked`] (T2875): the web
+    /// `WarpPlan.cropFraction` channel. `1.0` is "no clear" (the
+    /// default, and every framing except `stabilizeCrop`, whose
+    /// plan stores `1/zoom` with the matrix zoom kept at `1`);
+    /// values `> 1` also clear nothing (preview semantics: the
+    /// kept fraction clamps to `1`). Well-formed values are
+    /// finite and `> 0` (see [`WarpBakedAffine::malformed_reason`]);
+    /// a value `< 1` makes the builders append the centred
+    /// crop + pad-back-black segment even on an identity matrix.
+    pub crop_fraction: f64,
 }
 
 impl WarpBakedAffine {
     /// Whether the bake is the identity warp (unit scale, no
     /// rotation, no centre displacement) within `1e-6` per
     /// channel -- the tolerance [`KeyframedTransform::is_identity`]
-    /// uses -- so an identity bake emits no filter segment and
-    /// argv stays byte-identical. Pure.
+    /// uses -- and no crop clear is pending: `crop_fraction >= 1`
+    /// clears nothing (preview semantics), while `< 1` still
+    /// clears outside the centred rect, so an identity *matrix*
+    /// with `crop_fraction < 1` is NOT identity here (mirroring
+    /// `WarpAffine2d::is_identity`, which is field-for-field) and
+    /// still emits its crop segment. An identity bake emits no
+    /// filter segment and argv stays byte-identical. Pure.
     fn is_identity(&self) -> bool {
         (self.scale - 1.0).abs() <= 1e-6
             && self.rotation_radians.abs() <= 1e-6
             && self.centre_dx.abs() <= 1e-6
             && self.centre_dy.abs() <= 1e-6
+            && self.crop_fraction >= 1.0
     }
 
     /// The first malformed field of this bake, as a short reason
     /// phrase, or `None` when it renders: the scale must be
     /// finite and positive (a similarity from the plan always
-    /// is), the rotation and displacements finite. Pure.
+    /// is), the rotation and displacements finite, and
+    /// `crop_fraction` finite and positive -- zero, negative or
+    /// non-finite values reject by name (a plan's solved zoom is
+    /// floored at `1`, so plan values lie in `(0, 1]`; a
+    /// hand-built value `> 1` is not malformed: it clears
+    /// nothing, exactly as preview treats it). Pure.
     fn malformed_reason(&self) -> Option<&'static str> {
         if !self.scale.is_finite() || self.scale <= 0.0 {
             return Some("scale must be finite and positive");
@@ -2913,6 +2952,9 @@ impl WarpBakedAffine {
         }
         if !self.centre_dy.is_finite() {
             return Some("centre_dy must be finite");
+        }
+        if !self.crop_fraction.is_finite() || self.crop_fraction <= 0.0 {
+            return Some("crop_fraction must be finite and positive");
         }
         None
     }
@@ -3011,8 +3053,11 @@ pub struct ExportClipSpec {
     /// the legacy vidstab pass; never both). The concat/xfade and
     /// overlay builders render the bake per input after `scale=`
     /// and grading, beside the keyframed-transform segment (see
-    /// [`warp_affine_filter_segment`]); an identity bake emits no
-    /// segment (byte-identical argv). A `Pending` carrier, a
+    /// [`warp_affine_filter_segment`]); an identity bake
+    /// (identity matrix with `crop_fraction >= 1`) emits no
+    /// segment (byte-identical argv), while an identity matrix
+    /// with `crop_fraction < 1` emits only the crop-clear
+    /// segment. A `Pending` carrier, a
     /// malformed bake, or a bake combined with
     /// [`Self::transform`] rejects by name in
     /// `validate_concat_export_clips`; black gap segments always
@@ -4779,9 +4824,10 @@ fn keyframed_transform_filter_segment(
 }
 
 /// The per-input filter segment for one baked warp affine
-/// (T2775), spliced by the chain builders AFTER `scale=` (and
-/// grading, beside the keyframed-transform segment, which
-/// validation makes mutually exclusive) at canvas size:
+/// (T2775, crop clear T2875), spliced by the chain builders
+/// AFTER `scale=` (and grading, beside the keyframed-transform
+/// segment, which validation makes mutually exclusive) at
+/// canvas size:
 ///
 /// - scale (non-unit): `scale=iw*<s>:ih*<s>:flags=lanczos`
 ///   (uniform -- the plan subset is a similarity);
@@ -4793,18 +4839,44 @@ fn keyframed_transform_filter_segment(
 ///   pad centred to `max(in,<target>) + ceil(2|tau|)+2` per axis
 ///   (the `+2` guard keeps the crop window inside the padded
 ///   frame after ffmpeg's integer truncation of the pad size),
-///   then `crop=<W>:<H>` at window offset `-tau`.
+///   then `crop=<W>:<H>` at window offset `-tau`;
+/// - crop clear (`crop_fraction < 1`, T2875): after the
+///   geometry-restore window above (or alone, when the matrix
+///   is the identity -- an identity matrix with a pending clear
+///   is not identity, see [`WarpBakedAffine::is_identity`], so
+///   the early return below must not swallow it), the centred
+///   integer crop rect
+///   `crop=round(W*c):round(H*c):round(W*(1-c)/2):round(H*(1-c)/2)`
+///   (dimensions clamped to `1..=<target>`, offsets to
+///   `<target>-<crop>` so the rect always lies inside the
+///   frame -- only bites at sub-pixel/extreme fractions),
+///   then pad back to `W:H` at the same crop offsets with
+///   `color=black`, putting the kept rect back at its centred
+///   origin (within 1 px of the `(W-crop_w)/2` centring when
+///   rounding parity differs) and filling outside black.
 ///
-/// Zoom-inclusive bake (T2795): for crop framings the preview
-/// crop solve folds the solved zoom into the plan affine's
-/// linear scale and magnifies the centre displacement by it
-/// (web `rowMatrix`), and [`warp_affine_to_baked`] decomposes
-/// that affine's `scale`/`centre_*` verbatim -- so a
-/// crop-solved bake arrives here with `scale` already carrying
-/// the zoom (`zoom * exp(logScale)`) and a zoom-magnified
-/// centre displacement. This segment renders the bake
-/// verbatim and needs no framing/budget knowledge of its
-/// own; `stabilizeOnly` bakes simply carry zoom `1`.
+/// Crop-framing bakes (T2795/T2835/T2875): how the solved zoom
+/// `z` is realised split by framing, exactly as preview/web
+/// `withCrop`. `stabilizeCropAutoScale` folds `z` into the
+/// plan affine's linear scale and magnifies the centre
+/// displacement by it (web `rowMatrix`), carrying
+/// `crop_fraction = 1` -- [`warp_affine_to_baked`] decomposes
+/// `scale`/`centre_*` verbatim, no crop-clear segment is
+/// appended, and argv is byte-identical to the T2835 goldens.
+/// `stabilizeCrop` instead keeps the matrix at zoom `1`
+/// (strength-scaled only) and carries `crop_fraction = 1/z`
+/// beside the decomposition, so this fn renders the zoom-`1`
+/// matrix and then the crop clear above.
+/// `stabilizeOnly` bakes carry zoom and crop fraction `1`.
+///
+/// Crop-clear parity/divergence (T2875): preview clears to
+/// transparent black outside the centred rect, testing pixel
+/// centres (`crate::preview::apply_affine_warp_rgba`); export
+/// crops the integer rect above and pads black back, so the
+/// kept geometry matches but the cleared border is opaque
+/// black (the export border precedent). The rounded integer
+/// rect can differ from preview's pixel-centre kept range by
+/// <= 1 px per edge (pinned by the tests).
 ///
 /// Derivation (continuous coordinates, centre `c`): scale about
 /// the origin then rotate about the scaled centre gives
@@ -4815,7 +4887,8 @@ fn keyframed_transform_filter_segment(
 /// the bundled ffmpeg (marker centroid within ~0.5 px; a
 /// fractional `tau` quantises to ~1 px through the integer
 /// pad/crop origins -- documented, same class as the
-/// keyframed-transform segment). `None` for an identity or
+/// keyframed-transform segment). `None` for an identity bake
+/// (identity matrix with `crop_fraction >= 1`) or a
 /// (defensively) malformed bake, so unwarped argv stays
 /// byte-identical. Numbers use [`format_chroma_param`]. Pure.
 fn warp_affine_filter_segment(
@@ -4858,6 +4931,27 @@ fn warp_affine_filter_segment(
             format_transform_offset(-baked.centre_dx),
             format_transform_offset(-baked.centre_dy)
         ));
+    }
+    // Crop clear (T2875): `crop_fraction < 1` (preview semantics;
+    // `>= 1` clears nothing, so autoScale/stabilizeOnly argv is
+    // unchanged). Appended after the geometry-restore window
+    // above -- or alone on an identity matrix, which
+    // `is_identity` no longer swallows when a clear is pending.
+    // The padded-back offsets reuse the crop offsets, returning
+    // the kept rect to its centred origin; see the fn docs for
+    // the <= 1 px integer-edge divergence from preview.
+    if baked.crop_fraction < 1.0 && target_width > 0 && target_height > 0 {
+        let cf = baked.crop_fraction;
+        let crop_w = ((f64::from(target_width) * cf).round() as i64)
+            .clamp(1, i64::from(target_width));
+        let crop_h = ((f64::from(target_height) * cf).round() as i64)
+            .clamp(1, i64::from(target_height));
+        let crop_x = ((f64::from(target_width) * (1.0 - cf) / 2.0).round() as i64)
+            .clamp(0, i64::from(target_width) - crop_w);
+        let crop_y = ((f64::from(target_height) * (1.0 - cf) / 2.0).round() as i64)
+            .clamp(0, i64::from(target_height) - crop_h);
+        parts.push(format!("crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"));
+        parts.push(format!("pad={target_width}:{target_height}:{crop_x}:{crop_y}:color=black"));
     }
     if parts.is_empty() {
         None
@@ -5078,7 +5172,11 @@ const MAX_WARP_EXPORT_SEGMENTS_PER_CLIP: usize = 400;
 /// a future plan change. `scale = hypot(a, c)`,
 /// `rotation = atan2(c, a)`, and the centre displacement is
 /// `A*c + t - c` at the `width`x`height` centre the affine was
-/// planned for. Pure.
+/// planned for. `crop_fraction` is copied verbatim from the
+/// affine (T2875 -- `WarpAffine2d::is_finite` already requires
+/// it finite here; the `> 0` well-formedness gate is
+/// [`WarpBakedAffine::malformed_reason`]'s, at validation).
+/// Pure.
 fn warp_affine_to_baked(
     affine: &crate::preview::WarpAffine2d,
     width: u32,
@@ -5108,6 +5206,7 @@ fn warp_affine_to_baked(
         rotation_radians,
         centre_dx,
         centre_dy,
+        crop_fraction: affine.crop_fraction,
     })
 }
 
@@ -5184,8 +5283,10 @@ fn warp_piece_affine(
 /// computed once before the piece loop at `spec.width`/
 /// `spec.height`, baked per piece through
 /// [`warp_piece_affine`] -> `warp_preview_transform_global`,
-/// so every bake's scale/strength is the same constant zoom
-/// (only the per-piece delta varies). A `None`/invalid solve
+/// so every bake carries the same constant crop zoom --
+/// realised in its `scale` for `stabilizeCropAutoScale`, in
+/// its `crop_fraction` for `stabilizeCrop` (T2875; only the
+/// per-piece delta varies). A `None`/invalid solve
 /// falls back per piece to the per-frame
 /// `warp_preview_transform` (see module docs). A midpoint
 /// outside coverage leaves the piece unwarped (`warp` `None`,
@@ -5742,12 +5843,15 @@ fn validate_concat_export_clips(
                 ));
             }
         }
-        // Warp affine (T2775): rendered per input after `scale=`
-        // and grading, beside the transform segment; only a
-        // pending (unsegmented) carrier, a malformed bake, or a
-        // bake combined with a keyframed transform rejects here
-        // (the extractor rejects the combination first; this is
-        // the hand-built-spec guard). An identity bake emits no
+        // Warp affine (T2775/T2875): rendered per input after
+        // `scale=` and grading, beside the transform segment;
+        // only a pending (unsegmented) carrier, a malformed
+        // bake (crop_fraction included), or a bake combined
+        // with a keyframed transform rejects here (the
+        // extractor rejects the combination first; this is
+        // the hand-built-spec guard). An identity bake
+        // (`crop_fraction >= 1`) emits no segment; an identity
+        // matrix with `crop_fraction < 1` emits the crop-clear
         // segment.
         if let Some(warp) = &clip.warp {
             match warp {
@@ -5763,11 +5867,12 @@ fn validate_concat_export_clips(
                         return Err(format!(
                             "clips[{index}].warp: {reason} \
                              (got scale={}, rotation={}, centre_dx={}, \
-                             centre_dy={})",
+                             centre_dy={}, crop_fraction={})",
                             baked.scale,
                             baked.rotation_radians,
                             baked.centre_dx,
-                            baked.centre_dy
+                            baked.centre_dy,
+                            baked.crop_fraction
                         ));
                     }
                     if clip.transform.is_some() {
@@ -5811,10 +5916,13 @@ fn validate_concat_export_clips(
 /// `chroma_key_filter_segment`), so the matte is keyed at source
 /// resolution instead of being resampled by the canvas scale;
 /// absent/disabled keys splice nothing.
-/// The spec's warp affine (T2775, see [`ExportClipSpec::warp`])
-/// and keyframed-transform snapshot splice after `scale=` and
-/// grading (mutually exclusively), warp last; absent/identity
-/// bakes splice nothing.
+/// The spec's warp affine (T2775, crop clear T2875, see
+/// [`ExportClipSpec::warp`]) and keyframed-transform snapshot
+/// splice after `scale=` and grading (mutually exclusively),
+/// warp last; absent bakes and identity bakes
+/// (`crop_fraction >= 1`) splice nothing, while an identity
+/// matrix with `crop_fraction < 1` splices only the centred
+/// crop + pad-back-black segment.
 /// The spec's static masks (T2641, see [`ExportClipSpec::masks`])
 /// splice AFTER `scale=` (and after the xfade normalisation and
 /// grading): `mask_input_index` names the clip's rawvideo matte
@@ -5916,12 +6024,14 @@ fn concat_export_clip_chain(
         }
         None => String::new(),
     };
-    // Warp affine (T2775): same splice point as the transform
-    // segment (after `scale=` and grading, before the label /
-    // matte splice); validation makes it mutually exclusive with
-    // a transform snapshot, so at most one of the two splices.
-    // Absent/identity bakes splice nothing, keeping legacy argv
-    // byte-identical.
+    // Warp affine (T2775/T2875): same splice point as the
+    // transform segment (after `scale=` and grading, before the
+    // label / matte splice); validation makes it mutually
+    // exclusive with a transform snapshot, so at most one of
+    // the two splices. Absent bakes and identity bakes
+    // (`crop_fraction >= 1`) splice nothing, keeping legacy
+    // argv byte-identical; an identity matrix with
+    // `crop_fraction < 1` splices the crop-clear segment.
     let warp_chain = match &clip.warp {
         Some(WarpExport::Baked(baked)) => {
             match warp_affine_filter_segment(baked, target_width, target_height) {
@@ -6089,12 +6199,14 @@ fn overlay_export_clip_chain(
         }
         None => String::new(),
     };
-    // Warp affine (T2775): same splice point as the transform
-    // segment (after scale/grading, before the matte and the
-    // trailing `format=yuva420p`); mutually exclusive with a
-    // transform snapshot by validation. Borders are black and
-    // opaque here (the T2677 overlay precedent -- see the module
-    // docs). Absent/identity bakes splice nothing.
+    // Warp affine (T2775/T2875): same splice point as the
+    // transform segment (after scale/grading, before the matte
+    // and the trailing `format=yuva420p`); mutually exclusive
+    // with a transform snapshot by validation. Borders are
+    // black and opaque here (the T2677 overlay precedent --
+    // see the module docs; the crop-clear pad-back is black
+    // too). Absent bakes and identity bakes
+    // (`crop_fraction >= 1`) splice nothing.
     let warp_chain = match &clip.warp {
         Some(WarpExport::Baked(baked)) => {
             match warp_affine_filter_segment(baked, target_width, target_height) {
@@ -25151,7 +25263,9 @@ mod tests {
         );
     }
 
-    /// Hand-built baked warp affine for builder tests (T2775).
+    /// Hand-built baked warp affine for builder tests (T2775):
+    /// the pre-T2875 shape, `crop_fraction = 1.0` (no clear), so
+    /// argv built from these stays byte-identical to legacy.
     fn export_test_warp_baked(
         centre_dx: f64,
         centre_dy: f64,
@@ -25163,6 +25277,7 @@ mod tests {
             rotation_radians,
             centre_dx,
             centre_dy,
+            crop_fraction: 1.0,
         })
     }
 
@@ -25218,11 +25333,15 @@ mod tests {
 
     #[test]
     fn warp_affine_filter_segment_goldens() {
+        // Every bake here carries `crop_fraction = 1.0` (no
+        // clear, T2875), so these goldens are the pre-T2875
+        // byte-identical segments.
         let baked = |centre_dx: f64, centre_dy: f64, scale: f64, rot: f64| WarpBakedAffine {
             scale,
             rotation_radians: rot,
             centre_dx,
             centre_dy,
+            crop_fraction: 1.0,
         };
         // Identity emits no segment (byte-identical legacy argv).
         assert_eq!(warp_affine_filter_segment(&baked(0.0, 0.0, 1.0, 0.0), 1280, 720), None);
@@ -25268,6 +25387,114 @@ mod tests {
     }
 
     #[test]
+    fn warp_affine_filter_segment_crop_fraction_goldens_and_malformed() {
+        // T2875 crop clear: `crop_fraction < 1` appends the
+        // centred integer crop + pad-back-black after the
+        // geometry-restore window. Rect formula (pinned here):
+        // `crop=round(W*c):round(H*c):round(W*(1-c)/2):round(H*(1-c)/2)`,
+        // pad back to `W:H` at the same offsets.
+        let baked_cf = |centre_dx: f64, centre_dy: f64, scale: f64, rot: f64, cf: f64| {
+            WarpBakedAffine {
+                scale,
+                rotation_radians: rot,
+                centre_dx,
+                centre_dy,
+                crop_fraction: cf,
+            }
+        };
+        // Identity matrix + cf=0.5: NOT identity, and the early
+        // return must not swallow it -- the crop segment alone
+        // is emitted (640x360 at 320,180 on a 1280x720 target).
+        let identity_crop = baked_cf(0.0, 0.0, 1.0, 0.0, 0.5);
+        assert!(!identity_crop.is_identity(), "{identity_crop:?}");
+        assert_eq!(
+            warp_affine_filter_segment(&identity_crop, 1280, 720).as_deref(),
+            Some("crop=640:360:320:180,pad=1280:720:320:180:color=black")
+        );
+        // Non-identity matrix: the cf crop appends AFTER the
+        // existing geometry-restore pad/crop window, verbatim.
+        assert_eq!(
+            warp_affine_filter_segment(&baked_cf(20.0, -10.0, 1.0, 0.0, 0.5), 1280, 720)
+                .as_deref(),
+            Some(
+                "pad=w='max(in_w,1280)+42':h='max(in_h,720)+22':x='(out_w-in_w)/2':\
+                 y='(out_h-in_h)/2':color=black,crop=1280:720:\
+                 x='(in_w-1280)/2-20':y='(in_h-720)/2+10',\
+                 crop=640:360:320:180,pad=1280:720:320:180:color=black"
+            )
+        );
+        // Integer-edge rule (pinned): cf=63/64 on 1280x720 crops
+        // `round(1280*63/64)=1260` by `round(720*63/64)=709` at
+        // `round(1280*(1/64)/2)=10`, `round(720*(1/64)/2)=6`.
+        // Preview's pixel-centre rule keeps columns 10..=1269
+        // (1260 px, exact here) but rows 6..=713 (708 px: centres
+        // in [5.625, 714.375]); the rounded rect keeps rows
+        // 6..=714 (709 px) -- the documented <= 1 px per-edge
+        // divergence of the integer spelling from preview.
+        assert_eq!(
+            warp_affine_filter_segment(&baked_cf(0.0, 0.0, 1.0, 0.0, 63.0 / 64.0), 1280, 720)
+                .as_deref(),
+            Some("crop=1260:709:10:6,pad=1280:720:10:6:color=black")
+        );
+        // cf >= 1 clears nothing (preview semantics): identity
+        // at cf=1 and at cf>1 both emit no segment.
+        assert!(baked_cf(0.0, 0.0, 1.0, 0.0, 1.0).is_identity());
+        assert_eq!(
+            warp_affine_filter_segment(&baked_cf(0.0, 0.0, 1.0, 0.0, 1.0), 1280, 720),
+            None
+        );
+        assert!(baked_cf(0.0, 0.0, 1.0, 0.0, 1.5).is_identity());
+        assert_eq!(
+            warp_affine_filter_segment(&baked_cf(0.0, 0.0, 1.0, 0.0, 1.5), 1280, 720),
+            None
+        );
+        // `warp_affine_to_baked` copies `crop_fraction` verbatim
+        // (identity matrix, cf=0.8, on a 200x100 picture).
+        let copied = warp_affine_to_baked(
+            &crate::preview::WarpAffine2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+                crop_fraction: 0.8,
+            },
+            200,
+            100,
+        )
+        .expect("identity-matrix affine decomposes");
+        assert_eq!(copied.crop_fraction, 0.8, "{copied:?}");
+        assert!(!copied.is_identity(), "{copied:?}");
+        assert_eq!(
+            warp_affine_filter_segment(&copied, 200, 100).as_deref(),
+            Some("crop=160:80:20:10,pad=200:100:20:10:color=black")
+        );
+        // Malformed cf (zero / negative / NaN / infinite -- the
+        // finite-and-positive gate) rejects by name in the
+        // builder, and the segment fn defensively emits nothing.
+        for bad_cf in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+            let baked = baked_cf(0.0, 0.0, 1.0, 0.0, bad_cf);
+            assert_eq!(
+                baked.malformed_reason(),
+                Some("crop_fraction must be finite and positive"),
+                "{baked:?}"
+            );
+            assert_eq!(warp_affine_filter_segment(&baked, 1280, 720), None);
+            let mut spec = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+            spec.warp = Some(WarpExport::Baked(baked));
+            let err = build_concat_export_args(&[spec], Path::new("joined.mp4"))
+                .expect_err("malformed crop_fraction must reject in the builder");
+            assert!(
+                err.contains("clips[0].warp")
+                    && err.contains("crop_fraction must be finite and positive")
+                    && err.contains("crop_fraction="),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn warp_affine_to_baked_decomposes_similarity_only() {
         // s=2, theta=0.5, tau=(10,-5) about the (100, 50) centre of
         // a 200x100 picture, in the plan's forward-affine spelling.
@@ -25286,6 +25513,7 @@ mod tests {
             d,
             tx: cx + 10.0 - (a * cx + b * cy),
             ty: cy - 5.0 - (c * cx + d * cy),
+            crop_fraction: 1.0,
         };
         let baked = warp_affine_to_baked(&affine, 200, 100).expect("similarity decomposes");
         for (got, want, name) in [
@@ -25518,6 +25746,9 @@ mod tests {
             assert!(baked.scale > 1.0, "zoom-inclusive bake: {baked:?}");
             assert_eq!(baked.centre_dy, 0.0, "{baked:?}");
             assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
+            // T2875: autoScale realises the zoom in the matrix
+            // `scale` above and carries no crop clear.
+            assert_eq!(baked.crop_fraction, 1.0, "{baked:?}");
         }
         assert!(video[3].warp.is_none() && video[3].stabilization.is_none());
         // The builder renders the merged -10 piece's
@@ -25536,6 +25767,112 @@ mod tests {
         ] {
             assert!(graph.contains(needle), "{needle} in {graph}");
         }
+        // T2875: with `crop_fraction = 1` no crop-clear segment
+        // is appended (the rect below is stabilizeCrop's), and
+        // argv is byte-identical to hand-built specs carrying
+        // the pre-T2875 (T2835) zoom-inclusive bakes verbatim.
+        assert!(!graph.contains("crop=1260:709:10:6"), "{graph}");
+        let mut legacy = video.clone();
+        for (piece, &(_, _, _, centre_dx, scale)) in legacy[..3].iter_mut().zip(expected.iter()) {
+            piece.warp = Some(export_test_warp_baked(centre_dx, 0.0, scale, 0.0));
+        }
+        assert_eq!(
+            args,
+            build_concat_export_args(&legacy, Path::new("joined.mp4"))
+                .expect("legacy-bake specs build"),
+            "autoScale argv byte-identical to T2835 goldens at crop_fraction = 1"
+        );
+    }
+
+    #[test]
+    fn export_specs_warp_stabilize_crop_carries_crop_fraction_to_builder() {
+        // `stabilizeCrop` golden (T2875 cropFraction clear):
+        // same fixture as the autoScale golden above (analysis
+        // == canvas 1280x720, cropLessSmoothMore 50 -> budget
+        // 1.275, integer-frame deltas [+10, 0, -10, -10, -10]),
+        // so the global solve is the same constant pair:
+        // strength 1, zoom 640/630 = 64/63 (inside budget).
+        // The framing split (web `withCrop`, preview T2875) then
+        // differs: autoScale folds the zoom into the matrix
+        // (previous test); `stabilizeCrop` keeps the matrix at
+        // zoom 1 -- per-piece centre_dx is the strength-scaled
+        // delta UNMAGNIFIED (+5/-5/-10 at the piece midpoints,
+        // exactly the stabilizeOnly values) -- and carries
+        // `crop_fraction = 1/zoom = 630/640 = 63/64` on every
+        // bake. The builder renders that as the centred integer
+        // crop rect `round(1280*63/64)=1260` by
+        // `round(720*63/64)=709` at offsets
+        // `round(1280*(1/64)/2)=10`, `round(720*(1/64)/2)=6`,
+        // padded back black to 1280x720 (rows diverge from
+        // preview's pixel-centre kept range by 1 px -- see
+        // `warp_affine_filter_segment_crop_fraction_goldens_and_malformed`).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "position",
+                "off",
+                "stabilizeCrop",
+                true,
+                export_test_warp_analysis(2.0, 0.5, 1280.0, 720.0, &[0.0, 10.0, 10.0, 0.0, 0.0]),
+            ),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("stabilizeCrop warp clip extracts segmented (T2875)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        let expected: [(f64, f64, f64, f64); 3] = [
+            (0.5, 1.0, 0.0, 5.0),
+            (1.0, 1.5, 0.5, -5.0),
+            (1.5, 3.0, 1.0, -10.0),
+        ];
+        for (piece, &(in_sec, out_sec, timeline_start, centre_dx)) in
+            video[..3].iter().zip(expected.iter())
+        {
+            assert_eq!(
+                (piece.in_sec, piece.out_sec, piece.timeline_start),
+                (in_sec, out_sec, timeline_start),
+                "{piece:?}"
+            );
+            assert!(
+                piece.stabilization.is_none(),
+                "warp supersedes legacy vidstab: {piece:?}"
+            );
+            let baked = match &piece.warp {
+                Some(WarpExport::Baked(baked)) => baked,
+                other => panic!("piece carries a baked warp: {other:?}"),
+            };
+            assert!((baked.centre_dx - centre_dx).abs() < 1e-9, "{baked:?}");
+            assert_eq!(baked.centre_dy, 0.0, "{baked:?}");
+            assert_eq!(baked.scale, 1.0, "zoom-1 matrix bake: {baked:?}");
+            assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
+            assert!(
+                (baked.crop_fraction - 630.0 / 640.0).abs() < 1e-12,
+                "crop_fraction = 1/zoom: {baked:?}"
+            );
+            assert!(!baked.is_identity(), "{baked:?}");
+        }
+        assert!(video[3].warp.is_none() && video[3].stabilization.is_none());
+        // The builder carries cf on every warped piece: the
+        // crop-clear rect follows each geometry-restore window
+        // (first piece shown verbatim), three times in all, and
+        // no zoom scale segment appears (zoom lives in cf).
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("stabilizeCrop warp specs build");
+        let graph = str_args(&args).join(" ");
+        for needle in [
+            "crop=1280:720:x='(in_w-1280)/2-5':y='(in_h-720)/2+0',\
+             crop=1260:709:10:6,pad=1280:720:10:6:color=black",
+            "crop=1280:720:x='(in_w-1280)/2+10':y='(in_h-720)/2+0',\
+             crop=1260:709:10:6,pad=1280:720:10:6:color=black",
+        ] {
+            assert!(graph.contains(needle), "{needle} in {graph}");
+        }
+        assert_eq!(
+            graph.matches("crop=1260:709:10:6,pad=1280:720:10:6:color=black").count(),
+            3,
+            "{graph}"
+        );
+        assert!(!graph.contains("scale=iw*1.015873"), "{graph}");
     }
 
     #[test]
