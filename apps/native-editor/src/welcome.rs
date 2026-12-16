@@ -2842,6 +2842,7 @@ impl std::fmt::Debug for WelcomeState {
             .field("projects_dir", &self.projects_dir)
             .field("selected", &self.selected)
             .field("templates_state", &self.templates_state)
+            .field("templates_query", &self.templates_query)
             .field("template_validation_error", &self.template_validation_error)
             .field("recovery", &self.recovery)
             .field("pending_recovery_accept", &self.pending_recovery_accept)
@@ -2908,6 +2909,7 @@ impl WelcomeState {
             projects_dir: dir.into(),
             selected: None,
             templates_state: TemplatesState::new(),
+            templates_query: String::new(),
             template_validation_error: None,
             recovery: RecoveryPrompt::None,
             pending_recovery_accept: None,
@@ -3090,6 +3092,21 @@ impl WelcomeState {
     /// whenever nothing is pinned.
     pub fn visible_recents(&self) -> Vec<RecentProject> {
         filter_recents(&self.recent, &self.recents_query)
+    }
+
+    /// The built-in template summaries matching BOTH the active
+    /// gallery pill ([`Self::templates_state`]) and
+    /// [`Self::templates_query`] (see [`filter_template_summaries`]
+    /// for the match rules; T2942). The full catalogue stays in
+    /// `templates::BUILTIN_TEMPLATES` — this is the view-only
+    /// filtered projection the welcome panel renders (and, when
+    /// empty, replaces with [`no_matching_templates_text`]).
+    pub fn visible_template_summaries(&self) -> Vec<templates::TemplateSummary> {
+        filter_template_summaries(
+            &templates::summaries_for(templates::BUILTIN_TEMPLATES),
+            &self.templates_query,
+            self.templates_state.filter,
+        )
     }
 
     /// Indices into [`Self::recent`] of the [`Self::visible_recents`]
@@ -3504,10 +3521,14 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// fresh sidecars, with the sidecar path), or the placeholder box
 /// when it returns `None`. The loader is called once per recent
 /// project per frame and must cache textures by path itself (see
-/// [`ThumbTextureLoader`]). Below the format cards, the templates
-/// gallery ([`templates::show_templates_gallery`], driven by
-/// [`WelcomeState::templates_state`]) returns
-/// [`WelcomeAction::UseTemplate`] when a template is picked; the
+/// [`ThumbTextureLoader`]). Below the format cards, a search field
+/// bound to [`WelcomeState::templates_query`] (T2942) sits above
+/// the templates gallery
+/// ([`templates::show_templates_gallery_with_search`], driven by
+/// [`WelcomeState::templates_state`] and the same query string),
+/// which returns [`WelcomeAction::UseTemplate`] when a template is
+/// picked; an empty pill+search result paints
+/// [`no_matching_templates_text`] instead of the cards. The
 /// gallery renders in its own both-axis `ScrollArea` viewport
 /// (T2202, height-capped to leave room for the recents section),
 /// so cards past the window's edges stay scrollable-reachable
@@ -3614,11 +3635,20 @@ pub fn show_welcome_with_thumb_loader(
     // back afterwards, like the deferred refresh/selection below.
     let mut templates_state = state.templates_state;
 
+    // The templates search field (T2942) likewise runs on a copy
+    // of `state.templates_query` inside the layout closure — both
+    // the welcome field above the gallery and the gallery's own
+    // search row bind this one string — stored back (capped, and
+    // cleared if its Clear button was clicked) afterwards, like
+    // the pill filter above.
+    let mut templates_query = state.templates_query.clone();
+
     let mut action = WelcomeAction::None;
     let mut clicked_row: Option<usize> = None;
     let mut open_path: Option<PathBuf> = None;
     let mut refresh_requested = false;
     let mut clear_recents_query_requested = false;
+    let mut clear_templates_query_requested = false;
     let mut remove_path: Option<PathBuf> = None;
     let mut pin_toggle_path: Option<PathBuf> = None;
     let mut recovery_accept_requested = false;
@@ -3905,6 +3935,41 @@ pub fn show_welcome_with_thumb_loader(
                 // cap therefore no longer reads the inner
                 // `ui.available_height()` (see below).
                 ui.add_space(24.0);
+                // Templates search (T2942, T2903 S6(a)): a field
+                // above the gallery viewport (so it stays put while
+                // the gallery itself scrolls), bound to the same
+                // copied `templates_query` the gallery search below
+                // binds. Label/hint mirror the media pool's Search
+                // row (`media_pool.rs`: "Search:" / "Filter by
+                // name") and the recents field; the Clear button
+                // beside it (shown only for a non-blank query, see
+                // `show_templates_clear`) mirrors the recents T2449
+                // Clear — itself the media pool T2231 pattern — and
+                // is deferred like Refresh (`templates_query` is
+                // cleared after the layout closure). The filtered
+                // projection decides this frame's gallery paint: an
+                // empty result paints the honest no-match line (plus
+                // the pill row, so the user can switch pill without
+                // clearing the search) inside the viewport below
+                // instead of the cards.
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut templates_query)
+                            .hint_text(TEMPLATES_SEARCH_HINT_TEXT)
+                            .desired_width(240.0),
+                    );
+                    if show_templates_clear(&templates_query) && ui.button("Clear").clicked() {
+                        clear_templates_query_requested = true;
+                    }
+                });
+                ui.add_space(6.0);
+                let templates_search_empty = filter_template_summaries(
+                    &templates::summaries_for(templates::BUILTIN_TEMPLATES),
+                    &templates_query,
+                    templates_state.filter,
+                )
+                .is_empty();
                 // T2384 (R1): the reserve below the gallery is measured
                 // from the recents section that actually follows (see the
                 // layout after the `ScrollArea`) instead of the flat
@@ -3952,7 +4017,8 @@ pub fn show_welcome_with_thumb_loader(
                 // shift together) recovers the pre-T2401
                 // `available_height()` the old formula used, so the
                 // reserve + floor semantics are unchanged. No
-                // `templates.rs` change is needed: `show_templates_gallery`
+                // `templates.rs` change is needed: the gallery
+                // (`show_templates_gallery_with_search`, T2942)
                 // takes no height parameter and reads no height (only
                 // the width, for its column count) — this welcome-side
                 // `ScrollArea::both().max_height(..)` is the sole cap.
@@ -3966,7 +4032,68 @@ pub fn show_welcome_with_thumb_loader(
                 let templates_action = egui::ScrollArea::both()
                     .auto_shrink([false, true])
                     .max_height(gallery_cap_height)
-                    .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
+                    .show(ui, |ui| {
+                        if templates_search_empty {
+                            // T2942 empty result (search and/or pill
+                            // filtered everything out): the honest
+                            // line replaces the cards, under the
+                            // same heading/pill chrome the gallery
+                            // paints (mirrored here so switching
+                            // pill stays possible without clearing
+                            // the search; pill clicks mutate the
+                            // copied `templates_state` directly,
+                            // written back after the closure like
+                            // the gallery's own deferred pill change).
+                            ui.heading("Templates");
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                for category in templates::TemplateCategory::ALL_PILLS {
+                                    let label = format!(
+                                        "{} {}",
+                                        category.label(),
+                                        templates::count_for(category)
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            templates_state.filter == category,
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        templates_state.select(category);
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            match no_matching_templates_text(&templates_query) {
+                                Some(text) => {
+                                    ui.label(egui::RichText::new(text).weak());
+                                }
+                                None => {
+                                    ui.label(NO_TEMPLATES_IN_CATEGORY_TEXT);
+                                }
+                            }
+                            templates::TemplatesAction::None
+                        } else {
+                            // Cards under pill + query (T2942): the
+                            // search-aware gallery variant binds the
+                            // same copied `templates_query` as the
+                            // welcome field above (its own in-gallery
+                            // search row therefore duplicates that
+                            // field until a `templates.rs` follow-up
+                            // lets callers hide it — see the module
+                            // docs). Its matcher is a superset of
+                            // `filter_template_summaries` (it also
+                            // searches description/tags), so this
+                            // branch can never paint the gallery's
+                            // own empty label.
+                            templates::show_templates_gallery_with_search(
+                                ui,
+                                &mut templates_state,
+                                &mut templates_query,
+                            )
+                        }
+                    })
                     .inner;
                 let mapped_action = WelcomeAction::from(templates_action);
                 // T2935 gate: a gallery Use now passes T2916's
@@ -4164,6 +4291,15 @@ pub fn show_welcome_with_thumb_loader(
         state.template_validation_error = None;
     }
     state.templates_state = templates_state;
+
+    // Templates search (T2942): store the above-gallery field's
+    // text back (capped verbatim — see `cap_template_search_query`),
+    // applying a deferred Clear first. Independent of the recents
+    // query clear below: `refresh()` touches neither query.
+    if clear_templates_query_requested {
+        templates_query.clear();
+    }
+    state.templates_query = cap_template_search_query(&templates_query);
 
     // Recovery banner (T842): dismiss clears the offer; accept
     // clears it through `accept_recovery` and stashes the returned
@@ -7258,6 +7394,201 @@ mod tests {
         assert_eq!(state.templates_state.filtered_count(), 2);
         // T2935: no template Use has been refused (or attempted).
         assert!(state.template_validation_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- templates search (T2942) --------------------------------------
+
+    fn builtin_summaries() -> Vec<crate::templates::TemplateSummary> {
+        crate::templates::summaries_for(crate::templates::BUILTIN_TEMPLATES)
+    }
+
+    fn filtered_template_ids(
+        summaries: &[crate::templates::TemplateSummary],
+        query: &str,
+        category: crate::templates::TemplateCategory,
+    ) -> Vec<String> {
+        filter_template_summaries(summaries, query, category)
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect()
+    }
+
+    #[test]
+    fn sanitize_and_cap_template_query_trim_lowercase_cap() {
+        // Needle sanitize: trim + lowercase + cap (on sanitized text).
+        assert_eq!(sanitize_template_query("  PhOtO  "), "photo");
+        assert_eq!(sanitize_template_query(""), "");
+        assert_eq!(sanitize_template_query("   \t "), "");
+        let long = "A".repeat(MAX_TEMPLATE_SEARCH_QUERY_CHARS + 40);
+        let sanitized = sanitize_template_query(&long);
+        assert_eq!(sanitized.chars().count(), MAX_TEMPLATE_SEARCH_QUERY_CHARS);
+        assert!(sanitized.chars().all(|c| c == 'a'));
+        // The cap counts chars, not bytes: multi-byte input cuts on
+        // a char boundary and never panics.
+        let wide = "é".repeat(MAX_TEMPLATE_SEARCH_QUERY_CHARS + 5);
+        assert_eq!(
+            sanitize_template_query(&wide).chars().count(),
+            MAX_TEMPLATE_SEARCH_QUERY_CHARS
+        );
+
+        // Stored-field cap: verbatim case/spacing, length only.
+        assert_eq!(cap_template_search_query("  AbC dE "), "  AbC dE ");
+        let capped = cap_template_search_query(&long);
+        assert_eq!(capped.chars().count(), MAX_TEMPLATE_SEARCH_QUERY_CHARS);
+        assert!(capped.chars().all(|c| c == 'A'), "case preserved verbatim");
+    }
+
+    #[test]
+    fn filter_template_summaries_empty_query_matches_all_under_pill() {
+        let summaries = builtin_summaries();
+        let all_ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
+        // Empty/blank query = all, in catalogue order, under All...
+        for query in ["", "   ", "\t"] {
+            assert_eq!(
+                filtered_template_ids(
+                    &summaries,
+                    query,
+                    crate::templates::TemplateCategory::All
+                ),
+                all_ids,
+                "blank query {query:?} returns all"
+            );
+        }
+        // ...and under a pill, blank query = that pill's templates.
+        assert_eq!(
+            filtered_template_ids(
+                &summaries,
+                "",
+                crate::templates::TemplateCategory::TikTok
+            ),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        // An empty source stays empty; results are clones (the
+        // source list is never mutated).
+        assert!(filter_template_summaries(
+            &[],
+            "",
+            crate::templates::TemplateCategory::All
+        )
+        .is_empty());
+        let mut cloned = filter_template_summaries(
+            &summaries,
+            "",
+            crate::templates::TemplateCategory::All,
+        );
+        cloned[0].name = "changed".to_string();
+        assert_ne!(summaries[0].name, "changed", "results are clones");
+    }
+
+    #[test]
+    fn filter_template_summaries_name_id_and_category_substrings() {
+        let summaries = builtin_summaries();
+        let all = crate::templates::TemplateCategory::All;
+        // Name substring, case-insensitive + trimmed.
+        assert_eq!(
+            filtered_template_ids(&summaries, "  QUOTE ", all),
+            ["builtin-quote-card"]
+        );
+        assert_eq!(
+            filtered_template_ids(&summaries, "slideshow", all),
+            ["builtin-slideshow"]
+        );
+        // Id substring (matches no name/category label alphabet soup:
+        // the full id prefix only hits the id field).
+        assert_eq!(
+            filtered_template_ids(&summaries, "builtin-countdown", all),
+            ["builtin-countdown"]
+        );
+        // Category-label substring: both TikTok templates (Product
+        // Promo's name does not contain "tiktok" — its pill label does).
+        assert_eq!(
+            filtered_template_ids(&summaries, "tiktok", all),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+        // "youtube" hits name/id/category of exactly the two YouTube
+        // templates, in catalogue order.
+        assert_eq!(
+            filtered_template_ids(&summaries, "youtube", all),
+            ["builtin-youtube-intro", "builtin-youtube-shorts"]
+        );
+        // No match anywhere -> empty.
+        assert!(filtered_template_ids(&summaries, "no-such-template", all).is_empty());
+    }
+
+    #[test]
+    fn filter_template_summaries_pill_and_search_combined() {
+        let summaries = builtin_summaries();
+        use crate::templates::TemplateCategory;
+        // Pill AND search: "quote" under All (and under its own
+        // Instagram pill) finds the Quote Card; under TikTok it
+        // finds nothing.
+        assert_eq!(
+            filtered_template_ids(&summaries, "quote", TemplateCategory::All),
+            ["builtin-quote-card"]
+        );
+        assert!(filtered_template_ids(&summaries, "quote", TemplateCategory::TikTok).is_empty());
+        assert_eq!(
+            filtered_template_ids(&summaries, "quote", TemplateCategory::Instagram),
+            ["builtin-quote-card"]
+        );
+        // Within a pill the search still narrows: TikTok + "product"
+        // keeps only Product Promo; TikTok + "tiktok" keeps both.
+        assert_eq!(
+            filtered_template_ids(&summaries, "product", TemplateCategory::TikTok),
+            ["builtin-product-promo"]
+        );
+        assert_eq!(
+            filtered_template_ids(&summaries, "tiktok", TemplateCategory::TikTok),
+            ["builtin-tiktok-promo", "builtin-product-promo"]
+        );
+    }
+
+    #[test]
+    fn show_templates_clear_and_no_matching_text_rules() {
+        // Clear mirrors `show_recents_clear`: non-blank-after-trim only.
+        for query in ["", "   ", "\t", " \n "] {
+            assert!(!show_templates_clear(query), "{query:?} hides Clear");
+        }
+        for query in ["quote", " quote ", "a"] {
+            assert!(show_templates_clear(query), "{query:?} shows Clear");
+        }
+        // Honest empty line: trimmed query verbatim inside the
+        // quotes; blank query -> None (the category case, not a
+        // search case).
+        assert_eq!(
+            no_matching_templates_text("  Quote Card "),
+            Some("No templates match \"Quote Card\"".to_string())
+        );
+        assert_eq!(no_matching_templates_text(""), None);
+        assert_eq!(no_matching_templates_text("   "), None);
+    }
+
+    #[test]
+    fn welcome_state_templates_query_defaults_empty_and_filters() {
+        let dir = temp_fixture_dir("templates-query");
+        let mut state = WelcomeState::with_dir(&dir);
+        assert_eq!(state.templates_query, "", "default query is blank");
+        // Blank query + All pill: every built-in summary is visible.
+        assert_eq!(
+            state.visible_template_summaries().len(),
+            crate::templates::BUILTIN_TEMPLATES.len()
+        );
+        // Typed query is stored verbatim; the filter sanitizes it.
+        state.templates_query = "  QUOTE ".to_string();
+        let visible = state.visible_template_summaries();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "builtin-quote-card");
+        // Pill AND search at state level: the TikTok pill hides the
+        // match, leaving the honest empty line for the query.
+        state
+            .templates_state
+            .select(crate::templates::TemplateCategory::TikTok);
+        assert!(state.visible_template_summaries().is_empty());
+        assert_eq!(
+            no_matching_templates_text(&state.templates_query),
+            Some("No templates match \"QUOTE\"".to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

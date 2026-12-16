@@ -35340,6 +35340,13 @@ impl NativeEditorApp {
                     // slider. Captured before any row widget consumes
                     // width: the panel inner width, used for Fit below.
                     let panel_width_px = ui.available_width();
+                    // T2939: consume a Cmd/Ctrl+0 fit latched in
+                    // `handle_app_shortcuts` (before this panel
+                    // existed to measure) — applying it here, ahead
+                    // of the slider readout below, makes the fit
+                    // read back this same frame. No pending latch
+                    // (the common case) touches nothing.
+                    self.apply_pending_timeline_fit(panel_width_px);
                     ui.heading(self.i18n.t("Timeline", &[]));
                     // T2696: zero-sequence creation entry, same row
                     // as the Timeline title/tools (no-op whenever
@@ -35374,14 +35381,16 @@ impl NativeEditorApp {
                         "Timeline zoom (pixels per second) — drag slider or click Fit",
                     );
                     if ui.button("Fit").clicked() {
-                        // `apply_zoom_to_fit` expects the viewport
-                        // width the timeline canvas actually shows.
-                        // That rect is only created by `timeline_ui`
-                        // below (inside its ScrollArea), so at this
-                        // header site approximate it from the panel
-                        // inner width minus the track-header gutter —
-                        // the same subtraction `timeline_ui_readonly`
-                        // uses for its visible width
+                        // `apply_timeline_zoom_to_fit` (T2939: shared
+                        // with the Cmd/Ctrl+0 latch consumed above)
+                        // expects the viewport width the timeline
+                        // canvas actually shows. That rect is only
+                        // created by `timeline_ui` below (inside its
+                        // ScrollArea), so at this header site
+                        // approximate it from the panel inner width
+                        // minus the track-header gutter — the same
+                        // subtraction `timeline_ui_readonly` uses for
+                        // its visible width
                         // (`available_width - TRACK_HEADER_WIDTH`).
                         // Padding 0: the gutter is already excluded.
                         // Guarded so an empty duration / too-narrow
@@ -35391,21 +35400,7 @@ impl NativeEditorApp {
                         // `timeline_view` after this panel (below).
                         let viewport_width_px =
                             (panel_width_px - timeline::TRACK_HEADER_WIDTH).max(0.0) as f64;
-                        let duration_sec = f64::from(timeline::effective_duration_sec(
-                            self.timeline.duration_sec,
-                            &self.timeline_clips,
-                        ));
-                        if duration_sec.is_finite()
-                            && duration_sec > 0.0
-                            && viewport_width_px > 0.0
-                        {
-                            timeline::apply_zoom_to_fit(
-                                &mut self.timeline,
-                                duration_sec,
-                                viewport_width_px,
-                                0.0,
-                            );
-                        }
+                        self.apply_timeline_zoom_to_fit(viewport_width_px);
                     }
                     // T2288: painted Select/Blade tool buttons (web
                     // parity; the widget paints none itself — see
@@ -60781,6 +60776,28 @@ mod tests {
             Some(AppShortcut::Paste),
             "platform command (Cmd on macOS) counts like Ctrl"
         );
+        // T2939 (T2888 audit slices 8/10): web `cmd+0` fit and
+        // `cmd+i` import, plain (Shift rejected) in either command
+        // form. Plain `I` is `None` here — it stays the playhead
+        // loop-in mark (`playhead_key_action_for`, exact-plain rule).
+        assert_eq!(
+            app_shortcut_for(egui::Key::Num0, ctrl),
+            Some(AppShortcut::FitTimeline)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::Num0, command),
+            Some(AppShortcut::FitTimeline),
+            "platform command (Cmd on macOS) counts like Ctrl"
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::I, ctrl),
+            Some(AppShortcut::ImportMedia)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::I, command),
+            Some(AppShortcut::ImportMedia),
+            "platform command (Cmd on macOS) counts like Ctrl"
+        );
 
         // Exactness: bare keys and Alt combos never match, and Shift
         // does not leak into the plain Open/Export/Y chords (nor the
@@ -60803,6 +60820,15 @@ mod tests {
         assert_eq!(app_shortcut_for(egui::Key::X, Modifiers::NONE), None);
         assert_eq!(app_shortcut_for(egui::Key::C, ctrl_alt), None);
         assert_eq!(app_shortcut_for(egui::Key::V, ctrl_alt), None);
+        // T2939 exactness: Shift must not leak into the plain
+        // Fit/Import chords, bare `0`/`I` never match here, and
+        // Alt disqualifies like every other chord.
+        assert_eq!(app_shortcut_for(egui::Key::Num0, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::Num0, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::Num0, ctrl_alt), None);
+        assert_eq!(app_shortcut_for(egui::Key::I, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::I, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::I, ctrl_alt), None);
     }
 
     #[test]
@@ -60956,6 +60982,145 @@ mod tests {
             app.status_line,
             "Choose a format or open a recent project."
         );
+    }
+
+    #[test]
+    fn app_shortcut_fit_chord_latches_and_applies_at_header() {
+        // T2939 dispatch (headless poll pattern, mirroring
+        // `app_shortcut_chords_drive_undo_redo_and_export`): on the
+        // editor screen Ctrl+0 only latches `pending_timeline_fit`
+        // (no canvas width exists at handler time); consuming the
+        // latch at the timeline header width applies
+        // `timeline::apply_zoom_to_fit` (10s over 1000px -> 100px/s,
+        // scroll reset, `timeline_view` mirrored). The Ctrl+I
+        // editor path opens a blocking native picker, so it is
+        // deliberately not injected here (the Save/Open precedent
+        // above); its welcome-screen no-op plus the classifier
+        // table pin the guard, and the picker body is the Media
+        // Pool button's own `import_via_dialog` entry.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn key_event(key: egui::Key, modifiers: Modifiers) -> Event {
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+
+        fn press(ctx: &egui::Context, app: &mut NativeEditorApp, event: Event) {
+            // Release-before-press, as in the undo/redo test above:
+            // egui rewrites a press of an already-down key to a
+            // repeat, which `handle_app_shortcuts` ignores.
+            let mut events = Vec::new();
+            if let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = &event
+            {
+                events.push(Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: *modifiers,
+                });
+            }
+            events.push(event);
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            app.handle_app_shortcuts(ctx);
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Disjointness: Ctrl+I is the import chord only; plain `I`
+        // stays the playhead loop-in mark, and `0` is no multicam
+        // angle digit (plain 1-9 there) nor a playhead key.
+        assert_eq!(app_shortcut_for(egui::Key::I, ctrl), Some(AppShortcut::ImportMedia));
+        assert_eq!(
+            playhead_key_action_for(egui::Key::I, ctrl, false),
+            None,
+            "modified I never classifies as the playhead mark"
+        );
+        assert_eq!(
+            playhead_key_action_for(egui::Key::I, Modifiers::NONE, false),
+            Some(PlayheadKeyAction::MarkLoopIn)
+        );
+        assert_eq!(multicam_angle_index_for_key(egui::Key::Num0), None);
+
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.screen = welcome::AppScreen::Editor;
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            10.0,
+            "clip",
+            egui::Color32::RED,
+        ));
+        app.timeline.px_per_sec = 500.0;
+        app.timeline.scroll_x_px = 123.0;
+        app.timeline_view.px_per_sec = 500.0;
+
+        // Ctrl+0 latches only: zoom/scroll untouched until the
+        // header-width consume (the production call site).
+        press(&ctx, &mut app, key_event(egui::Key::Num0, ctrl));
+        assert!(app.pending_timeline_fit, "fit request latched");
+        assert_eq!(app.timeline.px_per_sec, 500.0, "no fit before a width exists");
+        assert_eq!(app.timeline.scroll_x_px, 123.0);
+
+        // Consume at a 1000px viewport (panel width = gutter + 1000):
+        // 10s fits at exactly 100px/s, scroll resets via
+        // `apply_zoom_to_fit`, and `timeline_view` mirrors.
+        let panel_width = timeline::TRACK_HEADER_WIDTH + 1000.0;
+        assert!(app.apply_pending_timeline_fit(panel_width));
+        assert!(!app.pending_timeline_fit, "latch consumed");
+        assert_eq!(app.timeline.px_per_sec, 100.0);
+        assert_eq!(app.timeline.scroll_x_px, 0.0);
+        assert_eq!(app.timeline.pending_scroll_x_px, Some(0.0));
+        assert_eq!(app.timeline_view.px_per_sec, 100.0);
+
+        // A second consume with no latch is a no-op.
+        assert!(!app.apply_pending_timeline_fit(panel_width));
+        assert_eq!(app.timeline.px_per_sec, 100.0);
+
+        // Empty timeline: the press consumes but the guarded fit
+        // no-ops (no reset-to-default fallback), exactly like the
+        // header Fit button on an empty timeline.
+        let mut empty = NativeEditorApp::blank(settings::Settings::default());
+        empty.screen = welcome::AppScreen::Editor;
+        empty.timeline.px_per_sec = 500.0;
+        empty.pending_timeline_fit = true;
+        assert!(empty.apply_pending_timeline_fit(panel_width));
+        assert!(!empty.pending_timeline_fit);
+        assert_eq!(empty.timeline.px_per_sec, 500.0, "guarded no-op, zoom kept");
+
+        // Editor-only guard (web mounts the hook in the editor
+        // only): on Welcome, Ctrl+0 latches nothing and Ctrl+I
+        // neither opens the pool nor touches its items (and, in
+        // particular, never reaches the blocking picker).
+        app.screen = welcome::AppScreen::Welcome;
+        app.pool_open = false;
+        let pool_before = app.media_pool.len();
+        press(&ctx, &mut app, key_event(egui::Key::Num0, ctrl));
+        assert!(!app.pending_timeline_fit, "no fit latch on Welcome");
+        press(&ctx, &mut app, key_event(egui::Key::I, ctrl));
+        assert!(!app.pool_open, "import did not open the pool on Welcome");
+        assert_eq!(app.media_pool.len(), pool_before);
     }
 
     #[test]

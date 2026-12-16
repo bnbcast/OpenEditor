@@ -3455,10 +3455,14 @@ mod tests {
 
     #[test]
     fn compute_offsets_audio_normalises_earliest_to_zero() {
-        let mut b = AngleSyncInput::new("b");
-        b.audio_offset = Some(-2.0);
-        let mut c = AngleSyncInput::new("c");
-        c.audio_offset = Some(1.0);
+        let b = AngleSyncInput {
+            audio_offset: Some(-2.0),
+            ..AngleSyncInput::new("b")
+        };
+        let c = AngleSyncInput {
+            audio_offset: Some(1.0),
+            ..AngleSyncInput::new("c")
+        };
         let result = compute_angle_offsets(
             MulticamSyncMethod::Audio,
             &[AngleSyncInput::new("a"), b, c],
@@ -3471,28 +3475,40 @@ mod tests {
 
     #[test]
     fn compute_offsets_timecode_in_points_markers() {
-        let mut a = AngleSyncInput::new("a");
-        a.timecode = Some(3600.0);
-        let mut b = AngleSyncInput::new("b");
-        b.timecode = Some(3602.5);
+        let a = AngleSyncInput {
+            timecode: Some(3600.0),
+            ..AngleSyncInput::new("a")
+        };
+        let b = AngleSyncInput {
+            timecode: Some(3602.5),
+            ..AngleSyncInput::new("b")
+        };
         assert_eq!(
             offsets(&compute_angle_offsets(MulticamSyncMethod::Timecode, &[a, b]).unwrap()),
             vec![0.0, 2.5]
         );
 
-        let mut a = AngleSyncInput::new("a");
-        a.in_point = Some(1.0);
-        let mut b = AngleSyncInput::new("b");
-        b.in_point = Some(4.0);
+        let a = AngleSyncInput {
+            in_point: Some(1.0),
+            ..AngleSyncInput::new("a")
+        };
+        let b = AngleSyncInput {
+            in_point: Some(4.0),
+            ..AngleSyncInput::new("b")
+        };
         assert_eq!(
             offsets(&compute_angle_offsets(MulticamSyncMethod::InPoints, &[a, b]).unwrap()),
             vec![3.0, 0.0]
         );
 
-        let mut a = AngleSyncInput::new("a");
-        a.marker = Some(5.0);
-        let mut b = AngleSyncInput::new("b");
-        b.marker = Some(2.0);
+        let a = AngleSyncInput {
+            marker: Some(5.0),
+            ..AngleSyncInput::new("a")
+        };
+        let b = AngleSyncInput {
+            marker: Some(2.0),
+            ..AngleSyncInput::new("b")
+        };
         assert_eq!(
             offsets(&compute_angle_offsets(MulticamSyncMethod::Markers, &[a, b]).unwrap()),
             vec![0.0, 3.0]
@@ -3501,8 +3517,10 @@ mod tests {
 
     #[test]
     fn compute_offsets_explains_missing_evidence() {
-        let mut a = AngleSyncInput::new("a");
-        a.timecode = Some(1.0);
+        let a = AngleSyncInput {
+            timecode: Some(1.0),
+            ..AngleSyncInput::new("a")
+        };
         let result = compute_angle_offsets(
             MulticamSyncMethod::Timecode,
             &[a, AngleSyncInput::new("b")],
@@ -3511,8 +3529,10 @@ mod tests {
             result.unwrap_err(),
             "Angle 2 has no start timecode.".to_string()
         );
-        let mut b = AngleSyncInput::new("b");
-        b.marker = Some(1.0);
+        let b = AngleSyncInput {
+            marker: Some(1.0),
+            ..AngleSyncInput::new("b")
+        };
         assert!(compute_angle_offsets(
             MulticamSyncMethod::Markers,
             &[AngleSyncInput::new("a"), b],
@@ -3556,8 +3576,10 @@ mod tests {
     fn switch_moves_clip_to_same_shared_moment_on_another_angle() {
         let sources = vec![take1()];
         // Placed on cam1 at timeline 2: in-point is shared 1.5.
-        let mut clip = tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 2.0);
-        clip.duration = 18.5;
+        let mut clip = PlainClip {
+            duration: 18.5,
+            ..tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 2.0)
+        };
         let duration_before = clip.duration;
         assert!(switch_clip_to_angle(&mut clip, &sources, "a3").unwrap());
         assert_eq!(clip.media_id, "cam3");
@@ -3598,15 +3620,19 @@ mod tests {
         );
         assert_eq!(clip.in_point, 1.5);
 
-        let mut locked = tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0);
-        locked.track_locked = true;
+        let mut locked = PlainClip {
+            track_locked: true,
+            ..tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)
+        };
         assert_eq!(
             switch_clip_to_angle(&mut locked, &[take1()], "a2").unwrap_err(),
             "Unlock the track before switching its angle.".to_string()
         );
 
-        let mut plain = tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0);
-        plain.metadata = None;
+        let mut plain = PlainClip {
+            metadata: None,
+            ..tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)
+        };
         assert_eq!(
             switch_clip_to_angle(&mut plain, &[take1()], "a2").unwrap_err(),
             "That clip is not a multicam clip.".to_string()
@@ -3717,10 +3743,12 @@ mod tests {
         assert_eq!(switch_angle_media(1.5, 20.0, from.offset, to).unwrap(), expected);
         // The legacy signature's target-drift half agrees exactly
         // with the both-angles fn when the source is drift-free.
-        let mut drifted_to = to.clone();
-        drifted_to.duration = 4000.0;
-        drifted_to.drift_intercept_seconds = -0.1;
-        drifted_to.drift_seconds_per_second = -0.00005;
+        let drifted_to = MulticamAngle {
+            duration: 4000.0,
+            drift_intercept_seconds: -0.1,
+            drift_seconds_per_second: -0.00005,
+            ..to.clone()
+        };
         assert_eq!(
             switch_angle_media(1000.0, 1018.5, from.offset, &drifted_to).unwrap(),
             switch_angle_media_drift_aware(1000.0, 1018.5, from, &drifted_to).unwrap()
@@ -3877,10 +3905,14 @@ mod tests {
     #[test]
     fn clip_at_time_topmost_track_wins_and_shared_time() {
         let sources = vec![take1()];
-        let mut lower = tagged_clip("lower", "cam1", "a1", 1.5, 11.5, 0.0);
-        lower.track_index = 1;
-        let mut upper = tagged_clip("upper", "cam2", "a2", 0.0, 10.0, 0.0);
-        upper.track_index = 0;
+        let lower = PlainClip {
+            track_index: 1,
+            ..tagged_clip("lower", "cam1", "a1", 1.5, 11.5, 0.0)
+        };
+        let upper = PlainClip {
+            track_index: 0,
+            ..tagged_clip("upper", "cam2", "a2", 0.0, 10.0, 0.0)
+        };
         let clips = vec![lower, upper];
         let hit = multicam_clip_at_time(&clips, &sources, 2.0).unwrap();
         assert_eq!(hit.clip_ref.clip.id, "upper");
@@ -3895,12 +3927,14 @@ mod tests {
 
     #[test]
     fn flatten_strips_tags_keeps_other_metadata_and_frames() {
-        let mut clip = tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0);
-        clip.metadata = Some(json!({
-            "multicam": { "sourceId": "mcsrc_1", "angleId": "a1" },
-            "multicamAudio": "mcsrc_1",
-            "other": 7
-        }));
+        let mut clip = PlainClip {
+            metadata: Some(json!({
+                "multicam": { "sourceId": "mcsrc_1", "angleId": "a1" },
+                "multicamAudio": "mcsrc_1",
+                "other": 7
+            })),
+            ..tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)
+        };
         assert!(flatten_clip(&mut clip));
         assert_eq!(clip.metadata, Some(json!({ "other": 7 })));
         assert_eq!(clip.in_point, 1.5);
@@ -3915,11 +3949,10 @@ mod tests {
     #[test]
     fn flatten_clips_locked_refusal_is_atomic_and_audio_stripped() {
         let sources = vec![take1()];
-        let mut audio = PlainClip {
+        let audio = PlainClip {
             metadata: Some(json!({ "multicamAudio": "mcsrc_1" })),
             ..tagged_clip("au", "cam3", "a3", 1.0, 6.0, 0.0)
         };
-        audio.metadata = Some(json!({ "multicamAudio": "mcsrc_1" }));
         let mut clips = vec![tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0), audio];
         assert_eq!(flatten_multicam_clips(&mut clips, None).unwrap(), 2);
         assert!(list_multicam_clips(&clips, &sources, None).is_empty());
@@ -3929,8 +3962,10 @@ mod tests {
             "There are no multicam clips to flatten.".to_string()
         );
 
-        let mut locked = tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0);
-        locked.track_locked = true;
+        let locked = PlainClip {
+            track_locked: true,
+            ..tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)
+        };
         let mut clips = vec![locked];
         let before = clips.clone();
         assert_eq!(
@@ -3968,17 +4003,22 @@ mod tests {
     /// The `withSource` fixture (source.test.ts:42-55): cam2 started
     /// 1.5 s after cam1, cam3 0.5 s after.
     fn created_take1() -> MulticamSource {
-        let mut options = CreateMulticamSourceOptions::new(
-            "audio",
-            vec![
-                new_angle("a1", "cam1", 0.0),
-                new_angle("a2", "cam2", 1.5),
-                new_angle("a3", "cam3", 0.5),
-            ],
-        );
-        options.name = Some("Take 1".to_string());
+        let options = CreateMulticamSourceOptions {
+            name: Some("Take 1".to_string()),
+            ..CreateMulticamSourceOptions::new(
+                "audio",
+                vec![
+                    new_angle("a1", "cam1", 0.0),
+                    new_angle("a2", "cam2", 1.5),
+                    new_angle("a3", "cam3", 0.5),
+                ],
+            )
+        };
         create_multicam_source(&media_library(), &[], &options, "mcsrc_1", 1).unwrap()
     }
+
+    /// `(id, name, media_id, offset, duration, color)` of one angle.
+    type AngleSummaryRow<'a> = (&'a str, &'a str, &'a str, f64, f64, &'a str);
 
     #[test]
     fn create_builds_source_like_with_source_fixture() {
@@ -3989,7 +4029,7 @@ mod tests {
         assert_eq!(source.confidence, None);
         assert_eq!(source.audio, MulticamAudioMode::Follow);
         assert_eq!(source.created_at, 1);
-        let summary: Vec<(&str, &str, &str, f64, f64, &str)> = source
+        let summary: Vec<AngleSummaryRow> = source
             .angles
             .iter()
             .map(|a| (a.id.as_str(), a.name.as_str(), a.media_id.as_str(), a.offset, a.duration, a.color.as_str()))
@@ -4088,8 +4128,10 @@ mod tests {
         let unnamed = CreateMulticamSourceOptions::new("manual", angles());
         let source = create_multicam_source(&media_library(), &[take1()], &unnamed, "s", 0).unwrap();
         assert_eq!(source.name, "Multicam 2");
-        let mut blank = unnamed.clone();
-        blank.name = Some("  ".to_string());
+        let blank = CreateMulticamSourceOptions {
+            name: Some("  ".to_string()),
+            ..unnamed.clone()
+        };
         let source = create_multicam_source(&media_library(), &[], &blank, "s", 0).unwrap();
         assert_eq!(source.name, "Multicam 1");
 
@@ -4121,10 +4163,12 @@ mod tests {
 
         // A fixed media that is not an angle falls back to angle 1
         // in web too (`?? angles[0]`, source.ts:255).
-        let mut stray = fixed.clone();
-        stray.audio = Some(NewMulticamAudioMode::Fixed {
-            media_id: "nope".to_string(),
-        });
+        let stray = CreateMulticamSourceOptions {
+            audio: Some(NewMulticamAudioMode::Fixed {
+                media_id: "nope".to_string(),
+            }),
+            ..fixed.clone()
+        };
         let source = create_multicam_source(&media_library(), &[], &stray, "s", 0).unwrap();
         assert_eq!(
             source.audio,
@@ -4138,10 +4182,14 @@ mod tests {
     fn create_from_computed_offsets_like_the_dialog() {
         // Dialog flow (MulticamSourceDialog.tsx:122,152-155):
         // computeAngleOffsets feeds the creation angles' offsets.
-        let mut b = AngleSyncInput::new("cam2");
-        b.audio_offset = Some(-2.0);
-        let mut c = AngleSyncInput::new("cam3");
-        c.audio_offset = Some(1.0);
+        let b = AngleSyncInput {
+            audio_offset: Some(-2.0),
+            ..AngleSyncInput::new("cam2")
+        };
+        let c = AngleSyncInput {
+            audio_offset: Some(1.0),
+            ..AngleSyncInput::new("cam3")
+        };
         let computed = compute_angle_offsets(
             MulticamSyncMethod::Audio,
             &[AngleSyncInput::new("cam1"), b, c],
@@ -4152,8 +4200,10 @@ mod tests {
             .zip(["a1", "a2", "a3"])
             .map(|(offset, id)| new_angle(id, &offset.angle_id, offset.offset_sec))
             .collect();
-        let mut options = CreateMulticamSourceOptions::new("audio", angles);
-        options.confidence = Some(vec![1.0, 0.9, 0.8]);
+        let options = CreateMulticamSourceOptions {
+            confidence: Some(vec![1.0, 0.9, 0.8]),
+            ..CreateMulticamSourceOptions::new("audio", angles)
+        };
         let source = create_multicam_source(&media_library(), &[], &options, "s", 0).unwrap();
         assert_eq!(
             source.angles.iter().map(|a| a.offset).collect::<Vec<_>>(),
@@ -4274,9 +4324,11 @@ mod tests {
         assert_eq!(clip.media_id, "cam1");
 
         // Explicit shared range clamps into the common range.
-        let mut options = insert_options("mcsrc_1", 0.0, Some("a1"));
-        options.shared_start = Some(3.0);
-        options.shared_end = Some(5.0);
+        let options = InsertMulticamClipOptions {
+            shared_start: Some(3.0),
+            shared_end: Some(5.0),
+            ..insert_options("mcsrc_1", 0.0, Some("a1"))
+        };
         let clip = insert_multicam_clip(&sources, &options, 30.0, "c", &target_track(false)).unwrap();
         assert_eq!(clip.in_point, 3.0);
         assert_eq!(clip.duration, 2.0);
@@ -4308,8 +4360,10 @@ mod tests {
                 .unwrap_err(),
             "That angle is not part of the source.".to_string()
         );
-        let mut beyond = insert_options("mcsrc_1", 0.0, None);
-        beyond.shared_start = Some(25.0);
+        let beyond = InsertMulticamClipOptions {
+            shared_start: Some(25.0),
+            ..insert_options("mcsrc_1", 0.0, None)
+        };
         assert_eq!(
             insert_multicam_clip(&sources, &beyond, 30.0, "c", &track).unwrap_err(),
             "There is no footage shared by every angle in that range.".to_string()
@@ -4418,9 +4472,11 @@ mod tests {
             })
         );
         // Clamp, per web: requested 3..19 places 3..11.5 on a2.
-        let mut options = insert_options("mcsrc_1", 0.0, Some("a2"));
-        options.shared_start = Some(3.0);
-        options.shared_end = Some(19.0);
+        let options = InsertMulticamClipOptions {
+            shared_start: Some(3.0),
+            shared_end: Some(19.0),
+            ..insert_options("mcsrc_1", 0.0, Some("a2"))
+        };
         let clip = insert_multicam_clip(&sources, &options, 30.0, "c", &target_track(false))
             .unwrap();
         assert_eq!(clip.duration, 8.5);
@@ -4428,9 +4484,11 @@ mod tests {
         assert_eq!(clip.out_point, 20.0);
         // A drift-free chosen angle keeps web's in/out formulas
         // over the same drift-aware range.
-        let mut clean = insert_options("mcsrc_1", 0.0, Some("a1"));
-        clean.shared_start = Some(3.0);
-        clean.shared_end = Some(19.0);
+        let clean = InsertMulticamClipOptions {
+            shared_start: Some(3.0),
+            shared_end: Some(19.0),
+            ..insert_options("mcsrc_1", 0.0, Some("a1"))
+        };
         let clip = insert_multicam_clip(&sources, &clean, 30.0, "c", &target_track(false))
             .unwrap();
         assert_eq!(clip.in_point, 3.0);
@@ -4438,9 +4496,11 @@ mod tests {
         assert_eq!(clip.duration, 8.5);
         // Refuse, per web: a start past the drift-aware end leaves
         // no shared footage, though the constant range would place it.
-        let mut beyond = insert_options("mcsrc_1", 0.0, Some("a2"));
-        beyond.shared_start = Some(12.0);
-        beyond.shared_end = Some(19.0);
+        let beyond = InsertMulticamClipOptions {
+            shared_start: Some(12.0),
+            shared_end: Some(19.0),
+            ..insert_options("mcsrc_1", 0.0, Some("a2"))
+        };
         assert_eq!(
             insert_multicam_clip(&sources, &beyond, 30.0, "c", &target_track(false))
                 .unwrap_err(),
@@ -4788,10 +4848,12 @@ mod tests {
             volume: 1.0,
             metadata: None,
         };
-        let mut other = plain.clone();
-        other.id = "other2".to_string();
-        other.track_id = "track2".to_string();
-        other.track_index = 1;
+        let other = PlainClip {
+            id: "other2".to_string(),
+            track_id: "track2".to_string(),
+            track_index: 1,
+            ..plain.clone()
+        };
         let mut clips = placed_take1();
         clips.push(plain);
         clips.push(other);
@@ -4890,9 +4952,11 @@ mod tests {
         // (`rebuild_multicam_audio`, T2484 app-side follow-up), so
         // the recording op itself leaves the derived audio clip
         // unchanged (see module deviations).
-        let mut source = created_take1();
-        source.audio = MulticamAudioMode::Fixed {
-            angle_id: "a3".to_string(),
+        let source = MulticamSource {
+            audio: MulticamAudioMode::Fixed {
+                angle_id: "a3".to_string(),
+            },
+            ..created_take1()
         };
         let sources = vec![source];
         let mut clips = placed_take1();
@@ -5094,20 +5158,22 @@ mod tests {
         // A locked derived-audio clip refuses too (the
         // multicamAudio disjunct at source.ts:544).
         let sources2 = vec![created_take1()];
-        let mut stale = fixed_audio_clip_from_run(
-            &FixedAudioRun {
-                start: 0.0,
-                duration: 18.5,
-                in_point: 1.0,
-                out_point: 19.5,
-            },
-            &sources2[0].angles[2],
-            "audio1",
-            1,
-            "mcsrc_1",
-            0,
-        );
-        stale.track_locked = true;
+        let stale = PlainClip {
+            track_locked: true,
+            ..fixed_audio_clip_from_run(
+                &FixedAudioRun {
+                    start: 0.0,
+                    duration: 18.5,
+                    in_point: 1.0,
+                    out_point: 19.5,
+                },
+                &sources2[0].angles[2],
+                "audio1",
+                1,
+                "mcsrc_1",
+                0,
+            )
+        };
         let mut clips2 = placed_take1();
         clips2.push(stale);
         let mut sources2 = sources2;
@@ -5124,11 +5190,13 @@ mod tests {
         );
 
         // A locked clip of a different source does not refuse.
-        let mut unrelated = tagged_clip("u", "cam1", "a1", 1.5, 3.5, 0.0);
-        unrelated.metadata = Some(json!({
-            "multicam": { "sourceId": "other_src", "angleId": "a1" }
-        }));
-        unrelated.track_locked = true;
+        let unrelated = PlainClip {
+            metadata: Some(json!({
+                "multicam": { "sourceId": "other_src", "angleId": "a1" }
+            })),
+            track_locked: true,
+            ..tagged_clip("u", "cam1", "a1", 1.5, 3.5, 0.0)
+        };
         let mut clips3 = placed_take1();
         clips3.push(unrelated);
         let mut sources3 = vec![created_take1()];
@@ -5143,27 +5211,33 @@ mod tests {
         // reused, fresh clips carry volume 1 (web passes no prior,
         // unlike reconcile's preserve-prior behaviour).
         let mut sources = vec![created_take1()];
-        let mut video = placed_take1()[0].clone();
-        video.volume = 0.0;
-        let mut stale = fixed_audio_clip_from_run(
-            &FixedAudioRun {
-                start: 99.0,
-                duration: 1.0,
-                in_point: 0.0,
-                out_point: 1.0,
-            },
-            &sources[0].angles[2],
-            "audio_existing",
-            1,
-            "mcsrc_1",
-            7,
-        );
-        stale.volume = 0.5;
-        let mut music = stale.clone();
-        music.id = "music".to_string();
-        music.media_id = "music".to_string();
-        music.metadata = None;
-        music.volume = 0.7;
+        let video = PlainClip {
+            volume: 0.0,
+            ..placed_take1()[0].clone()
+        };
+        let stale = PlainClip {
+            volume: 0.5,
+            ..fixed_audio_clip_from_run(
+                &FixedAudioRun {
+                    start: 99.0,
+                    duration: 1.0,
+                    in_point: 0.0,
+                    out_point: 1.0,
+                },
+                &sources[0].angles[2],
+                "audio_existing",
+                1,
+                "mcsrc_1",
+                7,
+            )
+        };
+        let music = PlainClip {
+            id: "music".to_string(),
+            media_id: "music".to_string(),
+            metadata: None,
+            volume: 0.7,
+            ..stale.clone()
+        };
         let music_before = music.clone();
         let mut clips = vec![video, stale, music];
         rebuild_multicam_audio(
@@ -5332,9 +5406,10 @@ mod tests {
     // clip-for-clip Vec equality below.
 
     fn fixed_take1_sources() -> Vec<MulticamSource> {
-        let mut source = created_take1();
-        source.audio = fixed_a3();
-        vec![source]
+        vec![MulticamSource {
+            audio: fixed_a3(),
+            ..created_take1()
+        }]
     }
 
     /// Two timeline- and shared-contiguous a1 pieces (shared
@@ -5422,9 +5497,11 @@ mod tests {
         // Unrelated edit: a plain clip elsewhere. Runs unchanged and
         // picture already silenced, so the prior is untouched in
         // place (web's unchanged fast path, fixed-audio.ts:317).
-        let mut unrelated = tagged_clip("unrelated", "broll", "a1", 0.0, 2.0, 20.0);
-        unrelated.metadata = None;
-        unrelated.volume = 0.9;
+        let unrelated = PlainClip {
+            metadata: None,
+            volume: 0.9,
+            ..tagged_clip("unrelated", "broll", "a1", 0.0, 2.0, 20.0)
+        };
         let unrelated_before = unrelated.clone();
         clips.push(unrelated);
         reconcile_multicam_audio(&mut clips, &sources, None);
@@ -5511,8 +5588,10 @@ mod tests {
         }
         let volumes = [0.2, 0.3, 0.4];
         let stale: Vec<PlainClip> = (0..3)
-            .map(|index| {
-                let mut clip = fixed_audio_clip_from_run(
+            .map(|index| PlainClip {
+                id: format!("stale{index}"),
+                volume: volumes[index],
+                ..fixed_audio_clip_from_run(
                     &FixedAudioRun {
                         start: index as f64,
                         duration: 1.0,
@@ -5524,10 +5603,7 @@ mod tests {
                     1,
                     "mcsrc_1",
                     index + 7,
-                );
-                clip.id = format!("stale{index}");
-                clip.volume = volumes[index];
-                clip
+                )
             })
             .collect();
         clips.extend(stale);
@@ -5612,20 +5688,22 @@ mod tests {
             angle_id: "zz".to_string(),
         };
         let mut clips2 = two_piece_picture();
-        let mut stale2 = fixed_audio_clip_from_run(
-            &FixedAudioRun {
-                start: 99.0,
-                duration: 1.0,
-                in_point: 0.0,
-                out_point: 1.0,
-            },
-            &sources2[0].angles[2],
-            "audio1",
-            1,
-            "mcsrc_1",
-            0,
-        );
-        stale2.volume = 0.5;
+        let stale2 = PlainClip {
+            volume: 0.5,
+            ..fixed_audio_clip_from_run(
+                &FixedAudioRun {
+                    start: 99.0,
+                    duration: 1.0,
+                    in_point: 0.0,
+                    out_point: 1.0,
+                },
+                &sources2[0].angles[2],
+                "audio1",
+                1,
+                "mcsrc_1",
+                0,
+            )
+        };
         clips2.push(stale2);
         let before = clips2.clone();
         reconcile_multicam_audio(&mut clips2, &sources2, None);
@@ -5644,22 +5722,24 @@ mod tests {
         for clip in &mut clips {
             clip.track_locked = true;
         }
-        let mut stale = fixed_audio_clip_from_run(
-            &FixedAudioRun {
-                start: 99.0,
-                duration: 1.0,
-                in_point: 0.0,
-                out_point: 1.0,
-            },
-            &sources[0].angles[2],
-            "audio1",
-            1,
-            "mcsrc_1",
-            0,
-        );
-        stale.id = "locked-audio".to_string();
-        stale.volume = 0.5;
-        stale.track_locked = true;
+        let stale = PlainClip {
+            id: "locked-audio".to_string(),
+            volume: 0.5,
+            track_locked: true,
+            ..fixed_audio_clip_from_run(
+                &FixedAudioRun {
+                    start: 99.0,
+                    duration: 1.0,
+                    in_point: 0.0,
+                    out_point: 1.0,
+                },
+                &sources[0].angles[2],
+                "audio1",
+                1,
+                "mcsrc_1",
+                0,
+            )
+        };
         clips.push(stale);
         reconcile_multicam_audio(&mut clips, &sources, None);
         assert!(list_multicam_clips(&clips, &sources, Some("mcsrc_1"))
@@ -5679,19 +5759,25 @@ mod tests {
 
     #[test]
     fn reconcile_filter_scopes_one_source_and_reuses_named_audio_track() {
-        let mut first = created_take1();
-        first.audio = fixed_a3();
-        let mut second = first.clone();
-        second.id = "mcsrc_2".to_string();
+        let first = MulticamSource {
+            audio: fixed_a3(),
+            ..created_take1()
+        };
+        let second = MulticamSource {
+            id: "mcsrc_2".to_string(),
+            ..first.clone()
+        };
         let sources = vec![first, second];
-        let mut pic2 = tagged_clip("d1", "cam1", "a1", 1.5, 5.5, 0.0);
-        pic2.metadata = Some(json!({
-            "multicam": { "sourceId": "mcsrc_2", "angleId": "a1" }
-        }));
-        pic2.track_id = "track2".to_string();
-        pic2.track_index = 1;
-        pic2.track_kind = "video".to_string();
-        pic2.track_name = "Video 2".to_string();
+        let pic2 = PlainClip {
+            metadata: Some(json!({
+                "multicam": { "sourceId": "mcsrc_2", "angleId": "a1" }
+            })),
+            track_id: "track2".to_string(),
+            track_index: 1,
+            track_kind: "video".to_string(),
+            track_name: "Video 2".to_string(),
+            ..tagged_clip("d1", "cam1", "a1", 1.5, 5.5, 0.0)
+        };
         let mut clips = vec![tagged_clip("c1", "cam1", "a1", 1.5, 5.5, 0.0), pic2];
 
         // Scoped pass touches only mcsrc_2.
@@ -5998,9 +6084,11 @@ mod tests {
 
     #[test]
     fn drift_fields_round_trip_when_set() {
-        let mut stored = angle("a2", "cam2", 1.5, 20.0);
-        stored.drift_intercept_seconds = -0.1;
-        stored.drift_seconds_per_second = -0.00005;
+        let stored = MulticamAngle {
+            drift_intercept_seconds: -0.1,
+            drift_seconds_per_second: -0.00005,
+            ..angle("a2", "cam2", 1.5, 20.0)
+        };
         let value = serde_json::to_value(&stored).unwrap();
         assert_eq!(value["driftInterceptSeconds"], json!(-0.1));
         assert_eq!(value["driftSecondsPerSecond"], json!(-0.00005));
