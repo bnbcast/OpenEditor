@@ -19,7 +19,13 @@
 //! `Track.audio_rack.pan` (`-1..=1`). A missing rack/volume/pan reads
 //! as unity gain / centre pan. Non-audio tracks (`track_type !=
 //! Audio`) are skipped in both directions, preserving their original
-//! index in [`TrackMixerBinding::track_index`].
+//! index in [`TrackMixerBinding::track_index`]. After an external
+//! write to a track rack's `volume`/`pan` (the inspector's audio-FX
+//! apply, T2907), re-seed just the mixer levels from the model with
+//! [`sync_track_rack_levels_to_mixer`] — it overwrites only each
+//! bound row's gain/pan (the model stays read-only, so rack
+//! effects/`extra` are preserved by construction) and leaves
+//! mute/solo, meters, automation, and the master untouched.
 //!
 //! Display names ride along in [`MixerState::track_names`], parallel
 //! to `tracks` (lengths may differ — see the field docs):
@@ -2403,6 +2409,88 @@ pub fn apply_mixer_state_to_tracks(
     for (binding, track_state) in bindings.iter().zip(state.tracks.iter()) {
         if let Some(track) = tracks.get_mut(binding.track_index) {
             apply_track_mixer_state_to_model_track(track, track_state);
+        }
+    }
+}
+
+/// Re-seed each bound track row's gain/pan from its model rack
+/// (T2929): the model → mixer direction of the bridge, levels only.
+///
+/// Why this exists: the inspector's audio-FX snapshot writes the
+/// owning track's rack via `AudioRackPanelState::apply_to_model`,
+/// which overwrites rack `volume`/`pan` verbatim — the same fields
+/// the mixer writes from its fader/pan state, so without a reseed
+/// the two surfaces are last-writer-wins (T2907). Call this after
+/// such an external rack write (the app's
+/// `apply_inspector_to_model_clip`, after its audio-FX block) so the
+/// panel row shows the rack's new levels instead of stale ones.
+///
+/// For each binding (in slice order, row = its position): resolve
+/// `tracks[binding.track_index]`, skipping out-of-bounds bindings
+/// and non-audio tracks (the same defensive no-ops as
+/// [`apply_track_mixer_state_to_model_track`]), then copy the rack's
+/// `volume`/`pan` through the same sanitizers the from-tracks
+/// constructors use ([`gain_db_from_model_volume`] /
+/// [`pan_from_model_pan`]) into **both** mirrors of the row —
+/// `bindings[row].state` and, when present, `state.tracks[row]` —
+/// so the painted panel row and the binding state other consumers
+/// read (e.g. the app's automation base gain) cannot split-brain.
+/// An absent rack/volume reads as unity (`0.0` dB) and an absent pan
+/// as centre (`0.0`), exactly as a fresh
+/// [`mixer_bindings_from_tracks`] build would read the same track:
+/// a rack the inspector just cleared therefore resets the row to
+/// unity/centre rather than leaving the stale fader. Non-finite
+/// stored values fall back the same way; a finite non-positive
+/// volume reads as the finite floor [`MIN_GAIN_DB`]; out-of-range
+/// values saturate at the fader/pan bounds.
+///
+/// Nothing else changes. `tracks` is read-only, so rack effects
+/// (including per-slot `bypassed`), rack/track `extra`, and every
+/// other model field are preserved by construction — the mirror of
+/// the write-back direction preserving effects/`extra` while
+/// overwriting only volume/pan. On the mixer side only `gain_db`
+/// and `pan` are written: `muted`/`soloed`, `meter_level`,
+/// `track_names`, the master gain/limiter/meter override,
+/// automation lanes, playhead, and expanded flags are all left
+/// exactly as-is (unlike a wholesale
+/// [`mixer_state_and_bindings_from_tracks`] rebuild, which would
+/// reset meters, the limiter flag, and lane expansion). Length
+/// mismatches are tolerated: a binding row with no
+/// `state.tracks[row]` still syncs its binding state, and a state
+/// row with no binding is untouched (it has no project track to
+/// read). Duplicate bindings for one track each receive that
+/// track's levels.
+///
+/// Scope: per-track only — [`TrackMixerBinding`]s carry no master
+/// entry, and `MixerState` has no master pan field to reseed. The
+/// master gain's model → mixer reseed already exists as
+/// [`MixerState::sync_master_from_timeline`] /
+/// [`master_gain_db_from_timeline`]; the inspector track-rack path
+/// never writes `Timeline.master_audio_rack`, so no master reseed
+/// is needed here.
+pub fn sync_track_rack_levels_to_mixer(
+    state: &mut MixerState,
+    bindings: &mut [TrackMixerBinding],
+    tracks: &[model::Track],
+) {
+    for (row, binding) in bindings.iter_mut().enumerate() {
+        let Some(track) = tracks.get(binding.track_index) else {
+            continue;
+        };
+        if !is_audio_model_track(track) {
+            continue;
+        }
+        let (volume, pan) = match &track.audio_rack {
+            Some(rack) => (rack.volume, rack.pan),
+            None => (None, None),
+        };
+        let gain_db = gain_db_from_model_volume(volume);
+        let pan = pan_from_model_pan(pan);
+        binding.state.gain_db = gain_db;
+        binding.state.pan = pan;
+        if let Some(row_state) = state.tracks.get_mut(row) {
+            row_state.gain_db = gain_db;
+            row_state.pan = pan;
         }
     }
 }
@@ -4868,6 +4956,162 @@ mod tests {
         assert_eq!(rack_volume(&round_tripped[2]), Some(0.0));
         // Non-audio track is byte-for-byte the same model value.
         assert_eq!(round_tripped[0], tracks[0]);
+    }
+
+    #[test]
+    fn sync_track_rack_levels_to_mixer_copies_volume_and_pan_table() {
+        // (rack, expected gain_db, expected pan): every row starts
+        // from the same stale fader/pan, so absent-rack rows prove
+        // the reseed overwrites (to unity/centre) rather than
+        // leaving the stale row in place.
+        let cases: Vec<(Option<model::AudioRack>, f32, f32)> = vec![
+            (Some(model_rack(Some(0.5), Some(-0.5))), -6.020_6, -0.5),
+            (None, 0.0, 0.0),
+            (Some(model_rack(None, None)), 0.0, 0.0),
+            (Some(model_rack(Some(0.0), Some(2.0))), MIN_GAIN_DB, MAX_PAN),
+            (Some(model_rack(Some(f64::NAN), Some(f64::NAN))), 0.0, 0.0),
+            (Some(model_rack(Some(4.0), Some(-2.0))), MAX_GAIN_DB, MIN_PAN),
+        ];
+        let tracks: Vec<model::Track> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (rack, _, _))| {
+                model_track(
+                    &format!("a{i}"),
+                    model::TrackType::Audio,
+                    false,
+                    false,
+                    rack.clone(),
+                )
+            })
+            .collect();
+        let stale = track_with_pan(-12.0, false, false, 0.75);
+        let mut state = MixerState::new(vec![stale; cases.len()]);
+        let mut bindings: Vec<TrackMixerBinding> = (0..cases.len())
+            .map(|i| TrackMixerBinding::new(i, stale))
+            .collect();
+
+        sync_track_rack_levels_to_mixer(&mut state, &mut bindings, &tracks);
+
+        for (row, ((_, expected_db, expected_pan), binding)) in
+            cases.iter().zip(bindings.iter()).enumerate()
+        {
+            approx(binding.state.gain_db, *expected_db);
+            assert_eq!(binding.state.pan, *expected_pan, "binding row {row}");
+            // Both mirrors agree: painted row and binding state.
+            approx(state.tracks[row].gain_db, *expected_db);
+            assert_eq!(state.tracks[row].pan, *expected_pan, "state row {row}");
+        }
+    }
+
+    #[test]
+    fn sync_track_rack_levels_to_mixer_preserves_row_and_model_state() {
+        // Bound audio track (project idx 1) whose rack — written by
+        // an external surface, e.g. the inspector — now reads
+        // volume 0.25 / pan -0.75. Its effects (one enabled, one
+        // bypassed) and rack extra must survive untouched, as must
+        // the row's mute/solo/meter and all master state. The
+        // video-bound and out-of-bounds rows must not move at all.
+        let mut racked = model_track(
+            "a1",
+            model::TrackType::Audio,
+            false,
+            false,
+            Some(model::AudioRack {
+                effects: vec![
+                    model::AudioRackEffect {
+                        id: "fx-eq".to_string(),
+                        effect_type: "eq".to_string(),
+                        params: BTreeMap::new(),
+                        bypassed: false,
+                        automation: None,
+                        extra: BTreeMap::new(),
+                    },
+                    model::AudioRackEffect {
+                        id: "fx-gain".to_string(),
+                        effect_type: "gain".to_string(),
+                        params: BTreeMap::from([(
+                            "gain".to_string(),
+                            serde_json::json!(2.0),
+                        )]),
+                        bypassed: true,
+                        automation: None,
+                        extra: BTreeMap::new(),
+                    },
+                ],
+                volume: Some(0.25),
+                pan: Some(-0.75),
+                extra: BTreeMap::from([("vendor".to_string(), serde_json::json!("keep"))]),
+            }),
+        );
+        racked.muted = false;
+        let tracks = vec![
+            model_track(
+                "v0",
+                model::TrackType::Video,
+                false,
+                false,
+                Some(model_rack(Some(0.25), Some(0.5))),
+            ),
+            racked,
+        ];
+        let tracks_before = tracks.clone();
+
+        let mut stale = track_with_pan(-3.0, true, true, 0.25);
+        stale.meter_level = 0.7;
+        let mut state = MixerState::new(vec![stale, stale, stale]);
+        state.master_gain_db = -4.5;
+        state.master_limiter_enabled = false;
+        let mut bindings = vec![
+            TrackMixerBinding::new(0, stale),
+            TrackMixerBinding::new(1, stale),
+            TrackMixerBinding::new(999, stale),
+        ];
+
+        sync_track_rack_levels_to_mixer(&mut state, &mut bindings, &tracks);
+
+        // Audio-bound row: levels copied to both mirrors...
+        approx(state.tracks[1].gain_db, -12.041_2);
+        assert_eq!(state.tracks[1].pan, -0.75);
+        approx(bindings[1].state.gain_db, -12.041_2);
+        assert_eq!(bindings[1].state.pan, -0.75);
+        // ...but mute/solo/meter are NOT overwritten from the model
+        // (the model track is unmuted/unsoloed; the row stays so).
+        assert!(state.tracks[1].muted && state.tracks[1].soloed);
+        assert_eq!(state.tracks[1].meter_level, 0.7);
+        assert!(bindings[1].state.muted && bindings[1].state.soloed);
+        // Non-audio-bound and out-of-bounds rows are untouched.
+        assert_eq!(state.tracks[0], stale);
+        assert_eq!(bindings[0].state, stale);
+        assert_eq!(state.tracks[2], stale);
+        assert_eq!(bindings[2].state, stale);
+        // Master state is out of scope (no master binding exists;
+        // its reseed is `sync_master_from_timeline`).
+        assert_eq!(state.master_gain_db, -4.5);
+        assert!(!state.master_limiter_enabled);
+        // The model slice is read-only: effects (incl. bypassed),
+        // rack extra, and levels are byte-for-byte preserved.
+        assert_eq!(tracks, tracks_before);
+
+        // Length mismatch: a short state still syncs the binding
+        // rows past its end (and never panics).
+        let mut short_state = MixerState::new(vec![stale]);
+        let mut bindings = vec![
+            TrackMixerBinding::new(1, stale),
+            TrackMixerBinding::new(1, stale),
+        ];
+        sync_track_rack_levels_to_mixer(&mut short_state, &mut bindings, &tracks);
+        approx(short_state.tracks[0].gain_db, -12.041_2);
+        approx(bindings[0].state.gain_db, -12.041_2);
+        approx(bindings[1].state.gain_db, -12.041_2);
+        assert_eq!(bindings[1].state.pan, -0.75);
+
+        // Empty inputs are a no-op.
+        let mut empty_state = MixerState::default();
+        let mut empty_bindings: Vec<TrackMixerBinding> = Vec::new();
+        sync_track_rack_levels_to_mixer(&mut empty_state, &mut empty_bindings, &tracks);
+        sync_track_rack_levels_to_mixer(&mut empty_state, &mut empty_bindings, &[]);
+        assert_eq!(empty_state, MixerState::default());
     }
 
     // --- master (timeline-level) bridge --------------------------------

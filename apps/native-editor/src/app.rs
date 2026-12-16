@@ -32317,6 +32317,19 @@ impl NativeEditorApp {
                 }
             }
         }
+        // T2929: inspector rack writes overwrite rack volume/pan —
+        // mirror them into the mixer rows (both mirrors) so the
+        // faders don't resurrect stale levels on their next write.
+        if audio_fx_applied {
+            if let Some(f) = self.project_file.as_ref() {
+                let tracks = &f.project.timeline.tracks;
+                crate::mixer::sync_track_rack_levels_to_mixer(
+                    &mut self.mixer_state,
+                    &mut self.mixer_bindings,
+                    tracks,
+                );
+            }
+        }
         // T2465: persist a changed Transition-section cut through
         // the panel's own state/write-back (T2303) so the
         // materialized-default guard and the T2457 neighbour clamp

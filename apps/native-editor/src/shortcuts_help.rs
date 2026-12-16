@@ -72,16 +72,18 @@
 //!   modifiers only — no Shift/Alt/Ctrl/Cmd, no repeats, editor
 //!   screen only, ignored while a text field has focus): plain
 //!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
-//!   non-timeline widget, like transport's Left/Right) and plain
-//!   `I`/`O` mark the loop in/out point at the playhead (firing
-//!   regardless of non-text focus). `Shift+I`/`Shift+O` and
+//!   non-timeline widget, like transport's Left/Right), plain
+//!   `I`/`O` mark the loop in/out point at the playhead, and plain
+//!   `Q`/`W` ripple-trim the target clip's start/end to the
+//!   playhead (T2915; firing regardless of non-text focus, like
+//!   `I`/`O`). `Shift+I`/`Shift+O`, `Shift+Q`/`Shift+W` and
 //!   `Shift+Up`/`Shift+Down` stay unclassified, and `Ctrl/Cmd+O`
 //!   stays the app-level Open chord above. The arrows share the
 //!   single scoped `Up Arrow`/`Down Arrow` rows below with the
 //!   Welcome recents navigation (the History-`Enter` sharing
 //!   precedent: one row per chord, scopes named in the action), so
-//!   only `I`/`O` add rows of their own, in the loop cluster after
-//!   `Shift+L`.
+//!   only `I`/`O` and `Q`/`W` add rows of their own, in the loop
+//!   cluster after `Shift+L` (`Q`/`W` immediately after `I`/`O`).
 //! - This help window itself (T793, D7): plain `?` opens it, via the
 //!   pure classifier [`help_open_key_pressed`] polled by `app` in
 //!   `update` before the help window renders, gated by
@@ -186,11 +188,13 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// polled there, so the help close has no row of its own); the
 /// `Alt+J`/`Alt+L` rows mirror `app::poll_split_edit_key` (T2573),
 /// the plain `1`-`9` rows mirror `app::poll_multicam_angle_key`
-/// (T2456, Multicam tab only), the `I`/`O` loop-mark rows mirror
-/// `app::playhead_key_action_for`/`poll_playhead_keys` (T2902,
-/// editor only, in the loop cluster after `Shift+L`; the same
-/// poll's `Up`/`Down` ±5s seeks share the scoped Welcome rows
-/// below rather than duplicating those chords), and the last six
+/// (T2456, Multicam tab only), the `I`/`O` loop-mark and `Q`/`W`
+/// ripple-trim rows mirror
+/// `app::playhead_key_action_for`/`poll_playhead_keys` (T2902/T2915,
+/// editor only, in the loop cluster after `Shift+L`, `Q`/`W`
+/// immediately after `I`/`O`; the same poll's `Up`/`Down` ±5s seeks
+/// share the scoped Welcome rows below rather than duplicating
+/// those chords), and the last six
 /// are scoped handlers whose labels name their panel/scope (the
 /// transcript next-match, Welcome recents, export-dialog, Media
 /// Pool new-bin and History version-name `Enter`s share the
@@ -210,6 +214,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Shift+L", "Toggle loop"),
     ("I", "Mark loop in point at playhead (editor only)"),
     ("O", "Mark loop out point at playhead (editor only)"),
+    ("Q", "Ripple trim start to playhead (editor only)"),
+    ("W", "Ripple trim end to playhead (editor only)"),
     ("Alt+[", "Expand loop in point earlier by 0.1s"),
     ("Alt+]", "Expand loop out point later by 0.1s"),
     ("Alt+Shift+[", "Expand loop in point earlier by 1s"),
@@ -1008,9 +1014,10 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 19 transport/playhead (17 pre-T2902 incl. Shift+L /
+        // 21 transport/playhead (17 pre-T2902 incl. Shift+L /
         // Shift+arrows + the 4 Alt-bracket loop-trim rows, + the
-        // T2902 `I`/`O` loop-mark rows in the loop cluster) + 2
+        // T2902 `I`/`O` loop-mark rows + the T2915 `Q`/`W`
+        // ripple-trim rows in the loop cluster) + 2
         // split-edit (Alt+J/Alt+L, T2573) + 12 timeline (4 editing +
         // 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240
         // audit, + `B` blade toggle) + 14 app-level (7 pre-existing
@@ -1023,7 +1030,7 @@ mod tests {
         // transcript/Welcome/export/Media Pool/History scopes,
         // Shift+Enter transcript prev, Backspace keyframes). The
         // T2902 arrows add no rows: they share the Up/Down rows.
-        assert_eq!(SHORTCUTS.len(), 62);
+        assert_eq!(SHORTCUTS.len(), 64);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1066,9 +1073,11 @@ mod tests {
         // exact-modifier Shift chords (toggle loop, ±1s seek), and the
         // Alt-bracket loop trim (`loop_nudge_key`: Alt required,
         // Shift = x10 expand); plus the T2902 app playhead poll's
-        // plain `I`/`O` loop marks (`playhead_key_action_for`), which
-        // sit in the loop cluster after `Shift+L` (their ±5s arrow
-        // seeks share the scoped Up/Down rows, asserted below).
+        // plain `I`/`O` loop marks and the T2915 plain `Q`/`W`
+        // ripple trims (`playhead_key_action_for`), which sit in
+        // the loop cluster after `Shift+L` (`Q`/`W` immediately
+        // after `I`/`O`; their ±5s arrow seeks share the scoped
+        // Up/Down rows, asserted below).
         for key in [
             "Left Arrow",
             "Right Arrow",
@@ -1077,6 +1086,8 @@ mod tests {
             "Shift+L",
             "I",
             "O",
+            "Q",
+            "W",
             "Alt+[",
             "Alt+]",
             "Alt+Shift+[",
@@ -1419,9 +1430,11 @@ mod tests {
         );
         // 48 pre-T2904 rows + 3 clipboard + 9 multicam digits = 60
         // at T2904; T2902 then added the `I`/`O` loop marks (its
-        // arrow seeks share the Up/Down rows), for 62.
-        assert_eq!(SHORTCUTS.len(), 62);
-        assert_eq!(shortcut_count(), 62);
+        // arrow seeks share the Up/Down rows), for 62; T2915 then
+        // added the plain `Q`/`W` ripple trims on the same playhead
+        // poll (after `I`/`O`), for 64.
+        assert_eq!(SHORTCUTS.len(), 64);
+        assert_eq!(shortcut_count(), 64);
     }
 
     #[test]
@@ -1530,9 +1543,96 @@ mod tests {
             );
         }
         assert_eq!(action_for("Ctrl/Cmd+O"), "Open project");
-        // 60 rows at T2904 + `I`/`O` (arrows share existing rows).
-        assert_eq!(SHORTCUTS.len(), 62);
-        assert_eq!(shortcut_count(), 62);
+        // 60 rows at T2904 + `I`/`O` (arrows share existing rows)
+        // = 62 at T2902; T2915 then added `Q`/`W` on the same
+        // playhead poll, for 64.
+        assert_eq!(SHORTCUTS.len(), 64);
+        assert_eq!(shortcut_count(), 64);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t2915_ripple_trim_rows() {
+        // T2915: the same app playhead poll
+        // (`playhead_key_action_for` / `poll_playhead_keys`) adds
+        // plain `Q`/`W` ripple trims to the playhead — `Q` trims
+        // the target clip's start to the playhead, `W` its end,
+        // followers shifting by the removed amount. Exact plain
+        // modifiers only, editor screen only, ignored while a text
+        // field has focus, firing regardless of non-text focus
+        // like `I`/`O`; no other native handler binds plain `Q`/`W`.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(
+            action_for("Q"),
+            "Ripple trim start to playhead (editor only)"
+        );
+        assert_eq!(
+            action_for("W"),
+            "Ripple trim end to playhead (editor only)"
+        );
+        for key in ["Q", "W"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Lookup helpers resolve the plain chords (case/trim
+        // normalized exactly like the conflict finder).
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "q"),
+            Some("Ripple trim start to playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " W "),
+            Some("Ripple trim end to playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "ripple trim"),
+            vec!["Q", "W"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "ripple trim start"),
+            vec!["Q"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "ripple trim end"),
+            vec!["W"]
+        );
+        let trim_keys: Vec<&str> = filter_shortcuts("ripple trim")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(trim_keys, ["Q", "W"]);
+        // Exact-plain-modifier rule: modified `Q`/`W` stay
+        // unclassified in `playhead_key_action_for`, so none may be
+        // advertised (plain `Q`/`W` are new chords — no existing
+        // row bound them, and the conflict finder stays clean).
+        for key in [
+            "Shift+Q",
+            "Shift+W",
+            "Ctrl/Cmd+Q",
+            "Ctrl/Cmd+W",
+            "Alt+Q",
+            "Alt+W",
+        ] {
+            assert!(
+                !has_key(key),
+                "unclassified ripple-trim chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "plain `Q`/`W` must not duplicate any existing chord"
+        );
+        // 62 rows at T2902 + `Q`/`W` = 64.
+        assert_eq!(SHORTCUTS.len(), 64);
+        assert_eq!(shortcut_count(), 64);
     }
 
     #[test]
@@ -1543,7 +1643,8 @@ mod tests {
         // the timeline block, after the editing keys and before the
         // first app chord, and the T2273 Alt-bracket loop trim sits in
         // the transport block after `Shift+L`, with the T2902 `I`/`O`
-        // loop marks between them (same loop cluster). The T2902
+        // loop marks and the T2915 `Q`/`W` ripple trims between them
+        // (same loop cluster; `Q`/`W` immediately after `I`/`O`). The T2902
         // arrow seeks add no rows: they share the scoped Welcome
         // `Up Arrow`/`Down Arrow` rows further down, whose position
         // is pinned at the end of this test.
@@ -1560,8 +1661,16 @@ mod tests {
         );
         assert!(index_of("I") < index_of("O"), "loop-in mark before loop-out mark");
         assert!(
-            index_of("O") < index_of("Alt+["),
-            "loop marks before Alt-bracket loop trim"
+            index_of("O") < index_of("Q"),
+            "loop-out mark before T2915 ripple-trim start"
+        );
+        assert!(
+            index_of("Q") < index_of("W"),
+            "ripple-trim start before ripple-trim end"
+        );
+        assert!(
+            index_of("W") < index_of("Alt+["),
+            "ripple trims before Alt-bracket loop trim"
         );
         assert!(index_of("Alt+[") < index_of("Alt+]"), "`Alt+[` before `Alt+]`");
         assert!(
@@ -1660,11 +1769,12 @@ mod tests {
         // loop trim, `B`, Backspace, Welcome Up/Down) plus the 12
         // T2904 rows (3 T2535 clipboard chords + 9 multicam digits)
         // plus the 2 T2902 rows (`I`/`O` loop marks; the ±5s arrow
-        // seeks share the Welcome Up/Down rows, so add no rows),
-        // pinned exactly by the length asserts above.
+        // seeks share the Welcome Up/Down rows, so add no rows)
+        // plus the 2 T2915 rows (`Q`/`W` ripple trims on the same
+        // playhead poll), pinned exactly by the length asserts above.
         assert!(
-            SHORTCUTS.len() > 60,
-            "T1240/T2190/T2273/T2904/T2902 additions must grow the list past 60"
+            SHORTCUTS.len() > 62,
+            "T1240/T2190/T2273/T2904/T2902/T2915 additions must grow the list past 62"
         );
     }
 
@@ -1837,7 +1947,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 62 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 64 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -2274,9 +2384,10 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 62 SHORTCUTS chord labels by hand
+        // T1800: inspected all 64 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, Shift+L, the T2902 plain
-        // `I`/`O` loop marks, Alt(+Shift)+`[`/`]`, the
+        // `I`/`O` loop marks, the T2915 plain `Q`/`W` ripple trims,
+        // Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
         // Ctrl/Cmd+Y, the T2190 Ctrl/Cmd+N/A/J and the T2535

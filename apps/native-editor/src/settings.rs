@@ -106,12 +106,15 @@ pub const DEFAULT_LANGUAGE: &str = "en";
 /// empty stored value) against a caller-supplied detected locale.
 pub const SYSTEM_LANGUAGE: &str = "system";
 
+/// One `(locale code, autonym)` pair in [`LANGUAGES`].
+pub type LanguageEntry<'a> = (&'a str, &'a str);
+
 /// `(locale code, autonym)` pairs offered in the language combo, in
 /// display order. Mirrors `i18n::LANGUAGE_NAMES` (T504) and
 /// `packages/i18n/src/*.json`; duplicated here for the combo list
 /// (the only i18n dependency in this module is the detected
 /// first-run default in `default_language()`).
-pub const LANGUAGES: &[(&str, &str)] = &[
+pub const LANGUAGES: &[LanguageEntry<'static>] = &[
     ("en", "English"),
     ("zh-CN", "简体中文"),
     ("cs", "Čeština"),
@@ -195,8 +198,8 @@ pub fn stored_format_supported(format: &str) -> bool {
 /// order. Mirrors the web `ChannelPreset` / `CHANNEL_PRESETS`
 /// (`packages/core/src/audio/channel-map.ts:15,21`:
 /// `"file" | "mono" | "stereo"`, labelled `"Use file"` / `"Mono"` /
-/// `"Stereo"` at `:28`), as offered by the web General panel's
-/// "Default audio channels" select (`GeneralPanel.tsx:83`) over
+/// `"Stereo"` at `:28`), as offered by the web General panel's "Default
+/// audio channels" select (`GeneralPanel.tsx:83`) over
 /// the store's `defaultAudioChannels: ChannelPreset`
 /// (`settings-store.ts:70`, default `"file"` at `:140`). Note
 /// there is no `"5.1"` *preset*: `5.1` is a clip channel format
@@ -222,6 +225,29 @@ pub const MAX_VOICEOVER_COUNTDOWN_SEC: f32 = 5.0;
 /// non-finite value sanitizes to `0.0` (see
 /// [`clamp_voiceover_countdown_sec`]).
 pub const DEFAULT_VOICEOVER_COUNTDOWN_SEC: f32 = 3.0;
+
+/// Minimum persisted loudness target, in LUFS (T2928). Mirrors
+/// `inspector::MIN_TARGET_LUFS` (`-40.0`, the web
+/// `MIN_LOUDNESS_TARGET_LUFS`); duplicated here so this module
+/// stays independent of the inspector module (as with
+/// [`MAX_VOICEOVER_COUNTDOWN_SEC`] / [`MIN_RENDER_CACHE_MAX_BYTES`]),
+/// with a test pinning the equality so the copy cannot drift. This
+/// is the lower bound `inspector::clamp_target_lufs` enforces.
+pub const MIN_LOUDNESS_TARGET_LUFS: f64 = -40.0;
+
+/// Maximum persisted loudness target, in LUFS (T2928). Mirrors
+/// `inspector::MAX_TARGET_LUFS` (`-5.0`, the web
+/// `MAX_LOUDNESS_TARGET_LUFS`; see [`MIN_LOUDNESS_TARGET_LUFS`]).
+pub const MAX_LOUDNESS_TARGET_LUFS: f64 = -5.0;
+
+/// Default loudness target, in LUFS (T2928): the inspector's
+/// initial target (`-14`, streaming). Mirrors
+/// `inspector::DEFAULT_TARGET_LUFS` (see
+/// [`MIN_LOUDNESS_TARGET_LUFS`]). This is the *downstream* default
+/// for an unset [`Settings::loudness_target_lufs`] (`None`) — see
+/// [`effective_loudness_target_lufs`] — not a stored value: the
+/// field itself defaults to `None`.
+pub const DEFAULT_LOUDNESS_TARGET_LUFS: f64 = -14.0;
 
 /// Default persisted window width, pixels. Matches the `1440.0`
 /// fallback inner size in the `app.rs` desktop viewport builders
@@ -567,8 +593,8 @@ pub struct Settings {
     /// Render-cache size limit, bytes, clamped
     /// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`]
     /// (missing -> [`DEFAULT_RENDER_CACHE_MAX_BYTES`], 20 GiB,
-    /// mirroring the panel's default cap). `0` is **not**
-    /// "unlimited" — it clamps up to the minimum, mirroring
+    /// mirroring the panel's default cap). `0` is **not** "unlimited" —
+    /// it clamps up to the minimum, mirroring
     /// `render_cache_panel::clamp_limit_bytes` (see
     /// [`MIN_RENDER_CACHE_MAX_BYTES`]). Parsed via `f64` on
     /// load so an out-of-range JSON number (e.g. `1e30`, `-5`)
@@ -643,6 +669,30 @@ pub struct Settings {
     /// `snap_enabled` toggle. Plain `bool`, no sanitizing needed.
     #[serde(default)]
     pub snap_to_beats: bool,
+    /// Persisted loudness target in LUFS (T2928, persisting the
+    /// T2770 transient inspector target): `Some(v)` seeds the live
+    /// `LoudnessProps::target_lufs` at app start / on inspector
+    /// (re)seed (`app.rs` integrator — STOP-reported hunk; see
+    /// [`effective_loudness_target_lufs`]), and an inspector target
+    /// edit writes it back here via
+    /// [`Settings::set_loudness_target_lufs`] + [`Settings::save`]
+    /// (integrator hunk; the settings window does not edit it).
+    /// `None` (the default, and the missing-field value for older
+    /// settings JSON -> `#[serde(default)]`, like sibling
+    /// `Option` fields) means no preference saved yet: downstream
+    /// uses [`DEFAULT_LOUDNESS_TARGET_LUFS`] (`-14`, streaming —
+    /// the pre-existing `LoudnessProps::default().target_lufs`),
+    /// so old settings files behave unchanged. Like sibling
+    /// `Option` fields there is no `skip_serializing_if`, so the
+    /// key serializes present — `null` when `None`, a number when
+    /// set. Sanitized by [`Settings::sanitize_all`] /
+    /// [`Settings::set_loudness_target_lufs`] via
+    /// [`clamp_loudness_target_lufs`]: finite values clamp to
+    /// [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`]
+    /// (mirroring `inspector::clamp_target_lufs`); non-finite ->
+    /// `None` (unset, hence the `-14` downstream default).
+    #[serde(default)]
+    pub loudness_target_lufs: Option<f64>,
 }
 
 impl Default for Settings {
@@ -682,6 +732,7 @@ impl Default for Settings {
             mcp_allowed_roots: Vec::new(),
             mcp_require_confirmation: false,
             snap_to_beats: false,
+            loudness_target_lufs: None,
         }
     }
 }
@@ -870,7 +921,12 @@ impl Settings {
     /// `mcp_allowed_roots` (each entry trimmed, blank entries
     /// dropped, duplicates removed keeping first-occurrence
     /// order; existence is not checked — the T1663 lexical
-    /// guard decides at use; see [`sanitize_mcp_allowed_roots`]).
+    /// guard decides at use; see [`sanitize_mcp_allowed_roots`]),
+    /// and clamp `loudness_target_lufs` (T2928) to
+    /// [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`]
+    /// with non-finite -> `None` ([`clamp_loudness_target_lufs`];
+    /// `None` itself stays `None` — the `-14` downstream default,
+    /// see [`effective_loudness_target_lufs`]).
     /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
     /// `window_maximized`, `render_cache_enabled`,
     /// `mcp_require_confirmation` (T2322), and
@@ -925,6 +981,7 @@ impl Settings {
         self.render_cache_max_bytes =
             clamp_render_cache_max_bytes(self.render_cache_max_bytes);
         self.mcp_allowed_roots = mcp_allowed_roots;
+        self.loudness_target_lufs = clamp_loudness_target_lufs(self.loudness_target_lufs);
     }
 
     /// Set whether the theme follows the OS/system preference
@@ -1110,6 +1167,20 @@ impl Settings {
         self.snap_to_beats = snap_to_beats;
     }
 
+    /// Set the persisted loudness target in LUFS, sanitized like
+    /// [`Settings::sanitize_all`]: `None` stays `None` (unset —
+    /// downstream default `-14`, see
+    /// [`effective_loudness_target_lufs`]), finite `Some` clamps
+    /// to [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`]
+    /// (mirroring `inspector::clamp_target_lufs`), non-finite
+    /// `Some` -> `None` (see [`clamp_loudness_target_lufs`] for the
+    /// documented choice). Takes `Option<f64>` like the field, so
+    /// the integrator can hand the inspector's target over as
+    /// `Some(target)` and clear the preference with `None`.
+    pub fn set_loudness_target_lufs(&mut self, target_lufs: Option<f64>) {
+        self.loudness_target_lufs = clamp_loudness_target_lufs(target_lufs);
+    }
+
     /// Append one MCP allowed root (trimmed) and return whether
     /// it was added: `false` for a blank entry or a duplicate
     /// of an existing root (compared after trimming both sides,
@@ -1237,14 +1308,16 @@ pub fn merge_settings_json(base: &Settings, patch_text: &str) -> Result<Settings
     settings_from_json_value(serde_json::Value::Object(merged))
 }
 
+/// Parsed settings JSON object (the [`parse_settings_json_object`]
+/// return map).
+type SettingsJsonObject = serde_json::Map<String, serde_json::Value>;
+
 /// Parse `text` as a JSON object for the lenient settings helpers:
 /// malformed JSON is an `Err` naming the serde parse failure (detail
 /// truncated to [`SETTINGS_JSON_ERROR_MAX_CHARS`] chars), and any
 /// well-formed non-object top level is exactly
 /// `"settings JSON must be an object"`.
-fn parse_settings_json_object(
-    text: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+fn parse_settings_json_object(text: &str) -> Result<SettingsJsonObject, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
         format!(
             "invalid settings JSON: {}",
@@ -1453,6 +1526,60 @@ pub fn clamp_voiceover_countdown_sec(value: f32) -> f32 {
     }
 }
 
+/// Clamp a persisted loudness target (T2928): `None` stays `None`
+/// (unset — the downstream default, see
+/// [`effective_loudness_target_lufs`]); a finite `Some(v)` clamps
+/// to [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`]
+/// (`-40..=-5` LUFS, mirroring `inspector::clamp_target_lufs`); a
+/// non-finite `Some` -> `None`.
+///
+/// Documented choice (T2928): the bounds are *replicated* here and
+/// applied in [`Settings::set_loudness_target_lufs`] /
+/// [`Settings::sanitize_all`] (never stored raw for the inspector
+/// seed to clamp), following this module's independence precedents
+/// ([`MIN_LOUDNESS_TARGET_LUFS`] / [`MIN_RENDER_CACHE_MAX_BYTES`],
+/// each pinned against its source const by test). The one
+/// deliberate divergence from the inspector's scalar
+/// `clamp_target_lufs` is non-finite handling: there it falls back
+/// to `-14` because the inspector field is a plain `f64` with no
+/// "unset" state, whereas here `None` already resolves to `-14`
+/// downstream — mapping to `Some(-14)` instead would record a
+/// preference the user never made. Strict JSON has no
+/// NaN/Infinity literals, so non-finite is reachable only
+/// programmatically; finite out-of-range JSON numbers parse into
+/// `f64` without failing the file and clamp in `sanitize_all` on
+/// the load path, so no `deserialize_with` is needed (unlike the
+/// `u8`/`u64` fields, where overflow would fail the whole file).
+pub fn clamp_loudness_target_lufs(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(MIN_LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TARGET_LUFS))
+}
+
+/// Effective loudness target in LUFS for seeding a
+/// `LoudnessProps::target_lufs` (T2928): the stored
+/// [`Settings::loudness_target_lufs`] when set, re-clamped exactly
+/// as `inspector::clamp_target_lufs` would (`-40..=-5`, finite),
+/// otherwise [`DEFAULT_LOUDNESS_TARGET_LUFS`] (`-14`) — for
+/// `None` (unset) and for a programmatically assigned non-finite
+/// `Some` alike. Pure: the input is not mutated, and re-clamping
+/// covers values assigned directly, bypassing the setter /
+/// [`Settings::sanitize_all`] (the
+/// [`autosave_interval_duration`] / [`initial_window_size`]
+/// re-clamp pattern). Integrator seed (STOP-reported app/inspector
+/// hunk): `loudness.target_lufs =
+/// effective_loudness_target_lufs(&settings)` at inspector seed
+/// time, instead of the inspector's `-14` default, whenever a
+/// preference is stored.
+pub fn effective_loudness_target_lufs(settings: &Settings) -> f64 {
+    match settings.loudness_target_lufs {
+        Some(value) if value.is_finite() => {
+            value.clamp(MIN_LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TARGET_LUFS)
+        }
+        _ => DEFAULT_LOUDNESS_TARGET_LUFS,
+    }
+}
+
 /// Clamp a persisted window width to
 /// [`MIN_WINDOW_WIDTH`]..=[`MAX_WINDOW_WIDTH`]; non-finite ->
 /// [`DEFAULT_WINDOW_WIDTH`]. Unlike the voiceover countdown (where
@@ -1591,6 +1718,10 @@ fn initial_window_height_px(value: f32) -> u32 {
     }
 }
 
+/// Whole-pixel `(width, height)` pair returned by
+/// [`initial_window_size`].
+pub type WindowSizePx = (u32, u32);
+
 /// Initial window size, whole pixels, for the `app.rs` viewport
 /// builders at startup (T1513 prep for the wiring in bundle 3B-2).
 ///
@@ -1627,7 +1758,7 @@ fn initial_window_height_px(value: f32) -> u32 {
 /// `with_maximized(...)`. (`LaunchAttempt::options` loads the
 /// settings file itself; `run_native_with_app` uses the app's
 /// already-loaded settings.)
-pub fn initial_window_size(settings: &Settings) -> (u32, u32) {
+pub fn initial_window_size(settings: &Settings) -> WindowSizePx {
     (
         initial_window_width_px(settings.window_width),
         initial_window_height_px(settings.window_height),
@@ -2192,8 +2323,8 @@ pub fn take_pick_cache_dir_requested(ctx: &egui::Context) -> bool {
 ///
 /// `None` (cancelled dialog) -> `None`, meaning *keep* the
 /// current `render_cache_dir` untouched — the caller must only
-/// call the setter on `Some`, since the setter maps `None` to
-/// "no override" and would clear a stored directory. `Some(p)`
+/// call the setter on `Some`, since the setter maps `None` to "no
+/// override" and would clear a stored directory. `Some(p)`
 /// -> `Some(p.to_string_lossy().into_owned())`; the setter then
 /// trims (blank -> `None`), matching the `TextEdit` row's path.
 #[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
@@ -2966,6 +3097,9 @@ mod tests {
         // Snap-to-beats default (T2882): `false` = the pre-existing
         // view-local `TimelineState` default (beat snapping off).
         assert!(!settings.snap_to_beats);
+        // Loudness-target default (T2928): `None` = unset, so the
+        // inspector keeps its `-14` default downstream.
+        assert_eq!(settings.loudness_target_lufs, None);
     }
 
     #[test]
@@ -2999,6 +3133,7 @@ mod tests {
             mcp_allowed_roots: vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()],
             mcp_require_confirmation: true,
             snap_to_beats: true,
+            loudness_target_lufs: Some(-16.0),
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -3068,6 +3203,10 @@ mod tests {
             "json: {text}"
         );
         assert!(text.contains("\"snap_to_beats\": true"), "json: {text}");
+        assert!(
+            text.contains("\"loudness_target_lufs\": -16.0"),
+            "json: {text}"
+        );
 
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
@@ -3457,6 +3596,10 @@ mod tests {
         // T2882: like the other false-default bools, `false`
         // serializes present (no `skip_serializing_if`).
         assert!(text.contains("\"snap_to_beats\": false"), "json: {text}");
+        // T2928: like the sibling `Option` fields, the unset
+        // loudness target serializes present as `null` (no
+        // `skip_serializing_if`).
+        assert!(text.contains("\"loudness_target_lufs\": null"), "json: {text}");
         assert!(text.contains("\"theme_auto\": false"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
@@ -3517,6 +3660,8 @@ mod tests {
         assert!(!loaded.mcp_require_confirmation);
         // Pre-T2882 shape: no `snap_to_beats` key -> `false`.
         assert!(!loaded.snap_to_beats);
+        // Pre-T2928 shape: no `loudness_target_lufs` key -> `None`.
+        assert_eq!(loaded.loudness_target_lufs, None);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -4235,6 +4380,176 @@ mod tests {
             .expect("write snap-to-beats false file");
         let loaded = Settings::load_from_path(&path);
         assert!(!loaded.snap_to_beats);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loudness_target_lufs_setter_roundtrip_and_legacy_default_none() {
+        // T2928: bounds/default are replicated literals (module
+        // independence, like the render-cache mirrors), so pin
+        // them against the inspector consts — the authority for
+        // `inspector::clamp_target_lufs` (`-40..=-5`, default -14).
+        assert_eq!(
+            MIN_LOUDNESS_TARGET_LUFS,
+            crate::inspector::MIN_TARGET_LUFS
+        );
+        assert_eq!(MIN_LOUDNESS_TARGET_LUFS, -40.0);
+        assert_eq!(
+            MAX_LOUDNESS_TARGET_LUFS,
+            crate::inspector::MAX_TARGET_LUFS
+        );
+        assert_eq!(MAX_LOUDNESS_TARGET_LUFS, -5.0);
+        assert_eq!(
+            DEFAULT_LOUDNESS_TARGET_LUFS,
+            crate::inspector::DEFAULT_TARGET_LUFS
+        );
+        assert_eq!(DEFAULT_LOUDNESS_TARGET_LUFS, -14.0);
+
+        // Clamp helper: `None` stays unset, finite clamps into
+        // `-40..=-5`, non-finite drops to `None` (the documented
+        // divergence from the inspector scalar clamp's `-14`
+        // fallback — `None` already resolves to `-14` downstream).
+        assert_eq!(clamp_loudness_target_lufs(None), None);
+        assert_eq!(clamp_loudness_target_lufs(Some(-23.0)), Some(-23.0));
+        assert_eq!(clamp_loudness_target_lufs(Some(-14.5)), Some(-14.5));
+        assert_eq!(
+            clamp_loudness_target_lufs(Some(0.0)),
+            Some(MAX_LOUDNESS_TARGET_LUFS)
+        );
+        assert_eq!(
+            clamp_loudness_target_lufs(Some(-100.0)),
+            Some(MIN_LOUDNESS_TARGET_LUFS)
+        );
+        assert_eq!(
+            clamp_loudness_target_lufs(Some(1e30)),
+            Some(MAX_LOUDNESS_TARGET_LUFS)
+        );
+        assert_eq!(
+            clamp_loudness_target_lufs(Some(-1e30)),
+            Some(MIN_LOUDNESS_TARGET_LUFS)
+        );
+        assert_eq!(clamp_loudness_target_lufs(Some(f64::NAN)), None);
+        assert_eq!(clamp_loudness_target_lufs(Some(f64::INFINITY)), None);
+        assert_eq!(clamp_loudness_target_lufs(Some(f64::NEG_INFINITY)), None);
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.loudness_target_lufs, None);
+        assert_eq!(
+            effective_loudness_target_lufs(&settings),
+            DEFAULT_LOUDNESS_TARGET_LUFS
+        );
+        settings.set_loudness_target_lufs(Some(-16.0));
+        assert_eq!(settings.loudness_target_lufs, Some(-16.0));
+        assert_eq!(effective_loudness_target_lufs(&settings), -16.0);
+        settings.set_loudness_target_lufs(Some(0.0));
+        assert_eq!(
+            settings.loudness_target_lufs,
+            Some(MAX_LOUDNESS_TARGET_LUFS)
+        );
+        settings.set_loudness_target_lufs(Some(-100.0));
+        assert_eq!(
+            settings.loudness_target_lufs,
+            Some(MIN_LOUDNESS_TARGET_LUFS)
+        );
+        settings.set_loudness_target_lufs(Some(f64::NAN));
+        assert_eq!(settings.loudness_target_lufs, None);
+        settings.set_loudness_target_lufs(None);
+        assert_eq!(settings.loudness_target_lufs, None);
+        // Direct assignment bypasses the setter; `sanitize_all`
+        // fixes it, and the effective helper re-clamps regardless.
+        settings.loudness_target_lufs = Some(999.0);
+        assert_eq!(
+            effective_loudness_target_lufs(&settings),
+            MAX_LOUDNESS_TARGET_LUFS
+        );
+        settings.sanitize_all();
+        assert_eq!(
+            settings.loudness_target_lufs,
+            Some(MAX_LOUDNESS_TARGET_LUFS)
+        );
+        settings.loudness_target_lufs = Some(f64::INFINITY);
+        assert_eq!(
+            effective_loudness_target_lufs(&settings),
+            DEFAULT_LOUDNESS_TARGET_LUFS
+        );
+        settings.sanitize_all();
+        assert_eq!(settings.loudness_target_lufs, None);
+
+        // Round-trip when set: present as a number (the
+        // bool-style present-when-set pattern; unset stays
+        // present as `null`, like the sibling `Option` fields —
+        // no `skip_serializing_if`).
+        settings.set_loudness_target_lufs(Some(-16.0));
+        let text = serde_json::to_string_pretty(&settings)
+            .expect("loudness-target settings serialize");
+        assert!(
+            text.contains("\"loudness_target_lufs\": -16.0"),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("loudness-target settings JSON parses back");
+        assert_eq!(parsed, settings);
+        let lenient =
+            settings_from_json_lenient(&text).expect("lenient loudness-target import parses");
+        assert_eq!(lenient, settings);
+
+        settings.set_loudness_target_lufs(None);
+        let text = serde_json::to_string_pretty(&settings)
+            .expect("loudness-target unset settings serialize");
+        assert!(
+            text.contains("\"loudness_target_lufs\": null"),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("loudness-target unset JSON parses back");
+        assert_eq!(parsed, settings);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // `None`, by raw parse and by file load alike, so old
+        // settings files keep the inspector `-14` default.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy loudness-target-less JSON parses");
+            assert_eq!(legacy.loudness_target_lufs, None, "json: {json}");
+        }
+
+        let dir = temp_dir("loudness-target");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(&path, r#"{"language": "fr", "theme_dark": false}"#)
+            .expect("write legacy loudness-target-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert_eq!(loaded.loudness_target_lufs, None);
+
+        std::fs::write(&path, r#"{"loudness_target_lufs": -23.0}"#)
+            .expect("write loudness-target file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.loudness_target_lufs, Some(-23.0));
+
+        std::fs::write(&path, r#"{"loudness_target_lufs": null}"#)
+            .expect("write loudness-target null file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.loudness_target_lufs, None);
+
+        // Out-of-range finite JSON clamps on the sanitizing load
+        // path (it parses into `f64` without failing the file).
+        std::fs::write(&path, r#"{"loudness_target_lufs": 0}"#)
+            .expect("write loudness-target out-of-range file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(
+            loaded.loudness_target_lufs,
+            Some(MAX_LOUDNESS_TARGET_LUFS)
+        );
+        std::fs::write(&path, r#"{"loudness_target_lufs": -100}"#)
+            .expect("write loudness-target below-range file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(
+            loaded.loudness_target_lufs,
+            Some(MIN_LOUDNESS_TARGET_LUFS)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5790,10 +6105,12 @@ mod tests {
 
     #[test]
     fn settings_json_pretty_roundtrips_through_lenient_import() {
-        let mut expected = Settings::default();
-        expected.language = "fr".to_string();
-        expected.theme_dark = false;
-        expected.theme_auto = true;
+        let mut expected = Settings {
+            language: "fr".to_string(),
+            theme_dark: false,
+            theme_auto: true,
+            ..Settings::default()
+        };
         expected.set_export_quality(95);
         expected.set_autosave_interval_sec(600);
         expected.set_last_export_dir(Some("  /tmp/exports  "));
@@ -5887,9 +6204,11 @@ mod tests {
 
     #[test]
     fn merge_settings_json_overrides_patch_keys_and_preserves_base() {
-        let mut base = Settings::default();
-        base.language = "fr".to_string();
-        base.theme_dark = false;
+        let mut base = Settings {
+            language: "fr".to_string(),
+            theme_dark: false,
+            ..Settings::default()
+        };
         base.set_export_format("mkv");
         base.set_autosave_interval_sec(600);
         base.set_export_quality(42);
