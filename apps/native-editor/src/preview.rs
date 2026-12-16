@@ -9845,12 +9845,22 @@ fn parse_caption_css_color(value: &str) -> Option<Color32> {
     ))
 }
 
+/// Alpha byte for the web-fallback background box below: `179`,
+/// i.e. `round(0.7 * 255)` = `round(178.5)` under round-half-
+/// away-from-zero — the same convention that maps
+/// `round(0.5 * 255)` to `128` elsewhere in this file. Single
+/// source for the fallback alpha, so it agrees with
+/// [`parse_caption_css_color`]'s computed alpha for a parsed
+/// `rgba(0, 0, 0, 0.7)`.
+const CAPTION_BACKGROUND_FALLBACK_ALPHA: u8 = 179;
+
 /// The web-fallback background box colour (T3040): straight
 /// `rgba(0, 0, 0, 0.7)` — the inspector's unparseable-background
 /// fallback (`SubtitleCueProps::from_model_subtitle`, web
-/// `backgroundChannels`), alpha byte `178` (`round(0.7 * 255)`).
+/// `backgroundChannels`), alpha byte
+/// [`CAPTION_BACKGROUND_FALLBACK_ALPHA`] (`round(0.7 * 255)`).
 fn caption_background_fallback_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(0, 0, 0, 178)
+    Color32::from_rgba_unmultiplied(0, 0, 0, CAPTION_BACKGROUND_FALLBACK_ALPHA)
 }
 
 /// The text colour [`paint_preview_captions`] paints a cue with
@@ -18497,7 +18507,7 @@ mod tests {
             CaptionAlign::Start,
             text_size,
             Vec2::new(5.0, 2.0),
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178)),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, CAPTION_BACKGROUND_FALLBACK_ALPHA)),
         )
         .expect("padded layout");
         assert_eq!(
@@ -18574,16 +18584,17 @@ mod tests {
         );
         assert_eq!(
             bg("rgba(0, 0, 0, 0.7)"),
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178))
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 179))
         );
         assert_eq!(
             bg("#12345678"),
             Some(Color32::from_rgba_unmultiplied(0x12, 0x34, 0x56, 0x78))
         );
-        // Present but unparseable: the web fallback box.
+        // Present but unparseable: the web fallback box (alpha 179,
+        // as for the parsed `rgba(0, 0, 0, 0.7)` above).
         assert_eq!(
             bg("banana"),
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178))
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 179))
         );
 
         let text = |color: &str| {

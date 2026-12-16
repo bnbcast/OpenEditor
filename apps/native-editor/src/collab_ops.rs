@@ -22,6 +22,22 @@
 //! echo of our own ops diffs to nothing. Sending (op envelope
 //! minting beyond the caller-supplied `op_id`/`base_seq`, pending
 //! queue, ack/reject handling) stays app/session-side.
+//!
+//! Inbound with pending ops (T3059, spec §3.1 `client-engine`
+//! `sequence()`/`rebuild()`): a foreign sequenced op advances the
+//! CONFIRMED baseline only -- never the live doc in place, whose
+//! state (pending effects included) would change the foreign
+//! action's gates/one-sided fallbacks versus every other peer --
+//! and the live doc is then rebuilt as `clone(new baseline) +
+//! replay(pending)`. Pending ops replay VERBATIM (same `op_id`/
+//! `base_seq`/`touches`): actions the applier now rejects are
+//! dropped from the rebuilt live view only and named in
+//! [`RebasedSequencedApply::inapplicable`], but the ops STAY
+//! pending for the server's total-order verdict (ack splices on
+//! own echo, `conflict` reject splices on `OpRejected` --
+//! `room-core` `submit` is the authority; a locally pre-spliced
+//! op could never be acked/resent). See
+//! [`apply_sequenced_op_with_pending`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1165,6 +1181,258 @@ pub fn advance_baseline(baseline_project: &mut model::Project, ops: &[WireOp]) -
     ops.iter()
         .map(|op| apply_wire_op(baseline_project, op))
         .sum()
+}
+
+// ---------------------------------------------------------------------
+// Inbound rebase over pending ops (T3059, spec §3.1)
+//
+// Web `client-engine` model, stated once here because the native
+// slice-1 path diverged from it: with no pending queue, applying a
+// foreign op to the live doc and to the confirmed base is the same
+// mutation (live == base), so slice 1's live-apply was harmless.
+// WITH pending ops it is not: live carries optimistic pending
+// effects, so a foreign action's validator gates and one-sided
+// trim fallbacks would read pending-modified state, while every
+// other peer (and the server log) applies the foreign op to the
+// confirmed base at its seq -- their pending ops, if any, are
+// later seqs. Convergence therefore requires re-deriving live
+// exactly as web `rebuild()` does:
+//
+//   foreign op  -> apply to BASE clone only; confirmed seq advances
+//                  (contiguity-gated; per-action failure silent,
+//                  spec §3.1)
+//   live        := clone(new base); replay pending FIFO, actions
+//                  in order; a rejecting action is skipped in the
+//                  live view and collected as inapplicable
+//   pending     := the same ops, verbatim (op_id/base_seq/touches
+//                  untouched): the server still judges them
+//                  (`room-core` reject-on-conflict against any log
+//                  entry with `seq > base_seq` and overlapping
+//                  touches, sequencing otherwise). Web keeps them
+//                  pending too (`rebuild` never splices; only
+//                  `sequence` own-ack and `onReject` splice), and
+//                  the session's `PendingOp` contract is verbatim
+//                  same-id resend -- a local splice here would
+//                  discard an op the server may ack, and would
+//                  double-judge conflicts the server owns.
+//
+// Own echoes never rebuild live: the live doc already carries the
+// edit optimistically, so the echo only advances the base and
+// splices its pending entry (web `sequence` tracked-ack arm).
+// Re-applying it live (or to an already-advanced base on a
+// duplicate) is the double-apply this avoids by construction --
+// duplicates change NOTHING in the base (spec §3.1 drops
+// `seq <= confirmed` before sequencing).
+//
+// The inapplicable notice is reported on EVERY rebase that drops
+// an action: web latches it once per pending op (`reported`),
+// which is caller/session state this pure layer does not keep --
+// the app hook must latch/dedupe by `op_id` (see the T3059 STOP
+// report). Likewise this layer owns no mirror state: the caller
+// assigns the returned live project (when `Some`) and rebuilds
+// mirrors, exactly the caller sequence slice 1 already uses for
+// plain sequenced ops.
+
+/// The failed actions of one pending op during a replay onto a
+/// (new) baseline: the op stays pending verbatim, but these
+/// actions are dropped from the rebuilt live view (web `rebuild`'s
+/// `failed` list, reported as an `inapplicable` notice).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InapplicableActions {
+    /// The pending op's id (`WireOp::op_id`), for the notice and
+    /// for the caller's reported-once latch.
+    pub op_id: String,
+    /// Actions the applier rejected, in authored order.
+    pub actions: Vec<WireAction>,
+}
+
+/// Outcome of [`replay_pending_ops`]: the rebuilt live project
+/// (`clone(baseline)` + pending replay) plus the replay accounting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingReplay {
+    /// `clone(baseline)` with every applicable pending action
+    /// applied in queue order.
+    pub live: model::Project,
+    /// Pending actions the applier accepted.
+    pub applied_actions: usize,
+    /// Per-op rejected actions (dropped from `live` only; the ops
+    /// themselves stay pending -- see the section docs).
+    pub inapplicable: Vec<InapplicableActions>,
+}
+
+/// Rebuild the live doc as `clone(baseline)` + replay of
+/// `pending` in FIFO order, actions in authored order (web
+/// `rebuild()`; the reject path reuses it too: splice the
+/// rejected op, then replay the remainder onto the confirmed
+/// base). Pure: the baseline and pending ops are borrowed, never
+/// mutated or rewritten -- failed actions are reported in
+/// [`PendingReplay::inapplicable`], not removed from their ops.
+pub fn replay_pending_ops(baseline: &model::Project, pending: &[WireOp]) -> PendingReplay {
+    let mut live = baseline.clone();
+    let mut applied_actions = 0usize;
+    let mut inapplicable = Vec::new();
+    for op in pending {
+        let mut failed: Vec<WireAction> = Vec::new();
+        for action in &op.actions {
+            if apply_wire_action(&mut live, action) {
+                applied_actions += 1;
+            } else {
+                failed.push(action.clone());
+            }
+        }
+        if !failed.is_empty() {
+            inapplicable.push(InapplicableActions {
+                op_id: op.op_id.clone(),
+                actions: failed,
+            });
+        }
+    }
+    PendingReplay {
+        live,
+        applied_actions,
+        inapplicable,
+    }
+}
+
+/// Outcome of [`apply_sequenced_op_with_pending`]: the new
+/// confirmed baseline and seq, the rebuilt live doc when the
+/// caller must adopt one, the pending queue afterwards, and the
+/// inapplicable-replay accounting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebasedSequencedApply {
+    /// Contiguity decision for the sequenced op (unchanged state
+    /// unless `Apply`).
+    pub decision: SeqDecision,
+    /// Confirmed base after the op: advanced by the sequenced op
+    /// on `Apply`, an unchanged clone otherwise.
+    pub baseline: model::Project,
+    /// Confirmed seq afterwards (unchanged unless `Apply`).
+    pub confirmed_seq: Option<u64>,
+    /// Rebuilt live doc (`new baseline + pending replay`) on a
+    /// FOREIGN `Apply` -- the caller replaces its live project
+    /// with it and rebuilds mirrors. `None` on own acks,
+    /// duplicates, gaps and no-base: the caller's live doc is
+    /// already correct there (an own op is in it optimistically;
+    /// nothing was sequenced in the other cases), so it must be
+    /// left untouched rather than re-derived or re-applied.
+    pub live: Option<model::Project>,
+    /// Pending ops afterwards: verbatim for foreign/gap/no-base;
+    /// minus the acked entry (first `op_id` match) for own echoes.
+    /// Inapplicable actions NEVER remove an op from this list --
+    /// only the server's ack/reject does (see the section docs).
+    pub remaining_pending: Vec<WireOp>,
+    /// Pending actions dropped from the rebuilt live view, per op
+    /// (foreign `Apply` only; empty otherwise).
+    pub inapplicable: Vec<InapplicableActions>,
+    /// Sequenced-op actions the applier accepted into the
+    /// baseline (`0` unless `Apply`; per-action failure is silent
+    /// for sequencing, spec §3.1).
+    pub applied_actions: usize,
+    /// Pending actions accepted during the live rebuild (foreign
+    /// `Apply` only; `0` otherwise).
+    pub replayed_pending_actions: usize,
+}
+
+/// Apply one sequenced op to the confirmed `baseline` while
+/// `pending` ops are unacked, rebasing the live view onto the new
+/// base (web `sequence()` + `rebuild()`, spec §3.1; T3059).
+///
+/// `is_own` is the caller's own-echo classification (the session's
+/// sanitized `clientId` comparison -- `CollabSession::is_own_op`
+/// in `collab.rs`, or the app's origin split): this pure layer
+/// holds no client identity, so it takes the verdict as a flag
+/// rather than re-deriving it from an unsanitized `client_id`.
+///
+/// Semantics per decision (contiguity first, via
+/// [`seq_decision`]): `Duplicate` mutates nothing -- except that
+/// an own duplicate still splices its pending entry (idempotent
+/// re-ack, C1); `Gap`/`NoBase` mutate nothing and keep pending
+/// verbatim (the caller flags resync, as today). On `Apply` the
+/// confirmed seq advances to `op.seq` regardless of per-action
+/// outcomes. A foreign op then rebuilds live from the new base +
+/// verbatim pending replay (see the section docs); an own op
+/// splices its pending entry (first match) and returns
+/// `live: None` so the optimistic live doc is never double-applied.
+pub fn apply_sequenced_op_with_pending(
+    baseline: &model::Project,
+    confirmed: Option<u64>,
+    pending: &[WireOp],
+    op: &SequencedOp,
+    is_own: bool,
+) -> RebasedSequencedApply {
+    let decision = seq_decision(confirmed, op.seq);
+    // Pending afterwards when nothing splices.
+    let verbatim: Vec<WireOp> = pending.to_vec();
+    // Pending minus the FIRST entry carrying `acked_op_id` (the
+    // session's `splice_pending` removes one entry; `submit_op`
+    // already refuses duplicate pending ids, so first == only in
+    // every reachable queue).
+    let spliced = |acked_op_id: &str| -> Vec<WireOp> {
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut removed = false;
+        for entry in pending {
+            if !removed && entry.op_id == acked_op_id {
+                removed = true;
+                continue;
+            }
+            remaining.push(entry.clone());
+        }
+        remaining
+    };
+    match decision {
+        SeqDecision::Duplicate => RebasedSequencedApply {
+            decision,
+            baseline: baseline.clone(),
+            confirmed_seq: confirmed,
+            live: None,
+            remaining_pending: if is_own {
+                spliced(&op.op.op_id)
+            } else {
+                verbatim
+            },
+            inapplicable: Vec::new(),
+            applied_actions: 0,
+            replayed_pending_actions: 0,
+        },
+        SeqDecision::Gap | SeqDecision::NoBase => RebasedSequencedApply {
+            decision,
+            baseline: baseline.clone(),
+            confirmed_seq: confirmed,
+            live: None,
+            remaining_pending: verbatim,
+            inapplicable: Vec::new(),
+            applied_actions: 0,
+            replayed_pending_actions: 0,
+        },
+        SeqDecision::Apply => {
+            let mut new_baseline = baseline.clone();
+            let applied_actions = apply_wire_op(&mut new_baseline, &op.op);
+            if is_own {
+                RebasedSequencedApply {
+                    decision,
+                    baseline: new_baseline,
+                    confirmed_seq: Some(op.seq),
+                    live: None,
+                    remaining_pending: spliced(&op.op.op_id),
+                    inapplicable: Vec::new(),
+                    applied_actions,
+                    replayed_pending_actions: 0,
+                }
+            } else {
+                let replay = replay_pending_ops(&new_baseline, pending);
+                RebasedSequencedApply {
+                    decision,
+                    baseline: new_baseline,
+                    confirmed_seq: Some(op.seq),
+                    live: Some(replay.live),
+                    remaining_pending: verbatim,
+                    inapplicable: replay.inapplicable,
+                    applied_actions,
+                    replayed_pending_actions: replay.applied_actions,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2671,5 +2939,334 @@ mod tests {
             track_clips(&baseline, "track-1")[0].duration, 7.0,
             "unlocked trim applied (out - in derived)",
         );
+    }
+
+    // ---- T3059 foreign-op-with-pending rebase (pure) ----
+
+    fn pending_wire_op(op_id: &str, base_seq: u64, actions: Vec<WireAction>) -> WireOp {
+        WireOp {
+            op_id: op_id.to_string(),
+            base_seq,
+            actions,
+            touches: Vec::new(),
+            locks: Vec::new(),
+        }
+    }
+
+    fn rebase_sequenced(
+        op_id: &str,
+        seq: u64,
+        client_id: &str,
+        actions: Vec<WireAction>,
+    ) -> SequencedOp {
+        serde_json::from_value(json!({
+            "opId": op_id,
+            "baseSeq": seq.saturating_sub(1),
+            "actions": serde_json::to_value(&actions).expect("actions serialize"),
+            "touches": [],
+            "locks": [],
+            "seq": seq,
+            "clientId": client_id,
+            "userId": "u-test",
+            "at": 1_700_000_000_000_i64,
+        }))
+        .expect("op parses")
+    }
+
+    fn clip_in<'a>(project: &'a model::Project, clip_id: &str) -> Option<(&'a str, &'a model::Clip)> {
+        let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+        let track = &project.timeline.tracks[track_idx];
+        Some((track.id.as_str(), &track.clips[clip_idx]))
+    }
+
+    #[test]
+    fn rebase_foreign_move_pending_trim_same_clip_both_survive() {
+        // Foreign move + pending trim on clip-1: the move lands on
+        // the confirmed base, the trim replays onto it in the
+        // rebuilt live doc -- both survive, each in its own layer.
+        let baseline = fixture_project();
+        let pending = vec![pending_wire_op(
+            "c-me:1:a",
+            5,
+            vec![action(
+                "clip/trim",
+                "act-p1",
+                json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 2.0}),
+            )],
+        )];
+        let foreign = rebase_sequenced(
+            "c-web:6:x",
+            6,
+            "c-web",
+            vec![action(
+                "clip/move",
+                "act-f1",
+                json!({"clipId": "clip-1", "startTime": 20.0, "trackId": "track-3"}),
+            )],
+        );
+        let out = apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &foreign, false);
+        assert_eq!(out.decision, SeqDecision::Apply);
+        assert_eq!(out.confirmed_seq, Some(6));
+        assert_eq!(out.applied_actions, 1);
+        assert_eq!(out.replayed_pending_actions, 1);
+        assert!(out.inapplicable.is_empty());
+        assert_eq!(
+            out.remaining_pending, pending,
+            "pending kept verbatim for the server verdict (same opId/baseSeq)"
+        );
+        // Base: foreign move only (still untrimmed).
+        let (track_id, clip) = clip_in(&out.baseline, "clip-1").expect("base clip-1");
+        assert_eq!(track_id, "track-3");
+        assert_eq!(clip.start_time, 20.0);
+        assert_eq!(clip.duration, 4.0, "base does not carry the pending trim");
+        // Live: move AND trim.
+        let live = out.live.expect("foreign Apply rebuilds live");
+        let (track_id, clip) = clip_in(&live, "clip-1").expect("live clip-1");
+        assert_eq!(track_id, "track-3");
+        assert_eq!(clip.start_time, 20.0, "foreign move survived");
+        assert_eq!(clip.duration, 2.0, "pending trim survived the rebase");
+        assert_eq!((clip.in_point, clip.out_point), (0.0, 2.0));
+    }
+
+    #[test]
+    fn rebase_foreign_remove_pending_trim_dropped_from_live_named_stays_pending() {
+        // Foreign remove + pending trim on clip-1: the trim can no
+        // longer apply, so it is dropped from the rebuilt live view
+        // and named -- but the op STAYS pending (web rebuild never
+        // splices; the server's conflict reject is the splice).
+        let baseline = fixture_project();
+        let trim = action(
+            "clip/trim",
+            "act-p1",
+            json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 2.0}),
+        );
+        let pending = vec![pending_wire_op("c-me:1:a", 5, vec![trim.clone()])];
+        let foreign = rebase_sequenced(
+            "c-web:6:x",
+            6,
+            "c-web",
+            vec![action(
+                "clip/remove",
+                "act-f1",
+                json!({"clipId": "clip-1"}),
+            )],
+        );
+        let out = apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &foreign, false);
+        assert_eq!(out.decision, SeqDecision::Apply);
+        assert_eq!(out.applied_actions, 1);
+        assert_eq!(out.replayed_pending_actions, 0);
+        assert!(clip_in(&out.baseline, "clip-1").is_none(), "foreign remove in base");
+        let live = out.live.expect("foreign Apply rebuilds live");
+        assert!(clip_in(&live, "clip-1").is_none(), "removed clip stays removed");
+        assert_eq!(
+            out.inapplicable,
+            vec![InapplicableActions {
+                op_id: "c-me:1:a".to_string(),
+                actions: vec![trim],
+            }],
+            "the dropped pending action is named by op id",
+        );
+        assert_eq!(
+            out.remaining_pending, pending,
+            "inapplicable != spliced: server reject (OpRejected) splices, the rebase does not",
+        );
+    }
+
+    #[test]
+    fn rebase_foreign_edit_different_clip_pending_untouched() {
+        // Foreign trim on clip-9, pending trim on clip-1: disjoint
+        // clips -- both land, pending replays untouched.
+        let mut baseline = fixture_project();
+        baseline.timeline.tracks[2]
+            .clips
+            .push(typed_clip("clip-9", "media-1", "track-3", 0.0, 1.0, 0.0, 1.0));
+        let pending = vec![pending_wire_op(
+            "c-me:1:a",
+            5,
+            vec![action(
+                "clip/trim",
+                "act-p1",
+                json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 2.0}),
+            )],
+        )];
+        let foreign = rebase_sequenced(
+            "c-web:6:x",
+            6,
+            "c-web",
+            vec![action(
+                "clip/trim",
+                "act-f1",
+                json!({"clipId": "clip-9", "inPoint": 0.0, "outPoint": 3.0}),
+            )],
+        );
+        let out = apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &foreign, false);
+        assert_eq!(out.decision, SeqDecision::Apply);
+        assert!(out.inapplicable.is_empty());
+        assert_eq!(out.remaining_pending, pending);
+        let live = out.live.expect("foreign Apply rebuilds live");
+        assert_eq!(
+            clip_in(&live, "clip-1").expect("live clip-1").1.duration,
+            2.0,
+            "pending trim replayed",
+        );
+        assert_eq!(
+            clip_in(&live, "clip-9").expect("live clip-9").1.duration,
+            3.0,
+            "foreign trim applied",
+        );
+        assert_eq!(
+            clip_in(&out.baseline, "clip-9").expect("base clip-9").1.duration,
+            3.0,
+        );
+        assert_eq!(
+            clip_in(&out.baseline, "clip-1").expect("base clip-1").1.duration,
+            4.0,
+            "base never carries pending",
+        );
+    }
+
+    #[test]
+    fn rebase_foreign_trim_gate_reads_new_baseline_not_pending_live() {
+        // The divergence slice-1 live-apply got wrong: pending
+        // trim in-only (in=3) + foreign trim out-only (out=2).
+        // On the pending-carrying live doc the foreign trim reads
+        // out<=in against the PENDING in-point and silently fails
+        // live while landing on the base. Rebasing applies the
+        // foreign trim to the base (in falls back to base in=0),
+        // then the pending trim rejects against the new base
+        // (in=3 > out=2) and is named inapplicable.
+        let baseline = fixture_project();
+        let pending = vec![pending_wire_op(
+            "c-me:1:a",
+            5,
+            vec![action(
+                "clip/trim",
+                "act-p1",
+                json!({"clipId": "clip-1", "inPoint": 3.0}),
+            )],
+        )];
+        let foreign = rebase_sequenced(
+            "c-web:6:x",
+            6,
+            "c-web",
+            vec![action(
+                "clip/trim",
+                "act-f1",
+                json!({"clipId": "clip-1", "outPoint": 2.0}),
+            )],
+        );
+        let out = apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &foreign, false);
+        assert_eq!(out.decision, SeqDecision::Apply);
+        assert_eq!(out.applied_actions, 1, "foreign trim lands on the base");
+        assert_eq!(out.replayed_pending_actions, 0, "pending trim now rejects");
+        let (_, base_clip) = clip_in(&out.baseline, "clip-1").expect("base clip-1");
+        assert_eq!(
+            (base_clip.in_point, base_clip.out_point, base_clip.duration),
+            (0.0, 2.0, 2.0),
+        );
+        let live = out.live.expect("foreign Apply rebuilds live");
+        let (_, live_clip) = clip_in(&live, "clip-1").expect("live clip-1");
+        assert_eq!(
+            (live_clip.in_point, live_clip.out_point, live_clip.duration),
+            (0.0, 2.0, 2.0),
+            "live converges to base+replay, not the stale pending window",
+        );
+        assert_eq!(out.inapplicable.len(), 1);
+        assert_eq!(out.inapplicable[0].op_id, "c-me:1:a");
+        assert_eq!(out.remaining_pending, pending);
+    }
+
+    #[test]
+    fn rebase_own_echo_advances_base_splices_and_never_double_applies() {
+        // Own echo (C1): base advances by the acked op, its pending
+        // entry splices, later pending stays verbatim, and live is
+        // None -- the caller's optimistic live doc already carries
+        // the edit, so re-applying the echo would double-apply.
+        let baseline = fixture_project();
+        let add = action(
+            "clip/add",
+            "act-p1",
+            json!({"trackId": "track-3", "mediaId": "media-1", "startTime": 1.0, "duration": 2.0, "clipId": "clip-new"}),
+        );
+        let first = pending_wire_op("c-me:1:a", 5, vec![add.clone()]);
+        let second = pending_wire_op(
+            "c-me:2:b",
+            5,
+            vec![action(
+                "clip/trim",
+                "act-p2",
+                json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 2.0}),
+            )],
+        );
+        let pending = vec![first, second.clone()];
+        let echo = rebase_sequenced("c-me:1:a", 6, "c-me", vec![add]);
+        let out = apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &echo, true);
+        assert_eq!(out.decision, SeqDecision::Apply);
+        assert_eq!(out.confirmed_seq, Some(6));
+        assert_eq!(out.applied_actions, 1);
+        assert_eq!(track_clips(&out.baseline, "track-3").len(), 1, "acked add in base once");
+        assert_eq!(out.remaining_pending, vec![second], "only the acked entry splices");
+        assert_eq!(
+            clip_in(&out.baseline, "clip-1").expect("base clip-1").1.duration,
+            4.0,
+            "still-pending trim is not in the base",
+        );
+        assert!(out.live.is_none(), "own echo never rebuilds/re-applies live");
+        assert!(out.inapplicable.is_empty());
+
+        // Duplicate echo (seq already confirmed): base untouched,
+        // no second application, pending already spliced.
+        let dup = apply_sequenced_op_with_pending(
+            &out.baseline,
+            out.confirmed_seq,
+            &out.remaining_pending,
+            &echo,
+            true,
+        );
+        assert_eq!(dup.decision, SeqDecision::Duplicate);
+        assert_eq!(dup.baseline, out.baseline, "duplicate echo must not re-apply");
+        assert_eq!(track_clips(&dup.baseline, "track-3").len(), 1);
+        assert!(dup.live.is_none());
+        assert_eq!(dup.remaining_pending, out.remaining_pending);
+        assert_eq!(dup.applied_actions, 0);
+    }
+
+    #[test]
+    fn rebase_gap_and_no_base_change_nothing() {
+        // Contiguity gates before any state moves: a gap or a
+        // missing base leaves baseline, seq and pending verbatim
+        // (the caller flags resync; nothing applies out of order).
+        let baseline = fixture_project();
+        let pending = vec![pending_wire_op(
+            "c-me:1:a",
+            5,
+            vec![action(
+                "clip/trim",
+                "act-p1",
+                json!({"clipId": "clip-1", "inPoint": 0.0, "outPoint": 2.0}),
+            )],
+        )];
+        let foreign = rebase_sequenced(
+            "c-web:9:x",
+            9,
+            "c-web",
+            vec![action("clip/remove", "act-f1", json!({"clipId": "clip-1"}))],
+        );
+        let gapped =
+            apply_sequenced_op_with_pending(&baseline, Some(5), &pending, &foreign, false);
+        assert_eq!(gapped.decision, SeqDecision::Gap);
+        assert_eq!(gapped.baseline, baseline);
+        assert_eq!(gapped.confirmed_seq, Some(5));
+        assert_eq!(gapped.remaining_pending, pending.clone());
+        assert!(gapped.live.is_none());
+        assert_eq!(gapped.applied_actions, 0);
+
+        let nobase =
+            apply_sequenced_op_with_pending(&baseline, None, &pending, &foreign, false);
+        assert_eq!(nobase.decision, SeqDecision::NoBase);
+        assert_eq!(nobase.baseline, baseline);
+        assert_eq!(nobase.confirmed_seq, None);
+        assert_eq!(nobase.remaining_pending, pending);
+        assert!(nobase.live.is_none());
     }
 }

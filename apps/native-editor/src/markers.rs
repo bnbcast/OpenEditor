@@ -98,6 +98,19 @@
 //! (STOP-report T2794), as is transforming stored beats into the
 //! timeline domain via [`beat_target_times`] (see the planner docs for
 //! the exact adapted math and deviations).
+//!
+//! Clip markers (T3060 S1 pure core; T3054 audit §3.2): the
+//! source↔timeline mapping ([`source_to_timeline_time`] /
+//! [`timeline_to_source_time`] / [`source_time_for_timeline_marker`]),
+//! [`resolve_clip_markers`] / [`flatten_clip_markers`], the covering-clip
+//! rule [`clip_for_marker_at`], and new-marker defaults
+//! ([`make_clip_marker`]) port web
+//! `packages/core/src/editing/clip-markers.ts:24-92` (constant-speed only,
+//! decision D4 — speed keyframes/freeze frames are not modelled; see the
+//! clip-marker section below for exact cites and the deliberate
+//! degenerate-range / non-finite deviations). This section is pure and
+//! writes nothing: the add-op + undo, timeline ticks and panel Clips
+//! scope are later slices (S2–S4) and own all `Clip.markers` writes.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3041,6 +3054,401 @@ pub fn render_beat_markers_section(
         });
 }
 
+// ---------------------------------------------------------------------------
+// Clip markers (T3060 S1 pure core; T3054 audit §3.2)
+// ---------------------------------------------------------------------------
+//
+// Port of web `packages/core/src/editing/clip-markers.ts:24-92` (cited as
+// `clip-markers.ts:<line>` below) and the covering-clip rule in
+// `apps/web/src/services/clip-marker-commands.ts:34-49` (`clipForMarker`).
+// Marker times on a clip (`Clip.markers`) or media item
+// (`MediaItem.markers`) are SOURCE-media seconds, not timeline seconds
+// (`timeline.ts:477-478`, `clip-markers.ts:5-9`), so resolved markers
+// follow footage through trims, speed changes and reverse.
+//
+// Decision D4 (audit §3.0): the mapping is CONSTANT-SPEED ONLY, ported
+// verbatim — `speedOf`/`isReversed` and the two direction formulas below
+// are the web formulas with no ramp integral. Speed keyframes and freeze
+// frames are deliberately NOT modelled (web does not model them either);
+// deliberately do not reroute through `speed::source_time_at_timeline_time`.
+//
+// Deliberate deviations from the web text (each pinned by a test):
+// - Degenerate source range: when `!(out_point > in_point)` (equal,
+//   inverted, or a non-finite in/out) [`resolve_clip_markers`] returns
+//   empty. Web would still emit markers for a point range; a zero/negative
+//   source span has no meaningful timeline placement, so native skips.
+// - Non-finite markers: a marker whose `time` — or computed source end
+//   `time + duration` — is non-finite is skipped. Web's comparisons let
+//   `NaN` through to a `NaN` timeline time (and Rust `f64::max`/`min`
+//   would otherwise manufacture an in-range anchor from it).
+// - [`source_time_for_timeline_marker`] returns `None` when the mapped
+//   source time is `NaN` (web returns `NaN`); Rust `max`/`min` would
+//   otherwise silently clamp it to `in_point`.
+// - Range clipping is in SOURCE terms exactly like web (`:64-68`): the
+//   visible source span is clipped to `[in_point, out_point]`, so the
+//   timeline span is `[start, start + (out-in)/speed]` — equal to
+//   `[start, start + duration]` only for a well-formed clip whose
+//   `duration` matches its source span. `clip.duration` is ignored by
+//   resolution (web ignores it too), and the source endpoints are
+//   INCLUSIVE ±[`CLIP_MARKER_EPS`] (`:46-48,64`): a marker exactly at
+//   `out_point` resolves to the timeline end, not excluded before it.
+// - Resolved markers carry one additive field web's
+//   `ResolvedClipMarker` (`:15-22`) does not: `source_time` (the clipped
+//   source anchor that produced `timeline_time`); the cloned `marker`
+//   itself stays verbatim (its `time` is untouched).
+
+/// Tolerance (seconds) for clip-marker range/covering comparisons: the
+/// web `EPS = 1e-6` (`clip-markers.ts:11`, reused inline at `:39` of the
+/// commands file).
+pub const CLIP_MARKER_EPS: f64 = 1e-6;
+
+/// Effective constant speed of a clip: `|speed|` with `None` treated as
+/// `1`, and a zero (or `NaN`, which never compares `> 0`) effective speed
+/// falling back to `1` — web `speedOf` (`clip-markers.ts:24-27`). Pure.
+pub fn clip_marker_speed_of(clip: &model::Clip) -> f64 {
+    let speed = clip.speed.unwrap_or(1.0).abs();
+    if speed > 0.0 {
+        speed
+    } else {
+        1.0
+    }
+}
+
+/// Whether a clip plays reversed: the `reversed` flag, or a negative
+/// `speed` (a negative speed alone reverses even when `reversed` is
+/// `Some(false)`) — web `isReversed` (`clip-markers.ts:29`). Pure.
+pub fn clip_marker_is_reversed(clip: &model::Clip) -> bool {
+    clip.reversed == Some(true) || clip.speed.unwrap_or(1.0) < 0.0
+}
+
+/// Timeline time at which `clip` plays `source_time` (source seconds);
+/// NOT clamped to the clip — web `sourceToTimelineTime`
+/// (`clip-markers.ts:32-36`). Pure.
+pub fn source_to_timeline_time(clip: &model::Clip, source_time: f64) -> f64 {
+    let offset = if clip_marker_is_reversed(clip) {
+        clip.out_point - source_time
+    } else {
+        source_time - clip.in_point
+    };
+    clip.start_time + offset / clip_marker_speed_of(clip)
+}
+
+/// Source time (source seconds) that `clip` plays at timeline `time`;
+/// NOT clamped to the clip — web `timelineToSourceTime`
+/// (`clip-markers.ts:39-43`). Pure.
+pub fn timeline_to_source_time(clip: &model::Clip, time: f64) -> f64 {
+    let local = (time - clip.start_time) * clip_marker_speed_of(clip);
+    if clip_marker_is_reversed(clip) {
+        clip.out_point - local
+    } else {
+        clip.in_point + local
+    }
+}
+
+/// True when `source_time` lies inside the clip's `in..out` source range,
+/// endpoints inclusive ±[`CLIP_MARKER_EPS`] — web `sourceTimeInClip`
+/// (`clip-markers.ts:46-48`). Pure.
+pub fn source_time_in_clip(clip: &model::Clip, source_time: f64) -> bool {
+    source_time >= clip.in_point - CLIP_MARKER_EPS
+        && source_time <= clip.out_point + CLIP_MARKER_EPS
+}
+
+/// The source time a timeline marker placed at `time` on `clip` would
+/// carry: `None` when `time` is outside
+/// `[start_time − EPS, start_time + duration + EPS]` (both ends
+/// inclusive), else the mapped source time clamped into
+/// `[in_point, out_point]` — web `sourceTimeForTimelineMarker`
+/// (`clip-markers.ts:77-81`), plus the documented `NaN` guard above.
+/// Pure.
+pub fn source_time_for_timeline_marker(clip: &model::Clip, time: f64) -> Option<f64> {
+    if time < clip.start_time - CLIP_MARKER_EPS
+        || time > clip.start_time + clip.duration + CLIP_MARKER_EPS
+    {
+        return None;
+    }
+    let source = timeline_to_source_time(clip, time);
+    if source.is_nan() {
+        return None;
+    }
+    Some(source.max(clip.in_point).min(clip.out_point))
+}
+
+/// Whether `playhead` covers `clip` for marker placement:
+/// `playhead ∈ [start − EPS, start + duration + EPS]` (both ends
+/// inclusive) — the `covers` predicate of web `clipForMarker`
+/// (`clip-marker-commands.ts:39`). A `NaN` playhead or geometry covers
+/// nothing (every comparison is false, as in web). Pure; `clip.duration`
+/// is used verbatim (not `Clip::end_time`'s non-finite fallback), as web
+/// uses `startTime + duration`.
+pub fn clip_covers_playhead(clip: &model::Clip, playhead: f64) -> bool {
+    playhead >= clip.start_time - CLIP_MARKER_EPS
+        && playhead <= clip.start_time + clip.duration + CLIP_MARKER_EPS
+}
+
+/// Which list a resolved marker came from: the media item's master-clip
+/// markers (`"master"`, shown on every timeline instance) or the clip's
+/// own markers (`"clip"`, this instance only) — web `ClipMarkerScope`
+/// (`clip-markers.ts:13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipMarkerScope {
+    /// The clip instance's own `Clip.markers` (`"clip"`).
+    Clip,
+    /// The media item's `MediaItem.markers` (`"master"`).
+    Master,
+}
+
+impl ClipMarkerScope {
+    /// Whether this is a master-clip (media-item) marker.
+    pub fn is_master(self) -> bool {
+        self == Self::Master
+    }
+
+    /// Web spelling (`"clip"` / `"master"`, `clip-markers.ts:13`).
+    pub fn web_spelling(self) -> &'static str {
+        match self {
+            Self::Clip => "clip",
+            Self::Master => "master",
+        }
+    }
+}
+
+/// One clip/master marker mapped into timeline time for one clip
+/// instance — native mirror of web `ResolvedClipMarker`
+/// (`clip-markers.ts:15-22`) plus the additive `source_time` (see the
+/// section docs). `marker` is a verbatim clone of the stored marker
+/// (its `time` stays in source seconds; range markers keep their
+/// original, unclipped `duration`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedClipMarker {
+    /// Stored marker, cloned verbatim (scope-owning list entry).
+    pub marker: model::Marker,
+    /// Whether `marker` came from the media item or this clip.
+    pub scope: ClipMarkerScope,
+    /// Timeline seconds of the marker's (visible) start — for a
+    /// reversed clip, where its clipped source end plays
+    /// (`clip-markers.ts:18,65-68`).
+    pub timeline_time: f64,
+    /// Timeline length of a range marker after source clipping and
+    /// speed scaling (`0` for a point marker).
+    pub timeline_duration: f64,
+    /// Clipped visible source anchor (source seconds) that maps to
+    /// `timeline_time`: the clipped source start, or — for a reversed
+    /// clip — the clipped source end. Additive vs web; `marker.time`
+    /// remains verbatim for the unclipped value.
+    pub source_time: f64,
+}
+
+/// Resolve one clip instance's markers: `media_markers` (the media
+/// item's master markers, `None` when unresolved) merged with the
+/// clip's own, each mapped to timeline time and filtered/clipped to
+/// the visible source range `[in_point, out_point]` — web
+/// `resolveClipMarkers` (`clip-markers.ts:55-74`), with the documented
+/// degenerate-range / non-finite deviations (section docs).
+///
+/// Per marker: skip when the source span `[time, time + duration]`
+/// misses `[in − EPS, out + EPS]` (`end < in − EPS || start > out + EPS`,
+/// `:64`; endpoints inclusive); clip both ends to the range, map them,
+/// and take `timeline_time = min(a, b)`,
+/// `timeline_duration = |b − a|` (`:65-68`, which is what puts a
+/// reversed range at its earliest timeline time). Master markers are
+/// added before clip markers (web `add` order, `:71-72`), then the
+/// result is sorted by `timeline_time` ascending, stable for ties
+/// (`:73`). Pure; the input clip/markers are never mutated.
+pub fn resolve_clip_markers(
+    clip: &model::Clip,
+    media_markers: Option<&[model::Marker]>,
+) -> Vec<ResolvedClipMarker> {
+    // Degenerate source range (equal/inverted/non-finite in/out): skip.
+    if !(clip.out_point > clip.in_point) {
+        return Vec::new();
+    }
+    let reversed = clip_marker_is_reversed(clip);
+    let mut resolved: Vec<ResolvedClipMarker> = Vec::new();
+    for (markers, scope) in [
+        (media_markers, ClipMarkerScope::Master),
+        (clip.markers.as_deref(), ClipMarkerScope::Clip),
+    ] {
+        let Some(markers) = markers else {
+            continue;
+        };
+        for marker in markers {
+            let src_start = marker.time;
+            let src_end = src_start + marker.duration.unwrap_or(0.0);
+            if !src_start.is_finite() || !src_end.is_finite() {
+                continue;
+            }
+            if src_end < clip.in_point - CLIP_MARKER_EPS
+                || src_start > clip.out_point + CLIP_MARKER_EPS
+            {
+                continue;
+            }
+            let a_src = src_start.max(clip.in_point);
+            let b_src = src_end.min(clip.out_point);
+            let a = source_to_timeline_time(clip, a_src);
+            let b = source_to_timeline_time(clip, b_src);
+            resolved.push(ResolvedClipMarker {
+                marker: marker.clone(),
+                scope,
+                timeline_time: a.min(b),
+                timeline_duration: (b - a).abs(),
+                source_time: if reversed { b_src } else { a_src },
+            });
+        }
+    }
+    resolved.sort_by(|x, y| {
+        x.timeline_time
+            .partial_cmp(&y.timeline_time)
+            .unwrap_or(Ordering::Equal)
+    });
+    resolved
+}
+
+/// A resolved marker together with the clip instance it was resolved
+/// against (web `flattenClipMarkers` row shape, `clip-markers.ts:84-92`,
+/// adapted to carry `media_id` so panel rows can route master markers
+/// back to their media item — audit §3.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlattenedClipMarker {
+    /// Id of the clip instance (`clip.id`).
+    pub clip_id: String,
+    /// Media id of the instance (`clip.media_id`).
+    pub media_id: String,
+    /// The marker resolved against that instance.
+    pub resolved: ResolvedClipMarker,
+}
+
+/// Every marker visible on the clips of `tracks`, resolved per instance
+/// (master markers repeat once per instance) and sorted by timeline
+/// time, stable for ties — web `flattenClipMarkers`
+/// (`clip-markers.ts:84-92`) adapted from a flat clip slice to tracks
+/// (audit §3.2; the app wire resolves `media_markers_for` from the
+/// media library). Pure.
+pub fn flatten_clip_markers<'a>(
+    tracks: &'a [model::Track],
+    media_markers_for: impl Fn(&str) -> Option<&'a [model::Marker]>,
+) -> Vec<FlattenedClipMarker> {
+    let mut flattened: Vec<FlattenedClipMarker> = Vec::new();
+    for track in tracks {
+        for clip in &track.clips {
+            for resolved in resolve_clip_markers(clip, media_markers_for(&clip.media_id)) {
+                flattened.push(FlattenedClipMarker {
+                    clip_id: clip.id.clone(),
+                    media_id: clip.media_id.clone(),
+                    resolved,
+                });
+            }
+        }
+    }
+    flattened.sort_by(|x, y| {
+        x.resolved
+            .timeline_time
+            .partial_cmp(&y.resolved.timeline_time)
+            .unwrap_or(Ordering::Equal)
+    });
+    flattened
+}
+
+/// The clip a new clip marker at `playhead` lands on (audit §1.3,
+/// §3.2): first the selected clip covering the playhead (tracks in
+/// project order, clips in order, NO track-type filter in this pass),
+/// else the topmost covering clip (first track in project order —
+/// OpenReel composites the first track on top — whose type is
+/// `video`/`audio`/`image`, first covering clip on it). No
+/// hidden/locked/muted gate in either pass. Ports web `clipForMarker`
+/// (`clip-marker-commands.ts:35-49`) exactly. Pure; the app wire maps
+/// its selection to `selected_clip_ids` (ids that match no track clip,
+/// e.g. text/shape ids, simply never win, as in web).
+pub fn clip_for_marker_at<'a>(
+    tracks: &'a [model::Track],
+    selected_clip_ids: &HashSet<String>,
+    playhead: f64,
+) -> Option<&'a model::Clip> {
+    for track in tracks {
+        for clip in &track.clips {
+            if selected_clip_ids.contains(&clip.id) && clip_covers_playhead(clip, playhead) {
+                return Some(clip);
+            }
+        }
+    }
+    for track in tracks {
+        if !matches!(
+            track.track_type,
+            model::TrackType::Video | model::TrackType::Audio | model::TrackType::Image
+        ) {
+            continue;
+        }
+        if let Some(clip) = track
+            .clips
+            .iter()
+            .find(|clip| clip_covers_playhead(clip, playhead))
+        {
+            return Some(clip);
+        }
+    }
+    None
+}
+
+/// Label for the next clip marker on a target whose current list has
+/// `existing_count` markers: `"Marker {n}"` with `n = existing_count + 1`
+/// (per-target count, so labels can repeat after deletions) — web
+/// `addClipMarker` (`clip-marker-commands.ts:60`). Same rule as
+/// [`default_label_for_count`], named for the clip-marker call sites.
+/// Pure.
+pub fn next_clip_marker_label(existing_count: usize) -> String {
+    default_label_for_count(existing_count)
+}
+
+/// [`next_clip_marker_label`] for a clip's own list (`0` when the clip
+/// has no markers yet). Pure.
+pub fn next_clip_marker_label_for_clip(clip: &model::Clip) -> String {
+    next_clip_marker_label(clip.markers.as_ref().map_or(0, Vec::len))
+}
+
+/// Fresh clip-marker id, minted the way this module mints every marker
+/// id: [`crate::project_io::fresh_id`] with the `"marker"` prefix
+/// (`"marker-<pid>-<nanos>-<counter>"`, matching the sequence-marker
+/// path in [`apply_markers_to_project`]). Web mints `"marker-" +
+/// crypto.randomUUID()` (`clip-marker-commands.ts:18,58`); the native
+/// `fresh_id` shape is the deliberate crate-wide substitute (this crate
+/// has no uuid dependency).
+pub fn new_clip_marker_id() -> String {
+    crate::project_io::fresh_id("marker")
+}
+
+/// A new point clip marker at `source_time` (source seconds, clamped to
+/// `>= 0` as in web `addClipMarker`, `clip-marker-commands.ts:59` —
+/// Rust `f64::max` also maps a `NaN` input to `0.0`, where web's
+/// `Math.max(0, NaN)` is `NaN`; the S2 add-op only passes clamped
+/// finite times), labelled [`next_clip_marker_label`] for
+/// `existing_count`, coloured [`DEFAULT_MARKER_COLOR`], with a fresh
+/// [`new_clip_marker_id`] and every optional field empty (point
+/// marker: no `duration`). Pure except for the id mint.
+pub fn make_clip_marker(source_time: f64, existing_count: usize) -> model::Marker {
+    model::Marker {
+        id: new_clip_marker_id(),
+        time: source_time.max(0.0),
+        label: next_clip_marker_label(existing_count),
+        color: DEFAULT_MARKER_COLOR.to_string(),
+        duration: None,
+        comment: None,
+        kind: None,
+        author: None,
+        status: None,
+        replies: None,
+        created_at: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// [`make_clip_marker`] labelled by `clip`'s current marker count
+/// (its own list only — master markers on the media item do not count
+/// toward a clip marker's label, per web's per-target list,
+/// `clip-marker-commands.ts:56-60`). Pure except for the id mint.
+pub fn make_clip_marker_for_clip(clip: &model::Clip, source_time: f64) -> model::Marker {
+    let existing_count = clip.markers.as_ref().map_or(0, Vec::len);
+    make_clip_marker(source_time, existing_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5651,5 +6059,532 @@ mod tests {
             format_beat_sync_preview(&timings[..2]),
             "Clip 1: 0.00s – 1.50s\nClip 2: 1.00s – 2.50s"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Clip markers (T3060 S1): mapping/resolve goldens ported from
+    // `clip-markers.test.ts:35-119`, plus covering-clip table and
+    // new-marker defaults. Base clip mirrors the web test fixture
+    // (`clip-markers.test.ts:19-33`): start 10, duration 5, in 20, out 25.
+    // -----------------------------------------------------------------
+
+    fn cm_clip(id: &str) -> model::Clip {
+        model::Clip {
+            id: id.to_string(),
+            media_id: "m".to_string(),
+            track_id: "t".to_string(),
+            start_time: 10.0,
+            duration: 5.0,
+            in_point: 20.0,
+            out_point: 25.0,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: model::Transform::default(),
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: None,
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn cm_marker(id: &str, time: f64, duration: Option<f64>) -> model::Marker {
+        model::Marker {
+            id: id.to_string(),
+            time,
+            label: id.to_string(),
+            color: "#f00".to_string(),
+            duration,
+            comment: None,
+            kind: None,
+            author: None,
+            status: None,
+            replies: None,
+            created_at: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn cm_track(
+        id: &str,
+        track_type: model::TrackType,
+        clips: Vec<model::Clip>,
+    ) -> model::Track {
+        model::Track {
+            id: id.to_string(),
+            track_type,
+            mode: None,
+            role: None,
+            name: id.to_string(),
+            clips,
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack: None,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn cm_selected(ids: &[&str]) -> std::collections::HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn assert_cm_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= 1e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn clip_marker_mapping_goldens_forward_speed_reverse() {
+        // Web `clip-markers.test.ts:36-64` + `speedOf`/`isReversed` (:24-29).
+        let c = cm_clip("c");
+        assert_eq!(clip_marker_speed_of(&c), 1.0, "absent speed is 1");
+        assert!(!clip_marker_is_reversed(&c));
+        assert_cm_close(source_to_timeline_time(&c, 22.0), 12.0);
+        assert_cm_close(timeline_to_source_time(&c, 12.0), 22.0);
+
+        // 2x: 4 source seconds take 2 timeline seconds.
+        let mut fast = cm_clip("c");
+        fast.speed = Some(2.0);
+        fast.duration = 2.5;
+        assert_eq!(clip_marker_speed_of(&fast), 2.0);
+        assert_cm_close(source_to_timeline_time(&fast, 24.0), 10.0 + 4.0 / 2.0);
+        assert_cm_close(timeline_to_source_time(&fast, 12.0), 24.0);
+
+        // 0.5x slow motion stretches.
+        let mut slow = cm_clip("c");
+        slow.speed = Some(0.5);
+        slow.duration = 10.0;
+        assert_cm_close(source_to_timeline_time(&slow, 21.0), 10.0 + 1.0 / 0.5);
+        assert_cm_close(timeline_to_source_time(&slow, 12.0), 21.0);
+
+        // `speedOf` fallbacks: 0 and NaN effective speeds become 1.
+        let mut zero = cm_clip("c");
+        zero.speed = Some(0.0);
+        assert_eq!(clip_marker_speed_of(&zero), 1.0);
+        assert!(!clip_marker_is_reversed(&zero), "-0/0 speed does not reverse");
+        let mut nan_speed = cm_clip("c");
+        nan_speed.speed = Some(f64::NAN);
+        assert_eq!(clip_marker_speed_of(&nan_speed), 1.0);
+        assert!(!clip_marker_is_reversed(&nan_speed));
+
+        // Reverse plays the out point first.
+        let mut rev = cm_clip("c");
+        rev.reversed = Some(true);
+        assert!(clip_marker_is_reversed(&rev));
+        assert_cm_close(source_to_timeline_time(&rev, 25.0), 10.0);
+        assert_cm_close(source_to_timeline_time(&rev, 20.0), 15.0);
+        assert_cm_close(source_to_timeline_time(&rev, 23.0), 12.0);
+        assert_cm_close(timeline_to_source_time(&rev, 12.0), 23.0);
+
+        // Reverse and speed together.
+        rev.speed = Some(2.0);
+        rev.duration = 2.5;
+        assert_cm_close(source_to_timeline_time(&rev, 23.0), 10.0 + 2.0 / 2.0);
+        assert_cm_close(timeline_to_source_time(&rev, 11.0), 23.0);
+
+        // A negative speed alone reverses (even with `reversed: false`)
+        // and contributes its absolute value as the speed.
+        let mut neg_speed = cm_clip("c");
+        neg_speed.speed = Some(-2.0);
+        neg_speed.reversed = Some(false);
+        neg_speed.duration = 2.5;
+        assert_eq!(clip_marker_speed_of(&neg_speed), 2.0);
+        assert!(clip_marker_is_reversed(&neg_speed));
+        assert_cm_close(source_to_timeline_time(&neg_speed, 23.0), 11.0);
+
+        // Round-trip spot checks across the clip span (web :66-74).
+        for clip in [cm_clip("c"), rev] {
+            for fraction in [0.0, 0.3, 0.5, 0.9] {
+                let time = clip.start_time + clip.duration * fraction;
+                let source = timeline_to_source_time(&clip, time);
+                assert_cm_close(source_to_timeline_time(&clip, source), time);
+            }
+        }
+    }
+
+    #[test]
+    fn clip_marker_source_time_for_timeline_marker_endpoints() {
+        // Web :77-81 + test :114-118; both timeline ends inclusive (±EPS).
+        let c = cm_clip("c");
+        assert!(source_time_in_clip(&c, 20.0), "in point inclusive");
+        assert!(source_time_in_clip(&c, 25.0), "out point inclusive");
+        assert!(source_time_in_clip(&c, 20.0 - 5e-7), "within EPS below in");
+        assert!(source_time_in_clip(&c, 25.0 + 5e-7), "within EPS above out");
+        assert!(!source_time_in_clip(&c, 19.0));
+        assert!(!source_time_in_clip(&c, 26.0));
+
+        assert_eq!(source_time_for_timeline_marker(&c, 10.0), Some(20.0), "start -> in");
+        assert_eq!(source_time_for_timeline_marker(&c, 15.0), Some(25.0), "end -> out");
+        assert_eq!(source_time_for_timeline_marker(&c, 10.0 - 5e-7), Some(20.0));
+        assert_eq!(source_time_for_timeline_marker(&c, 15.0 + 5e-7), Some(25.0));
+        assert_eq!(source_time_for_timeline_marker(&c, 10.0 - 2e-6), None);
+        assert_eq!(source_time_for_timeline_marker(&c, 15.0 + 2e-6), None);
+        assert_eq!(source_time_for_timeline_marker(&c, 50.0), None, "off-clip null");
+        assert_eq!(
+            source_time_for_timeline_marker(&c, f64::NAN),
+            None,
+            "documented NaN guard (web returns NaN)"
+        );
+
+        let mut fast = cm_clip("c");
+        fast.speed = Some(2.0);
+        fast.duration = 2.5;
+        assert_eq!(source_time_for_timeline_marker(&fast, 11.0), Some(22.0));
+
+        let mut rev = cm_clip("c");
+        rev.reversed = Some(true);
+        assert_eq!(source_time_for_timeline_marker(&rev, 10.0), Some(25.0));
+        assert_eq!(source_time_for_timeline_marker(&rev, 15.0), Some(20.0));
+    }
+
+    #[test]
+    fn clip_marker_resolve_hides_outside_merges_master_and_sorts() {
+        // Web test :78-86: outside-range masters hidden, sorted by timeline.
+        let mut c = cm_clip("c");
+        c.markers = Some(vec![cm_marker("own", 24.0, None)]);
+        let media = vec![
+            cm_marker("m-in", 21.0, None),
+            cm_marker("m-before", 5.0, None),
+            cm_marker("m-after", 40.0, None),
+        ];
+        let out = resolve_clip_markers(&c, Some(&media));
+        assert_eq!(out.len(), 2, "only the in-range markers survive");
+        assert_eq!(
+            (out[0].marker.id.as_str(), out[0].scope),
+            ("m-in", ClipMarkerScope::Master)
+        );
+        assert_eq!(
+            (out[1].marker.id.as_str(), out[1].scope),
+            ("own", ClipMarkerScope::Clip)
+        );
+        assert_eq!(out[0].timeline_time, 11.0);
+        assert_eq!(out[1].timeline_time, 14.0);
+        assert_eq!(out[0].timeline_duration, 0.0, "point marker");
+        assert_eq!(out[0].source_time, 21.0);
+        assert_eq!(out[1].source_time, 24.0);
+        assert_eq!(out[0].marker, media[0], "stored marker cloned verbatim");
+        assert!(out[0].scope.is_master());
+        assert_eq!(out[0].scope.web_spelling(), "master");
+        assert_eq!(out[1].scope.web_spelling(), "clip");
+
+        // Clip-only resolution (no media item resolved).
+        let clip_only = resolve_clip_markers(&c, None);
+        assert_eq!(clip_only.len(), 1);
+        assert_eq!(clip_only[0].marker.id, "own");
+
+        // No markers anywhere (absent list, empty list, empty media).
+        let bare = cm_clip("c");
+        assert!(resolve_clip_markers(&bare, None).is_empty());
+        assert!(resolve_clip_markers(&bare, Some(&[])).is_empty());
+        let mut empty_list = cm_clip("c");
+        empty_list.markers = Some(Vec::new());
+        let media_only = resolve_clip_markers(&empty_list, Some(&media));
+        assert_eq!(media_only.len(), 1, "empty clip list still resolves masters");
+        assert_eq!(media_only[0].marker.id, "m-in");
+    }
+
+    #[test]
+    fn clip_marker_resolve_range_clipping_speed_reverse_and_endpoints() {
+        // Web test :88-94: range clipped to [in, out], length scaled by speed.
+        let mut fast = cm_clip("c");
+        fast.speed = Some(2.0);
+        fast.duration = 2.5;
+        let media = vec![cm_marker("r", 18.0, Some(6.0))];
+        let out = resolve_clip_markers(&fast, Some(&media));
+        assert_eq!(out.len(), 1);
+        assert_cm_close(out[0].timeline_time, 10.0);
+        assert_cm_close(out[0].timeline_duration, 2.0, "visible 20..24 at 2x");
+        assert_cm_close(out[0].source_time, 20.0, "clipped visible start");
+        assert_eq!(out[0].marker.time, 18.0, "clone keeps unclipped time");
+        assert_eq!(out[0].marker.duration, Some(6.0), "clone keeps unclipped duration");
+
+        // Web test :96-101: reversed range sits at its earliest timeline time.
+        let mut rev = cm_clip("c");
+        rev.reversed = Some(true);
+        let media = vec![cm_marker("r", 21.0, Some(2.0))];
+        let out = resolve_clip_markers(&rev, Some(&media));
+        assert_eq!(out.len(), 1);
+        assert_cm_close(out[0].timeline_time, 12.0);
+        assert_cm_close(out[0].timeline_duration, 2.0);
+        assert_cm_close(
+            out[0].source_time,
+            23.0,
+            "reversed anchor is the clipped source end",
+        );
+
+        // Range running past the out point clips at the tail (forward).
+        let mut tail_clip = cm_clip("c");
+        tail_clip.markers = Some(vec![cm_marker("tail", 24.0, Some(6.0))]);
+        let out = resolve_clip_markers(&tail_clip, None);
+        assert_eq!(out.len(), 1);
+        assert_cm_close(out[0].timeline_time, 14.0);
+        assert_cm_close(out[0].timeline_duration, 1.0, "visible 24..25 at 1x");
+
+        // Source endpoints are inclusive per web (:64): markers exactly
+        // at in/out resolve to the timeline start/end, and markers
+        // within EPS outside them still resolve (clipped to the edge).
+        let mut edges = cm_clip("c");
+        edges.markers = Some(vec![
+            cm_marker("at-in", 20.0, None),
+            cm_marker("at-out", 25.0, None),
+            cm_marker("eps-before-in", 20.0 - 5e-7, None),
+            cm_marker("eps-after-out", 25.0 + 5e-7, None),
+            cm_marker("just-before-in", 20.0 - 2e-6, None),
+            cm_marker("just-after-out", 25.0 + 2e-6, None),
+        ]);
+        let out = resolve_clip_markers(&edges, None);
+        let ids: Vec<&str> = out.iter().map(|r| r.marker.id.as_str()).collect();
+        // Stable sort: the two timeline-10.0 markers keep input order.
+        assert_eq!(ids, vec!["at-in", "eps-before-in", "at-out", "eps-after-out"]);
+        assert_cm_close(out[0].timeline_time, 10.0);
+        assert_cm_close(out[0].source_time, 20.0);
+        assert_cm_close(out[1].timeline_time, 10.0, "EPS-before-in clips to the edge");
+        assert_cm_close(out[2].timeline_time, 15.0, "out point maps to timeline end");
+        assert_cm_close(out[3].timeline_time, 15.0 + 5e-7);
+        assert_cm_close(out[3].source_time, 25.0 + 5e-7);
+    }
+
+    #[test]
+    fn clip_marker_resolve_skips_degenerate_range_and_nonfinite_markers() {
+        // Documented deviation: `!(out > in)` (point/inverted/non-finite
+        // source range) resolves to nothing, even for an in-range marker.
+        for (in_point, out_point) in [
+            (25.0, 25.0),
+            (25.0, 20.0),
+            (f64::NAN, 25.0),
+            (20.0, f64::NAN),
+            (20.0, f64::NEG_INFINITY),
+        ] {
+            let mut c = cm_clip("c");
+            c.in_point = in_point;
+            c.out_point = out_point;
+            c.markers = Some(vec![cm_marker("m", 22.0, None)]);
+            assert!(
+                resolve_clip_markers(&c, None).is_empty(),
+                "degenerate source range in={in_point} out={out_point} must skip"
+            );
+        }
+
+        // Documented deviation: non-finite marker time / source end skipped.
+        let mut c = cm_clip("c");
+        c.markers = Some(vec![
+            cm_marker("nan", f64::NAN, None),
+            cm_marker("inf-end", 22.0, Some(f64::INFINITY)),
+            cm_marker("ok", 22.0, None),
+        ]);
+        let out = resolve_clip_markers(&c, None);
+        assert_eq!(out.len(), 1, "only the finite marker resolves");
+        assert_eq!(out[0].marker.id, "ok");
+        assert_cm_close(out[0].timeline_time, 12.0);
+    }
+
+    #[test]
+    fn clip_marker_flatten_shows_master_on_every_instance() {
+        // Web test :103-112, adapted to the tracks signature (audit §3.2).
+        let media = vec![cm_marker("shared", 22.0, None)];
+        let mut a = cm_clip("a");
+        a.start_time = 0.0;
+        a.markers = Some(vec![cm_marker("own-a", 24.0, None)]);
+        let mut b = cm_clip("b");
+        b.start_time = 100.0;
+        b.speed = Some(2.0);
+        b.duration = 2.5;
+        let tracks = vec![
+            cm_track("t-a", model::TrackType::Video, vec![a]),
+            cm_track("t-b", model::TrackType::Video, vec![b]),
+        ];
+        let flat = flatten_clip_markers(&tracks, |media_id| {
+            if media_id == "m" {
+                Some(media.as_slice())
+            } else {
+                None
+            }
+        });
+        assert_eq!(flat.len(), 3, "master repeats per instance plus a's own");
+        assert_eq!(
+            (
+                flat[0].clip_id.as_str(),
+                flat[0].media_id.as_str(),
+                flat[0].resolved.timeline_time,
+                flat[0].resolved.scope
+            ),
+            ("a", "m", 2.0, ClipMarkerScope::Master)
+        );
+        assert_eq!(
+            (
+                flat[1].clip_id.as_str(),
+                flat[1].resolved.timeline_time,
+                flat[1].resolved.scope
+            ),
+            ("a", 14.0, ClipMarkerScope::Clip)
+        );
+        assert_eq!(
+            (
+                flat[2].clip_id.as_str(),
+                flat[2].resolved.timeline_time,
+                flat[2].resolved.scope
+            ),
+            ("b", 101.0, ClipMarkerScope::Master)
+        );
+        assert!(flatten_clip_markers(&[], |_| None).is_empty());
+    }
+
+    #[test]
+    fn clip_for_marker_at_selected_covering_then_topmost_table() {
+        // Audit §3.2 table for web `clipForMarker` (:35-49).
+        let cover = |id: &str, start: f64, duration: f64| {
+            let mut clip = cm_clip(id);
+            clip.start_time = start;
+            clip.duration = duration;
+            clip
+        };
+        let tracks = vec![
+            cm_track(
+                "t-video",
+                model::TrackType::Video,
+                vec![cover("v-top", 0.0, 10.0), cover("v-second", 20.0, 10.0)],
+            ),
+            cm_track("t-text", model::TrackType::Text, vec![cover("txt", 0.0, 10.0)]),
+            cm_track(
+                "t-graphics",
+                model::TrackType::Graphics,
+                vec![cover("gfx", 0.0, 10.0)],
+            ),
+            cm_track("t-audio", model::TrackType::Audio, vec![cover("aud", 0.0, 10.0)]),
+        ];
+        let picked = |tracks: &[model::Track], selected: &[&str], playhead: f64| {
+            clip_for_marker_at(tracks, &cm_selected(selected), playhead)
+                .map(|clip| clip.id.as_str())
+        };
+
+        // Selected-covering beats a topmost clip on an earlier track.
+        assert_eq!(picked(&tracks, &["aud"], 5.0), Some("aud"));
+        // Pass 1 has no track-type filter: a selected clip on a text
+        // track wins even though pass 2 would skip that track.
+        assert_eq!(picked(&tracks, &["txt"], 5.0), Some("txt"));
+        assert_eq!(picked(&tracks, &["gfx"], 5.0), Some("gfx"));
+        // Selected-but-not-covering falls through to topmost-covering.
+        assert_eq!(picked(&tracks, &["v-second"], 5.0), Some("v-top"));
+        assert_eq!(picked(&tracks, &["missing"], 5.0), Some("v-top"));
+        // No selection: first track (topmost) covering clip wins.
+        assert_eq!(picked(&tracks, &[], 5.0), Some("v-top"));
+        assert_eq!(picked(&tracks, &[], 25.0), Some("v-second"));
+        // Nothing covers.
+        assert_eq!(picked(&tracks, &[], 50.0), None);
+        assert_eq!(picked(&tracks, &[], f64::NAN), None);
+        assert_eq!(picked(&[], &[], 5.0), None, "empty tracks");
+
+        // Pass 2 skips text/graphics tracks entirely.
+        let no_visual = vec![
+            cm_track("t-text", model::TrackType::Text, vec![cover("txt", 0.0, 10.0)]),
+            cm_track(
+                "t-graphics",
+                model::TrackType::Graphics,
+                vec![cover("gfx", 0.0, 10.0)],
+            ),
+            cm_track("t-audio", model::TrackType::Audio, vec![cover("aud", 0.0, 10.0)]),
+        ];
+        assert_eq!(picked(&no_visual, &[], 5.0), Some("aud"));
+        assert_eq!(picked(&no_visual[..2], &[], 5.0), None);
+        assert_eq!(picked(&no_visual[..2], &["gfx"], 5.0), Some("gfx"));
+
+        // Covering endpoints inclusive ±EPS (web :39): exactly at
+        // start+duration covers; just past EPS does not.
+        let single = vec![cm_track(
+            "t-video",
+            model::TrackType::Video,
+            vec![cover("only", 10.0, 5.0)],
+        )];
+        assert_eq!(picked(&single, &[], 10.0), Some("only"));
+        assert_eq!(picked(&single, &[], 15.0), Some("only"), "end inclusive");
+        assert_eq!(picked(&single, &[], 15.0 + 5e-7), Some("only"));
+        assert_eq!(picked(&single, &[], 15.0 + 2e-6), None);
+        assert_eq!(picked(&single, &[], 10.0 - 5e-7), Some("only"));
+        assert_eq!(picked(&single, &[], 10.0 - 2e-6), None);
+    }
+
+    #[test]
+    fn clip_marker_defaults_label_color_id_and_new_marker() {
+        // Web `addClipMarker` defaults (:57-62) + native id mint.
+        assert_eq!(next_clip_marker_label(0), "Marker 1");
+        assert_eq!(next_clip_marker_label(2), "Marker 3");
+        assert_eq!(next_clip_marker_label(2), default_label_for_count(2));
+
+        let mut c = cm_clip("c");
+        assert_eq!(next_clip_marker_label_for_clip(&c), "Marker 1", "no list yet");
+        c.markers = Some(vec![
+            cm_marker("a", 21.0, None),
+            cm_marker("b", 22.0, None),
+        ]);
+        assert_eq!(
+            next_clip_marker_label_for_clip(&c),
+            "Marker 3",
+            "per-clip list length drives the label"
+        );
+
+        assert_eq!(DEFAULT_MARKER_COLOR, "#3b82f6");
+        let marker = make_clip_marker(22.0, 0);
+        assert_eq!(marker.time, 22.0);
+        assert_eq!(marker.label, "Marker 1");
+        assert_eq!(marker.color, "#3b82f6");
+        assert!(marker.id.starts_with("marker-"), "fresh_id shape: {}", marker.id);
+        assert!(marker.id.len() > "marker-".len());
+        assert_eq!(marker.duration, None, "point marker");
+        assert_eq!(marker.comment, None);
+        assert_eq!(marker.kind, None);
+        assert!(marker.extra.is_empty());
+
+        // Web clamps the source time at 0; Rust `max` maps NaN to 0 too.
+        assert_eq!(make_clip_marker(-3.0, 2).time, 0.0);
+        assert_eq!(make_clip_marker(-3.0, 2).label, "Marker 3");
+        assert_eq!(make_clip_marker(f64::NAN, 0).time, 0.0);
+
+        let for_clip = make_clip_marker_for_clip(&c, 21.5);
+        assert_eq!(for_clip.label, "Marker 3");
+        assert_eq!(for_clip.time, 21.5);
+        assert_eq!(for_clip.color, DEFAULT_MARKER_COLOR);
+
+        // Minted ids are unique per call (the `fresh_id("marker")` style
+        // already used for sequence markers in this module).
+        assert_ne!(new_clip_marker_id(), new_clip_marker_id());
     }
 }

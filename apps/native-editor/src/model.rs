@@ -5006,6 +5006,233 @@ mod tests {
         assert_eq!(project, before);
     }
 
+    // T3082 marker carriers (T3054 S0): no compat fixture carries
+    // `Clip.markers` or `MediaItem.markers`, so pin their lossless
+    // round-trip here. Markers are built by JSON parse (the
+    // `test_clip` idiom above) because that is the web wire shape,
+    // unknown keys included.
+    fn test_marker_full() -> Marker {
+        serde_json::from_str(
+            r##"{
+              "id": "marker-full", "time": 1.25, "label": "Intro",
+              "color": "#ff8800", "duration": 2.5,
+              "comment": "Watch the cut", "kind": "comment",
+              "author": "Ada", "status": "open",
+              "replies": [{
+                "id": "reply-1", "author": "Ben", "text": "Agreed",
+                "createdAt": 1718000001000, "futureReplyField": [1, 2, 3]
+              }],
+              "createdAt": 1718000000000,
+              "futureMarkerField": {"count": 42, "nested": true},
+              "futureMarkerFlag": true
+            }"##,
+        )
+        .expect("full marker JSON must parse")
+    }
+
+    fn test_marker_point() -> Marker {
+        serde_json::from_str(
+            r##"{"id":"marker-point","time":7.5,"label":"Chapter 2","color":"#3388ff","kind":"chapter","futurePointNote":"queued","futureScore":0.75}"##,
+        )
+        .expect("point marker JSON must parse")
+    }
+
+    fn test_media_item() -> MediaItem {
+        serde_json::from_str(
+            r##"{"id":"media-markers","name":"source.mp4","type":"video","metadata":{"duration":12,"width":640,"height":360,"frameRate":30,"codec":"h264","sampleRate":48000,"channels":2,"fileSize":1024}}"##,
+        )
+        .expect("minimal media item JSON must parse")
+    }
+
+    #[test]
+    fn clip_markers_full_fields_and_unknown_keys_round_trip() {
+        let mut clip = test_clip(0.0, 10.0);
+        clip.markers = Some(vec![test_marker_full(), test_marker_point()]);
+
+        let json = serde_json::to_string(&clip).expect("serialize clip with markers");
+        let value: Value =
+            serde_json::from_str(&json).expect("serialized clip with markers is valid JSON");
+        assert_eq!(
+            value["markers"][0]["futureMarkerField"],
+            serde_json::json!({"count": 42, "nested": true})
+        );
+        assert_eq!(value["markers"][1]["futureScore"], serde_json::json!(0.75));
+
+        let reparsed: Clip = serde_json::from_str(&json).expect("re-parse clip with markers");
+        assert_eq!(reparsed, clip);
+        assert_eq!(reparsed.markers, clip.markers);
+        let markers = reparsed.markers.as_ref().expect("clip markers survive");
+        assert_eq!(markers.len(), 2);
+        // Every typed Marker field (web `types/timeline.ts` Marker).
+        assert_eq!(markers[0].id, "marker-full");
+        assert_eq!(markers[0].time, 1.25);
+        assert_eq!(markers[0].label, "Intro");
+        assert_eq!(markers[0].color, "#ff8800");
+        assert_eq!(markers[0].duration, Some(2.5));
+        assert_eq!(markers[0].comment.as_deref(), Some("Watch the cut"));
+        assert_eq!(markers[0].kind.as_deref(), Some("comment"));
+        assert_eq!(markers[0].author.as_deref(), Some("Ada"));
+        assert_eq!(markers[0].status.as_deref(), Some("open"));
+        assert_eq!(markers[0].created_at, Some(1718000000000));
+        let replies = markers[0].replies.as_ref().expect("full marker replies");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].text, "Agreed");
+        assert_eq!(replies[0].created_at, 1718000001000);
+        // Unknown keys survive in flattened `extra`, incl. nested reply.
+        assert_eq!(
+            markers[0].extra.get("futureMarkerField"),
+            Some(&serde_json::json!({"count": 42, "nested": true}))
+        );
+        assert_eq!(
+            markers[0].extra.get("futureMarkerFlag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            replies[0].extra.get("futureReplyField"),
+            Some(&serde_json::json!([1, 2, 3]))
+        );
+        // Point marker: ranged/review fields stay absent.
+        assert_eq!(markers[1].duration, None);
+        assert_eq!(markers[1].comment, None);
+        assert_eq!(markers[1].replies, None);
+        assert_eq!(
+            markers[1].extra.get("futurePointNote"),
+            Some(&serde_json::json!("queued"))
+        );
+        assert_eq!(
+            markers[1].extra.get("futureScore"),
+            Some(&serde_json::json!(0.75))
+        );
+    }
+
+    #[test]
+    fn media_item_markers_round_trip_preserve_fields_and_unknown_keys() {
+        let mut item = test_media_item();
+        item.markers = Some(vec![test_marker_full(), test_marker_point()]);
+
+        let json = serde_json::to_string(&item).expect("serialize media item with markers");
+        let value: Value =
+            serde_json::from_str(&json).expect("serialized media item with markers is valid JSON");
+        assert_eq!(
+            value["markers"][0]["futureMarkerField"],
+            serde_json::json!({"count": 42, "nested": true})
+        );
+        assert_eq!(
+            value["markers"][0]["createdAt"],
+            serde_json::json!(1718000000000)
+        );
+
+        let reparsed: MediaItem =
+            serde_json::from_str(&json).expect("re-parse media item with markers");
+        assert_eq!(reparsed, item);
+        assert_eq!(reparsed.markers, item.markers);
+        let markers = reparsed.markers.as_ref().expect("media item markers survive");
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].time, 1.25);
+        assert_eq!(markers[0].duration, Some(2.5));
+        assert_eq!(markers[0].kind.as_deref(), Some("comment"));
+        assert_eq!(
+            markers[0].extra.get("futureMarkerFlag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            markers[1].extra.get("futureScore"),
+            Some(&serde_json::json!(0.75))
+        );
+    }
+
+    #[test]
+    fn marker_unknown_fields_preserved_on_round_trip() {
+        let marker: Marker = serde_json::from_str(
+            r##"{"id":"marker-unknown","time":3.5,"label":"Later","color":"#00ff00","futureString":"x","futureNumber":42,"futureFlag":false,"futureNull":null,"futureObject":{"a":[1,true]}}"##,
+        )
+        .expect("marker with unknown fields must parse");
+        assert_eq!(marker.duration, None);
+        assert_eq!(
+            marker.extra.get("futureString"),
+            Some(&serde_json::json!("x"))
+        );
+        assert_eq!(
+            marker.extra.get("futureNumber"),
+            Some(&serde_json::json!(42))
+        );
+        assert_eq!(
+            marker.extra.get("futureFlag"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(marker.extra.get("futureNull"), Some(&Value::Null));
+        assert_eq!(
+            marker.extra.get("futureObject"),
+            Some(&serde_json::json!({"a": [1, true]}))
+        );
+
+        let json = serde_json::to_string(&marker).expect("serialize marker");
+        let value: Value =
+            serde_json::from_str(&json).expect("serialized marker is valid JSON");
+        assert_eq!(value["futureString"], serde_json::json!("x"));
+        assert_eq!(value["futureNull"], Value::Null);
+        assert_eq!(value["futureObject"], serde_json::json!({"a": [1, true]}));
+        let reparsed: Marker = serde_json::from_str(&json).expect("re-parse marker");
+        assert_eq!(reparsed, marker);
+        assert_eq!(reparsed.extra, marker.extra);
+    }
+
+    #[test]
+    fn sanitize_project_leaves_marker_times_untouched() {
+        // `sanitize_timeline_times` documents marker times as out of
+        // scope, and `sanitize_project` only adds gain repair on the
+        // main timeline: clip, timeline and media-item marker times
+        // (negative or beyond the clip) must pass through verbatim
+        // even while corrupt clip/timeline times are repaired.
+        let mut project = test_project();
+
+        let mut full = test_marker_full();
+        full.time = -1.25;
+        full.duration = Some(-2.5);
+        let mut point = test_marker_point();
+        point.time = 999.0;
+        let clip_markers = vec![full, point];
+        project.timeline.tracks[0].clips[0].markers = Some(clip_markers.clone());
+
+        let mut timeline_marker = test_marker_point();
+        timeline_marker.time = -3.5;
+        let timeline_markers = vec![timeline_marker];
+        project.timeline.markers = timeline_markers.clone();
+
+        let mut media_marker = test_marker_full();
+        media_marker.time = -4.75;
+        let media_markers = vec![media_marker];
+        let mut item = test_media_item();
+        item.markers = Some(media_markers.clone());
+        project.media_library.items.push(item);
+
+        // Corrupt times sanitize_project must repair, proving it ran.
+        project.timeline.duration = -1.0;
+        project.timeline.tracks[0].clips[0].start_time = -2.0;
+
+        sanitize_project(&mut project);
+
+        assert_eq!(project.timeline.duration, 0.0);
+        assert_eq!(project.timeline.tracks[0].clips[0].start_time, 0.0);
+        let clip = &project.timeline.tracks[0].clips[0];
+        assert_eq!(clip.markers.as_ref().expect("clip markers"), &clip_markers);
+        assert_eq!(clip.markers.as_ref().unwrap()[0].time, -1.25);
+        assert_eq!(clip.markers.as_ref().unwrap()[0].duration, Some(-2.5));
+        assert_eq!(project.timeline.markers, timeline_markers);
+        assert_eq!(project.timeline.markers[0].time, -3.5);
+        assert_eq!(
+            project.media_library.items[0]
+                .markers
+                .as_ref()
+                .expect("media markers"),
+            &media_markers
+        );
+        assert_eq!(
+            project.media_library.items[0].markers.as_ref().unwrap()[0].time,
+            -4.75
+        );
+    }
+
     #[test]
     fn text_clip_without_style_or_transform_gets_ts_defaults() {
         // Legacy/agent-built clip with neither `style` nor `transform`

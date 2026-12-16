@@ -3543,6 +3543,18 @@ impl CollabSession {
     /// `set_remote_confirmed_seq`); a foreign gap/no-base flags
     /// resync so the omission is session-visible, not just a
     /// status line.
+    ///
+    /// Foreign-with-pending (T3059): pending ops are deliberately
+    /// RETAINED verbatim across a foreign op -- the session has no
+    /// project to replay them onto, and splicing here would usurp
+    /// the server's total-order verdict (ack splices on the own
+    /// echo above, conflict splices on `OpRejected` below). The
+    /// app-side rebase
+    /// (`crate::collab_ops::apply_sequenced_op_with_pending`,
+    /// is_own = [`Self::is_own_op`]) advances the confirmed base
+    /// by the foreign op and rebuilds live as base + verbatim
+    /// pending replay, naming actions the applier now rejects as
+    /// inapplicable from the live view only.
     fn note_sequenced_op(&mut self, op: &SequencedOp) {
         if !self.is_own_op(op) {
             if matches!(

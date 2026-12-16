@@ -14185,29 +14185,33 @@ mod tests {
         );
         assert_eq!(
             source.matches(&ctor).count(),
-            12,
-            "expected the 12 label-first inspector combos"
+            14,
+            "expected the 14 label-first inspector combos"
         );
-        for label in [
-            "Blend mode",
-            "Apply mode",
-            "Target aspect",
-            "Motion",
-            "Smoothing",
-            "Target",
-            "Audio type",
-            "Result",
-            "Method",
-            "Framing",
-            "Rolling Shutter Ripple",
+        // (visible label, salt): most sites salt by their label
+        // text; the subtitle combos salt by section-qualified text.
+        for (label, salt) in [
+            ("Blend mode", "Blend mode"),
+            ("Apply mode", "Apply mode"),
+            ("Target aspect", "Target aspect"),
+            ("Motion", "Motion"),
+            ("Smoothing", "Smoothing"),
+            ("Target", "Target"),
+            ("Audio type", "Audio type"),
+            ("Result", "Result"),
+            ("Method", "Method"),
+            ("Framing", "Framing"),
+            ("Rolling Shutter Ripple", "Rolling Shutter Ripple"),
+            ("Alignment", "Subtitle alignment"),
+            ("Position", "Subtitle position"),
         ] {
             assert!(
                 source.contains(&format!("ui.label(\"{label}\");")),
                 "missing label-first label for {label:?}"
             );
             assert!(
-                source.contains(&format!("{ctor}(\"{label}\")")),
-                "missing label-text salt for {label:?}"
+                source.contains(&format!("{ctor}(\"{salt}\")")),
+                "missing label-text salt for {salt:?}"
             );
         }
         // Fonts: the label text carries the offered-family count, so

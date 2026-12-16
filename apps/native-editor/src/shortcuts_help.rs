@@ -1520,10 +1520,20 @@ mod tests {
         // window's footnotes explain that they do nothing instead.
         // `Alt+arrows` are real timeline nudge rows (above), so Alt is
         // only forbidden compounded with a command modifier here.
+        // The Alt prefixes are matched exactly (bare prefix-only rows
+        // such as `Cmd+Alt+` alone), not as substrings: the T3053
+        // implemented `Ctrl/Cmd+Alt+M` / `Ctrl/Cmd+Alt+Shift+M` rows
+        // legitimately contain `Cmd+Alt+` after the `Ctrl/` prefix.
         for (key, _) in SHORTCUTS {
-            for chord in ["Ctrl+Shift+D", "Ctrl/Cmd+Shift+D", "Ctrl+Alt+", "Cmd+Alt+"] {
+            for chord in ["Ctrl+Shift+D", "Ctrl/Cmd+Shift+D"] {
                 assert!(
                     !key.contains(chord),
+                    "no-op modifier variant {chord:?} must not be listed as a shortcut row"
+                );
+            }
+            for chord in ["Ctrl+Alt+", "Cmd+Alt+"] {
+                assert_ne!(
+                    *key, chord,
                     "no-op modifier variant {chord:?} must not be listed as a shortcut row"
                 );
             }
@@ -3324,6 +3334,8 @@ mod tests {
         // Every Ctrl/Cmd chord row, matched on the key label, in
         // display order, whatever the query's case.
         let expected_keys = [
+            "Ctrl/Cmd+Alt+M",
+            "Ctrl/Cmd+Alt+Shift+M",
             "Ctrl/Cmd+Shift+K",
             "Ctrl/Cmd+D",
             "Ctrl/Cmd+B",
