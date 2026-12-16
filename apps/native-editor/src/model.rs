@@ -5119,7 +5119,7 @@ mod tests {
         );
         assert_eq!(
             value["markers"][0]["createdAt"],
-            serde_json::json!(1718000000000)
+            serde_json::json!(1718000000000i64)
         );
 
         let reparsed: MediaItem =
