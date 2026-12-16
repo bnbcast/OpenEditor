@@ -2,21 +2,28 @@
 //! add-at-playhead with next-cue clamping, delete, and style-preset state.
 //!
 //! The view model is [`CaptionCueView`] (start/end seconds, text, optional
-//! speaker, the read-only `hidden` flag, and the read-only per-cue
-//! `style` carrier cloned from `model::Subtitle::style`);
+//! speaker, the read-only `hidden` flag, the read-only per-cue
+//! `style` carrier cloned from `model::Subtitle::style`, and the
+//! read-only `caption_track_id` carrier cloned from
+//! `model::Subtitle::caption_track_id` — T3011);
 //! [`crate::model::Subtitle`] is the persistence model. Mapping
 //! is field-for-field on those fields (`start_time`/`end_time`/`text`/
-//! `speaker`/`hidden`/`style`); everything else on `Subtitle` (id, words,
-//! language, `extra`, ...) is preserved by
+//! `speaker`/`hidden`/`style`/`caption_track_id`); everything else on
+//! `Subtitle` (id, words, language, `extra`, ...) is preserved by
 //! [`CaptionCueView::apply_to_model`], which overwrites only the four
 //! panel fields on a clone of an existing subtitle (so it also preserves
-//! the base subtitle's `style` verbatim, like `hidden`). The carried
-//! `hidden` and `style` values are not panel-editable (style presets
+//! the base subtitle's `style` verbatim, like `hidden` and
+//! `caption_track_id`). The carried `hidden`, `style`, and
+//! `caption_track_id` values are not panel-editable (style presets
 //! still queue through `pending_style_cards` onto the model); they only
 //! steer export derivation: `style` feeds per-cue burn-in styling in
-//! [`build_ass_with_style`] when the panel ASS style is untouched, and
+//! [`build_ass_with_style`] when the panel ASS style is untouched,
 //! burn-in ASS ([`build_ass_with_style`]) plus the CEA-608 SEI schedule
-//! ([`caption_frame_schedule`]) skip hidden cues.
+//! ([`caption_frame_schedule`]) skip hidden cues, and
+//! `caption_track_id` feeds per-track derivation ([`pick_caption_track`]
+//! and the `*_for_caption_track` builder variants, T3011 — the panel
+//! list itself still flattens all tracks; see
+//! [`CaptionsPanelState::from_model`]).
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
 //! `apply_to_model` so ids are not lost. The view carries no
@@ -190,8 +197,11 @@
 //! between cues. Adaptations for the native view type: issues carry a
 //! 0-based [`CaptionQcIssue::cue_index`] into the input slice (web's
 //! `cueId` + 1-based time-order `cueIndex` have no native home —
-//! [`CaptionCueView`] has no id or `caption_track_id`, so the web track
-//! filter and custom-limit overrides are not ported), while issue
+//! [`CaptionCueView`] has no id, and although it now carries
+//! `caption_track_id` read-only (T3011), the web track filter and
+//! custom-limit overrides are still not ported here: a caller wanting
+//! per-track QC passes [`pick_caption_track`]'s output in itself,
+//! and `cue_index` then indexes that picked slice), while issue
 //! *messages* keep web's 1-based time-order cue numbers verbatim. There
 //! is deliberately no inverted-time kind (web has none): a zero or
 //! negative duration surfaces as [`CaptionQcKind::VeryShortDuration`]
@@ -211,8 +221,11 @@
 //! the CEA-608 byte tables in `cea608-tables.ts` and the timecode
 //! helpers in `caption-timecode.ts`) derives parity-applied pairs
 //! from cue text/times and schedules one pair per frame, matching
-//! web's `encodeScc` slot map. Adaptations: [`CaptionCueView`] has no
-//! caption-track id (pick = all cues, see [`pick_caption_track`]) and
+//! web's `encodeScc` slot map. Adaptations: [`CaptionCueView`] now
+//! carries `caption_track_id` read-only (T3011), so
+//! [`pick_caption_track`] / [`caption_frame_schedule_for_caption_track`]
+//! can select one track, while the legacy [`caption_frame_schedule`]
+//! still takes all (visible) cues; and the view has
 //! no cue id (issues carry a 0-based input `cue_index`), cue selection
 //! reuses the native sanitized-time rule of `exportable_cues`, and
 //! the speaker field is not written into SCC text (web's encoder
@@ -290,9 +303,9 @@ fn sanitize_sec(sec: f64) -> f64 {
 
 /// One caption cue as shown/edited by the panel. Field-for-field mirror of
 /// the subset of [`model::Subtitle`] the panel edits, plus the model's
-/// `hidden` flag and per-cue `style`, both carried read-only for export
-/// derivation (the panel never toggles/edits them directly:
-/// [`Self::apply_to_model`] preserves the model's values, and
+/// `hidden` flag, per-cue `style`, and `caption_track_id`, all carried
+/// read-only for export derivation (the panel never toggles/edits them
+/// directly: [`Self::apply_to_model`] preserves the model's values, and
 /// [`Self::from_model`] is the only production constructor that sets
 /// them); see the module docs for how the remaining model fields survive
 /// a round trip.
@@ -331,14 +344,38 @@ pub struct CaptionCueView {
     /// unstyled-cue payloads are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<model::SubtitleStyle>,
+    /// Mirrors `model::Subtitle::caption_track_id` verbatim (T3011):
+    /// copied by [`Self::from_model`], minted back by
+    /// [`Self::to_model_with_id`], and preserved from the base by
+    /// [`Self::apply_to_model`] (so a manually retagged `view` is *not*
+    /// written through that path — the panel never edits it directly,
+    /// exactly like `hidden`/`style`). `None` is an untagged cue on the
+    /// default track; `Some("")` is the same default track under web's
+    /// `cue.captionTrackId ?? ""` normalization
+    /// (`caption-formats.ts:511`).
+    ///
+    /// Its only consumer is per-track derivation: [`pick_caption_track`]
+    /// (and the `*_for_caption_track` builders built on it) matches a
+    /// requested non-empty track id against this field exactly. The
+    /// panel list still flattens every track (see
+    /// [`CaptionsPanelState::from_model`]); per-track panel seeding is
+    /// available via [`CaptionsPanelState::from_model_for_caption_track`]
+    /// but no track-selector UI consumes it yet (app follow-up).
+    ///
+    /// Serde: defaulted (pre-field payloads deserialize as `None`) and
+    /// skipped when `None`, mirroring `model::Subtitle::caption_track_id`,
+    /// so untagged-cue payloads are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_track_id: Option<String>,
 }
 
 impl CaptionCueView {
     /// Faithful constructor: fields are stored as given (no sanitizing), so
     /// a view built from a model value converts back unchanged. The cue is
-    /// visible (`hidden: false`) and unstyled (`style: None` — signature
+    /// visible (`hidden: false`), unstyled (`style: None` — signature
     /// unchanged, so existing `::new` callers keep compiling; assign
-    /// `style` afterwards or use [`Self::from_model`] for a styled cue);
+    /// `style` afterwards or use [`Self::from_model`] for a styled cue),
+    /// and untagged (`caption_track_id: None`, the default track);
     /// use [`make_caption_at_playhead`] for playhead-based creation, which
     /// sanitizes and clamps.
     pub fn new(
@@ -354,14 +391,17 @@ impl CaptionCueView {
             speaker,
             hidden: false,
             style: None,
+            caption_track_id: None,
         }
     }
 
     /// View from a persistence-model subtitle (copies the four panel fields
-    /// plus `hidden`, via `subtitle.hidden.unwrap_or(false)`, and the
+    /// plus `hidden`, via `subtitle.hidden.unwrap_or(false)`, the
     /// per-cue `style` verbatim — the pass-through the burn-in path
     /// relies on: callers deriving views from `model::Subtitle`s, as the
-    /// app's `BurnInPlan` sites do, need no extra style plumbing).
+    /// app's `BurnInPlan` sites do, need no extra style plumbing — and
+    /// `caption_track_id` verbatim, the pass-through per-track
+    /// derivation ([`pick_caption_track`]) relies on).
     pub fn from_model(subtitle: &model::Subtitle) -> Self {
         Self {
             start_sec: subtitle.start_time,
@@ -370,6 +410,7 @@ impl CaptionCueView {
             speaker: subtitle.speaker.clone(),
             hidden: subtitle.hidden.unwrap_or(false),
             style: subtitle.style.clone(),
+            caption_track_id: subtitle.caption_track_id.clone(),
         }
     }
 
@@ -385,14 +426,15 @@ impl CaptionCueView {
     /// optional fields empty, `extra` empty.
     ///
     /// Limitation (words): `CaptionCueView` has no `words` field — it
-    /// carries only start/end/text/speaker/hidden/style — so there is
-    /// nothing to map from and `words` is hard-coded `None` here; likewise
-    /// `id` is the caller's, and animation/speaker_base/language/
-    /// caption_track_id/cue_settings/`extra` are all empty. The carried
-    /// model-only fields that do round-trip are `style` (verbatim clone)
-    /// and `hidden`, lossily: `Some(true)` iff the view is hidden, `None`
-    /// otherwise (so a visible view mints exactly the model value it
-    /// minted before the field existed). This conversion therefore cannot
+    /// carries only start/end/text/speaker/hidden/style/caption_track_id —
+    /// so there is nothing to map from and `words` is hard-coded `None`
+    /// here; likewise `id` is the caller's, and
+    /// animation/speaker_base/language/cue_settings/`extra` are all
+    /// empty. The carried model-only fields that do round-trip are
+    /// `style` and `caption_track_id` (verbatim clones) and `hidden`,
+    /// lossily: `Some(true)` iff the view is hidden, `None` otherwise
+    /// (so a visible view mints exactly the model value it minted before
+    /// the field existed). This conversion therefore cannot
     /// preserve a source subtitle's words.
     /// To preserve them, apply onto the existing subtitle instead:
     /// [`Self::apply_to_model`] for one cue, or
@@ -409,7 +451,7 @@ impl CaptionCueView {
             speaker: self.speaker.clone(),
             speaker_base: None,
             language: None,
-            caption_track_id: None,
+            caption_track_id: self.caption_track_id.clone(),
             hidden: if self.hidden { Some(true) } else { None },
             cue_settings: None,
             extra: BTreeMap::new(),
@@ -418,10 +460,12 @@ impl CaptionCueView {
 
     /// Clone `base` with the four panel fields overwritten from this view.
     /// Every other field of `base` (id, style, words, language,
-    /// `caption_track_id`, `extra`, ...) is preserved — including `style`:
-    /// this view's carried `style` is *not* written through here (the
-    /// `hidden` precedent; preset cards reach the model via the
-    /// integrator's `apply_pending_style_cards` path). So
+    /// `caption_track_id`, `extra`, ...) is preserved — including `style`
+    /// and `caption_track_id`: this view's carried `style` /
+    /// `caption_track_id` are *not* written through here (the `hidden`
+    /// precedent; preset cards reach the model via the integrator's
+    /// `apply_pending_style_cards` path, and retagging a cue is likewise
+    /// a model-side write, not a panel edit). So
     /// `view.apply_to_model(original) == original` whenever the view came
     /// from `original` via [`Self::from_model`] and was not edited.
     pub fn apply_to_model(&self, base: &model::Subtitle) -> model::Subtitle {
@@ -491,6 +535,88 @@ pub fn views_from_model(subtitles: &[model::Subtitle]) -> Vec<CaptionCueView> {
     subtitles.iter().map(CaptionCueView::from_model).collect()
 }
 
+/// Whether a cue carrying `cue_track_id` belongs to the track requested
+/// by `requested` (the shared core of [`pick_caption_track`] and the
+/// model-side derivation helpers). Native legacy rule (T3011):
+/// `requested` `None` *or* `Some("")` selects every cue; a non-empty
+/// `Some(id)` selects only cues whose carried id is exactly
+/// `Some(id)` — untagged (`None`) and empty-tagged (`Some("")`) cues
+/// are excluded. Web diverges on `""` only: there `""` selects just
+/// the default track (`(c.captionTrackId ?? "") === ""`,
+/// `scc.ts:459`); see [`pick_caption_track`]. Pure.
+fn caption_track_matches(cue_track_id: Option<&str>, requested: Option<&str>) -> bool {
+    match requested {
+        None | Some("") => true,
+        Some(id) => cue_track_id == Some(id),
+    }
+}
+
+/// Views for the subtitles of one caption track, in slice order: the
+/// model-side counterpart of [`pick_caption_track`] (same matching
+/// rule, via `caption_track_matches` on
+/// `model::Subtitle::caption_track_id`). `None`/`Some("")` keeps every
+/// subtitle, so `views_from_model_for_caption_track(subs, None)` equals
+/// [`views_from_model`]; a non-empty `Some(id)` keeps only that
+/// track's subtitles. No sorting (cf. [`CaptionsPanelState::from_model`],
+/// which sorts). Pure.
+pub fn views_from_model_for_caption_track(
+    subtitles: &[model::Subtitle],
+    caption_track_id: Option<&str>,
+) -> Vec<CaptionCueView> {
+    subtitles
+        .iter()
+        .filter(|subtitle| {
+            caption_track_matches(subtitle.caption_track_id.as_deref(), caption_track_id)
+        })
+        .map(CaptionCueView::from_model)
+        .collect()
+}
+
+/// One caption track's summary: port of web `CaptionTrackSummary`
+/// (`caption-formats.ts:501-506`). `id` is the normalized track id
+/// (`""` = the default track, i.e. untagged cues); `language` is the
+/// first non-empty `model::Subtitle::language` seen on the track, if
+/// any (always `None` for summaries built from [`CaptionCueView`]s,
+/// which carry no language); `cue_count` counts every cue on the
+/// track (blank/degenerate cues included, as web counts them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionTrackSummary {
+    pub id: String,
+    pub language: Option<String>,
+    pub cue_count: usize,
+}
+
+/// Distinct caption tracks in `subtitles`, sorted by track id: port of
+/// web `listCaptionTracks` (`caption-formats.ts:508-518`), grouping on
+/// `captionTrackId ?? ""` so untagged and empty-tagged cues share the
+/// default track (`""`, which sorts first). Web sorts with
+/// `localeCompare`; native sorts by byte order — identical for ASCII
+/// ids (`""`, `"en"`, `"es"`, …), possibly different for ids whose
+/// collation order differs from byte order. Empty input yields an
+/// empty vec. Pure.
+pub fn list_caption_tracks(subtitles: &[model::Subtitle]) -> Vec<CaptionTrackSummary> {
+    let mut tracks: BTreeMap<String, CaptionTrackSummary> = BTreeMap::new();
+    for subtitle in subtitles {
+        let id = subtitle.caption_track_id.clone().unwrap_or_default();
+        let entry = tracks
+            .entry(id.clone())
+            .or_insert_with(|| CaptionTrackSummary {
+                id,
+                language: None,
+                cue_count: 0,
+            });
+        entry.cue_count += 1;
+        if entry.language.is_none() {
+            if let Some(language) = subtitle.language.as_deref() {
+                if !language.is_empty() {
+                    entry.language = Some(language.to_string());
+                }
+            }
+        }
+    }
+    tracks.into_values().collect()
+}
+
 /// Caption cue views for `project.timeline.subtitles`, in stored order:
 /// a thin wrapper over [`views_from_model`] on that vec. Model-only fields
 /// (id, words, language, `extra`, ...) are not carried by the view (its
@@ -499,6 +625,17 @@ pub fn views_from_model(subtitles: &[model::Subtitle]) -> Vec<CaptionCueView> {
 /// without losing the rest. Pure.
 pub fn captions_from_project(project: &model::Project) -> Vec<CaptionCueView> {
     views_from_model(&project.timeline.subtitles)
+}
+
+/// Caption cue views for one track of `project.timeline.subtitles`, in
+/// stored order: [`views_from_model_for_caption_track`] on that vec.
+/// `None`/`Some("")` is the legacy all-tracks view — exactly
+/// [`captions_from_project`]. Pure.
+pub fn captions_from_project_for_caption_track(
+    project: &model::Project,
+    caption_track_id: Option<&str>,
+) -> Vec<CaptionCueView> {
+    views_from_model_for_caption_track(&project.timeline.subtitles, caption_track_id)
 }
 
 /// Write `cues` back into `project.timeline.subtitles`, preserving every
@@ -691,8 +828,10 @@ pub fn clamped_end_sec(start_sec: f64, existing: &[CaptionCueView]) -> f64 {
 }
 
 /// Pure placement for a new cue at the playhead: sanitized playhead start,
-/// [`clamped_end_sec`] end, `speaker: None`, `style: None`. Does not
-/// mutate `existing`.
+/// [`clamped_end_sec`] end, `speaker: None`, `style: None`,
+/// `caption_track_id: None` (a new cue lands untagged, on the default
+/// track — retagging it for a per-track panel is the app follow-up).
+/// Does not mutate `existing`.
 pub fn make_caption_at_playhead(
     playhead_sec: f64,
     text: impl Into<String>,
@@ -706,6 +845,7 @@ pub fn make_caption_at_playhead(
         speaker: None,
         hidden: false,
         style: None,
+        caption_track_id: None,
     }
 }
 
@@ -750,6 +890,7 @@ fn same_cue_values(a: &CaptionCueView, b: &CaptionCueView) -> bool {
         && a.end_sec.to_bits() == b.end_sec.to_bits()
         && a.text == b.text
         && a.speaker == b.speaker
+        && a.caption_track_id == b.caption_track_id
 }
 
 /// Whether two cue slices carry identical panel values, element-wise
@@ -1003,9 +1144,9 @@ pub fn nudge_cue_times(cue: &mut CaptionCueView, edge: CueEdge, delta_sec: f64) 
 /// iff the split happened. The left half keeps `index` (its `end_sec`
 /// becomes `at_sec`); the right half is inserted at `index + 1` with
 /// `start_sec = at_sec`, the original `end_sec`, and the same speaker,
-/// `hidden` flag and carried `style` (both halves keep the source cue's
-/// style). The list is never re-sorted, so all other cues keep their
-/// order.
+/// `hidden` flag, carried `style`, and carried `caption_track_id`
+/// (both halves keep the source cue's style and track). The list is
+/// never re-sorted, so all other cues keep their order.
 ///
 /// * Guard (reject, don't clamp): `at_sec` must be finite and strictly
 ///   interior (`start_sec < at_sec < end_sec`). An out-of-bounds
@@ -1044,13 +1185,21 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
     if !fraction.is_finite() {
         return false;
     }
-    let (left_text, right_text, speaker, hidden, style) = {
+    let (left_text, right_text, speaker, hidden, style, caption_track_id) = {
         let words: Vec<&str> = cue.text.split_whitespace().collect();
         let speaker = cue.speaker.clone();
         let hidden = cue.hidden;
         let style = cue.style.clone();
+        let caption_track_id = cue.caption_track_id.clone();
         if words.len() < 2 {
-            (cue.text.clone(), cue.text.clone(), speaker, hidden, style)
+            (
+                cue.text.clone(),
+                cue.text.clone(),
+                speaker,
+                hidden,
+                style,
+                caption_track_id,
+            )
         } else {
             let n = words.len();
             let left_count = (fraction * n as f64)
@@ -1062,6 +1211,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
                 speaker,
                 hidden,
                 style,
+                caption_track_id,
             )
         }
     };
@@ -1076,6 +1226,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
             speaker,
             hidden,
             style,
+            caption_track_id,
         },
     );
     true
@@ -1113,6 +1264,10 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
 /// * Speaker: the left cue's speaker when it is non-blank (`Some` with a
 ///   non-empty trim), otherwise the right cue's speaker verbatim (which
 ///   may itself be `None` or blank). The kept speaker is never trimmed.
+/// * Track: the left cue is mutated in place, so the merged cue keeps
+///   the left cue's `caption_track_id` (and `hidden`/`style`) verbatim;
+///   merging cues from different tracks is the caller's error to avoid
+///   — this op does not check it.
 pub fn merge_cues(
     cues: &mut Vec<CaptionCueView>,
     first_index: usize,
@@ -1782,9 +1937,11 @@ pub fn replace_caption_matches(
 //
 // Native adaptations (documented divergence, not silent):
 //
-// * [`CaptionCueView`] carries no `id`/`caption_track_id`, so web's
-//   `cueId`, `captionTrackId` filter and the severity/value/limit
-//   report fields are not ported: [`CaptionQcIssue`] is exactly
+// * [`CaptionCueView`] carries no `id`, and although it carries
+//   `caption_track_id` read-only since T3011, web's `cueId`,
+//   `captionTrackId` filter and the severity/value/limit report fields
+//   are still not ported here (per-track QC = pass
+//   [`pick_caption_track`]'s output in): [`CaptionQcIssue`] is exactly
 //   `{cue_index, kind, message}`, where `cue_index` is the 0-based
 //   index into the *input* slice (so a caller can index straight back
 //   into its own cues, even when the input is unsorted — the sort only
@@ -2595,6 +2752,9 @@ fn imported_cue(
         // Imported cues carry no per-cue style (ASS style lines are
         // ignored by `parse_ass`; SRT/VTT have none to carry).
         style: None,
+        // Imported cues are untagged (default track); assigning a
+        // track on import is the caller's model-side follow-up.
+        caption_track_id: None,
     })
 }
 

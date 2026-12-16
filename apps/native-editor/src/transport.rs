@@ -1484,6 +1484,13 @@ impl TransportState {
 /// `origin_x + sec * px_per_sec`; an integrator using that widget can
 /// mirror its scroll offset into `scroll_x` here, or use this state with a
 /// manually scrolled painter.
+///
+/// T3010 removal: the former `TimelineViewState::zoom_to_fit` method was
+/// removed as dead (0 prod callers; its sole test caller removed with
+/// it). The live zoom-to-fit path is `timeline::apply_zoom_to_fit`
+/// (backed by `timeline::zoom_to_fit_px_per_sec`), which owns the
+/// padding and pending-scroll semantics `TimelineState` needs; the app
+/// mirrors the resulting `px_per_sec` into this state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimelineViewState {
     /// Zoom in pixels per second, clamped to
@@ -1550,24 +1557,6 @@ impl TimelineViewState {
     /// Zoom out one [`ZOOM_FACTOR`] step (clamped at [`MIN_PX_PER_SEC`]).
     pub fn zoom_out(&mut self) -> f32 {
         self.zoom_by(1.0 / ZOOM_FACTOR)
-    }
-
-    /// Zoom so a `duration_sec` timeline plus `viewport_width_px` fit the
-    /// viewport width exactly, and scroll back to the start. A
-    /// non-positive/non-finite duration or width only re-sanitizes.
-    /// Returns the stored zoom.
-    pub fn zoom_to_fit(&mut self, duration_sec: f64, viewport_width_px: f32) -> f32 {
-        if duration_sec.is_finite()
-            && duration_sec > 0.0
-            && viewport_width_px.is_finite()
-            && viewport_width_px > 0.0
-        {
-            self.px_per_sec = sanitize_px_per_sec(viewport_width_px / duration_sec as f32);
-            self.scroll_x = 0.0;
-        } else {
-            self.clamp();
-        }
-        self.px_per_sec
     }
 
     /// Reset zoom to [`DEFAULT_PX_PER_SEC`] and scroll to the start.
@@ -4255,22 +4244,6 @@ mod tests {
         assert_eq!(start, 0.5);
         assert_eq!(end, 8.5);
         v.set_scroll_x(-10.0);
-        assert_eq!(v.scroll_x, 0.0);
-    }
-
-    #[test]
-    fn zoom_to_fit_uses_full_width_and_resets_scroll() {
-        let mut v = TimelineViewState {
-            px_per_sec: 10.0,
-            scroll_x: 500.0,
-        };
-        assert_eq!(v.zoom_to_fit(10.0, 1000.0), 100.0);
-        assert_eq!(v.scroll_x, 0.0);
-        assert_eq!(v.zoom_to_fit(100_000.0, 1000.0), MIN_PX_PER_SEC, "clamped");
-        let before = v.px_per_sec;
-        assert_eq!(v.zoom_to_fit(0.0, 1000.0), before, "bad input is a no-op");
-        v.reset_zoom();
-        assert_eq!(v.px_per_sec, DEFAULT_PX_PER_SEC);
         assert_eq!(v.scroll_x, 0.0);
     }
 
