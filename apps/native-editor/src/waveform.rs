@@ -620,6 +620,12 @@ fn sanitize_span_start(start_sec: f32) -> f32 {
     }
 }
 
+/// One span fed to [`overview_peaks_from_spans`]: a `(start_sec,
+/// duration_sec, peaks)` tuple, where `peaks[i]` covers span slice
+/// `[i / peaks.len(), (i + 1) / peaks.len())` of the span's duration
+/// (see that function for the sampling and sanitizing rules).
+pub type OverviewPeakSpan<'a> = (f32, f32, &'a [f32]);
+
 /// Pure overview peaks merged from per-span peaks over a total
 /// duration: `spans` holds one `(start_sec, duration_sec, peaks)`
 /// entry per span, where `peaks[i]` covers span slice
@@ -659,7 +665,7 @@ fn sanitize_span_start(start_sec: f32) -> f32 {
 /// `sanitize_span_start` (negative/`NaN`/`-inf` -> `0.0`, `+inf`
 /// preserved and therefore never covering).
 pub fn overview_peaks_from_spans(
-    spans: &[(f32, f32, &[f32])],
+    spans: &[OverviewPeakSpan<'_>],
     total_duration_sec: f32,
     buckets: usize,
 ) -> Vec<f32> {
@@ -671,7 +677,7 @@ pub fn overview_peaks_from_spans(
     }
     // Usable spans only: positive finite duration and at least one
     // peak to sample, with the start sanitized to `>= 0.0`.
-    let usable: Vec<(f32, f32, &[f32])> = spans
+    let usable: Vec<OverviewPeakSpan<'_>> = spans
         .iter()
         .filter_map(|&(start_sec, duration_sec, peaks)| {
             if !duration_sec.is_finite() || duration_sec <= 0.0 || peaks.is_empty() {
@@ -1597,6 +1603,11 @@ fn peaks_cache_payload_valid(cache: &PeaksCache, expected_version: u32) -> bool 
         && cache.peaks.iter().all(|peak| peak.is_finite())
 }
 
+/// Parsed sidecar payload plus its stamped v2 fingerprint key
+/// (`None` for legacy v1), as returned by the sidecar text parser
+/// and its capped loader below.
+type ParsedPeaksCache = (PeaksCache, Option<PeaksCacheKey>);
+
 /// Parses sidecar `text` into its payload and, for v2, its stamped
 /// fingerprint. `None` — a miss, never an error — when the text is
 /// neither format or fails validation:
@@ -1616,7 +1627,7 @@ fn peaks_cache_payload_valid(cache: &PeaksCache, expected_version: u32) -> bool 
 ///   to check; callers may still gate a keyless payload (see
 ///   [`cached_peaks_for_media`]). A headerless payload claiming
 ///   version 2 (or any other version) is a miss.
-fn parse_peaks_cache_text(text: &str) -> Option<(PeaksCache, Option<PeaksCacheKey>)> {
+fn parse_peaks_cache_text(text: &str) -> Option<ParsedPeaksCache> {
     if text.starts_with(PEAKS_CACHE_V2_MAGIC) {
         let (header_line, payload_text) = text.split_once('\n')?;
         let header_json = header_line
@@ -1688,7 +1699,7 @@ fn load_peaks_cache_with_cap(path: &Path, cap: u64) -> Option<PeaksCache> {
 fn load_peaks_cache_parsed_with_cap(
     path: &Path,
     cap: u64,
-) -> Option<(PeaksCache, Option<PeaksCacheKey>)> {
+) -> Option<ParsedPeaksCache> {
     if std::fs::metadata(path).ok()?.len() > cap {
         return None;
     }
@@ -1865,10 +1876,7 @@ pub fn cache_key_matches(a: &PeaksCacheKey, b: &PeaksCacheKey) -> bool {
 /// duration and compare via [`cache_key_matches`], or keep a
 /// separate duration-less key for this check.
 pub fn peaks_cache_stale(cached: &PeaksCacheKey, path: &Path) -> bool {
-    match cache_key_for(path) {
-        Some(current) => !cache_key_matches(cached, &current),
-        None => true,
-    }
+    cache_key_for(path).is_none_or(|current| !cache_key_matches(cached, &current))
 }
 
 /// One peaks-cache file considered by [`plan_peaks_eviction`] and
@@ -3309,6 +3317,10 @@ pub fn render_waveform(
     response
 }
 
+/// One filled meter segment from [`meter_rects`]: the segment rect
+/// paired with its zone colour (green, then yellow, then red).
+pub type MeterSegment = (egui::Rect, egui::Color32);
+
 /// Pure zone geometry behind [`render_meter`]: the filled segments of a
 /// horizontal meter bar over `rect` at `level01`, left to right, each
 /// paired with its zone color (green, then yellow, then red).
@@ -3321,7 +3333,7 @@ pub fn render_waveform(
 /// Only the filled portion is returned (the caller paints the track);
 /// a non-positive level or a degenerate (non-finite or empty) `rect`
 /// yields no segments.
-pub fn meter_rects(rect: egui::Rect, level01: f32) -> Vec<(egui::Rect, egui::Color32)> {
+pub fn meter_rects(rect: egui::Rect, level01: f32) -> Vec<MeterSegment> {
     if !rect.width().is_finite()
         || !rect.height().is_finite()
         || rect.width() <= 0.0
@@ -4982,8 +4994,10 @@ mod tests {
         // stamp no fingerprint and wrote the legacy v1 layout
         // (payload version 1); the sidecar content besides that
         // version stamp is the seeded cache, untouched.
-        let mut expected = cache;
-        expected.version = PEAKS_CACHE_V1_VERSION;
+        let expected = PeaksCache {
+            version: PEAKS_CACHE_V1_VERSION,
+            ..cache
+        };
         assert_eq!(
             load_peaks_cache(&peaks_cache_path(&media_path)),
             Some(expected),

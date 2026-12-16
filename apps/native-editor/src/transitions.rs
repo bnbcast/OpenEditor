@@ -8413,12 +8413,12 @@ mod tests {
         let presets = vec![preset.clone(), centered_preset.clone()];
         save_presets(&path, &presets).expect("carrying presets save");
         let raw = std::fs::read_to_string(&path).expect("file written");
-        assert!(raw.contains("\"alignment\":\"end\""), "{raw}");
+        assert!(raw.contains("\"alignment\": \"end\""), "{raw}");
         assert!(
-            raw.contains("\"orientation\":\"vertical\""),
+            raw.contains("\"orientation\": \"vertical\""),
             "{raw}"
         );
-        assert!(raw.contains("\"direction\":\"left\""), "{raw}");
+        assert!(raw.contains("\"direction\": \"left\""), "{raw}");
         assert_eq!(
             load_presets(&path).expect("carrying presets load"),
             presets,

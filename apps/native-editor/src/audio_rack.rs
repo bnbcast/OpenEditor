@@ -2838,6 +2838,287 @@ mod tests {
         );
     }
 
+    // --- defaults-on-add (web spec defaults per kind) -----------------------
+
+    /// Independently transcribed web defaults (T2887 audit parity
+    /// table / core definition tables) the add paths must seed.
+    fn expected_web_default_params(
+        kind: AudioRackEffectKind,
+    ) -> BTreeMap<String, Value> {
+        use serde_json::json;
+        match kind {
+            AudioRackEffectKind::Gain => {
+                BTreeMap::from([("gainDb".to_string(), json!(0))])
+            }
+            AudioRackEffectKind::Eq => BTreeMap::from([
+                ("lowGain".to_string(), json!(0)),
+                ("midGain".to_string(), json!(0)),
+                ("midFreq".to_string(), json!(1000)),
+                ("midQ".to_string(), json!(1)),
+                ("highGain".to_string(), json!(0)),
+            ]),
+            AudioRackEffectKind::Compressor => BTreeMap::from([
+                ("threshold".to_string(), json!(-24)),
+                ("ratio".to_string(), json!(4)),
+                ("attack".to_string(), json!(0.003)),
+                ("release".to_string(), json!(0.25)),
+                ("knee".to_string(), json!(30)),
+                ("makeupGain".to_string(), json!(0)),
+                ("keyHpf".to_string(), json!(20)),
+            ]),
+            AudioRackEffectKind::Limiter => BTreeMap::from([
+                ("ceiling".to_string(), json!(-1)),
+                ("release".to_string(), json!(0.1)),
+            ]),
+            AudioRackEffectKind::Reverb => BTreeMap::from([
+                ("roomSize".to_string(), json!(0.5)),
+                ("damping".to_string(), json!(0.5)),
+                ("wetLevel".to_string(), json!(0.3)),
+                ("dryLevel".to_string(), json!(1)),
+            ]),
+            AudioRackEffectKind::Delay => BTreeMap::from([
+                ("time".to_string(), json!(0.3)),
+                ("feedback".to_string(), json!(0.3)),
+                ("wetLevel".to_string(), json!(0.3)),
+            ]),
+            AudioRackEffectKind::NoiseReduction => BTreeMap::from([
+                ("threshold".to_string(), json!(-40)),
+                ("reduction".to_string(), json!(0.5)),
+                ("attack".to_string(), json!(10)),
+                ("release".to_string(), json!(100)),
+                ("focus".to_string(), json!("balanced")),
+            ]),
+            AudioRackEffectKind::DeHum => BTreeMap::from([
+                ("frequency".to_string(), json!(60)),
+                ("harmonics".to_string(), json!(4)),
+                ("q".to_string(), json!(30)),
+                ("depth".to_string(), json!(1)),
+            ]),
+            AudioRackEffectKind::DeClick => BTreeMap::from([
+                ("sensitivity".to_string(), json!(0.5)),
+                ("maxWidth".to_string(), json!(24)),
+            ]),
+            AudioRackEffectKind::DeClip => BTreeMap::from([
+                ("threshold".to_string(), json!(-0.5)),
+                ("maxRun".to_string(), json!(64)),
+            ]),
+            AudioRackEffectKind::DeEss => BTreeMap::from([
+                ("frequency".to_string(), json!(6500)),
+                ("bandwidthQ".to_string(), json!(1.5)),
+                ("threshold".to_string(), json!(-30)),
+                ("ratio".to_string(), json!(6)),
+                ("attack".to_string(), json!(0.001)),
+                ("release".to_string(), json!(0.05)),
+                ("listen".to_string(), json!(0)),
+            ]),
+            AudioRackEffectKind::DeReverb => BTreeMap::from([
+                ("amount".to_string(), json!(0.6)),
+                ("rt60".to_string(), json!(0.8)),
+                ("floor".to_string(), json!(-18)),
+            ]),
+            AudioRackEffectKind::Gate => BTreeMap::from([
+                ("threshold".to_string(), json!(-50)),
+                ("range".to_string(), json!(-30)),
+                ("attack".to_string(), json!(0.002)),
+                ("hold".to_string(), json!(0.05)),
+                ("release".to_string(), json!(0.15)),
+            ]),
+            AudioRackEffectKind::BrickwallLimiter => BTreeMap::from([
+                ("ceiling".to_string(), json!(-1)),
+                ("release".to_string(), json!(0.1)),
+            ]),
+            AudioRackEffectKind::LowPass => BTreeMap::from([
+                ("frequency".to_string(), json!(12000)),
+                ("slope".to_string(), json!(12)),
+            ]),
+            AudioRackEffectKind::Chorus => BTreeMap::from([
+                ("rate".to_string(), json!(0.8)),
+                ("depth".to_string(), json!(0.5)),
+                ("delay".to_string(), json!(12)),
+                ("feedback".to_string(), json!(0)),
+                ("spread".to_string(), json!(0.5)),
+                ("mix".to_string(), json!(0.5)),
+            ]),
+            AudioRackEffectKind::Flanger => BTreeMap::from([
+                ("rate".to_string(), json!(0.25)),
+                ("depth".to_string(), json!(0.7)),
+                ("delay".to_string(), json!(2)),
+                ("feedback".to_string(), json!(0.5)),
+                ("spread".to_string(), json!(0.25)),
+                ("mix".to_string(), json!(0.5)),
+            ]),
+            AudioRackEffectKind::Phaser => BTreeMap::from([
+                ("rate".to_string(), json!(0.5)),
+                ("depth".to_string(), json!(0.8)),
+                ("frequency".to_string(), json!(800)),
+                ("feedback".to_string(), json!(0.4)),
+                ("stages".to_string(), json!(4)),
+                ("mix".to_string(), json!(0.5)),
+            ]),
+            AudioRackEffectKind::Distortion => BTreeMap::from([
+                ("mode".to_string(), json!(0)),
+                ("drive".to_string(), json!(12)),
+                ("tone".to_string(), json!(12000)),
+                ("level".to_string(), json!(-6)),
+                ("mix".to_string(), json!(1)),
+            ]),
+            AudioRackEffectKind::StereoWidth => BTreeMap::from([
+                ("width".to_string(), json!(1)),
+                ("midGain".to_string(), json!(0)),
+            ]),
+            AudioRackEffectKind::InvertPolarity => BTreeMap::from([
+                ("left".to_string(), json!(1)),
+                ("right".to_string(), json!(1)),
+            ]),
+            AudioRackEffectKind::ChannelMap => {
+                BTreeMap::from([("mode".to_string(), json!(0))])
+            }
+        }
+    }
+
+    #[test]
+    fn add_effect_seeds_web_defaults_for_every_kind() {
+        for kind in AudioRackEffectKind::ALL.iter().copied() {
+            let expected = expected_web_default_params(kind);
+            assert!(!expected.is_empty(), "{kind:?}: every kind seeds defaults");
+            assert_eq!(
+                default_rack_effect_params(kind),
+                expected,
+                "{kind:?} defaults table"
+            );
+            // The minting helper the panel add paths delegate to.
+            let made = make_effect_view(kind, &[]);
+            assert_eq!(made.kind, kind.as_str(), "{kind:?}");
+            assert!(made.enabled, "{kind:?}");
+            assert_eq!(made.params, expected, "{kind:?} make_effect_view");
+            // Rack-level add path.
+            let mut rack = AudioRackView::default();
+            let added = rack.add_effect(kind).expect("empty rack accepts");
+            assert_eq!(added.params, expected, "{kind:?} rack add_effect");
+            assert_eq!(rack.effects[0].params, expected, "{kind:?} stored");
+            // Panel-level wire-string add path.
+            let mut state = AudioRackPanelState::default();
+            let panel_added = state
+                .add_effect_by_wire_str(kind.as_str())
+                .expect("known wire kind");
+            assert_eq!(panel_added.params, expected, "{kind:?} panel add");
+        }
+
+        // The two named string-param rules, spelled out:
+        let compressor = default_rack_effect_params(AudioRackEffectKind::Compressor);
+        assert!(
+            !compressor.contains_key("keySource"),
+            "keySource has no web default and stays absent (= unkeyed)"
+        );
+        let noise = default_rack_effect_params(AudioRackEffectKind::NoiseReduction);
+        assert_eq!(
+            noise.get("focus"),
+            Some(&serde_json::json!("balanced")),
+            "web seeds focus=balanced"
+        );
+    }
+
+    #[test]
+    fn seeded_defaults_survive_sanitize_and_model_round_trip() {
+        for kind in AudioRackEffectKind::ALL.iter().copied() {
+            let expected = expected_web_default_params(kind);
+            let mut rack = AudioRackView::default();
+            let added = rack.add_effect(kind).expect("empty rack accepts");
+            assert_eq!(added.params, expected, "{kind:?} seeded");
+
+            // Model round trip: to_model -> from_model -> apply_to_model.
+            let model = rack.to_model();
+            assert_eq!(model.effects[0].params, expected, "{kind:?} to_model");
+            let round_tripped = AudioRackView::from_model(&model);
+            assert_eq!(
+                round_tripped.effects[0].params, expected,
+                "{kind:?} from_model"
+            );
+            assert_eq!(
+                round_tripped.apply_to_model(&model),
+                model,
+                "{kind:?} apply_to_model round trip"
+            );
+
+            // Sanitize round trip: seeded defaults are untouched, in
+            // place and in clone form (focus="balanced" included).
+            let mut sanitized = round_tripped.clone();
+            sanitize_rack_params(&mut sanitized);
+            assert_eq!(
+                sanitized.effects[0].params, expected,
+                "{kind:?} sanitize_rack_params"
+            );
+            assert_eq!(
+                sanitized_rack(&round_tripped).effects[0].params, expected,
+                "{kind:?} sanitized_rack"
+            );
+            assert_eq!(
+                round_tripped.effects[0].params, expected,
+                "{kind:?} sanitize clone leaves input untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_valid_noise_focus_and_drops_other_strings() {
+        let mut rack = AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new(
+                    "fx-noise-ok",
+                    "noiseReduction",
+                    true,
+                    BTreeMap::from([
+                        ("focus".to_string(), serde_json::json!("speech")),
+                        ("threshold".to_string(), serde_json::json!(-40)),
+                        ("label".to_string(), serde_json::json!("loud")),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-noise-bad",
+                    "noiseReduction",
+                    true,
+                    BTreeMap::from([
+                        ("focus".to_string(), serde_json::json!("bogus")),
+                        ("threshold".to_string(), serde_json::json!(-40)),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-comp-keyed",
+                    "compressor",
+                    true,
+                    BTreeMap::from([
+                        (
+                            "keySource".to_string(),
+                            serde_json::json!("track:drums"),
+                        ),
+                        ("ratio".to_string(), serde_json::json!(4)),
+                    ]),
+                ),
+            ],
+            volume: None,
+            pan: None,
+        };
+        sanitize_rack_params(&mut rack);
+        assert_eq!(
+            rack.effects[0].params.get("focus"),
+            Some(&serde_json::json!("speech")),
+            "valid focus strings survive"
+        );
+        assert!(!rack.effects[0].params.contains_key("label"));
+        assert!(
+            !rack.effects[1].params.contains_key("focus"),
+            "unknown focus values are dropped"
+        );
+        assert!(
+            !rack.effects[2].params.contains_key("keySource"),
+            "keySource strings remain dropped by this numeric sanitizer"
+        );
+        assert_eq!(
+            rack.effects[2].params.get("ratio"),
+            Some(&serde_json::json!(4))
+        );
+    }
+
     // --- panel state: add-effect menu --------------------------------------
 
     #[test]

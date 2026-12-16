@@ -1961,7 +1961,9 @@ fn split_edit_direction_for_chord(
 /// web `arrowup`/`arrowdown` jump5Back/jump5Forward seeks and the
 /// `i`/`o` markLoopStart/markLoopEnd loop marks, classified from one
 /// key press by [`playhead_key_action_for`] and dispatched by
-/// [`NativeEditorApp::poll_playhead_keys`].
+/// [`NativeEditorApp::poll_playhead_keys`]. T2915 extends the same
+/// classifier/poll with the web `q`/`w` ripple trims to the playhead
+/// (`editing.trimStart`/`editing.trimEnd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -1972,6 +1974,12 @@ enum PlayheadKeyAction {
     MarkLoopIn,
     /// `O`: mark the loop out point at the playhead.
     MarkLoopOut,
+    /// `Q`: ripple-trim the target clip(s)' start to the playhead
+    /// (web `editing.trimStart`, T2915).
+    RippleTrimStartToPlayhead,
+    /// `W`: ripple-trim the target clip(s)' end to the playhead
+    /// (web `editing.trimEnd`, T2915).
+    RippleTrimEndToPlayhead,
 }
 
 /// Seconds jumped by the `ArrowUp`/`ArrowDown` playhead seeks
@@ -1986,11 +1994,16 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// ([`app_shortcut_for`]), `Shift+I`/`Shift+O` (web go-to-in/out)
 /// and `Shift+ArrowUp`/`Shift+ArrowDown` (web prev/next marker)
 /// stay unclassified, and plain `J`/`K`/`L` stay transport shuttle.
+/// The T2915 `Q`/`W` ripple trims follow the same rule: modified
+/// `Q`/`W` (e.g. `Ctrl+Q`, `Shift+W`) never classify. No native
+/// handler binds plain `Q`/`W` (transport reserves only `J`/`K`/`L`
+/// shuttle), so nothing is shadowed.
 /// `text_field_focused` is the text-edit guard: while a text field
 /// wants the keyboard the press is ordinary field input (arrow
-/// caret movement, typed `i`/`o`), never a playhead action. The
-/// editor-screen and non-text-focus arrow gates live in the poll
-/// (Welcome keeps its own `Up`/`Down` recents navigation there).
+/// caret movement, typed `i`/`o`/`q`/`w`), never a playhead action.
+/// The editor-screen and non-text-focus arrow gates live in the
+/// poll (Welcome keeps its own `Up`/`Down` recents navigation
+/// there).
 fn playhead_key_action_for(
     key: egui::Key,
     modifiers: egui::Modifiers,
@@ -2004,6 +2017,8 @@ fn playhead_key_action_for(
         egui::Key::ArrowDown => Some(PlayheadKeyAction::SeekForward5Sec),
         egui::Key::I => Some(PlayheadKeyAction::MarkLoopIn),
         egui::Key::O => Some(PlayheadKeyAction::MarkLoopOut),
+        egui::Key::Q => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
+        egui::Key::W => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
         _ => None,
     }
 }
@@ -33679,6 +33694,13 @@ impl NativeEditorApp {
     /// spatially move focus). Plain `J`/`K`/`L` shuttle and
     /// `Shift+L` loop toggle stay in transport. Polled from
     /// `update()` after `handle_app_shortcuts`.
+    ///
+    /// T2915: plain `Q`/`W` (same exact-plain-modifier classifier)
+    /// ripple-trim to the playhead via
+    /// [`Self::apply_ripple_trim_to_playhead`] — like the `I`/`O`
+    /// letters they fire regardless of non-text focus (only the
+    /// classifier's text-edit guard stops them), and no other
+    /// native handler binds plain `Q`/`W`.
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -33741,7 +33763,197 @@ impl NativeEditorApp {
                     self.status_line = format!("Loop out marked at {marked:.2}s");
                 }
             }
+            PlayheadKeyAction::RippleTrimStartToPlayhead => {
+                self.apply_ripple_trim_to_playhead(true);
+            }
+            PlayheadKeyAction::RippleTrimEndToPlayhead => {
+                self.apply_ripple_trim_to_playhead(false);
+            }
         }
+    }
+
+    /// Target indices for a ripple trim to the playhead (T2915):
+    /// every selected clip strictly under the playhead (web
+    /// `rippleTrimAtPlayhead`, `useKeyboardShortcuts.ts:230-248`:
+    /// the selection — expanded through linked partners by
+    /// [`Self::clipboard_selection_indices`], mirroring web
+    /// `editableTimelineIds` — wins, and a selection with nothing
+    /// under the playhead never falls back), else the first clip
+    /// strictly under the playhead in slice order (the playhead
+    /// split's containing-clip precedent; web's no-selection
+    /// targeted-track scan simplified to that one clip). Locked
+    /// tracks never qualify (web skips locked track-derived items
+    /// and refuses locked explicit ones, `ripple-trim-playhead.ts`
+    /// `findTargets`). "Strictly under" is web's epsilon rule
+    /// (`start < time - EPS && end > time + EPS`, EPS `1e-6`): a
+    /// playhead exactly on a clip edge trims nothing. Returned in
+    /// descending-start order (web sorts its ranges right-to-left)
+    /// so sequential application never moves a later target.
+    fn ripple_trim_target_indices(&self, playhead_sec: f64) -> Vec<usize> {
+        if !playhead_sec.is_finite() {
+            return Vec::new();
+        }
+        let sanitized_start = |clip: &timeline::TimelineClip| -> f64 {
+            if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+                clip.start_sec as f64
+            } else {
+                0.0
+            }
+        };
+        let under_playhead = |clip: &timeline::TimelineClip| -> bool {
+            let end_raw = clip.end_sec();
+            let end = if end_raw.is_finite() && end_raw > 0.0 {
+                end_raw as f64
+            } else {
+                0.0
+            };
+            sanitized_start(clip) < playhead_sec - 1e-6 && end > playhead_sec + 1e-6
+        };
+        let editable = |app: &Self, clip: &timeline::TimelineClip| -> bool {
+            under_playhead(clip) && !app.timeline.track_locked(clip.track)
+        };
+        let selection = self.clipboard_selection_indices();
+        let mut targets: Vec<usize> = if !selection.is_empty() {
+            selection
+                .into_iter()
+                .filter(|&idx| {
+                    self.timeline_clips
+                        .get(idx)
+                        .is_some_and(|clip| editable(self, clip))
+                })
+                .collect()
+        } else {
+            self.timeline_clips
+                .iter()
+                .position(|clip| editable(self, clip))
+                .into_iter()
+                .collect()
+        };
+        targets.sort_by(|&a, &b| {
+            let start_a = self
+                .timeline_clips
+                .get(a)
+                .map_or(0.0, |clip| sanitized_start(clip));
+            let start_b = self
+                .timeline_clips
+                .get(b)
+                .map_or(0.0, |clip| sanitized_start(clip));
+            start_b.partial_cmp(&start_a).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        targets
+    }
+
+    /// Ripple-trim to the playhead (T2915; web `Q`/`W` —
+    /// `editing.trimStart`/`editing.trimEnd`,
+    /// `useKeyboardShortcuts.ts:227-261,454-455`, planned by
+    /// `planRippleTrimToPlayhead` in core `ripple-trim-playhead.ts`):
+    /// `trim_start` (`Q`) removes `[clip start, playhead)` and
+    /// closes the gap, `!trim_start` (`W`) removes
+    /// `[playhead, clip end)` and pulls followers in — in both
+    /// cases the trimmed clip keeps its start and every following
+    /// same-track clip shifts by the removed amount (web test:
+    /// `a[2,6] b[6,10]` at `t=3` → Q `[[2,5],[5,9]]`, W
+    /// `[[2,3],[3,7]]`). That is exactly the native mirror ops'
+    /// geometry: [`crate::timeline_ops::ripple_trim_start_at`]
+    /// (anchored start, duration to `old_end - playhead`, followers
+    /// shift by the head delta) and
+    /// [`crate::timeline_ops::ripple_trim_end_at`] (duration to
+    /// `playhead - start`, followers shift by the tail delta) —
+    /// both track-local, so web's sync-locked follower tracks are
+    /// not closed here (the ops' documented limitation).
+    ///
+    /// Application follows the sibling timeline-op outcomes: the
+    /// ops run on a working clone first (any rejection — e.g. the
+    /// minimum-duration floor — leaves the timeline, dirty flag
+    /// and undo stack untouched and names web's "Nothing under
+    /// the playhead to trim." message); on success the result is
+    /// recorded as ONE undo [`undo::SnapshotCommand`] (web: "One
+    /// planned edit, so one undo step", labelled with web's plan
+    /// labels) executed over the undo mirror + re-synced (the
+    /// motion-tracking/nest snapshot pattern — a multi-clip ripple
+    /// is not representable by the index-based
+    /// `MoveClipCommand`), every changed clip (target plus shifted
+    /// followers) is text-synced ([`Self::sync_and_apply_text_clip_at`],
+    /// the trim-outcome follow-through), the typed model is synced
+    /// from the mirror ([`Self::sync_typed_from_mirror`], the save
+    /// write-back — its anchored-at-`in_point` source-out re-derive
+    /// is the documented native trim limitation, T2806), and the
+    /// project is marked dirty. No clip count changes, so
+    /// `clip_media` stays aligned and the selection (still pointing
+    /// at the anchored target) needs no remapping.
+    fn apply_ripple_trim_to_playhead(&mut self, trim_start: bool) {
+        let playhead_sec = self.transport.playhead_sec;
+        let playhead = playhead_sec as f32;
+        if !playhead_sec.is_finite() || !playhead.is_finite() {
+            self.status_line = "Nothing under the playhead to trim.".to_string();
+            return;
+        }
+        let targets = self.ripple_trim_target_indices(playhead_sec);
+        if targets.is_empty() {
+            self.status_line = "Nothing under the playhead to trim.".to_string();
+            return;
+        }
+        let before = self.timeline_clips.clone();
+        let mut working = before.clone();
+        for &index in &targets {
+            let applied = if trim_start {
+                crate::timeline_ops::ripple_trim_start_at(&mut working, index, playhead)
+            } else {
+                crate::timeline_ops::ripple_trim_end_at(&mut working, index, playhead)
+            };
+            if !applied {
+                self.status_line = "Nothing under the playhead to trim.".to_string();
+                return;
+            }
+        }
+        let changed: Vec<usize> = working
+            .iter()
+            .enumerate()
+            .filter(|(index, clip)| {
+                before.get(*index).is_some_and(|prior| {
+                    prior.start_sec != clip.start_sec
+                        || prior.duration_sec != clip.duration_sec
+                })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if changed.is_empty() {
+            self.status_line = "Nothing under the playhead to trim.".to_string();
+            return;
+        }
+        self.timeline_clips = working;
+        let label = if trim_start {
+            "Ripple trim previous edit to playhead"
+        } else {
+            "Ripple trim next edit to playhead"
+        };
+        self.undo_stack
+            .execute(Box::new(undo::SnapshotCommand::with_replace(
+                self.undo_clips.clone(),
+                label,
+                &before,
+                &self.timeline_clips,
+            )));
+        self.sync_undo_clips_from_timeline();
+        for &index in &changed {
+            self.sync_and_apply_text_clip_at(index);
+        }
+        self.sync_typed_from_mirror();
+        self.mark_dirty();
+        let _ = self.sync_active_sequence_to_store();
+        self.status_line = if targets.len() == 1 {
+            format!(
+                "Ripple trim: clip {} {} to {playhead_sec:.2}s",
+                targets[0],
+                if trim_start { "start" } else { "end" }
+            )
+        } else {
+            format!(
+                "Ripple trim: {} clips {} to {playhead_sec:.2}s",
+                targets.len(),
+                if trim_start { "starts" } else { "ends" }
+            )
+        };
     }
 
     /// Apply one split-edit extend (`Alt+J`/`Alt+L`, T2573) at the
@@ -38245,7 +38457,8 @@ impl eframe::App for NativeEditorApp {
         // (exact-plain modifiers; the poll gates
         // screen/text-focus itself). No chord conflict:
         // Ctrl/Cmd+O stays Open in `handle_app_shortcuts` above
-        // and plain J/K/L stay transport shuttle.
+        // and plain J/K/L stay transport shuttle. T2915 adds
+        // plain Q/W ripple trims to the playhead on the same poll.
         self.poll_playhead_keys(ctx);
 
         match self.screen {
@@ -39278,8 +39491,8 @@ mod tests {
         };
         assert!(locked.matches(&key_event(egui::Key::ArrowLeft, false)));
         assert!(locked.matches(&key_event(egui::Key::ArrowRight, true)));
-        assert!(!locked.matches(&key_event(egui::Key::ArrowUp, false)));
-        assert!(!locked.matches(&key_event(egui::Key::ArrowDown, true)));
+        assert!(locked.matches(&key_event(egui::Key::ArrowUp, false)), "T2902: vertical arrows lock too (±5s seek consumer)");
+        assert!(locked.matches(&key_event(egui::Key::ArrowDown, true)), "T2902: vertical arrows lock too (±5s seek consumer)");
         assert!(!locked.matches(&key_event(egui::Key::Tab, false)));
         assert!(!locked.matches(&key_event(egui::Key::Escape, false)));
     }
@@ -60203,6 +60416,15 @@ mod tests {
             ),
             (egui::Key::I, Some(PlayheadKeyAction::MarkLoopIn)),
             (egui::Key::O, Some(PlayheadKeyAction::MarkLoopOut)),
+            // T2915: web editing.trimStart/trimEnd defaults.
+            (
+                egui::Key::Q,
+                Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
+            ),
+            (
+                egui::Key::W,
+                Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
+            ),
         ] {
             assert_eq!(
                 playhead_key_action_for(key, Modifiers::NONE, false),
@@ -60227,6 +60449,15 @@ mod tests {
             (egui::Key::ArrowDown, shift),
             (egui::Key::ArrowUp, ctrl),
             (egui::Key::ArrowDown, alt),
+            // T2915: Q/W are exact-plain only, like I/O.
+            (egui::Key::Q, ctrl),
+            (egui::Key::Q, command),
+            (egui::Key::Q, alt),
+            (egui::Key::Q, shift),
+            (egui::Key::W, ctrl),
+            (egui::Key::W, command),
+            (egui::Key::W, alt),
+            (egui::Key::W, shift),
             (egui::Key::J, Modifiers::NONE),
             (egui::Key::Escape, Modifiers::NONE),
             (egui::Key::Questionmark, Modifiers::NONE),
@@ -60349,6 +60580,340 @@ mod tests {
         assert_eq!(app.transport.playhead_sec, 10.0);
         press(&ctx, &mut app, egui::Key::I, Modifiers::NONE);
         assert_eq!(app.transport.loop_in_sec, None);
+    }
+
+    #[test]
+    fn ripple_trim_keys_trim_to_playhead_and_shift_followers_through_poll() {
+        // T2915 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `playhead_keys_seek_and_mark_through_poll`): Q trims the
+        // target start to the playhead and closes the gap, W trims
+        // the end and pulls followers in (web spans `[[2,5],[5,9]]`
+        // / `[[2,3],[3,7]]` for `a[2,6] b[6,10]` at `t=3`), other
+        // tracks stay put, and the edit is one undo step. Guards:
+        // selection not under the playhead never falls back, a
+        // playhead on a clip edge / past every clip trims nothing,
+        // a locked track / below-floor trim rejects untouched, and
+        // the Welcome screen ignores Q/W.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            for (track, start, label) in [(0, 2.0, "A"), (0, 6.0, "B"), (1, 2.0, "C")] {
+                app.timeline_clips.push(timeline::TimelineClip::new(
+                    track,
+                    start,
+                    4.0,
+                    label,
+                    egui::Color32::RED,
+                ));
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: None,
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+            }
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        fn spans(app: &NativeEditorApp) -> Vec<(f32, f32)> {
+            app.timeline_clips
+                .iter()
+                .map(|clip| (clip.start_sec, clip.end_sec()))
+                .collect()
+        }
+
+        // Q with no selection: the clip under the playhead trims
+        // its start to the playhead (start anchored), the same-track
+        // follower shifts left by the removed amount, the other
+        // track is untouched, and one SnapshotCommand records it.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 5.0), (5.0, 9.0), (2.0, 6.0)],
+            "Q closes the [start, playhead) gap on the target track only"
+        );
+        assert_eq!(app.status_line, "Ripple trim: clip 0 start to 3.00s");
+        assert!(app.dirty, "ripple trim marks dirty");
+        assert!(app.undo_stack.can_undo(), "one undo step recorded");
+        app.do_undo();
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "undo restores target and followers together"
+        );
+        app.do_redo();
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 5.0), (5.0, 9.0), (2.0, 6.0)],
+            "redo re-applies the ripple trim"
+        );
+
+        // W with no selection: the end trims to the playhead and
+        // the follower pulls in by the removed tail.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        press(&ctx, &mut app, egui::Key::W, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 3.0), (3.0, 7.0), (2.0, 6.0)],
+            "W closes the [playhead, end) gap on the target track only"
+        );
+        assert_eq!(app.status_line, "Ripple trim: clip 0 end to 3.00s");
+
+        // A selection under the playhead wins (here clip B at
+        // 6..10 with the playhead at 8): only it trims.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.selected_clip = Some(1);
+        app.timeline.selected = Some(1);
+        app.transport.playhead_sec = 8.0;
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 8.0), (2.0, 6.0)],
+            "selected clip under the playhead is the trim target"
+        );
+
+        // A selection NOT under the playhead never falls back to
+        // the clip that is (web: selection wins or nothing).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.selected_clip = Some(1);
+        app.timeline.selected = Some(1);
+        app.transport.playhead_sec = 3.0;
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "selection away from the playhead blocks the trim"
+        );
+        assert_eq!(app.status_line, "Nothing under the playhead to trim.");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // No clip strictly under the playhead: past every clip, and
+        // exactly on a shared edge (t=6 is clip A's end / B's start).
+        for playhead in [12.0, 6.0] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            app.transport.playhead_sec = playhead;
+            press(&ctx, &mut app, egui::Key::W, Modifiers::NONE);
+            assert_eq!(
+                spans(&app),
+                vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+                "playhead {playhead}: nothing strictly under it trims"
+            );
+            assert_eq!(app.status_line, "Nothing under the playhead to trim.");
+            assert!(!app.dirty && !app.undo_stack.can_undo());
+        }
+
+        // Locked target track: no qualifying clip, nothing changes.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.timeline.track_locked.insert(0, true);
+        app.transport.playhead_sec = 3.0;
+        // Clip C (track 1) is also under the playhead and unlocked,
+        // so lock it too to pin the locked-skip in isolation.
+        app.timeline.track_locked.insert(1, true);
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "locked tracks never qualify as trim targets"
+        );
+        assert_eq!(app.status_line, "Nothing under the playhead to trim.");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Below the minimum-duration floor: the op rejects and the
+        // timeline is left untouched (no dirty, no undo entry).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 5.95;
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "a trim below the duration floor rejects untouched"
+        );
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Welcome screen: the poll is editor-only.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 3.0;
+        press(&ctx, &mut app, egui::Key::Q, Modifiers::NONE);
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "Welcome keeps Q/W inert"
+        );
+        assert_eq!(app.status_line, "sentinel");
+
+        // Text-field focus: Q stays ordinary field input (the
+        // request-focus-then-press harness from the T2272 test).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        let events = vec![
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_playhead_keys(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "Q must not fire while a text edit is focused"
+        );
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn ripple_trim_poll_syncs_typed_model_followers() {
+        // T2915 typed write-back: a Q trim lands in the typed model
+        // (target duration shrinks at its anchored start, the
+        // same-track follower's start shifts) via
+        // `sync_typed_from_mirror`, not only on the next save.
+        use egui::{Event, Modifiers, RawInput};
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        for (id, start) in [("clip-a", 2.0), ("clip-b", 6.0)] {
+            file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+                id.to_string(),
+                "media-1".to_string(),
+                track_id.clone(),
+                id.to_string(),
+                start,
+                4.0,
+            ));
+        }
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app.screen = welcome::AppScreen::Editor;
+        app.selected_clip = None;
+        app.timeline.selected = None;
+        app.timeline.selection_set.clear();
+        app.transport.set_duration(60.0);
+        app.transport.playhead_sec = 3.0;
+
+        let ctx = egui::Context::default();
+        let events = vec![
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| app.poll_playhead_keys(ctx),
+        );
+
+        let clips = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips;
+        assert_eq!(clips.len(), 2, "typed fixture shape");
+        assert_eq!(
+            (clips[0].start_time, clips[0].duration),
+            (2.0, 3.0),
+            "typed target: anchored start, trimmed duration"
+        );
+        assert_eq!(
+            (clips[1].start_time, clips[1].duration),
+            (5.0, 4.0),
+            "typed follower: start shifted by the removed head"
+        );
     }
 
     #[test]
