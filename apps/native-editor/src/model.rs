@@ -591,8 +591,8 @@ pub struct ProjectFile {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Pack a dotted version (`"1.2.0"`) as `major * 1_000_000 + minor * 1_000
-/// + patch`, padding missing components with `0` (mirroring
+/// Pack a dotted version (`"1.2.0"`) as `major * 1_000_000 + minor * 1_000 +
+/// patch`, padding missing components with `0` (mirroring
 /// `compareVersions` in `packages/core/src/storage/project-serializer.ts`,
 /// which pads to three components). Returns `None` for anything that is
 /// not one to three dot-separated decimal components below `1000` each
@@ -4568,22 +4568,26 @@ mod tests {
     // the times under test patched in afterwards, since JSON cannot
     // spell NaN/infinity.
     fn test_clip(start_time: f64, duration: f64) -> Clip {
-        let mut clip: Clip = serde_json::from_str(
+        let clip: Clip = serde_json::from_str(
             r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
         )
         .expect("minimal clip JSON must parse");
-        clip.start_time = start_time;
-        clip.duration = duration;
-        clip
+        Clip {
+            start_time,
+            duration,
+            ..clip
+        }
     }
 
     fn test_track(clips: Vec<Clip>) -> Track {
-        let mut track: Track = serde_json::from_str(
+        let track: Track = serde_json::from_str(
             r#"{"id":"track-test","type":"video","name":"Test","clips":[],"transitions":[],"locked":false,"hidden":false,"muted":false,"solo":false}"#,
         )
         .expect("minimal track JSON must parse");
-        track.clips = clips;
-        track
+        Track {
+            clips,
+            ..track
+        }
     }
 
     fn test_timeline(tracks: Vec<Track>) -> Timeline {
@@ -4765,21 +4769,25 @@ mod tests {
     // that JSON cannot spell (NaN/infinity) is patched in afterwards,
     // mirroring test_clip's approach.
     fn test_subtitle(start_time: f64, end_time: f64) -> Subtitle {
-        let mut subtitle: Subtitle =
+        let subtitle: Subtitle =
             serde_json::from_str(r#"{"id":"sub-test","text":"Hello","startTime":0,"endTime":0}"#)
                 .expect("minimal subtitle JSON must parse");
-        subtitle.start_time = start_time;
-        subtitle.end_time = end_time;
-        subtitle
+        Subtitle {
+            start_time,
+            end_time,
+            ..subtitle
+        }
     }
 
     fn test_subtitle_word(start_time: f64, end_time: f64) -> SubtitleWord {
-        let mut word: SubtitleWord =
+        let word: SubtitleWord =
             serde_json::from_str(r#"{"text":"Hello","startTime":0,"endTime":0}"#)
                 .expect("minimal subtitle word JSON must parse");
-        word.start_time = start_time;
-        word.end_time = end_time;
-        word
+        SubtitleWord {
+            start_time,
+            end_time,
+            ..word
+        }
     }
 
     fn test_project() -> Project {
@@ -4820,19 +4828,28 @@ mod tests {
     #[test]
     fn sanitize_timeline_times_repairs_corrupt_clip_times() {
         assert_eq!(MIN_CLIP_DURATION_SEC, 0.1);
-        let mut nan_clip = test_clip(f64::NAN, -5.0);
-        nan_clip.in_point = -1.0;
-        nan_clip.out_point = f64::NAN;
-        let mut inf_clip = test_clip(f64::INFINITY, f64::INFINITY);
-        inf_clip.in_point = f64::INFINITY;
-        inf_clip.out_point = -2.0;
-        let mut tiny_clip = test_clip(1.5, 0.05);
-        tiny_clip.in_point = 0.5;
-        tiny_clip.out_point = 2.0;
+        let nan_clip = Clip {
+            in_point: -1.0,
+            out_point: f64::NAN,
+            ..test_clip(f64::NAN, -5.0)
+        };
+        let inf_clip = Clip {
+            in_point: f64::INFINITY,
+            out_point: -2.0,
+            ..test_clip(f64::INFINITY, f64::INFINITY)
+        };
+        let tiny_clip = Clip {
+            in_point: 0.5,
+            out_point: 2.0,
+            ..test_clip(1.5, 0.05)
+        };
         let nan_duration = test_clip(3.0, f64::NAN);
-        let mut timeline =
-            test_timeline(vec![test_track(vec![nan_clip, inf_clip, tiny_clip, nan_duration])]);
-        timeline.duration = f64::NAN;
+        let mut timeline = Timeline {
+            duration: f64::NAN,
+            ..test_timeline(vec![test_track(vec![
+                nan_clip, inf_clip, tiny_clip, nan_duration,
+            ])]),
+        };
 
         sanitize_timeline_times(&mut timeline);
 
@@ -4868,20 +4885,24 @@ mod tests {
 
     #[test]
     fn sanitize_timeline_times_repairs_inverted_subtitles() {
-        let mut inverted = test_subtitle(5.0, 2.0);
-        inverted.words = Some(vec![
-            test_subtitle_word(3.0, 1.0),
-            test_subtitle_word(f64::NAN, f64::NEG_INFINITY),
-        ]);
-        let mut timeline = test_timeline(Vec::new());
-        timeline.duration = 6.0;
-        timeline.subtitles = vec![
-            inverted,
-            test_subtitle(f64::NAN, -3.0),
-            test_subtitle(f64::NEG_INFINITY, f64::INFINITY),
-            test_subtitle(1.0, 1.0),
-            test_subtitle(2.0, 2.05),
-        ];
+        let inverted = Subtitle {
+            words: Some(vec![
+                test_subtitle_word(3.0, 1.0),
+                test_subtitle_word(f64::NAN, f64::NEG_INFINITY),
+            ]),
+            ..test_subtitle(5.0, 2.0)
+        };
+        let mut timeline = Timeline {
+            duration: 6.0,
+            subtitles: vec![
+                inverted,
+                test_subtitle(f64::NAN, -3.0),
+                test_subtitle(f64::NEG_INFINITY, f64::INFINITY),
+                test_subtitle(1.0, 1.0),
+                test_subtitle(2.0, 2.05),
+            ],
+            ..test_timeline(Vec::new())
+        };
 
         sanitize_timeline_times(&mut timeline);
 
@@ -4903,15 +4924,20 @@ mod tests {
 
     #[test]
     fn sanitize_timeline_times_leaves_valid_timeline_unchanged() {
-        let mut freeze_clip = test_clip(1.0, 2.0);
-        freeze_clip.in_point = 2.0;
-        freeze_clip.out_point = 2.0; // in == out (freeze) is valid, preserved
-        let mut subtitle = test_subtitle(0.5, 2.5);
-        subtitle.words = Some(vec![test_subtitle_word(0.5, 1.0)]);
-        let mut timeline =
-            test_timeline(vec![test_track(vec![freeze_clip, test_clip(4.0, 0.5)])]);
-        timeline.duration = 6.0;
-        timeline.subtitles = vec![subtitle, test_subtitle(3.0, 3.0)];
+        let freeze_clip = Clip {
+            in_point: 2.0,
+            out_point: 2.0, // in == out (freeze) is valid, preserved
+            ..test_clip(1.0, 2.0)
+        };
+        let subtitle = Subtitle {
+            words: Some(vec![test_subtitle_word(0.5, 1.0)]),
+            ..test_subtitle(0.5, 2.5)
+        };
+        let mut timeline = Timeline {
+            duration: 6.0,
+            subtitles: vec![subtitle, test_subtitle(3.0, 3.0)],
+            ..test_timeline(vec![test_track(vec![freeze_clip, test_clip(4.0, 0.5)])])
+        };
 
         let before = timeline.clone();
         sanitize_timeline_times(&mut timeline);
@@ -4923,10 +4949,12 @@ mod tests {
         let mut project = test_project();
         // Finite-gain duplicate-id clip (pins: finite gains preserved verbatim,
         // and NO id dedupe — both clips keep id "clip-test").
-        let mut finite_clip = project.timeline.tracks[0].clips[0].clone();
-        finite_clip.volume = 2.0;
-        finite_clip.start_time = 3.0;
-        finite_clip.duration = 1.0;
+        let finite_clip = Clip {
+            volume: 2.0,
+            start_time: 3.0,
+            duration: 1.0,
+            ..project.timeline.tracks[0].clips[0].clone()
+        };
         project.timeline.tracks[0].clips.push(finite_clip);
 
         project.timeline.master_audio_rack.as_mut().unwrap().volume = Some(f64::INFINITY);
@@ -5913,8 +5941,10 @@ mod tests {
         assert_eq!(project.get_sequence("seq-2").map(|s| s.name.as_str()), Some("Nested"));
         assert_eq!(project.list_sequences().len(), 2);
         assert_eq!(project.list_sequences()[0].id, "seq_main");
-        let mut nest = test_clip(0.0, 2.0);
-        nest.media_id = format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX);
+        let mut nest = Clip {
+            media_id: format!("{}seq-2", COMPOUND_MEDIA_ID_PREFIX),
+            ..test_clip(0.0, 2.0)
+        };
         assert_eq!(
             project.sequence_for_nest_clip(&nest).map(|s| s.id.as_str()),
             Some("seq-2")
@@ -5941,11 +5971,13 @@ mod tests {
         // Web step 2 (`sequences.ts:187-197`) + its test
         // (`sequences.test.ts:80-98`): the legacy compound keeps
         // its id, so the existing nest clip resolves unchanged.
-        let mut project = test_project();
-        project.sequences = Some(vec![test_sequence("seq_main", "Sequence 1")]);
-        project.active_sequence_id = Some("seq_main".to_string());
-        project.open_sequence_ids = Some(vec!["seq_main".to_string()]);
-        project.compound_clips = Some(vec![legacy_compound_value("compound_legacy", "Legacy")]);
+        let mut project = Project {
+            sequences: Some(vec![test_sequence("seq_main", "Sequence 1")]),
+            active_sequence_id: Some("seq_main".to_string()),
+            open_sequence_ids: Some(vec!["seq_main".to_string()]),
+            compound_clips: Some(vec![legacy_compound_value("compound_legacy", "Legacy")]),
+            ..test_project()
+        };
         let timeline_before = project.timeline.clone();
         let compounds_before = project.compound_clips.clone();
 
@@ -5973,8 +6005,10 @@ mod tests {
         assert!(lifted.timeline.markers.is_empty());
         // No instance remap needed: a nest clip naming the kept id
         // resolves against the lifted sequence immediately.
-        let mut nest = test_clip(0.0, 2.0);
-        nest.media_id = format!("{}compound_legacy", COMPOUND_MEDIA_ID_PREFIX);
+        let nest = Clip {
+            media_id: format!("{}compound_legacy", COMPOUND_MEDIA_ID_PREFIX),
+            ..test_clip(0.0, 2.0)
+        };
         assert_eq!(
             project.sequence_for_nest_clip(&nest).map(|s| s.id.as_str()),
             Some("compound_legacy")
@@ -6006,12 +6040,12 @@ mod tests {
 
     #[test]
     fn lift_legacy_compound_clips_skips_malformed_and_dedupes_by_id() {
-        let mut project = test_project();
-        project.sequences = Some(vec![
-            test_sequence("seq_main", "Sequence 1"),
-            test_sequence("compound_legacy", "Existing"),
-        ]);
-        project.compound_clips = Some(vec![
+        let mut project = Project {
+            sequences: Some(vec![
+                test_sequence("seq_main", "Sequence 1"),
+                test_sequence("compound_legacy", "Existing"),
+            ]),
+            compound_clips: Some(vec![
             // Already a stored sequence: dedupe, never overwritten.
             legacy_compound_value("compound_legacy", "Legacy"),
             // The one well-formed lift in this batch.
@@ -6030,7 +6064,9 @@ mod tests {
             // timestamps/color fall back (now_ms / None).
             serde_json::json!({"id": "compound_empty", "name": "Empty",
                                "content": {"tracks": []}}),
-        ]);
+            ]),
+            ..test_project()
+        };
         let compounds_len = project.compound_clips.as_ref().expect("carrier").len();
 
         assert_eq!(lift_legacy_compound_clips(&mut project, 5555), 2);
@@ -6061,16 +6097,20 @@ mod tests {
 
         // Absent `sequences`: the lift creates the vec; active id
         // stays absent (step-3 repair is not this helper's job).
-        let mut fresh = test_project();
-        fresh.compound_clips = Some(vec![legacy_compound_value("compound_legacy", "Legacy")]);
+        let mut fresh = Project {
+            compound_clips: Some(vec![legacy_compound_value("compound_legacy", "Legacy")]),
+            ..test_project()
+        };
         assert_eq!(lift_legacy_compound_clips(&mut fresh, 7777), 1);
         assert_eq!(fresh.list_sequences().len(), 1);
         assert_eq!(fresh.active_sequence_id, None);
 
         // Malformed-only carrier: nothing lifts, `sequences` stays
         // absent (no empty key is invented).
-        let mut bad_only = test_project();
-        bad_only.compound_clips = Some(vec![serde_json::json!({"id": "x"})]);
+        let mut bad_only = Project {
+            compound_clips: Some(vec![serde_json::json!({"id": "x"})]),
+            ..test_project()
+        };
         assert_eq!(lift_legacy_compound_clips(&mut bad_only, 7777), 0);
         assert_eq!(bad_only.sequences, None);
     }

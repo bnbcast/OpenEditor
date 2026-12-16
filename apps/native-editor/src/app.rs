@@ -4063,7 +4063,7 @@ pub(crate) fn coach_anchor_pos(
             screen.min.y + COACH_PREVIEW_TOP_OFFSET,
         ),
         "export_intro" | "export_cuts_only" | "templates_intro"
-        | "keyboard_shortcuts_intro" | "graphics_intro" => egui::Pos2::new(
+        | "keyboard_shortcuts_intro" | "graphics_intro" | "beat_sync_intro" => egui::Pos2::new(
             (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
             screen.min.y + COACH_MENU_TOP_OFFSET,
         ),
@@ -7888,13 +7888,28 @@ impl MulticamCreateSync {
 /// falls back to the first angle when it is not among the rows.
 /// Seeded (and reset after a successful create / on project
 /// rebuild) as a blank name with two empty angle rows, manual
-/// sync, and follow audio.
+/// sync, follow audio, and no drift preview.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MulticamCreateDialogState {
     pub name: String,
     pub angles: Vec<MulticamAngleDraft>,
     pub audio_angle: Option<String>,
     pub sync: MulticamCreateSync,
+    /// Completed-analysis drift models stashed by the poll for
+    /// the pre-create Preview rows (T2934): one
+    /// [`MulticamDriftPreviewAngle`] per snapshot angle (name /
+    /// duration from the snapshot media, model cloned from the
+    /// worker attempt, reference first entry `None`), or `None`
+    /// before any analysis completes — the window then decides
+    /// `Hidden`. `Some` only between the poll parking a result
+    /// and the confirming Create (dialog reset), an invalidating
+    /// row/sync edit, a cancel, or a project rebuild clearing it.
+    pub drift_preview: Option<Vec<MulticamDriftPreviewAngle>>,
+    /// Media id of the sync reference angle (the snapshot's first
+    /// angle) the stashed [`Self::drift_preview`] models were
+    /// measured against (T2934); `None` exactly while the preview
+    /// is `None`.
+    pub drift_preview_reference_media_id: Option<String>,
 }
 
 impl Default for MulticamCreateDialogState {
@@ -7904,6 +7919,8 @@ impl Default for MulticamCreateDialogState {
             angles: vec![MulticamAngleDraft::empty(), MulticamAngleDraft::empty()],
             audio_angle: None,
             sync: MulticamCreateSync::Manual,
+            drift_preview: None,
+            drift_preview_reference_media_id: None,
         }
     }
 }
@@ -7930,6 +7947,11 @@ impl MulticamCreateDialogState {
             return false;
         }
         self.angles.push(MulticamAngleDraft::empty());
+        // T2934: the stashed preview models were measured for the
+        // pre-add rows; an added row invalidates them (the window
+        // also drops the parked completion on this edit).
+        self.drift_preview = None;
+        self.drift_preview_reference_media_id = None;
         true
     }
 
@@ -7943,6 +7965,11 @@ impl MulticamCreateDialogState {
             return false;
         }
         let removed = self.angles.remove(index);
+        // T2934: removing a row shifts the snapshot indices the
+        // stashed preview models align to — invalidate them (the
+        // window also drops the parked completion on this edit).
+        self.drift_preview = None;
+        self.drift_preview_reference_media_id = None;
         if let Some(audio_angle) = self.audio_angle.clone() {
             if removed.media_id.as_deref() == Some(audio_angle.as_str())
                 && !self
@@ -8351,15 +8378,13 @@ pub(crate) fn apply_drift_models(
 /// measured lag model ([`crate::multicam::MulticamDriftModel`],
 /// `b - a`), or `None` for the sync reference / an unmeasured
 /// angle (the `run_multicam_audio_attempt` outcome shape, whose
-/// reference entry is always `None`). No current dialog state
-/// stores these: `MulticamCreateDialogState` drafts carry no
-/// drift fields and `MulticamAnalysisPending` snapshots create
-/// inputs, not results — the worker result is consumed by
-/// `poll_multicam_audio_analysis` to finish the create (closing
-/// the window). This entry type is the seam a future
-/// stored-preview slice fills.
+/// reference entry is always `None`). Stored by the poll in
+/// `MulticamCreateDialogState::drift_preview` when a completed
+/// analysis lands behind the open dialog (T2934, synthesised by
+/// [`multicam_drift_preview_angles`]); the confirming Create then
+/// applies the identical attempt models via
+/// [`apply_drift_models`].
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // constructed by the decision-table tests until a state slice stores preview models
 pub(crate) struct MulticamDriftPreviewAngle {
     pub name: String,
     pub duration: f64,
@@ -8396,8 +8421,8 @@ pub(crate) enum MulticamDriftDisplay {
     /// "Drift measured after sync analysis" and nothing else.
     Empty,
     /// Neither input was present: the window renders no drift
-    /// section at all. This is the create dialog's current
-    /// shape (see [`MulticamDriftPreviewAngle`]).
+    /// section at all. This is the create dialog before any
+    /// analysis completes (see [`MulticamDriftPreviewAngle`]).
     Hidden,
 }
 
@@ -8470,6 +8495,31 @@ pub(crate) fn multicam_drift_display(
     } else {
         MulticamDriftDisplay::Hidden
     }
+}
+
+/// Synthesise pre-create preview angles from one completed
+/// analysis snapshot (T2934): zip the snapshot's `PlainMedia`
+/// rows (display name + duration, captured at Create-click time)
+/// with the attempt's per-angle drift models (reference first,
+/// its entry `None`), cloning each model so the dialog preview
+/// and the create tail hold identical values. Zip truncates to
+/// the shorter slice (the attempt is built over the same paths
+/// in the same order, so equal lengths are the norm; a refused
+/// attempt passes `&[]` and synthesises an empty slice, which
+/// [`multicam_drift_display`] decides as `Empty`). Pure.
+pub(crate) fn multicam_drift_preview_angles(
+    media: &[crate::multicam::PlainMedia],
+    models: &[Option<crate::multicam::MulticamDriftModel>],
+) -> Vec<MulticamDriftPreviewAngle> {
+    media
+        .iter()
+        .zip(models.iter())
+        .map(|(media, model)| MulticamDriftPreviewAngle {
+            name: media.name.clone(),
+            duration: media.duration,
+            model: model.clone(),
+        })
+        .collect()
 }
 
 /// Shared create-tail mapping for both create flows (T2525):
@@ -8880,6 +8930,20 @@ pub struct NativeEditorApp {
     /// cancel (invalidation), so a late arrival can never match a
     /// superseded request. Not persisted.
     multicam_analysis_token: u64,
+    /// Completed dialog audio analysis parked behind the drift
+    /// preview (T2934): the snapshot plus its attempt, held when
+    /// the poll landed a current result while the create dialog
+    /// was open. The poll first stashes cloned drift models (and
+    /// the reference media id) into the dialog state so
+    /// `multicam_source_window` renders Preview rows; this next
+    /// Create click then finishes the create from the parked pair
+    /// (identical models via `apply_drift_models`). `Some` only
+    /// while the dialog preview is stashed (`rx`/`pending` are
+    /// already drained); cleared by the confirming create, an
+    /// invalidating edit, cancel/close, and
+    /// `rebuild_from_project`. Not persisted.
+    multicam_analysis_completed:
+        Option<(MulticamAnalysisPending, Option<MulticamAudioAttemptOutcome>)>,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -10987,6 +11051,8 @@ impl NativeEditorApp {
             multicam_analysis_rx: None,
             multicam_analysis_pending: None,
             multicam_analysis_token: 0,
+            // T2934: no completed analysis parked behind a preview.
+            multicam_analysis_completed: None,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: {
                 let mut timeline = timeline::TimelineState::default();
@@ -19905,6 +19971,10 @@ impl NativeEditorApp {
     /// above. The from-selection flow stays synchronous (see its
     /// doc). A second Create while pending is a no-op
     /// (single-flight; the window also disables the button).
+    /// T2934: when the worker lands while this dialog is open the
+    /// poll instead parks the pair behind the drift Preview and
+    /// this next Create click finishes the create from the parked
+    /// attempt (see the poll's flow note).
     ///
     /// Commit (only after the op succeeds): append to
     /// `project.multicam_sources`, set `multicam_chosen_source`
@@ -19919,6 +19989,16 @@ impl NativeEditorApp {
     /// `false` once the worker is spawned (completion lands via
     /// the poll), all other paths return the tail's result.
     fn create_multicam_source_from_dialog(&mut self) -> bool {
+        // T2934: a completed analysis parked behind the drift
+        // preview finishes from its snapshot + attempt on this
+        // (confirming) Create click — the identical drift models
+        // the preview rows showed are the ones the tail applies
+        // via `apply_drift_models`. The snapshot was validated at
+        // the first click and any later row/sync edit invalidates
+        // the park, so no re-validation of the live drafts runs.
+        if let Some((pending, attempt)) = self.multicam_analysis_completed.take() {
+            return self.complete_multicam_create_from_dialog(pending, attempt);
+        }
         // T2594 single-flight: a second Create while the audio
         // worker runs changes nothing (the window disables the
         // button too).
@@ -31814,7 +31894,7 @@ impl NativeEditorApp {
             // stay unseeded placeholders, and the effects/speed panel
             // states below reset to neutral with their write-backs
             // guarded while multi is active).
-            let props = match &multi_views {
+            let mut props = match &multi_views {
                 Some(views) => Self::merge_inspector_seed_views(views),
                 None => props,
             };
@@ -65052,6 +65132,7 @@ mod tests {
             ("templates_intro", egui::Pos2::new(500.0, 40.0)),
             ("keyboard_shortcuts_intro", egui::Pos2::new(500.0, 40.0)),
             ("graphics_intro", egui::Pos2::new(500.0, 40.0)),
+            ("beat_sync_intro", egui::Pos2::new(500.0, 40.0)),
             ("essential_sound_intro", egui::Pos2::new(992.0, 78.0)),
             // unknown ids only: centred (1280/2-140, 800/2-88)
             ("not_a_coach_mark", egui::Pos2::new(500.0, 312.0)),
@@ -65080,6 +65161,7 @@ mod tests {
             ("export_intro", egui::Pos2::new(360.0, 40.0)),
             ("templates_intro", egui::Pos2::new(360.0, 40.0)),
             ("graphics_intro", egui::Pos2::new(360.0, 40.0)),
+            ("beat_sync_intro", egui::Pos2::new(360.0, 40.0)),
             ("essential_sound_intro", egui::Pos2::new(712.0, 48.0)),
         ] {
             assert_eq!(
@@ -65126,6 +65208,7 @@ mod tests {
             ("export_cuts_only", egui::Pos2::new(460.0, 90.0)),
             ("keyboard_shortcuts_intro", egui::Pos2::new(460.0, 90.0)),
             ("graphics_intro", egui::Pos2::new(460.0, 90.0)),
+            ("beat_sync_intro", egui::Pos2::new(460.0, 90.0)),
             ("essential_sound_intro", egui::Pos2::new(812.0, 98.0)),
         ] {
             assert_eq!(
@@ -67151,6 +67234,13 @@ mod tests {
             app.preview.transport.playhead_sec
         );
         assert!(
+            (app.transport.playhead_sec - 11.5).abs() < 1e-9,
+            "canonical playhead preserved: {}",
+            app.transport.playhead_sec
+        );
+    }
+}
+!(
             (app.transport.playhead_sec - 11.5).abs() < 1e-9,
             "canonical playhead preserved: {}",
             app.transport.playhead_sec

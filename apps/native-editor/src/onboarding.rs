@@ -151,7 +151,7 @@
 //!
 //! [`COACH_MARKS`] is a pure catalog of first-run lessons (media
 //! pool, timeline, preview, inspector, export, Graphics,
-//! Essential Sound). Each
+//! Essential Sound, Beat sync). Each
 //! [`CoachMark::target`] is a real native UI label/string verified
 //! in `app.rs` (plus the owning module where `app.rs` only hosts
 //! the panel): `"Timeline"` heading (`editor_ui`'s
@@ -170,8 +170,11 @@
 //! title in `app.rs`; window id `"openeditor.graphics"`), and
 //! `"Essential Sound"` collapsing header
 //! (`render_essential_sound_section` in `inspector.rs`, inside
-//! the same Inspector panel). The preview pane has **no
-//! heading** in `app.rs` (the `CentralPanel` in `editor_ui`),
+//! the same Inspector panel), and `"Beat sync"` section label
+//! (`render_beat_sync_section` in `app.rs`, inside the
+//! `"Markers"` window; window id `"openeditor.markers"`). The
+//! preview pane has **no heading** in `app.rs` (the
+//! `CentralPanel` in `editor_ui`),
 //! so its lesson anchors on the transport `"Play"` button
 //! (`PreviewPane::ui`'s transport bar in `preview.rs`) instead
 //! of an invented "Program monitor" label.
@@ -725,6 +728,16 @@ pub const COACH_MARKS: &[CoachMark] = &[
                that tag.",
         target: "Essential Sound",
     },
+    CoachMark {
+        id: "beat_sync_intro",
+        title: "Beat sync",
+        body: "View > Markers opens the Markers window. Its Beat sync section \
+               starts with Detect beats on the music clip, then Tracks to sync \
+               and a Sync mode (Cut Video to Beats, Smart, One per Beat or \
+               Preserve Duration) build the plan you preview before Apply \
+               beat sync.",
+        target: "Beat sync",
+    },
 ];
 
 const fn mark_at(index: usize) -> CoachMark {
@@ -733,7 +746,7 @@ const fn mark_at(index: usize) -> CoachMark {
 
 /// Lessons for the `Welcome` step: the editor-layout tour (media
 /// pool, timeline, preview, inspector, export, Graphics,
-/// Essential Sound) shown at landing.
+/// Essential Sound, Beat sync) shown at landing.
 pub const COACH_MARKS_FOR_WELCOME: &[CoachMark] = &[
     mark_at(0),
     mark_at(1),
@@ -743,6 +756,7 @@ pub const COACH_MARKS_FOR_WELCOME: &[CoachMark] = &[
     mark_at(5),
     mark_at(8),
     mark_at(9),
+    mark_at(10),
 ];
 /// Lessons for the `Format` step: the timeline and its preview,
 /// whose size/frame rate the format sets.
@@ -2220,7 +2234,7 @@ mod tests {
 
     #[test]
     fn t1680_coach_mark_catalog_ids_unique_and_lookup() {
-        assert_eq!(COACH_MARKS.len(), 10);
+        assert_eq!(COACH_MARKS.len(), 11);
         let mut ids: Vec<&str> = Vec::new();
         for mark in COACH_MARKS {
             assert!(!mark.id.is_empty());
@@ -2248,6 +2262,13 @@ mod tests {
             coach_mark_by_id("essential_sound_intro").map(|m| m.target),
             Some("Essential Sound")
         );
+        // T2936: appended at the end of the catalog (append-only).
+        assert_eq!(COACH_MARKS[10].id, "beat_sync_intro");
+        assert_eq!(coach_mark_by_id("beat_sync_intro").map(|m| m.title), Some("Beat sync"));
+        assert_eq!(
+            coach_mark_by_id("beat_sync_intro").map(|m| m.target),
+            Some("Beat sync")
+        );
         assert_eq!(coach_mark_by_id("no_such_mark"), None);
         assert_eq!(coach_mark_by_id(""), None);
     }
@@ -2270,7 +2291,10 @@ mod tests {
         // View/Window entry + `graphic_instances_window` title,
         // window id "openeditor.graphics", in app.rs), and
         // "Essential Sound" (`render_essential_sound_section`'s
-        // collapsing header in inspector.rs; T2884 anchors).
+        // collapsing header in inspector.rs; T2884 anchors), and
+        // "Beat sync" (`render_beat_sync_section`'s label in the
+        // "Markers" window, window id "openeditor.markers", in
+        // app.rs; T2936 anchor).
         let targets: Vec<&str> = COACH_MARKS.iter().map(|m| m.target).collect();
         assert_eq!(
             targets,
@@ -2285,6 +2309,7 @@ mod tests {
                 "Keyboard Shortcuts",
                 "Graphics",
                 "Essential Sound",
+                "Beat sync",
             ]
         );
         // No invented labels.
@@ -2310,6 +2335,13 @@ mod tests {
         assert!(essential.body.contains("Essential Sound"), "{}", essential.id);
         assert!(essential.body.contains("Audio type"), "{}", essential.id);
         assert!(essential.body.contains("Dialogue"), "{}", essential.id);
+        // T2936 body names the real controls it points at.
+        let beat_sync = coach_mark_by_id("beat_sync_intro").expect("exists");
+        assert!(beat_sync.body.contains("Beat sync"), "{}", beat_sync.id);
+        assert!(beat_sync.body.contains("Detect beats"), "{}", beat_sync.id);
+        assert!(beat_sync.body.contains("Tracks to sync"), "{}", beat_sync.id);
+        assert!(beat_sync.body.contains("Sync mode"), "{}", beat_sync.id);
+        assert!(beat_sync.body.contains("Apply beat sync"), "{}", beat_sync.id);
     }
 
     #[test]
@@ -2339,6 +2371,8 @@ mod tests {
                 // T2884: appended at the end of the Welcome tour.
                 "graphics_intro",
                 "essential_sound_intro",
+                // T2936: appended at the end of the Welcome tour.
+                "beat_sync_intro",
             ]
         );
         assert_eq!(ids_for(Format), vec!["timeline_intro", "preview_intro"]);
@@ -2535,6 +2569,7 @@ mod tests {
                 "export_cuts_only",
                 "graphics_intro",
                 "essential_sound_intro",
+                "beat_sync_intro",
             ]
         );
         // Format does not contain media_pool_intro, so unaffected.
@@ -2598,7 +2633,7 @@ mod tests {
             Some("preview_intro")
         );
         assert_eq!(onboarding_coach_progress(&state).1, COACH_MARKS.len());
-        assert_eq!(onboarding_coach_progress(&state).1, 10);
+        assert_eq!(onboarding_coach_progress(&state).1, 11);
 
         // Marking every catalog mark seen completes progress and
         // empties every step, Done included.
@@ -2742,9 +2777,9 @@ mod tests {
 
     #[test]
     fn t1746_coach_primary_action_finish_only_on_last_mark() {
-        assert_eq!(coach_primary_action((1, 10)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((9, 10)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((10, 10)), CoachOverlayAction::Finish);
+        assert_eq!(coach_primary_action((1, 11)), CoachOverlayAction::Next);
+        assert_eq!(coach_primary_action((10, 11)), CoachOverlayAction::Next);
+        assert_eq!(coach_primary_action((11, 11)), CoachOverlayAction::Finish);
         // Degenerate progress is never "last".
         assert_eq!(coach_primary_action((0, 0)), CoachOverlayAction::Next);
         assert_eq!(coach_primary_action((1, 0)), CoachOverlayAction::Next);
@@ -2767,14 +2802,14 @@ mod tests {
         let mut action = CoachOverlayAction::Finish; // sentinel
         let anchor = t1746_rect(100.0, 100.0, 100.0, 40.0);
         let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, Some(anchor), screen, (2, 10));
+            action = render_coach_mark_overlay(ctx, mark, Some(anchor), screen, (2, 11));
         });
         assert_eq!(action, CoachOverlayAction::None, "no click, no action");
 
         // Unanchored (screen centre), explicit screen rect.
         let mut action = CoachOverlayAction::Next; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, None, screen, (1, 10));
+            action = render_coach_mark_overlay(ctx, mark, None, screen, (1, 11));
         });
         assert_eq!(action, CoachOverlayAction::None);
 
@@ -2782,13 +2817,13 @@ mod tests {
         // anchored and centred both render without a click.
         let mut action = CoachOverlayAction::Dismiss; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, Some(anchor), (10, 10));
+            action = show_coach_mark(ctx, mark, Some(anchor), (11, 11));
         });
         assert_eq!(action, CoachOverlayAction::None);
 
         let mut action = CoachOverlayAction::Finish; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, None, (1, 10));
+            action = show_coach_mark(ctx, mark, None, (1, 11));
         });
         assert_eq!(action, CoachOverlayAction::None);
     }

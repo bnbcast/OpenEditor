@@ -361,6 +361,12 @@ pub fn countdown_remaining_sec(remaining_sec: f64) -> u32 {
     }
 }
 
+/// One punch range as `(in_sec, out_sec)` timeline seconds: the
+/// clamped-start pair produced by `punch_marks_range` /
+/// `clamped_punch_bounds` and consumed as `Option<PunchRange>`
+/// punch marks by the placement helpers.
+pub type PunchRange = (f64, f64);
+
 /// Whether a punch length meets [`MIN_PUNCH_SECONDS`], tolerating
 /// binary float representation error ([`MIN_PUNCH_EPSILON_SECONDS`])
 /// so a decimal-exact minimum length counts.
@@ -377,7 +383,7 @@ fn punch_length_meets_minimum(length_sec: f64) -> bool {
 /// Retained (private) for [`punch_plan`] / [`resolve_record_plan`];
 /// the public playhead-gated [`punch_range`] below is the T1671
 /// record-only-inside gate and does not apply the web minimum.
-fn punch_marks_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<(f64, f64)> {
+fn punch_marks_range(mark_in_sec: f64, mark_out_sec: f64) -> Option<PunchRange> {
     if !mark_in_sec.is_finite() || !mark_out_sec.is_finite() {
         return None;
     }
@@ -450,7 +456,7 @@ impl PunchSettings {
     /// The clamped `(in, out)` range when the (sanitized) marks are
     /// finite with Out > In, else `None`. Independent of `enabled`
     /// and of any playhead (cf. [`punch_range`]).
-    pub fn range(&self) -> Option<(f64, f64)> {
+    pub fn range(&self) -> Option<PunchRange> {
         let settings = self.sanitized();
         clamped_punch_bounds(settings.in_sec, settings.out_sec)
     }
@@ -470,7 +476,7 @@ impl PunchSettings {
 
 /// Clamped punch bounds shared by the T1671 gate: both marks finite
 /// (start clamped at 0), Out strictly after the clamped start.
-fn clamped_punch_bounds(in_sec: f64, out_sec: f64) -> Option<(f64, f64)> {
+fn clamped_punch_bounds(in_sec: f64, out_sec: f64) -> Option<PunchRange> {
     if !in_sec.is_finite() || !out_sec.is_finite() {
         return None;
     }
@@ -498,7 +504,7 @@ pub fn punch_range(
     playhead_sec: f64,
     punch_in: Option<f64>,
     punch_out: Option<f64>,
-) -> Option<(f64, f64)> {
+) -> Option<PunchRange> {
     let (in_sec, out_sec) = (punch_in?, punch_out?);
     if !playhead_sec.is_finite() {
         return None;
@@ -530,10 +536,8 @@ fn punch_should_auto_stop_at(settings: &PunchSettings, playhead_sec: f64) -> boo
     if !settings.enabled || !playhead_sec.is_finite() {
         return false;
     }
-    match clamped_punch_bounds(settings.in_sec, settings.out_sec) {
-        Some((_, out_sec)) => sanitize_seconds(playhead_sec) >= out_sec,
-        None => false,
-    }
+    clamped_punch_bounds(settings.in_sec, settings.out_sec)
+        .is_some_and(|(_, out_sec)| sanitize_seconds(playhead_sec) >= out_sec)
 }
 
 /// Whether recording is allowed at `playhead_sec` under the panel's
@@ -1595,7 +1599,7 @@ pub struct TakePlacement {
 /// ```
 pub fn placement_for_take(
     take_duration_sec: f64,
-    punch: Option<(f64, f64)>,
+    punch: Option<PunchRange>,
     playhead_sec: f64,
     timeline_duration_sec: f64,
 ) -> Option<TakePlacement> {
@@ -1688,7 +1692,7 @@ pub fn placement_for_take_with_settings(
 /// timeline end) is `Ok(None)`, exactly as [`placement_for_take`] reports.
 pub fn placement_for_take_file(
     path: &Path,
-    punch: Option<(f64, f64)>,
+    punch: Option<PunchRange>,
     playhead_sec: f64,
     timeline_duration_sec: f64,
 ) -> Result<Option<TakePlacement>, String> {
@@ -1737,6 +1741,11 @@ fn sanitize_silence_threshold(threshold: f32) -> f32 {
     }
 }
 
+/// Inclusive first/last non-silent sample indices `(first, last)`
+/// as produced by [`trim_silence_bounds`] and consumed by
+/// [`trimmed_duration_sec`].
+pub type TrimSilenceBounds = (usize, usize);
+
 /// First/last inclusive indices of the non-silent span in `samples`:
 /// the first and last sample with `|s| >= threshold` after sanitizing
 /// the threshold (see `sanitize_silence_threshold`: non-finite or
@@ -1744,6 +1753,7 @@ fn sanitize_silence_threshold(threshold: f32) -> f32 {
 /// `&samples[first..=last]`.
 ///
 /// Rules:
+///
 /// - Magnitude is absolute, so negative samples count exactly like
 ///   positive ones, and a sample exactly at the threshold counts
 ///   (`|s| == threshold` is non-silent).
@@ -1758,7 +1768,7 @@ fn sanitize_silence_threshold(threshold: f32) -> f32 {
 ///   consequence of the documented sanitize rule, not a special case.
 /// - Empty input, or no non-silent sample (all below threshold / NaN),
 ///   yields `None`. A single non-silent sample yields `(i, i)`.
-pub fn trim_silence_bounds(samples: &[f32], threshold: f32) -> Option<(usize, usize)> {
+pub fn trim_silence_bounds(samples: &[f32], threshold: f32) -> Option<TrimSilenceBounds> {
     let threshold = sanitize_silence_threshold(threshold);
     let first = samples.iter().position(|&sample| sample.abs() >= threshold)?;
     let last = samples.iter().rposition(|&sample| sample.abs() >= threshold)?;
@@ -1778,7 +1788,7 @@ pub fn trim_silence_bounds(samples: &[f32], threshold: f32) -> Option<(usize, us
 pub fn trimmed_duration_sec(
     samples_len: usize,
     sample_rate: u32,
-    bounds: Option<(usize, usize)>,
+    bounds: Option<TrimSilenceBounds>,
 ) -> f64 {
     if sample_rate == 0 || samples_len == 0 {
         return 0.0;
@@ -2028,6 +2038,7 @@ fn amplitude_to_dbfs(amplitude: f64) -> f32 {
 /// Peak level in dBFS: `20 * log10(max |s|)` over `samples`.
 ///
 /// Rules:
+///
 /// - Empty input, all-silence input (peak `0.0`), and all-NaN input
 ///   yield `f32::NEG_INFINITY` (there is no finite log of `0`).
 /// - NaN samples are ignored: they never raise the peak and never
@@ -2248,7 +2259,7 @@ pub fn choose_take_track(
     existing_voiceover_track: Option<usize>,
 ) -> Option<usize> {
     let usable = |index: Option<usize>| {
-        index.filter(|&i| track_is_audio.get(i).copied().unwrap_or(false))
+        index.filter(|&i| track_is_audio.get(i).is_some_and(|&is_audio| is_audio))
     };
     if let Some(index) = usable(preferred) {
         return Some(index);
@@ -2324,10 +2335,8 @@ pub fn longest_take_index(takes: &[RecordedTake]) -> Option<usize> {
     let mut longest: Option<(usize, f64)> = None;
     for (index, take) in takes.iter().enumerate() {
         if let Some(duration_sec) = sanitized_take_duration_sec(take) {
-            let is_longer = match longest {
-                Some((_, best_sec)) => duration_sec > best_sec,
-                None => true,
-            };
+            let is_longer =
+                longest.is_none_or(|(_, best_sec)| duration_sec > best_sec);
             if is_longer {
                 longest = Some((index, duration_sec));
             }
@@ -2614,6 +2623,11 @@ pub fn pick_input_device(
         })
 }
 
+/// One device-picker entry from [`device_options`]: a display
+/// label paired with the stored device name (`None` for the
+/// system-default entry).
+pub type DeviceOption = (String, Option<String>);
+
 /// Options for the voiceover panel's device picker (T2362): the
 /// `System default` entry (`None`) plus one entry per usable
 /// enumerated input device, mirroring the settings Audio-tab
@@ -2642,7 +2656,7 @@ pub fn pick_input_device(
 pub fn device_options(
     current: Option<&str>,
     enumerated: &[CaptureDevice],
-) -> Vec<(String, Option<String>)> {
+) -> Vec<DeviceOption> {
     let current = sanitized_device_name(current);
     let mut options = vec![("System default".to_string(), None)];
     if let Some(name) = &current {
@@ -2999,6 +3013,28 @@ fn wav_spec_pcm16(sample_rate: u32, channels: u16) -> hound::WavSpec {
     }
 }
 
+/// Shared smoothed-RMS level slot between the capture callback
+/// and [`CpalCaptureBackend::monitor_level`] readers.
+type CaptureLevelSlot = Arc<Mutex<f32>>;
+
+/// Shared callback-side WAV writer sender slot; `Some` exactly
+/// while recording (see [`spawn_wav_writer`]).
+type WavWriterSlot = Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>;
+
+/// Shared first-stream-error slot written by the capture
+/// callback and polled by [`CpalCaptureBackend::stream_error`].
+type StreamErrorSlot = Arc<Mutex<Option<String>>>;
+
+/// Handle of the WAV writer thread spawned by
+/// [`spawn_wav_writer`]: joining it yields the interleaved
+/// sample count written, or the writer's `Err(String)` failure.
+type WavWriterHandle = std::thread::JoinHandle<Result<u64, String>>;
+
+/// Sender/handle pair from [`spawn_wav_writer`]: PCM16 blocks go
+/// in through the sender and the written sample count comes
+/// back through the handle.
+type WavWriterSpawn = (mpsc::Sender<Vec<i16>>, WavWriterHandle);
+
 /// Spawn the WAV writer thread: it owns the `hound::WavWriter`,
 /// drains interleaved PCM16 blocks from the channel until every
 /// sender is dropped, finalizes the header, and returns the number
@@ -3008,7 +3044,7 @@ fn wav_spec_pcm16(sample_rate: u32, channels: u16) -> hound::WavSpec {
 fn spawn_wav_writer(
     path: PathBuf,
     spec: hound::WavSpec,
-) -> (mpsc::Sender<Vec<i16>>, std::thread::JoinHandle<Result<u64, String>>) {
+) -> WavWriterSpawn {
     let (sender, receiver) = mpsc::channel::<Vec<i16>>();
     let handle = std::thread::spawn(move || {
         let mut writer =
@@ -3089,9 +3125,9 @@ enum CaptureCommand {
 fn build_typed_input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    level: Arc<Mutex<f32>>,
-    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
-    stream_error_slot: Arc<Mutex<Option<String>>>,
+    level: CaptureLevelSlot,
+    writer_slot: WavWriterSlot,
+    stream_error_slot: StreamErrorSlot,
 ) -> Result<cpal::Stream, VoiceoverError>
 where
     T: CaptureSampleConvert + cpal::SizedSample,
@@ -3145,9 +3181,9 @@ fn build_stream_for_format(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
-    level: Arc<Mutex<f32>>,
-    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
-    stream_error_slot: Arc<Mutex<Option<String>>>,
+    level: CaptureLevelSlot,
+    writer_slot: WavWriterSlot,
+    stream_error_slot: StreamErrorSlot,
 ) -> Result<cpal::Stream, VoiceoverError> {
     match sample_format {
         cpal::SampleFormat::F32 => {
@@ -3186,15 +3222,19 @@ fn build_stream_for_format(
     }
 }
 
+/// Started stream plus its capture info, as built by
+/// [`build_and_play_input_stream`] on the capture thread.
+type CaptureStreamStart = (cpal::Stream, CaptureStartedInfo);
+
 /// Select the input device + its default config, build the stream
 /// and play it. Runs on the capture thread (the returned stream is
 /// `!Send` and must never leave it).
 fn build_and_play_input_stream(
     requested_device: Option<&str>,
-    level: &Arc<Mutex<f32>>,
-    writer_slot: &Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
-    stream_error_slot: &Arc<Mutex<Option<String>>>,
-) -> Result<(cpal::Stream, CaptureStartedInfo), VoiceoverError> {
+    level: &CaptureLevelSlot,
+    writer_slot: &WavWriterSlot,
+    stream_error_slot: &StreamErrorSlot,
+) -> Result<CaptureStreamStart, VoiceoverError> {
     if cpal::available_hosts().is_empty() {
         return Err(VoiceoverError::DeviceUnavailable(
             "no audio host is available on this platform".to_string(),
@@ -3273,9 +3313,9 @@ fn build_and_play_input_stream(
 /// writer-slot clone) goes with it.
 fn run_capture_thread(
     commands: mpsc::Receiver<CaptureCommand>,
-    level: Arc<Mutex<f32>>,
-    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
-    stream_error_slot: Arc<Mutex<Option<String>>>,
+    level: CaptureLevelSlot,
+    writer_slot: WavWriterSlot,
+    stream_error_slot: StreamErrorSlot,
 ) {
     let mut stream: Option<cpal::Stream> = None;
     while let Ok(command) = commands.recv() {
@@ -3357,13 +3397,13 @@ pub struct CpalCaptureBackend {
     capture_tx: Option<mpsc::Sender<CaptureCommand>>,
     capture_handle: Option<std::thread::JoinHandle<()>>,
     writer_tx: Option<mpsc::Sender<Vec<i16>>>,
-    writer_handle: Option<std::thread::JoinHandle<Result<u64, String>>>,
+    writer_handle: Option<WavWriterHandle>,
     /// Callback-side writer sender; `Some` exactly while recording.
-    writer_slot: Arc<Mutex<Option<mpsc::Sender<Vec<i16>>>>>,
+    writer_slot: WavWriterSlot,
     /// Smoothed RMS level store read by [`Self::monitor_level`].
-    level: Arc<Mutex<f32>>,
+    level: CaptureLevelSlot,
     /// First stream error reported by the callback, if any.
-    stream_error_slot: Arc<Mutex<Option<String>>>,
+    stream_error_slot: StreamErrorSlot,
     active_device: Option<String>,
     active_path: Option<PathBuf>,
     active_sample_rate: u32,
@@ -3405,8 +3445,10 @@ impl CpalCaptureBackend {
     /// system default).
     pub fn with_device(device_name: impl Into<String>) -> Self {
         let name = device_name.into();
-        let mut backend = Self::new();
-        backend.device_name = sanitized_device_name(Some(&name));
+        let backend = Self {
+            device_name: sanitized_device_name(Some(&name)),
+            ..Self::new()
+        };
         backend
     }
 
@@ -4368,7 +4410,7 @@ fn validate_finished_take(
     path: PathBuf,
     duration_sec: f64,
     elapsed_sec: f64,
-) -> Result<(PathBuf, f64), &'static str> {
+) -> Result<ValidatedTake, &'static str> {
     if path.as_os_str().is_empty() {
         return Err(NO_OUTPUT_PATH_ERROR);
     }
@@ -4384,6 +4426,10 @@ fn validate_finished_take(
         Err(EMPTY_TAKE_ERROR)
     }
 }
+
+/// Validated finished-take payload from [`validate_finished_take`]:
+/// the output path paired with its positive duration in seconds.
+type ValidatedTake = (PathBuf, f64);
 
 pub fn transition(state: VoiceoverState, event: VoiceoverEvent) -> VoiceoverState {
     let state = state.sanitized();
@@ -6336,10 +6382,14 @@ mod tests {
 
     // --- T1671: punch-in gate (punch_range / PunchSettings / panel) -----
 
+    /// One `(playhead, punch_in, punch_out, expected)` row of the
+    /// half-open punch-range table below.
+    type PunchRangeCase = (f64, Option<f64>, Option<f64>, Option<PunchRange>);
+
     #[test]
     fn punch_range_table_half_open_finite_and_clamped() {
         // (playhead, punch_in, punch_out, expected)
-        let cases: [(f64, Option<f64>, Option<f64>, Option<(f64, f64)>); 21] = [
+        let cases: [PunchRangeCase; 21] = [
             (3.0, Some(2.0), Some(5.0), Some((2.0, 5.0))), // inside
             (2.0, Some(2.0), Some(5.0), Some((2.0, 5.0))), // at In: inside
             (4.999, Some(2.0), Some(5.0), Some((2.0, 5.0))), // just before Out
@@ -6474,6 +6524,10 @@ mod tests {
 
     // --- Take placement (placement_for_take / _with_settings) ----------
 
+    /// One `(take, punch, playhead, timeline, expected)` row of
+    /// the take-placement table below.
+    type PlacementCase = (f64, Option<PunchRange>, f64, f64, Option<TakePlacement>);
+
     #[test]
     fn placement_for_take_table_punch_playhead_and_unbounded() {
         let placed = |start_sec: f64, duration_sec: f64| {
@@ -6484,7 +6538,7 @@ mod tests {
             })
         };
         // (take, punch, playhead, timeline, expected)
-        let cases: [(f64, Option<(f64, f64)>, f64, f64, Option<TakePlacement>); _] = [
+        let cases: [PlacementCase; _] = [
             (10.0, Some((2.0, 5.0)), 0.0, 20.0, placed(2.0, 3.0)), // punch shorter than take
             (2.0, Some((2.0, 5.0)), 0.0, 20.0, placed(2.0, 2.0)), // take shorter than punch
             (10.0, Some((8.0, 12.0)), 0.0, 10.0, placed(8.0, 2.0)), // punch truncated by timeline end
@@ -7427,7 +7481,7 @@ mod tests {
     #[test]
     fn device_options_table_system_default_current_and_enumerated() {
         // Pure helper table: no cpal, deliberately NOT ignored.
-        fn option(label: &str, value: Option<&str>) -> (String, Option<String>) {
+        fn option(label: &str, value: Option<&str>) -> DeviceOption {
             (label.to_string(), value.map(|value| value.to_string()))
         }
 
@@ -9180,7 +9234,11 @@ mod tests {
         payload
     }
 
-    fn synthetic_wav_with_chunks(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    /// One `(chunk_id, payload)` pair fed to
+    /// `synthetic_wav_with_chunks`.
+    type WavChunkSpec = ([u8; 4], Vec<u8>);
+
+    fn synthetic_wav_with_chunks(chunks: &[WavChunkSpec]) -> Vec<u8> {
         let mut body = Vec::from(&b"WAVE"[..]);
         for (id, payload) in chunks {
             wav_push_chunk(&mut body, id, payload);
@@ -9416,12 +9474,14 @@ mod tests {
 
         // Punched: start/end come from the marks (the playhead is
         // only the restore point), placement shifts by capped latency.
-        let mut request = punch_in_request();
-        request.punch_enabled = true;
-        request.punch_in_sec = Some(20.0);
-        request.punch_out_sec = Some(30.0);
-        request.playhead_sec = 25.0;
-        request.input_latency_sec = Some(0.25);
+        let request = PunchInRequest {
+            punch_enabled: true,
+            punch_in_sec: Some(20.0),
+            punch_out_sec: Some(30.0),
+            playhead_sec: 25.0,
+            input_latency_sec: Some(0.25),
+            ..punch_in_request()
+        };
         let plan = plan_punch_in_start(&request).expect("valid punched start");
         assert!(plan.is_punched());
         assert_eq!(plan.record_plan.record_start_sec, 20.0);
@@ -9439,17 +9499,21 @@ mod tests {
         );
 
         // Punch-Out past the timeline end clamps to the end.
-        let mut request = punch_in_request();
-        request.punch_enabled = true;
-        request.punch_in_sec = Some(55.0);
-        request.punch_out_sec = Some(90.0);
+        let request = PunchInRequest {
+            punch_enabled: true,
+            punch_in_sec: Some(55.0),
+            punch_out_sec: Some(90.0),
+            ..punch_in_request()
+        };
         let plan = plan_punch_in_start(&request).expect("out clamped to timeline end");
         assert_eq!(plan.record_plan.record_end_sec, Some(60.0));
         assert_eq!(plan.timings.auto_stop_after_ms, Some(5_000));
 
         // Wait-at-0: start closer to 0 than the pre-roll.
-        let mut request = punch_in_request();
-        request.playhead_sec = 1.0;
+        let request = PunchInRequest {
+            playhead_sec: 1.0,
+            ..punch_in_request()
+        };
         let plan = plan_punch_in_start(&request).expect("valid start near zero");
         assert_eq!(plan.seek_to_sec, 0.0);
         assert_eq!(plan.record_plan.play_delay_sec, 2.0);
@@ -9457,8 +9521,10 @@ mod tests {
         assert_eq!(plan.timings.start_after_ms, 3_000);
 
         // A finite negative playhead sanitizes to 0, never refuses.
-        let mut request = punch_in_request();
-        request.playhead_sec = -5.0;
+        let request = PunchInRequest {
+            playhead_sec: -5.0,
+            ..punch_in_request()
+        };
         let plan = plan_punch_in_start(&request).expect("negative playhead sanitizes");
         assert_eq!(plan.record_plan.record_start_sec, 0.0);
         assert_eq!(plan.original_playhead_sec, 0.0);
@@ -9468,9 +9534,11 @@ mod tests {
     fn plan_punch_in_start_refusals_are_honest_and_ordered() {
         // No timeline (incl. the unbounded sentinel) refuses first.
         for timeline in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let mut request = punch_in_request();
-            request.timeline_duration_sec = timeline;
-            request.playback_playing = false;
+            let request = PunchInRequest {
+                timeline_duration_sec: timeline,
+                playback_playing: false,
+                ..punch_in_request()
+            };
             assert_eq!(
                 plan_punch_in_start(&request),
                 Err(PunchInRefusal::NoTimeline),
@@ -9478,17 +9546,21 @@ mod tests {
             );
         }
         // Playback must be rolling (checked before the playhead).
-        let mut request = punch_in_request();
-        request.playback_playing = false;
-        request.playhead_sec = f64::NAN;
+        let request = PunchInRequest {
+            playback_playing: false,
+            playhead_sec: f64::NAN,
+            ..punch_in_request()
+        };
         assert_eq!(
             plan_punch_in_start(&request),
             Err(PunchInRefusal::PlaybackNotPlaying)
         );
         // Non-finite playhead.
         for playhead in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut request = punch_in_request();
-            request.playhead_sec = playhead;
+            let request = PunchInRequest {
+                playhead_sec: playhead,
+                ..punch_in_request()
+            };
             assert_eq!(
                 plan_punch_in_start(&request),
                 Err(PunchInRefusal::InvalidPlayhead),
@@ -9496,14 +9568,18 @@ mod tests {
             );
         }
         // At/past the timeline end; just inside is fine.
-        let mut request = punch_in_request();
-        request.playhead_sec = 60.0;
+        let request = PunchInRequest {
+            playhead_sec: 60.0,
+            ..punch_in_request()
+        };
         assert_eq!(
             plan_punch_in_start(&request),
             Err(PunchInRefusal::PlayheadBeyondTimeline)
         );
-        let mut request = punch_in_request();
-        request.playhead_sec = 59.9;
+        let request = PunchInRequest {
+            playhead_sec: 59.9,
+            ..punch_in_request()
+        };
         assert!(plan_punch_in_start(&request).is_ok());
         // Explicit punch with missing/invalid/too-short marks refuses
         // instead of silently falling back to an unpunched take.
@@ -9519,10 +9595,12 @@ mod tests {
             // 0.01s -- below MIN_PUNCH_SECONDS.
             (Some(59.99), Some(70.0)),
         ] {
-            let mut request = punch_in_request();
-            request.punch_enabled = true;
-            request.punch_in_sec = mark_in;
-            request.punch_out_sec = mark_out;
+            let request = PunchInRequest {
+                punch_enabled: true,
+                punch_in_sec: mark_in,
+                punch_out_sec: mark_out,
+                ..punch_in_request()
+            };
             assert_eq!(
                 plan_punch_in_start(&request),
                 Err(PunchInRefusal::InvalidPunchRange),
@@ -9531,11 +9609,13 @@ mod tests {
         }
         // A playhead already past punch-Out (inside the timeline) is
         // NOT a refusal: the plan seeks back and replays into it.
-        let mut request = punch_in_request();
-        request.punch_enabled = true;
-        request.punch_in_sec = Some(20.0);
-        request.punch_out_sec = Some(30.0);
-        request.playhead_sec = 45.0;
+        let request = PunchInRequest {
+            punch_enabled: true,
+            punch_in_sec: Some(20.0),
+            punch_out_sec: Some(30.0),
+            playhead_sec: 45.0,
+            ..punch_in_request()
+        };
         let plan = plan_punch_in_start(&request).expect("seek-back replay is allowed");
         assert_eq!(plan.original_playhead_sec, 45.0);
         assert_eq!(plan.record_plan.record_start_sec, 20.0);
@@ -9667,11 +9747,13 @@ mod tests {
 
     #[test]
     fn try_begin_punch_in_drives_countdown_recording_stopped_lifecycle() {
-        let mut panel = VoiceoverPanelState::default();
-        panel.playhead_sec = 8.0;
-        panel.timeline_duration_sec = 60.0;
-        panel.punch_in_sec = Some(10.0);
-        panel.punch_out_sec = Some(12.0);
+        let mut panel = VoiceoverPanelState {
+            playhead_sec: 8.0,
+            timeline_duration_sec: 60.0,
+            punch_in_sec: Some(10.0),
+            punch_out_sec: Some(12.0),
+            ..VoiceoverPanelState::default()
+        };
         panel.set_countdown_sec(2.0);
         let request = PunchInRequest::from_panel(&panel, true, true, None);
         assert_eq!(request.countdown_sec, 2.0);
@@ -9740,10 +9822,14 @@ mod tests {
         );
 
         // Zero pre-roll: straight into Recording, from Monitoring too.
-        let mut panel = VoiceoverPanelState::default();
-        panel.state = VoiceoverState::Monitoring;
-        let mut request = punch_in_request();
-        request.countdown_sec = 0.0;
+        let mut panel = VoiceoverPanelState {
+            state: VoiceoverState::Monitoring,
+            ..VoiceoverPanelState::default()
+        };
+        let request = PunchInRequest {
+            countdown_sec: 0.0,
+            ..punch_in_request()
+        };
         let plan = panel.try_begin_punch_in(&request).expect("zero count-in");
         assert_eq!(plan.timings.start_after_ms, 0);
         assert_eq!(panel.state, recording(0.0));
@@ -9753,22 +9839,30 @@ mod tests {
     fn try_begin_punch_in_refusals_mutate_nothing() {
         // Each refusal returns the typed error and leaves the whole
         // panel (state, punch settings, marks, tracker) untouched.
-        let mut not_playing = punch_in_request();
-        not_playing.playback_playing = false;
-        let mut no_timeline = punch_in_request();
-        no_timeline.timeline_duration_sec = 0.0;
-        let mut bad_punch = punch_in_request();
-        bad_punch.punch_enabled = true;
+        let not_playing = PunchInRequest {
+            playback_playing: false,
+            ..punch_in_request()
+        };
+        let no_timeline = PunchInRequest {
+            timeline_duration_sec: 0.0,
+            ..punch_in_request()
+        };
+        let bad_punch = PunchInRequest {
+            punch_enabled: true,
+            ..punch_in_request()
+        };
         for (request, refusal) in [
             (not_playing, PunchInRefusal::PlaybackNotPlaying),
             (no_timeline, PunchInRefusal::NoTimeline),
             (bad_punch, PunchInRefusal::InvalidPunchRange),
         ] {
-            let mut panel = VoiceoverPanelState::default();
-            panel.playhead_sec = 10.0;
-            panel.timeline_duration_sec = 60.0;
-            panel.punch_in_sec = Some(20.0);
-            panel.punch_out_sec = Some(30.0);
+            let mut panel = VoiceoverPanelState {
+                playhead_sec: 10.0,
+                timeline_duration_sec: 60.0,
+                punch_in_sec: Some(20.0),
+                punch_out_sec: Some(30.0),
+                ..VoiceoverPanelState::default()
+            };
             let before = panel.clone();
             let error = panel
                 .try_begin_punch_in(&request)
@@ -9788,8 +9882,10 @@ mod tests {
                 duration_sec: 1.0,
             },
         ] {
-            let mut panel = VoiceoverPanelState::default();
-            panel.state = busy_state;
+            let mut panel = VoiceoverPanelState {
+                state: busy_state,
+                ..VoiceoverPanelState::default()
+            };
             let before = panel.clone();
             let error = panel
                 .try_begin_punch_in(&punch_in_request())

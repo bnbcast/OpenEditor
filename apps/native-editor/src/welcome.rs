@@ -81,6 +81,31 @@
 //! form. Outcome unchanged: every click path still emits
 //! `WelcomeAction::NewProject(format.spec())`.
 //!
+//! Required-slot validation on the welcome template path (T2935,
+//! T2916 follow-up): a gallery card click no longer emits
+//! [`WelcomeAction::UseTemplate`] unconditionally —
+//! [`show_welcome_with_thumb_loader`] gates it through
+//! [`validate_welcome_template_use`] (canonical filled vector from
+//! [`template_filled_vector`]: media slots first, then text slots
+//! resolved provided-value-else-default) and, on refusal, stores a
+//! [`TemplateUseValidation`] (the exact
+//! `templates::validate_template_slots` error plus [`TemplateSlotStatus`]
+//! counts and the named missing list) in
+//! [`WelcomeState::template_validation_error`] for the inline error
+//! under the gallery instead of emitting an action. Honest media
+//! scoping: welcome holds no media-picker form state, so media slots
+//! build as unfilled when no caller supplies them
+//! ([`template_filled_vector`]'s `media_filled` is `None`) — the
+//! Photo Slideshow (3 required photos) is therefore blocked from the
+//! welcome gallery until a media form exists, while the eight
+//! all-text builtins pass on their non-blank defaults. There is no
+//! template preview modal in this module (the modal lives in
+//! `templates.rs`, mounted by the app shell's templates window):
+//! [`render_template_slot_status`] is the embeddable status surface
+//! for that follow-up, and [`template_filled_from_preview`] builds
+//! the same vector from a `TemplatePreviewState`'s text edits.
+//! Format-card `Create project` is untouched (no template slots).
+//!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
 //! [`crate::autosave::recovery_decision`] (against the sibling path
@@ -222,7 +247,7 @@
 //! only egui, so this stays acyclic), and deliberately avoids
 //! version-specific egui APIs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1185,6 +1210,288 @@ pub fn new_project_spec_for_template(template: &TemplateSpec) -> NewProjectSpec 
 /// [`new_project_spec_for_template`]), or `None` for an unknown id.
 pub fn new_project_spec_for_template_id(id: &str) -> Option<NewProjectSpec> {
     templates::template_by_id(id).map(new_project_spec_for_template)
+}
+
+// ---------------------------------------------------------------------
+// Templates required-slot validation on the welcome path (T2935)
+// ---------------------------------------------------------------------
+
+/// Required-slot status of a template against a canonical filled
+/// vector (T2935, from T2916's `validate_template_slots` inputs):
+/// how many required slots are filled, how many slots are filled in
+/// total, and the named list of required-but-blank slots (canonical
+/// order, each as `"{placeholder_id} ({label})"` — the same naming
+/// `validate_template_slots` uses in its error). Pure snapshot: the
+/// welcome render stores one inside [`TemplateUseValidation`] when a
+/// Use is blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSlotStatus {
+    /// Required slots with a filled value.
+    pub filled_required: usize,
+    /// Total required slots (text plus media).
+    pub required_total: usize,
+    /// Filled slots overall (required plus optional).
+    pub filled: usize,
+    /// Total slots overall (canonical slot count).
+    pub total: usize,
+    /// Required-but-blank slots by name, in canonical order.
+    pub missing_required: Vec<String>,
+}
+
+impl TemplateSlotStatus {
+    /// Whether every required slot is filled (the gate passes).
+    pub fn is_complete(&self) -> bool {
+        self.missing_required.is_empty()
+    }
+
+    /// Count line, e.g. `"Required slots: 0/3 filled"`.
+    pub fn summary_text(&self) -> String {
+        format!(
+            "Required slots: {}/{} filled",
+            self.filled_required, self.required_total
+        )
+    }
+}
+
+/// A blocked welcome template Use (T2935): the template that was
+/// refused, the exact `templates::validate_template_slots` error
+/// naming its first blank required slot, and the full
+/// [`TemplateSlotStatus`] (required counts plus the named missing
+/// list) for the inline error rendered under the gallery. Stored in
+/// [`WelcomeState::template_validation_error`]; a later successful
+/// Use (or a pill change) clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateUseValidation {
+    /// Id of the refused template.
+    pub template_id: String,
+    /// Exact `validate_template_slots` error string.
+    pub error: String,
+    /// Required-slot counts and named missing list at refusal time.
+    pub status: TemplateSlotStatus,
+}
+
+impl TemplateUseValidation {
+    /// One-line inline error text: the validation error, the
+    /// required counts, and the named missing list — e.g.
+    /// `"missing required placeholder 'image-1' (Photo 1) for
+    /// template 'builtin-slideshow' Required slots: 0/3 filled.
+    /// Missing required: image-1 (Photo 1), image-2 (Photo 2),
+    /// image-3 (Photo 3)."`.
+    pub fn inline_text(&self) -> String {
+        let mut text = format!(
+            "{} Required slots: {}/{} filled.",
+            self.error, self.status.filled_required, self.status.required_total
+        );
+        if !self.status.missing_required.is_empty() {
+            text.push_str(&format!(
+                " Missing required: {}.",
+                self.status.missing_required.join(", ")
+            ));
+        }
+        text
+    }
+}
+
+/// `'id' ('label')` display name for one canonical slot (T2935): both
+/// parts when present, whichever one exists otherwise. Anonymous
+/// legacy derived media slots carry neither and are never required,
+/// so they never reach the missing list.
+fn template_slot_display_name(placeholder_id: &str, label: &str) -> String {
+    match (placeholder_id.is_empty(), label.is_empty()) {
+        (false, false) => format!("{placeholder_id} ({label})"),
+        (false, true) => placeholder_id.to_string(),
+        (true, false) => label.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Canonical `(placeholder_id, label, required)` triples of `spec`,
+/// in the order `validate_template_slots`' `filled` slice parallels:
+/// media slots first, then text slots (T2916). This mirrors the
+/// private canonical list in `templates.rs` (explicit media slots in
+/// order, or that many anonymous not-required slots for a legacy
+/// derived media count, then `text_slots` in order); the tests pin
+/// its required flags against `templates::template_required_flags`
+/// for every builtin so the two cannot drift apart silently.
+fn canonical_template_slot_names(spec: &TemplateSpec) -> Vec<(String, String, bool)> {
+    let mut slots = Vec::with_capacity(templates::template_slot_count(spec));
+    if spec.media_slots.is_empty() {
+        for _ in 0..spec.media_placeholder_count() {
+            slots.push((String::new(), String::new(), false));
+        }
+    } else {
+        for slot in spec.media_slots {
+            slots.push((
+                slot.placeholder_id.to_string(),
+                slot.label.to_string(),
+                slot.required,
+            ));
+        }
+    }
+    for slot in spec.text_slots {
+        slots.push((
+            slot.placeholder_id.to_string(),
+            slot.label.to_string(),
+            slot.required,
+        ));
+    }
+    slots
+}
+
+/// Build the canonical `filled` vector for `spec` (T2935): media
+/// slots first (from `media_filled`, in order; a short slice's
+/// missing tail and an absent slice both read as unfilled), then one
+/// entry per text slot. A text slot is filled when its *resolved*
+/// copy is non-blank after trimming: the provided value from
+/// `placeholder_values` when present, otherwise the slot's
+/// `default_text` — the web's defaults-fill-before-check rule that
+/// `templates::validate_placeholder_values` documents, so an absent
+/// value with a non-blank default counts as filled and a
+/// present-but-blank override counts as blank. The result length is
+/// `templates::template_slot_count(spec)`, parallel to
+/// `templates::template_required_flags(spec)`.
+///
+/// Media honesty (T2935): welcome holds no media-picker form state,
+/// so on the card-click path the caller passes `None` and every media
+/// slot is unfilled. That is the truthful input, not a default-true:
+/// the slideshow's three required photos then refuse (see
+/// [`validate_welcome_template_use`]) until a media form supplies
+/// real values via `media_filled`.
+pub fn template_filled_vector(
+    spec: &TemplateSpec,
+    placeholder_values: Option<&HashMap<String, String>>,
+    media_filled: Option<&[bool]>,
+) -> Vec<bool> {
+    let mut filled = Vec::with_capacity(templates::template_slot_count(spec));
+    for index in 0..spec.media_placeholder_count() {
+        filled.push(
+            media_filled
+                .and_then(|media| media.get(index).copied())
+                .unwrap_or(false),
+        );
+    }
+    for slot in spec.text_slots {
+        let resolved = placeholder_values
+            .and_then(|values| values.get(slot.placeholder_id))
+            .map(|value| value.as_str())
+            .unwrap_or(slot.default_text);
+        filled.push(!resolved.trim().is_empty());
+    }
+    filled
+}
+
+/// [`template_filled_vector`] from the template preview's form state
+/// (T2935): the text edits are the preview's `placeholder_values`
+/// (seeded from the slots' defaults, so an untouched preview resolves
+/// exactly like the absent-form card-click path); media stays
+/// caller-supplied because the preview edits text only. This is the
+/// builder an app-shell/templates preview hunk calls on its Use click
+/// (see the module docs); the welcome render itself has no preview.
+pub fn template_filled_from_preview(
+    spec: &TemplateSpec,
+    preview: &templates::TemplatePreviewState,
+    media_filled: Option<&[bool]>,
+) -> Vec<bool> {
+    template_filled_vector(spec, Some(&preview.placeholder_values), media_filled)
+}
+
+/// [`TemplateSlotStatus`] of `spec` against a canonical `filled`
+/// vector (T2935): required/total filled counts plus the named
+/// missing-required list. A short `filled` reads its missing tail as
+/// blank, exactly like `validate_template_slots`. The missing list
+/// is rebuilt from the canonical slot names here (media included)
+/// rather than taken from `templates::validate_placeholder_values`
+/// or `missing_placeholder_values`, which cover text slots only and
+/// report provided-vs-absent rather than resolved-blank.
+pub fn template_slot_status(spec: &TemplateSpec, filled: &[bool]) -> TemplateSlotStatus {
+    let mut status = TemplateSlotStatus {
+        filled_required: 0,
+        required_total: spec.required_slot_count(),
+        filled: 0,
+        total: templates::template_slot_count(spec),
+        missing_required: Vec::new(),
+    };
+    for (index, (placeholder_id, label, required)) in
+        canonical_template_slot_names(spec).iter().enumerate()
+    {
+        let is_filled = filled.get(index).copied().unwrap_or(false);
+        if is_filled {
+            status.filled += 1;
+        }
+        if *required {
+            if is_filled {
+                status.filled_required += 1;
+            } else {
+                status.missing_required.push(template_slot_display_name(
+                    placeholder_id,
+                    label,
+                ));
+            }
+        }
+    }
+    status
+}
+
+/// Gate a welcome template Use (T2935): build the canonical filled
+/// vector from the given form state (see [`template_filled_vector`])
+/// and run T2916's `templates::validate_template_slots`. `Ok(id)`
+/// means the caller may emit `WelcomeAction::UseTemplate(id)` as
+/// before; `Err(validation)` means block — render
+/// `validation.inline_text()` inline and emit no action. The welcome
+/// card-click path calls this with both form inputs absent (no
+/// preview, no media picker on this screen), so all-text builtins
+/// pass on their defaults and the slideshow refuses on its required
+/// photos. This gates the render path only: hand-built
+/// `WelcomeAction::UseTemplate` values fed straight to
+/// [`apply_welcome_action`] bypass it, as they bypass every other
+/// welcome-side check.
+pub fn validate_welcome_template_use(
+    spec: &TemplateSpec,
+    placeholder_values: Option<&HashMap<String, String>>,
+    media_filled: Option<&[bool]>,
+) -> Result<String, TemplateUseValidation> {
+    let filled = template_filled_vector(spec, placeholder_values, media_filled);
+    match templates::validate_template_slots(spec, &filled) {
+        Ok(()) => Ok(spec.id.to_string()),
+        Err(error) => Err(TemplateUseValidation {
+            template_id: spec.id.to_string(),
+            error,
+            status: template_slot_status(spec, &filled),
+        }),
+    }
+}
+
+/// Paint `spec`'s required-slot status (T2935) into `ui`: the
+/// [`TemplateSlotStatus::summary_text`] line plus, when any required
+/// slot is blank, the named missing list. This is the status surface
+/// for a preview modal: welcome renders no preview itself (the modal
+/// lives in `templates.rs`), so this is the embeddable helper for
+/// that follow-up, and the welcome gallery's inline error below
+/// paints the same counts/list from its stored snapshot.
+pub fn render_template_slot_status(ui: &mut egui::Ui, spec: &TemplateSpec, filled: &[bool]) {
+    let status = template_slot_status(spec, filled);
+    ui.label(egui::RichText::new(status.summary_text()).strong());
+    if !status.missing_required.is_empty() {
+        ui.label(format!(
+            "Missing required: {}",
+            status.missing_required.join(", ")
+        ));
+    }
+}
+
+/// Paint a stored blocked-Use validation (T2935) inline under the
+/// gallery: the exact `validate_template_slots` error, the required
+/// counts, and the named missing list. Presentational only — the
+/// gate that produced it already withheld the action.
+fn show_template_use_validation(ui: &mut egui::Ui, validation: &TemplateUseValidation) {
+    ui.label(egui::RichText::new(validation.error.as_str()).strong());
+    ui.label(validation.status.summary_text());
+    if !validation.status.missing_required.is_empty() {
+        ui.label(format!(
+            "Missing required: {}",
+            validation.status.missing_required.join(", ")
+        ));
+    }
 }
 
 /// Apply a [`WelcomeAction`] to the app's screen/project slots.
@@ -2307,6 +2614,16 @@ pub struct WelcomeState {
     pub selected: Option<usize>,
     /// Templates gallery state (the active category pill).
     pub templates_state: TemplatesState,
+    /// Last blocked template Use (T2935): the inline validation
+    /// error rendered under the gallery when
+    /// [`validate_welcome_template_use`] refused a gallery card
+    /// click — its required-slot counts and named missing list ride
+    /// along in the snapshot. `None` initially and after any
+    /// successful Use (or pill change, which moves away from the
+    /// refused card's context). The gate itself runs in
+    /// `show_welcome_with_thumb_loader`; this slot only remembers
+    /// the refusal for display.
+    pub template_validation_error: Option<TemplateUseValidation>,
     /// Crash-recovery offer for a project (see [`RecoveryPrompt`]);
     /// `refresh_recovery` (run by [`Self::with_dir`] and
     /// [`Self::refresh`]) and [`Self::check_recovery`] (re)set it,
@@ -2360,6 +2677,7 @@ impl std::fmt::Debug for WelcomeState {
             .field("projects_dir", &self.projects_dir)
             .field("selected", &self.selected)
             .field("templates_state", &self.templates_state)
+            .field("template_validation_error", &self.template_validation_error)
             .field("recovery", &self.recovery)
             .field("pending_recovery_accept", &self.pending_recovery_accept)
             .field("scan_pending", &self.scan_pending)
@@ -2425,6 +2743,7 @@ impl WelcomeState {
             projects_dir: dir.into(),
             selected: None,
             templates_state: TemplatesState::new(),
+            template_validation_error: None,
             recovery: RecoveryPrompt::None,
             pending_recovery_accept: None,
             scan_rx: None,
@@ -3140,6 +3459,12 @@ pub fn show_welcome_with_thumb_loader(
     let mut recovery_accept_requested = false;
     let mut recovery_dismiss_requested = false;
     let mut browse_requested = false;
+    // Deferred template-validation outcome (T2935): `Some(Some(..))`
+    // stores a blocked Use, `Some(None)` clears a previous block on
+    // a successful Use, `None` leaves the stored error untouched.
+    // Applied to `state` after the layout closure like the flags
+    // above (so the inline error paints from the next frame).
+    let mut template_validation_update: Option<Option<TemplateUseValidation>> = None;
     let mut keyboard_nav_delta: i32 = 0;
     let mut keyboard_enter_requested = false;
 
@@ -3479,8 +3804,50 @@ pub fn show_welcome_with_thumb_loader(
                     .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
                     .inner;
                 let mapped_action = WelcomeAction::from(templates_action);
-                if !mapped_action.is_none() {
+                // T2935 gate: a gallery Use now passes T2916's
+                // required-slot validation before it may become a
+                // `WelcomeAction`. Welcome holds no preview/media
+                // form state, so the filled vector is built from the
+                // absent form (`None`/`None`: text resolved from
+                // defaults, media honestly unfilled) — the eight
+                // all-text builtins emit exactly as before, the
+                // slideshow refuses and its `TemplateUseValidation`
+                // is deferred into `state.template_validation_error`
+                // (painted under the gallery from the next frame)
+                // with no action emitted this frame. An unknown id
+                // (unreachable from the gallery, which only emits
+                // builtins) proceeds as today; non-Use mappings are
+                // untouched.
+                if let WelcomeAction::UseTemplate(id) = &mapped_action {
+                    let template_id = id.clone();
+                    match templates::template_by_id(&template_id) {
+                        Some(spec) => {
+                            match validate_welcome_template_use(spec, None, None) {
+                                Ok(_) => {
+                                    template_validation_update = Some(None);
+                                    action = mapped_action;
+                                }
+                                Err(validation) => {
+                                    template_validation_update = Some(Some(validation));
+                                }
+                            }
+                        }
+                        None => {
+                            action = mapped_action;
+                        }
+                    }
+                } else if !mapped_action.is_none() {
                     action = mapped_action;
+                }
+
+                // Blocked template Use (T2935): the stored refusal
+                // paints inline under the gallery (exact
+                // `validate_template_slots` error + required counts
+                // + named missing list). Read from `state`, so a
+                // block recorded this frame appears next frame,
+                // like the other deferred effects.
+                if let Some(validation) = &state.template_validation_error {
+                    show_template_use_validation(ui, validation);
                 }
 
                 ui.add_space(24.0);
@@ -3620,6 +3987,17 @@ pub fn show_welcome_with_thumb_loader(
     ui.set_style(saved_style);
 
     // Persist the gallery's pill selection (see the copy note above).
+    // A pill change also clears a stored template-validation error
+    // (T2935): the refusal belongs to a card in the previous
+    // filter's grid, and hopping pills is the user's move-away
+    // signal — unless this very frame's gallery click recorded a
+    // fresh validation outcome, which wins.
+    let gallery_filter_changed = state.templates_state.filter != templates_state.filter;
+    if let Some(update) = template_validation_update {
+        state.template_validation_error = update;
+    } else if gallery_filter_changed {
+        state.template_validation_error = None;
+    }
     state.templates_state = templates_state;
 
     // Recovery banner (T842): dismiss clears the offer; accept
@@ -6713,6 +7091,235 @@ mod tests {
             .templates_state
             .select(crate::templates::TemplateCategory::TikTok);
         assert_eq!(state.templates_state.filtered_count(), 2);
+        // T2935: no template Use has been refused (or attempted).
+        assert!(state.template_validation_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- templates required-slot validation (T2935) --------------------
+
+    fn builtin_template(id: &str) -> &'static TemplateSpec {
+        crate::templates::template_by_id(id).expect("built-in template")
+    }
+
+    #[test]
+    fn template_filled_vector_table_canonical_media_first_then_text() {
+        // Slideshow canonical order (T2916): image-1..5 (Photos 1-3
+        // required, 4-5 optional) then caption (optional, default
+        // "My Photo Album").
+        let slideshow = builtin_template("builtin-slideshow");
+        // Absent form: media honestly unfilled, caption filled by default.
+        assert_eq!(
+            template_filled_vector(slideshow, None, None),
+            [false, false, false, false, false, true]
+        );
+        // A media slice maps in canonical order; its short tail is blank.
+        assert_eq!(
+            template_filled_vector(slideshow, None, Some(&[true, true])),
+            [true, true, false, false, false, true]
+        );
+        // Entries beyond the media count are ignored (length stays 6).
+        assert_eq!(
+            template_filled_vector(
+                slideshow,
+                None,
+                Some(&[true, true, true, true, true, true, true]),
+            ),
+            [true, true, true, true, true, true]
+        );
+        // A blank provided caption overrides the default -> unfilled.
+        let blank_caption = HashMap::from([("caption".to_string(), "  ".to_string())]);
+        assert_eq!(
+            template_filled_vector(
+                slideshow,
+                Some(&blank_caption),
+                Some(&[true, true, true]),
+            ),
+            [true, true, true, false, false, false]
+        );
+
+        // Lower Third: `name` required (default "John Smith"), `title`
+        // optional (default "CEO, Company Inc.").
+        let lower = builtin_template("builtin-lower-third");
+        assert_eq!(template_filled_vector(lower, None, None), [true, true]);
+        let blank_name = HashMap::from([("name".to_string(), String::new())]);
+        assert_eq!(
+            template_filled_vector(lower, Some(&blank_name), None),
+            [false, true]
+        );
+        let named = HashMap::from([("name".to_string(), "Ada".to_string())]);
+        assert_eq!(
+            template_filled_vector(lower, Some(&named), None),
+            [true, true]
+        );
+
+        // Every builtin's vector parallels the T2916 canonical length.
+        for template in crate::templates::BUILTIN_TEMPLATES {
+            assert_eq!(
+                template_filled_vector(template, None, None).len(),
+                crate::templates::template_slot_count(template),
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_filled_from_preview_reads_preview_placeholder_edits() {
+        let lower = builtin_template("builtin-lower-third");
+        let mut preview = crate::templates::TemplatePreviewState::new();
+        preview.open_for(lower);
+        // Untouched preview: edits are the defaults, exactly like the
+        // absent-form card-click path.
+        assert_eq!(
+            template_filled_from_preview(lower, &preview, None),
+            [true, true]
+        );
+        // Blanking the required edit un-fills only that slot.
+        preview
+            .placeholder_values
+            .insert("name".to_string(), "  ".to_string());
+        assert_eq!(
+            template_filled_from_preview(lower, &preview, None),
+            [false, true]
+        );
+
+        // Media still comes from the caller (the preview edits text
+        // only): three supplied photos fill the required media slots.
+        let slideshow = builtin_template("builtin-slideshow");
+        let mut preview = crate::templates::TemplatePreviewState::new();
+        preview.open_for(slideshow);
+        assert_eq!(
+            template_filled_from_preview(slideshow, &preview, Some(&[true, true, true])),
+            [true, true, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn welcome_template_gate_passes_all_text_and_blocks_slideshow_without_media() {
+        // Absent form (`None`/`None`, the welcome card-click path):
+        // every all-text builtin passes on its non-blank defaults.
+        for template in crate::templates::BUILTIN_TEMPLATES {
+            if template.id == "builtin-slideshow" {
+                continue;
+            }
+            assert_eq!(
+                validate_welcome_template_use(template, None, None),
+                Ok(template.id.to_string()),
+                "{}",
+                template.id
+            );
+        }
+
+        // The slideshow refuses: exact T2916 error naming the first
+        // blank required photo, counts 0/3 required (caption fills
+        // 1/6 overall), and the full named missing list.
+        let slideshow = builtin_template("builtin-slideshow");
+        let blocked = validate_welcome_template_use(slideshow, None, None)
+            .expect_err("slideshow without media must block");
+        assert_eq!(blocked.template_id, "builtin-slideshow");
+        assert_eq!(
+            blocked.error,
+            "missing required placeholder 'image-1' (Photo 1) for template 'builtin-slideshow'"
+        );
+        assert_eq!(blocked.status.filled_required, 0);
+        assert_eq!(blocked.status.required_total, 3);
+        assert_eq!(blocked.status.filled, 1);
+        assert_eq!(blocked.status.total, 6);
+        assert_eq!(
+            blocked.status.missing_required,
+            ["image-1 (Photo 1)", "image-2 (Photo 2)", "image-3 (Photo 3)"]
+        );
+        assert!(!blocked.status.is_complete());
+        assert_eq!(blocked.status.summary_text(), "Required slots: 0/3 filled");
+        assert!(blocked.inline_text().contains("0/3"));
+        assert!(blocked.inline_text().contains("image-2 (Photo 2)"));
+
+        // Supplying the three required photos passes; the optional
+        // fourth/fifth may stay blank.
+        assert_eq!(
+            validate_welcome_template_use(slideshow, None, Some(&[true, true, true])),
+            Ok("builtin-slideshow".to_string())
+        );
+
+        // A blanked required text slot blocks by name at 0/1.
+        let lower = builtin_template("builtin-lower-third");
+        let blank_name = HashMap::from([("name".to_string(), " ".to_string())]);
+        let blocked = validate_welcome_template_use(lower, Some(&blank_name), None)
+            .expect_err("blanked required name must block");
+        assert_eq!(blocked.status.summary_text(), "Required slots: 0/1 filled");
+        assert_eq!(blocked.status.missing_required, ["name (Name)"]);
+    }
+
+    #[test]
+    fn template_slot_status_matches_t2916_required_flags_for_every_builtin() {
+        // The welcome canonical reconstruction must agree with
+        // T2916's own flag list and with `validate_template_slots`
+        // itself, for every builtin, on the absent-form vector.
+        for template in crate::templates::BUILTIN_TEMPLATES {
+            let flags = crate::templates::template_required_flags(template);
+            let filled = template_filled_vector(template, None, None);
+            assert_eq!(filled.len(), flags.len(), "{}", template.id);
+            let status = template_slot_status(template, &filled);
+            assert_eq!(
+                status.required_total,
+                flags.iter().filter(|required| **required).count(),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                status.required_total,
+                crate::templates::template_required_slot_count(template),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                status.total,
+                crate::templates::template_slot_count(template),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                status.is_complete(),
+                crate::templates::validate_template_slots(template, &filled).is_ok(),
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn render_smoke_blocked_template_validation_shows_inline_error_without_action() {
+        // T2935 headless pattern (mirrors the neighbouring no-click
+        // smokes): a stored refusal paints inline under the gallery
+        // on a no-input frame, emits no action, and is left stored
+        // (no click this frame can clear it).
+        let dir = temp_fixture_dir("template-validation-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        let slideshow = builtin_template("builtin-slideshow");
+        state.template_validation_error = Some(
+            validate_welcome_template_use(slideshow, None, None)
+                .expect_err("slideshow without media must block"),
+        );
+
+        let ctx = egui::Context::default();
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert!(state.template_validation_error.is_some());
+        assert_eq!(
+            state
+                .template_validation_error
+                .as_ref()
+                .expect("stored refusal")
+                .status
+                .summary_text(),
+            "Required slots: 0/3 filled"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
