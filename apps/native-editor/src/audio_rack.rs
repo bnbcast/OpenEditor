@@ -73,6 +73,21 @@
 //! Unknown kinds have no spec table and keep their params verbatim
 //! with no invented controls.
 //!
+//! Factory per-effect presets (T3042, ports web's repair presets):
+//! the 8 repair kinds carry static named presets transcribed from
+//! `packages/core/src/audio/repair/repair-definitions.ts:58-166`
+//! (24 entries; see [`rack_repair_presets`]). Choosing one in the
+//! param editors' `Presets` combo partial-merges only the preset's
+//! listed params over the current ones through the sanitizing
+//! setters above — unlisted params keep their current values —
+//! matching web's `sanitizeRepairParams(type, { ...draft,
+//! ...preset.params })` in `RepairEffectEditor.tsx:93-114`. The
+//! picker lives inside the enabled-only expansion, so a bypassed
+//! row hides it like every other param editor (web shows its
+//! Select even when bypassed; that divergence is kept on purpose,
+//! per the T3041 audit). Built-in and creative kinds have no
+//! factory presets, exactly as on the web.
+//!
 //! Wire-up in the app crate: hold an [`AudioRackPanelState`] (seeded
 //! with [`AudioRackPanelState::from_model`] from a track's
 //! `audio_rack` or the timeline's `master_audio_rack`), call
@@ -101,6 +116,31 @@
 //! panel — an app follow-up outside this module, exactly like
 //! `export_dialog`'s preset picker. Saves/deletes made from the
 //! panel refresh the cache themselves.
+//!
+//! Chain-preset semantics are native-only (T3041 audit P0; the web
+//! editor has no chain presets — its only rack presets are the
+//! factory per-effect ones above): a preset file entry is a plain
+//! [`AudioRackView`] (`kind`/`enabled`), not the web/model
+//! `AudioRack` shape (`type`/`bypassed`, optional `automation`), so
+//! files do not round-trip between apps. A saved preset includes
+//! the rack's `volume`/`pan`, and loading one writes them onto the
+//! target rack (kept deliberately; documented here and in the
+//! section's hover text). Saving a preset does **not** preserve
+//! per-slot `automation`/`extra` or rack-level `extra` — the view
+//! shape has no such fields (a future format-v2 envelope is
+//! deferred until native rack-automation editing exists; do not
+//! assume preset round-trips carry automation). Unknown kinds are
+//! preserved verbatim natively, but a web-side open drops them.
+//! Loads are hardened by [`sanitize_loaded_rack_preset`] (cap,
+//! dedup, spec-aware clamp — see [`load_rack_preset`]).
+//!
+//! Multi-clip mode: write-back is skipped by the app host for a
+//! multi-selection, so chain-preset load/save there would be inert
+//! (the panel then shows the first clip's track rack). The panel
+//! cannot see the selection itself; the host marks it with
+//! [`AudioRackPanelState::multi_clip_mode`], and while set the
+//! chain Presets section is replaced by
+//! [`MULTI_CLIP_PRESETS_REASON`] instead of inert controls.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1185,6 +1225,309 @@ pub fn rack_param_spec_count() -> usize {
         .sum()
 }
 
+// ---------------------------------------------------------------------------
+// Factory per-effect presets (repair kinds; web parity, T3042)
+// ---------------------------------------------------------------------------
+
+/// The 8 repair kinds, in web `REPAIR_EFFECT_DEFINITIONS` order.
+/// These are the only kinds with factory presets (built-in and
+/// creative kinds have none — web `RackEffectDefinition` /
+/// `CreativeFxDefinition` carry no `presets` field). Pure data.
+pub const REPAIR_EFFECT_KINDS: [AudioRackEffectKind; 8] = [
+    AudioRackEffectKind::DeHum,
+    AudioRackEffectKind::DeClick,
+    AudioRackEffectKind::DeClip,
+    AudioRackEffectKind::DeEss,
+    AudioRackEffectKind::DeReverb,
+    AudioRackEffectKind::Gate,
+    AudioRackEffectKind::BrickwallLimiter,
+    AudioRackEffectKind::LowPass,
+];
+
+/// Whether `kind` is one of the 8 repair kinds (the kinds with
+/// factory presets). Pure.
+pub fn is_repair_effect_kind(kind: AudioRackEffectKind) -> bool {
+    REPAIR_EFFECT_KINDS.contains(&kind)
+}
+
+/// One factory preset for a repair kind, mirroring web's
+/// `RepairPreset { id, label, params }`
+/// (`repair-definitions.ts:17-21`): `params` holds only the keys the
+/// preset sets — applying it is a partial merge over the current
+/// params, never a reset to the kind's defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RackRepairPreset {
+    /// Web preset id, e.g. `"hum60"`, `"female"`, `"telephone"`.
+    pub id: &'static str,
+    /// Display label from the web table, e.g. `"60 Hz mains (US)"`.
+    pub label: &'static str,
+    /// Partial param map `(key, value)` in web table order; every
+    /// key is a numeric spec of the preset's kind.
+    pub params: &'static [(&'static str, f64)],
+}
+
+// Transcribed verbatim from `REPAIR_EFFECT_DEFINITIONS`
+// (`packages/core/src/audio/repair/repair-definitions.ts:58-166`):
+// deHum 4, deClick 3, deClip 2, deEss 4, deReverb 3, gate 2,
+// brickwallLimiter 3, lowPass 3 — 24 presets total. Factory data
+// is code, exactly as on the web: no file, no Settings, no project
+// field.
+const DE_HUM_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "hum60",
+        label: "60 Hz mains (US)",
+        params: &[("frequency", 60.0), ("harmonics", 4.0), ("q", 30.0), ("depth", 1.0)],
+    },
+    RackRepairPreset {
+        id: "hum50",
+        label: "50 Hz mains (EU)",
+        params: &[("frequency", 50.0), ("harmonics", 4.0), ("q", 30.0), ("depth", 1.0)],
+    },
+    RackRepairPreset {
+        id: "hum60w",
+        label: "60 Hz, gentle",
+        params: &[("frequency", 60.0), ("harmonics", 3.0), ("q", 12.0), ("depth", 0.8)],
+    },
+    RackRepairPreset {
+        id: "hum50w",
+        label: "50 Hz, gentle",
+        params: &[("frequency", 50.0), ("harmonics", 3.0), ("q", 12.0), ("depth", 0.8)],
+    },
+];
+const DE_CLICK_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "light",
+        label: "Light (mouth clicks)",
+        params: &[("sensitivity", 0.4), ("maxWidth", 12.0)],
+    },
+    RackRepairPreset {
+        id: "standard",
+        label: "Standard",
+        params: &[("sensitivity", 0.5), ("maxWidth", 24.0)],
+    },
+    RackRepairPreset {
+        id: "heavy",
+        label: "Heavy (vinyl / crackle)",
+        params: &[("sensitivity", 0.8), ("maxWidth", 32.0)],
+    },
+];
+const DE_CLIP_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "digital",
+        label: "Digital clipping (0 dBFS)",
+        params: &[("threshold", -0.3), ("maxRun", 64.0)],
+    },
+    RackRepairPreset {
+        id: "soft",
+        label: "Soft-limited peaks",
+        params: &[("threshold", -3.0), ("maxRun", 48.0)],
+    },
+];
+const DE_ESS_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "female",
+        label: "Female voice",
+        params: &[
+            ("frequency", 7500.0),
+            ("bandwidthQ", 1.5),
+            ("threshold", -30.0),
+            ("ratio", 6.0),
+        ],
+    },
+    RackRepairPreset {
+        id: "male",
+        label: "Male voice",
+        params: &[
+            ("frequency", 5500.0),
+            ("bandwidthQ", 1.5),
+            ("threshold", -30.0),
+            ("ratio", 6.0),
+        ],
+    },
+    RackRepairPreset {
+        id: "gentle",
+        label: "Gentle",
+        params: &[
+            ("frequency", 6500.0),
+            ("bandwidthQ", 1.2),
+            ("threshold", -26.0),
+            ("ratio", 3.0),
+        ],
+    },
+    RackRepairPreset {
+        id: "heavy",
+        label: "Heavy",
+        params: &[
+            ("frequency", 6500.0),
+            ("bandwidthQ", 1.5),
+            ("threshold", -36.0),
+            ("ratio", 12.0),
+        ],
+    },
+];
+const DE_REVERB_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "light",
+        label: "Light",
+        params: &[("amount", 0.35), ("rt60", 0.6), ("floor", -12.0)],
+    },
+    RackRepairPreset {
+        id: "medium",
+        label: "Medium",
+        params: &[("amount", 0.6), ("rt60", 0.8), ("floor", -18.0)],
+    },
+    RackRepairPreset {
+        id: "strong",
+        label: "Strong (large room)",
+        params: &[("amount", 0.85), ("rt60", 1.4), ("floor", -24.0)],
+    },
+];
+const GATE_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "dialogue",
+        label: "Dialogue",
+        params: &[
+            ("threshold", -48.0),
+            ("range", -24.0),
+            ("attack", 0.002),
+            ("hold", 0.08),
+            ("release", 0.2),
+        ],
+    },
+    RackRepairPreset {
+        id: "tight",
+        label: "Tight",
+        params: &[
+            ("threshold", -40.0),
+            ("range", -45.0),
+            ("attack", 0.001),
+            ("hold", 0.03),
+            ("release", 0.08),
+        ],
+    },
+];
+const BRICKWALL_LIMITER_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "broadcast",
+        label: "Broadcast (-2 dBTP)",
+        params: &[("ceiling", -2.0), ("release", 0.15)],
+    },
+    RackRepairPreset {
+        id: "streaming",
+        label: "Streaming (-1 dBTP)",
+        params: &[("ceiling", -1.0), ("release", 0.1)],
+    },
+    RackRepairPreset {
+        id: "sfx",
+        label: "SFX safety (-3 dBTP)",
+        params: &[("ceiling", -3.0), ("release", 0.1)],
+    },
+];
+const LOW_PASS_PRESETS: &[RackRepairPreset] = &[
+    RackRepairPreset {
+        id: "ambience",
+        label: "Soften ambience (9 kHz)",
+        params: &[("frequency", 9000.0), ("slope", 12.0)],
+    },
+    RackRepairPreset {
+        id: "telephone",
+        label: "Telephone (3.4 kHz)",
+        params: &[("frequency", 3400.0), ("slope", 24.0)],
+    },
+    RackRepairPreset {
+        id: "muffled",
+        label: "Muffled (1.2 kHz)",
+        params: &[("frequency", 1200.0), ("slope", 24.0)],
+    },
+];
+
+/// Factory presets for `kind`, in web table order: the 2–4 static
+/// presets of each repair kind (24 total), empty for the other 14
+/// kinds (built-in and creative kinds have no presets on the web
+/// either). Pure: returns the table's static slice.
+pub fn rack_repair_presets(kind: AudioRackEffectKind) -> &'static [RackRepairPreset] {
+    match kind {
+        AudioRackEffectKind::DeHum => DE_HUM_PRESETS,
+        AudioRackEffectKind::DeClick => DE_CLICK_PRESETS,
+        AudioRackEffectKind::DeClip => DE_CLIP_PRESETS,
+        AudioRackEffectKind::DeEss => DE_ESS_PRESETS,
+        AudioRackEffectKind::DeReverb => DE_REVERB_PRESETS,
+        AudioRackEffectKind::Gate => GATE_PRESETS,
+        AudioRackEffectKind::BrickwallLimiter => BRICKWALL_LIMITER_PRESETS,
+        AudioRackEffectKind::LowPass => LOW_PASS_PRESETS,
+        _ => &[],
+    }
+}
+
+/// Factory presets for a raw wire kind string; empty for unknown
+/// kinds and for known non-repair kinds. Pure.
+pub fn rack_repair_presets_for_wire(kind_wire: &str) -> &'static [RackRepairPreset] {
+    match AudioRackEffectKind::from_wire_str(kind_wire) {
+        Some(kind) => rack_repair_presets(kind),
+        None => &[],
+    }
+}
+
+/// Total factory preset count across the 8 repair kinds (24, the
+/// web tables' total). Pure.
+pub fn rack_repair_preset_count() -> usize {
+    REPAIR_EFFECT_KINDS
+        .iter()
+        .map(|kind| rack_repair_presets(*kind).len())
+        .sum()
+}
+
+impl AudioRackEffectView {
+    /// This slot's factory presets: its kind's
+    /// [`rack_repair_presets`] table, empty for non-repair and
+    /// unknown kinds. Pure.
+    pub fn repair_presets(&self) -> &'static [RackRepairPreset] {
+        match self.known_kind() {
+            Some(kind) => rack_repair_presets(kind),
+            None => &[],
+        }
+    }
+
+    /// Partial-merge `preset` into this slot's params through the
+    /// sanitizing setters ([`Self::set_param_f64`] per listed key):
+    /// exactly web's `{ ...draft, ...preset.params }` then sanitize
+    /// (`RepairEffectEditor.tsx:93-114`). Params the preset does
+    /// not list (e.g. deEss `attack`/`release`/`listen`) keep their
+    /// current values; listed values clamp/round via their specs,
+    /// so an out-of-range table value can never store dirty.
+    ///
+    /// `preset.id` must name a factory preset of this slot's kind;
+    /// a preset from another kind (or any preset on a non-repair /
+    /// unknown slot) returns `false` and mutates nothing. Returns
+    /// `true` iff the preset was applied.
+    pub fn apply_repair_preset(&mut self, preset: &RackRepairPreset) -> bool {
+        if !self
+            .repair_presets()
+            .iter()
+            .any(|entry| entry.id == preset.id)
+        {
+            return false;
+        }
+        for (key, value) in preset.params {
+            if let Some(spec) = self.param_spec(key) {
+                self.set_param_f64(spec, *value);
+            }
+        }
+        true
+    }
+
+    /// [`Self::apply_repair_preset`] by factory preset `id` for
+    /// this slot's kind (the panel picker's capture-then-apply
+    /// path). An unknown id — or a non-repair/unknown slot —
+    /// returns `false` and mutates nothing.
+    pub fn apply_repair_preset_by_id(&mut self, id: &str) -> bool {
+        let Some(preset) = self.repair_presets().iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        self.apply_repair_preset(preset)
+    }
+}
+
 /// Parse a compressor sidechain key (`"track:<id>"` / `"bus:<id>"`,
 /// web `parseKeySource` in `sidechain.ts`): `Some((kind, id))` with
 /// a non-empty id, else `None`. Pure.
@@ -1522,6 +1865,122 @@ pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
     sanitized
 }
 
+/// Harden a rack just loaded from the chain-presets file, in place
+/// (T3042 hardening of the T3041 audit's P2; the reference behavior
+/// is web's `sanitizeAudioRack` / `sanitizeRackEffectParams` in
+/// `track-audio-rack.ts:263-309, 220-243`). Applied by
+/// [`load_rack_preset`] to the one entry it returns, so dirty file
+/// values can never reach the panel or `apply_to_model` verbatim:
+///
+/// - effects are capped at the first [`MAX_RACK_EFFECTS`] (12) slots,
+///   in stored order;
+/// - duplicate slot ids are deduped web-style: the first occurrence
+///   keeps its id, a repeat gets `-<index>` appended (repeated while
+///   the result still collides); a blank id is minted fresh as
+///   `rackfx-<kind>-<n>` with the smallest unused `n`;
+/// - `volume` clamps to `0..=4` and `pan` to `-1..=1`; a non-finite
+///   either becomes `None`;
+/// - for **known** kinds, params are sanitized per spec: only keys
+///   with a numeric spec survive, finite numbers (stored bools count
+///   as 1/0, as in [`AudioRackEffectView::param_f64`]) are clamped /
+///   discrete-rounded via [`RackParamSpec::sanitize`] and stored back
+///   in the seeded shape, and non-finite/non-numeric entries for a
+///   spec key are dropped. Missing params are **not** backfilled
+///   with defaults (a sparse stored rack stays sparse, so in-range
+///   presets round-trip unchanged);
+/// - the two string params survive spec-aware — compressor
+///   `keySource` when web-valid (`track:<id>`/`bus:<id>`, ≤160
+///   chars) and `noiseReduction.focus` when one of
+///   [`NOISE_REDUCTION_FOCUS_OPTIONS`] — and are dropped otherwise.
+///
+/// Deliberately **not** [`sanitize_rack_params`]: that cleanup drops
+/// every string entry except a valid `focus`, `keySource` included
+/// (its documented trap), which would silently unkey every loaded
+/// compressor. For **unknown** kinds, params are kept verbatim
+/// (native preserve policy; the web editor drops such slots on its
+/// side) — only the cap/dedup/volume/pan rules above apply.
+pub fn sanitize_loaded_rack_preset(rack: &mut AudioRackView) {
+    rack.effects.truncate(MAX_RACK_EFFECTS);
+    rack.volume = rack
+        .volume
+        .and_then(|volume| volume.is_finite().then_some(volume.clamp(0.0, 4.0)));
+    rack.pan = rack
+        .pan
+        .and_then(|pan| pan.is_finite().then_some(pan.clamp(-1.0, 1.0)));
+
+    let mut seen: Vec<String> = Vec::new();
+    for (index, effect) in rack.effects.iter_mut().enumerate() {
+        if effect.id.trim().is_empty() {
+            let mut n = 1usize;
+            loop {
+                let candidate = format!("rackfx-{}-{n}", effect.kind);
+                if !seen.contains(&candidate) {
+                    effect.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        if seen.contains(&effect.id) {
+            let mut candidate = effect.id.clone();
+            while seen.contains(&candidate) {
+                candidate = format!("{candidate}-{index}");
+            }
+            effect.id = candidate;
+        }
+        seen.push(effect.id.clone());
+
+        let Some(kind) = effect.known_kind() else {
+            continue;
+        };
+        let mut retained: BTreeMap<String, Value> = BTreeMap::new();
+        for spec in rack_effect_param_specs(kind) {
+            let Some(value) = effect.params.get(spec.key) else {
+                continue;
+            };
+            let numeric = match value {
+                Value::Bool(on) => Some(if *on { 1.0 } else { 0.0 }),
+                _ => value.as_f64().filter(|number| number.is_finite()),
+            };
+            if let Some(numeric) = numeric {
+                retained.insert(
+                    spec.key.to_string(),
+                    rack_param_json_value(spec.sanitize(numeric)),
+                );
+            }
+        }
+        if kind == AudioRackEffectKind::Compressor {
+            if let Some(key) = effect
+                .params
+                .get(KEY_SOURCE_PARAM)
+                .and_then(Value::as_str)
+            {
+                if is_valid_rack_key_source(key) {
+                    retained.insert(
+                        KEY_SOURCE_PARAM.to_string(),
+                        serde_json::json!(key),
+                    );
+                }
+            }
+        }
+        if kind == AudioRackEffectKind::NoiseReduction {
+            if let Some(focus) = effect
+                .params
+                .get(NOISE_REDUCTION_FOCUS_PARAM)
+                .and_then(Value::as_str)
+            {
+                if NOISE_REDUCTION_FOCUS_OPTIONS.contains(&focus) {
+                    retained.insert(
+                        NOISE_REDUCTION_FOCUS_PARAM.to_string(),
+                        serde_json::json!(focus),
+                    );
+                }
+            }
+        }
+        effect.params = retained;
+    }
+}
+
 /// Linear bus volume of `rack`: the stored [`AudioRackView::volume`]
 /// exactly as carried (no clamping or sanitizing — a dirty stored
 /// value, including a non-positive or non-finite one, is returned as
@@ -1593,6 +2052,13 @@ pub enum RackPresetStatusKind {
     Error,
 }
 
+/// Reason shown in place of the chain Presets section while
+/// [`AudioRackPanelState::multi_clip_mode`] is set: in a
+/// multi-selection the host skips write-back, so preset load/save
+/// edits would silently never persist (T3041 audit §2c Limit 2).
+pub const MULTI_CLIP_PRESETS_REASON: &str =
+    "Chain presets unavailable in multi-clip mode (edits are not saved)";
+
 /// State for the audio rack panel prototype: the rack being edited
 /// and whether the add-effect menu (the known-kind list) is open.
 /// Menu state lives here — not in egui temporaries — so the list
@@ -1640,6 +2106,16 @@ pub struct AudioRackPanelState {
     /// in red. Default `Info`; meaningful only while
     /// `preset_status` is `Some(..)`.
     pub preset_status_kind: RackPresetStatusKind,
+    /// Whether the host is showing this panel for a multi-clip
+    /// selection (default `false`). The panel cannot see the app
+    /// selection itself, so the host sets this when it seeds the
+    /// state for a multi-selection (where its write-back is
+    /// skipped): while set, [`render_audio_rack_panel`] replaces
+    /// the chain Presets section with [`MULTI_CLIP_PRESETS_REASON`]
+    /// instead of inert load/save controls. Panel-only state,
+    /// like the other preset fields; never part of the rack or
+    /// its model conversion.
+    pub multi_clip_mode: bool,
 }
 
 impl AudioRackPanelState {
@@ -1654,12 +2130,28 @@ impl AudioRackPanelState {
             preset_name_draft: String::new(),
             preset_status: None,
             preset_status_kind: RackPresetStatusKind::Info,
+            multi_clip_mode: false,
         }
     }
 
     /// Panel state seeded from a persistence-model rack.
     pub fn from_model(rack: &model::AudioRack) -> Self {
         Self::new(AudioRackView::from_model(rack))
+    }
+
+    /// Mark whether the host is showing this panel for a
+    /// multi-clip selection (see [`Self::multi_clip_mode`]); while
+    /// set, the chain Presets section is gated off with
+    /// [`MULTI_CLIP_PRESETS_REASON`]. Panel-only state: never part
+    /// of the rack or its model conversion.
+    pub fn set_multi_clip_mode(&mut self, multi_clip_mode: bool) {
+        self.multi_clip_mode = multi_clip_mode;
+    }
+
+    /// Whether this panel is showing for a multi-clip selection
+    /// (see [`Self::multi_clip_mode`]). Pure.
+    pub fn is_multi_clip_mode(&self) -> bool {
+        self.multi_clip_mode
     }
 
     /// Open the add-effect menu.
@@ -2309,18 +2801,27 @@ pub fn save_rack_preset(path: &Path, name: &str, rack: &AudioRackView) -> Result
 /// `sanitize_rack_preset_name`). Invalid JSON, a non-object top
 /// level, or an entry that is not a valid [`AudioRackView`] is an
 /// `Err` naming `path` (and the preset name, for a bad entry).
+///
+/// A successfully deserialized entry is hardened by
+/// [`sanitize_loaded_rack_preset`] before it is returned (12-slot
+/// cap, id dedup, spec-aware param clamp with unknown keys dropped
+/// for known kinds, volume/pan clamp; unknown kinds keep their
+/// params verbatim), so a hand-edited or future-version presets
+/// file cannot smuggle dirty values into the panel or the project.
 pub fn load_rack_preset(path: &Path, name: &str) -> Result<Option<AudioRackPreset>, String> {
     let name = sanitize_rack_preset_name(path, name)?;
     let map = load_rack_presets_map(path)?;
     let Some(rack_json) = map.get(&name) else {
         return Ok(None);
     };
-    let rack: AudioRackView = serde_json::from_value(rack_json.clone()).map_err(|err| {
-        format!(
-            "invalid audio rack preset {name:?} in {}: {err}",
-            path.display()
-        )
-    })?;
+    let mut rack: AudioRackView =
+        serde_json::from_value(rack_json.clone()).map_err(|err| {
+            format!(
+                "invalid audio rack preset {name:?} in {}: {err}",
+                path.display()
+            )
+        })?;
+    sanitize_loaded_rack_preset(&mut rack);
     Ok(Some(AudioRackPreset { name, rack }))
 }
 
@@ -2630,19 +3131,61 @@ pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectVie
     }
 }
 
-/// Render the param editors under an (enabled) effect row: one
-/// control per numeric spec in [`rack_effect_param_specs`] for the
-/// kind, in web definition order, plus the kind's string param when
-/// it has one (`noiseReduction.focus` combo, compressor `keySource`
-/// text field). Unknown kinds render nothing — no spec is invented
-/// for them and their params stay verbatim. Writes happen only on
-/// an actual edit (a no-click render mutates nothing, so sparse
-/// stored params are not backfilled with defaults here). Mutates
-/// `effect` in place; no side effects beyond the edited params.
+/// Render the param editors under an (enabled) effect row: for
+/// repair kinds first the factory-preset picker (see
+/// [`rack_repair_presets`]; a combo acting as an action — choosing
+/// a preset partial-merges it via
+/// [`AudioRackEffectView::apply_repair_preset_by_id`], the combo
+/// itself holds no selected state, mirroring web's reset-to-empty
+/// Select in `RepairEffectEditor.tsx:93-114`), then one control
+/// per numeric spec in [`rack_effect_param_specs`] for the kind,
+/// in web definition order, plus the kind's string param when it
+/// has one (`noiseReduction.focus` combo, compressor `keySource`
+/// text field). A bypassed slot renders nothing here — picker and
+/// editors alike stay hidden, matching the row's enabled-only
+/// expansion (the web picker remains usable while bypassed; that
+/// divergence is deliberate, per the T3041 audit). Unknown kinds
+/// render nothing — no spec is invented for them and their params
+/// stay verbatim. Writes happen only on an actual edit (a
+/// no-click render mutates nothing, so sparse stored params are
+/// not backfilled with defaults here). Mutates `effect` in place;
+/// no side effects beyond the edited params.
 pub fn render_audio_rack_effect_params(ui: &mut Ui, effect: &mut AudioRackEffectView) {
     let Some(kind) = effect.known_kind() else {
         return;
     };
+    if !effect.enabled {
+        return;
+    }
+    let repair_presets = rack_repair_presets(kind);
+    if !repair_presets.is_empty() {
+        // Capture-then-apply like the focus combo below: the
+        // click is recorded in a local and merged after the combo
+        // closes, so a no-click frame stores nothing.
+        let mut chosen_id: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("Presets");
+            egui::ComboBox::from_id_salt(format!(
+                "audio-rack-repair-presets-{}",
+                effect.id
+            ))
+            .selected_text("Presets")
+            .show_ui(ui, |ui| {
+                for preset in repair_presets {
+                    if ui
+                        .selectable_label(false, preset.label)
+                        .on_hover_text(format!("{} presets", kind.label()))
+                        .clicked()
+                    {
+                        chosen_id = Some(preset.id.to_string());
+                    }
+                }
+            });
+        });
+        if let Some(id) = chosen_id {
+            effect.apply_repair_preset_by_id(&id);
+        }
+    }
     for spec in rack_effect_param_specs(kind) {
         render_rack_param_control(ui, effect, spec);
     }
@@ -2803,7 +3346,12 @@ pub fn render_rack_param_control(
 /// filesystem access, and a no-click render mutates nothing):
 /// the host populates `preset_names` with
 /// [`AudioRackPanelState::refresh_presets`] on open (see the
-/// module docs).
+/// module docs). While [`AudioRackPanelState::multi_clip_mode`]
+/// is set (host-marked multi-selection, where write-back is
+/// skipped), the whole section is replaced by
+/// [`MULTI_CLIP_PRESETS_REASON`]; a preset also carries the rack's
+/// `volume`/`pan` on load, and saving does not preserve per-slot
+/// automation/`extra` (see the module docs).
 ///
 /// No heading is rendered here: the host supplies one (the
 /// inspector's "Audio effects" collapsing section is the only
@@ -2863,74 +3411,88 @@ pub fn render_audio_rack_panel(ui: &mut Ui, state: &mut AudioRackPanelState) {
     // Presets section (see the doc comment): cached names only —
     // no filesystem access here; clicks are captured in locals
     // and applied after the rows, like the add-effect menu
-    // above and `effects::render_effects_panel`'s picker.
+    // above and `effects::render_effects_panel`'s picker. Gated
+    // off in multi-clip mode (host-set `multi_clip_mode`): there
+    // the host skips write-back, so these controls would be inert.
     ui.add_space(4.0);
     ui.label("Presets");
-    let mut chosen_preset: Option<String> = None;
-    let mut delete_preset: Option<String> = None;
-    for name in &state.preset_names {
+    if state.multi_clip_mode {
+        ui.label(
+            RichText::new(MULTI_CLIP_PRESETS_REASON)
+                .small()
+                .weak(),
+        );
+    } else {
+        let mut chosen_preset: Option<String> = None;
+        let mut delete_preset: Option<String> = None;
+        for name in &state.preset_names {
+            ui.horizontal(|ui| {
+                let is_draft = state.preset_name_draft.trim() == name.as_str();
+                if ui
+                    .selectable_label(is_draft, name.as_str())
+                    .on_hover_text(
+                        "Load this preset (replaces the current chain, \
+                         including its saved volume/pan)",
+                    )
+                    .clicked()
+                {
+                    chosen_preset = Some(name.clone());
+                }
+                if ui
+                    .button("Delete")
+                    .on_hover_text("Delete this preset (the current chain is kept)")
+                    .clicked()
+                {
+                    delete_preset = Some(name.clone());
+                }
+            });
+        }
+        if state.preset_names.is_empty() {
+            ui.label(RichText::new("No saved presets yet").small().weak());
+        }
+        let mut save_clicked = false;
         ui.horizontal(|ui| {
-            let is_draft = state.preset_name_draft.trim() == name.as_str();
+            let draft_response = ui.add(
+                TextEdit::singleline(&mut state.preset_name_draft).hint_text("Preset name"),
+            );
+            draft_response.on_hover_text(
+                "Name under which the current chain is saved \
+                 (overwrites a preset with the same name; volume/pan \
+                 included, per-slot automation/extra are not preserved)",
+            );
             if ui
-                .selectable_label(is_draft, name.as_str())
-                .on_hover_text("Load this preset (replaces the current chain)")
+                .button("Save preset")
+                .on_hover_text("Save the current chain under the typed name")
                 .clicked()
             {
-                chosen_preset = Some(name.clone());
-            }
-            if ui
-                .button("Delete")
-                .on_hover_text("Delete this preset (the current chain is kept)")
-                .clicked()
-            {
-                delete_preset = Some(name.clone());
+                save_clicked = true;
             }
         });
-    }
-    if state.preset_names.is_empty() {
-        ui.label(RichText::new("No saved presets yet").small().weak());
-    }
-    let mut save_clicked = false;
-    ui.horizontal(|ui| {
-        let draft_response = ui.add(
-            TextEdit::singleline(&mut state.preset_name_draft).hint_text("Preset name"),
-        );
-        draft_response.on_hover_text(
-            "Name under which the current chain is saved \
-             (overwrites a preset with the same name)",
-        );
-        if ui
-            .button("Save preset")
-            .on_hover_text("Save the current chain under the typed name")
-            .clicked()
-        {
-            save_clicked = true;
+        if let Some(name) = chosen_preset {
+            state.apply_rack_preset(&name);
         }
-    });
-    if let Some(name) = chosen_preset {
-        state.apply_rack_preset(&name);
-    }
-    if let Some(name) = delete_preset {
-        state.delete_preset(&name);
-    }
-    if save_clicked {
-        // Clone the draft first: `save_current_preset` mutably
-        // borrows the whole state, so it cannot take a reference
-        // to the draft field as its argument in the same call.
-        let draft = state.preset_name_draft.clone();
-        state.save_current_preset(&draft);
-    }
-    if let Some(status) = &state.preset_status {
-        match state.preset_status_kind {
-            RackPresetStatusKind::Info => {
-                ui.label(RichText::new(status.as_str()).small().weak());
-            }
-            RackPresetStatusKind::Error => {
-                ui.label(
-                    RichText::new(status.as_str())
-                        .small()
-                        .color(egui::Color32::LIGHT_RED),
-                );
+        if let Some(name) = delete_preset {
+            state.delete_preset(&name);
+        }
+        if save_clicked {
+            // Clone the draft first: `save_current_preset` mutably
+            // borrows the whole state, so it cannot take a reference
+            // to the draft field as its argument in the same call.
+            let draft = state.preset_name_draft.clone();
+            state.save_current_preset(&draft);
+        }
+        if let Some(status) = &state.preset_status {
+            match state.preset_status_kind {
+                RackPresetStatusKind::Info => {
+                    ui.label(RichText::new(status.as_str()).small().weak());
+                }
+                RackPresetStatusKind::Error => {
+                    ui.label(
+                        RichText::new(status.as_str())
+                            .small()
+                            .color(egui::Color32::LIGHT_RED),
+                    );
+                }
             }
         }
     }
@@ -4853,6 +5415,448 @@ mod tests {
         let bare = AudioRackEffectView::new("fx-n", "noiseReduction", true, BTreeMap::new());
         assert_eq!(bare.noise_focus(), "balanced", "missing focus reads as default");
         assert!(bare.params.is_empty(), "read does not backfill");
+    }
+
+    // --- factory repair presets + load hardening (T3042) -------------------
+
+    #[test]
+    fn factory_repair_presets_match_web_tables_and_spot_pins() {
+        // Web counts per kind (`repair-definitions.ts:58-166`):
+        // deHum 4, deClick 3, deClip 2, deEss 4, deReverb 3, gate 2,
+        // brickwallLimiter 3, lowPass 3 — 24 total, repair kinds only.
+        let expected_counts: [(AudioRackEffectKind, usize); 8] = [
+            (AudioRackEffectKind::DeHum, 4),
+            (AudioRackEffectKind::DeClick, 3),
+            (AudioRackEffectKind::DeClip, 2),
+            (AudioRackEffectKind::DeEss, 4),
+            (AudioRackEffectKind::DeReverb, 3),
+            (AudioRackEffectKind::Gate, 2),
+            (AudioRackEffectKind::BrickwallLimiter, 3),
+            (AudioRackEffectKind::LowPass, 3),
+        ];
+        assert_eq!(REPAIR_EFFECT_KINDS.len(), 8);
+        for (kind, count) in expected_counts {
+            assert!(is_repair_effect_kind(kind), "{kind:?}");
+            assert_eq!(rack_repair_presets(kind).len(), count, "{kind:?}");
+            assert_eq!(
+                rack_repair_presets_for_wire(kind.as_str()),
+                rack_repair_presets(kind),
+                "{kind:?} wire lookup"
+            );
+        }
+        assert_eq!(rack_repair_preset_count(), 24);
+        for kind in AudioRackEffectKind::ALL.iter().copied() {
+            if !is_repair_effect_kind(kind) {
+                assert!(
+                    rack_repair_presets(kind).is_empty(),
+                    "{kind:?} has no factory presets"
+                );
+            }
+        }
+        assert!(rack_repair_presets_for_wire("futureFx").is_empty());
+
+        // Mirror of web `repair-node.test.ts:42-47`: ids unique per
+        // kind, labels present, and every preset value already lies
+        // inside its spec (sanitize is the identity on the tables).
+        for kind in REPAIR_EFFECT_KINDS {
+            let mut ids = std::collections::BTreeSet::new();
+            for preset in rack_repair_presets(kind) {
+                assert!(ids.insert(preset.id), "{kind:?} duplicate {}", preset.id);
+                assert!(!preset.label.is_empty(), "{kind:?}.{}", preset.id);
+                assert!(!preset.params.is_empty(), "{kind:?}.{}", preset.id);
+                for (key, value) in preset.params {
+                    let spec = rack_effect_param_spec(kind, key)
+                        .unwrap_or_else(|| panic!("{kind:?}.{} has no spec for {key}", preset.id));
+                    assert_eq!(
+                        spec.sanitize(*value),
+                        *value,
+                        "{kind:?}.{} {key}={value} must survive sanitize unchanged",
+                        preset.id
+                    );
+                }
+            }
+        }
+
+        // Spot pins: one full preset per kind, transcribed from the
+        // web tables cited above.
+        let find = |kind: AudioRackEffectKind, id: &str| {
+            rack_repair_presets(kind)
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap_or_else(|| panic!("{kind:?} preset {id}"))
+        };
+        let hum50w = find(AudioRackEffectKind::DeHum, "hum50w");
+        assert_eq!(hum50w.label, "50 Hz, gentle");
+        assert_eq!(
+            hum50w.params,
+            &[
+                ("frequency", 50.0),
+                ("harmonics", 3.0),
+                ("q", 12.0),
+                ("depth", 0.8)
+            ][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::DeClick, "heavy").params,
+            &[("sensitivity", 0.8), ("maxWidth", 32.0)][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::DeClip, "soft").params,
+            &[("threshold", -3.0), ("maxRun", 48.0)][..]
+        );
+        let female = find(AudioRackEffectKind::DeEss, "female");
+        assert_eq!(female.label, "Female voice");
+        assert_eq!(
+            female.params,
+            &[
+                ("frequency", 7500.0),
+                ("bandwidthQ", 1.5),
+                ("threshold", -30.0),
+                ("ratio", 6.0)
+            ][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::DeReverb, "strong").params,
+            &[("amount", 0.85), ("rt60", 1.4), ("floor", -24.0)][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::Gate, "tight").params,
+            &[
+                ("threshold", -40.0),
+                ("range", -45.0),
+                ("attack", 0.001),
+                ("hold", 0.03),
+                ("release", 0.08)
+            ][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::BrickwallLimiter, "sfx").params,
+            &[("ceiling", -3.0), ("release", 0.1)][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::LowPass, "telephone").params,
+            &[("frequency", 3400.0), ("slope", 24.0)][..]
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::LowPass, "muffled").label,
+            "Muffled (1.2 kHz)"
+        );
+        assert_eq!(
+            find(AudioRackEffectKind::DeHum, "hum60").label,
+            "60 Hz mains (US)"
+        );
+    }
+
+    #[test]
+    fn repair_preset_apply_partial_merges_and_clamps_via_setters() {
+        // deEss presets list only frequency/bandwidthQ/threshold/ratio:
+        // attack/release/listen (and unknown entries) must survive.
+        let mut de_ess = make_effect_view(AudioRackEffectKind::DeEss, &[]);
+        let spec = |key: &str| {
+            rack_effect_param_spec(AudioRackEffectKind::DeEss, key).expect("deEss spec")
+        };
+        de_ess.set_param_f64(spec("attack"), 0.01);
+        de_ess.set_param_f64(spec("release"), 0.2);
+        assert!(de_ess.set_param_bool(spec("listen"), true));
+        de_ess
+            .params
+            .insert("custom".to_string(), serde_json::json!("keep"));
+        assert!(de_ess.repair_presets().iter().any(|preset| preset.id == "female"));
+        assert!(de_ess.apply_repair_preset_by_id("female"));
+        assert_eq!(de_ess.param_f64(spec("frequency")), 7500.0);
+        assert_eq!(de_ess.param_f64(spec("bandwidthQ")), 1.5);
+        assert_eq!(de_ess.param_f64(spec("threshold")), -30.0);
+        assert_eq!(de_ess.param_f64(spec("ratio")), 6.0);
+        assert_eq!(de_ess.param_f64(spec("attack")), 0.01, "unlisted param kept");
+        assert_eq!(de_ess.param_f64(spec("release")), 0.2, "unlisted param kept");
+        assert!(de_ess.param_bool(spec("listen")), "unlisted toggle kept");
+        assert_eq!(
+            de_ess.params.get("custom"),
+            Some(&serde_json::json!("keep")),
+            "unknown entries untouched"
+        );
+
+        // Values still pass through the sanitizing setters: a
+        // (hypothetically mis-edited) out-of-range table value clamps.
+        let mut synthetic = *de_ess
+            .repair_presets()
+            .iter()
+            .find(|preset| preset.id == "female")
+            .expect("female preset");
+        synthetic.params = &[("frequency", 999_999.0), ("ratio", 0.0)];
+        assert!(de_ess.apply_repair_preset(&synthetic));
+        assert_eq!(de_ess.param_f64(spec("frequency")), 12_000.0, "clamped to max");
+        assert_eq!(de_ess.param_f64(spec("ratio")), 1.0, "clamped to min");
+
+        // Wrong kind / unknown id / unknown kind: refused, no mutation.
+        let mut gate = make_effect_view(AudioRackEffectKind::Gate, &[]);
+        let gate_before = gate.clone();
+        assert!(!gate.apply_repair_preset_by_id("female"));
+        assert!(!gate.apply_repair_preset_by_id("nope"));
+        assert_eq!(gate, gate_before);
+        let mut unknown =
+            AudioRackEffectView::new("fx-x", "futureFx", true, BTreeMap::new());
+        assert!(unknown.repair_presets().is_empty());
+        assert!(!unknown.apply_repair_preset_by_id("female"));
+    }
+
+    #[test]
+    fn sanitize_loaded_rack_preset_caps_dedups_clamps_and_preserves() {
+        let mut rack = AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new(
+                    "dup",
+                    "compressor",
+                    true,
+                    BTreeMap::from([
+                        ("threshold".to_string(), serde_json::json!(999)),
+                        ("keyHpf".to_string(), serde_json::json!(9999)),
+                        ("keySource".to_string(), serde_json::json!("track:drums")),
+                        ("bogusKey".to_string(), serde_json::json!(1)),
+                        ("attack".to_string(), serde_json::json!("loud")),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "dup",
+                    "noiseReduction",
+                    true,
+                    BTreeMap::from([
+                        ("threshold".to_string(), serde_json::json!(-999)),
+                        ("focus".to_string(), serde_json::json!("wind")),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "dup",
+                    "noiseReduction",
+                    true,
+                    BTreeMap::from([
+                        ("threshold".to_string(), serde_json::json!(-30)),
+                        ("focus".to_string(), serde_json::json!("bogus")),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-c2",
+                    "compressor",
+                    true,
+                    BTreeMap::from([
+                        ("threshold".to_string(), serde_json::json!(-20)),
+                        ("keySource".to_string(), serde_json::json!("bogus-key")),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-g",
+                    "gain",
+                    true,
+                    BTreeMap::from([("gainDb".to_string(), serde_json::json!(99))]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-f",
+                    "futureFx",
+                    true,
+                    BTreeMap::from([
+                        ("weird".to_string(), serde_json::json!(9999)),
+                        ("label".to_string(), serde_json::json!("keep")),
+                    ]),
+                ),
+            ],
+            volume: Some(99.0),
+            pan: Some(-99.0),
+        };
+        for i in 0..8 {
+            rack.effects.push(AudioRackEffectView::new(
+                format!("pad-{i}"),
+                "gain",
+                true,
+                BTreeMap::from([("gainDb".to_string(), serde_json::json!(0))]),
+            ));
+        }
+        assert_eq!(rack.effects.len(), 14);
+        sanitize_loaded_rack_preset(&mut rack);
+
+        // Cap: first 12 slots in order.
+        assert_eq!(rack.effects.len(), MAX_RACK_EFFECTS);
+        assert_eq!(MAX_RACK_EFFECTS, 12);
+        // Dedup: first keeps its id, repeats get `-<index>` appended.
+        assert_eq!(rack.effects[0].id, "dup");
+        assert_eq!(rack.effects[1].id, "dup-1");
+        assert_eq!(rack.effects[2].id, "dup-2");
+        let unique: std::collections::BTreeSet<&str> =
+            rack.effects.iter().map(|effect| effect.id.as_str()).collect();
+        assert_eq!(unique.len(), rack.effects.len(), "ids unique after dedup");
+        // Volume/pan clamp into the web ranges.
+        assert_eq!(rack.volume, Some(4.0));
+        assert_eq!(rack.pan, Some(-1.0));
+
+        // Compressor: spec clamp, unknown key dropped, non-numeric
+        // dropped without backfill, valid keySource preserved (the
+        // string sanitize_rack_params would have dropped).
+        let comp = &rack.effects[0];
+        assert_eq!(comp.params.get("threshold"), Some(&serde_json::json!(0)));
+        assert_eq!(comp.params.get("keyHpf"), Some(&serde_json::json!(2000)));
+        assert_eq!(
+            comp.params.get("keySource"),
+            Some(&serde_json::json!("track:drums"))
+        );
+        assert!(!comp.params.contains_key("bogusKey"), "unknown key dropped");
+        assert!(!comp.params.contains_key("attack"), "non-numeric dropped, no backfill");
+        // Valid focus preserved; invalid focus dropped.
+        assert_eq!(
+            rack.effects[1].params.get("focus"),
+            Some(&serde_json::json!("wind"))
+        );
+        assert_eq!(
+            rack.effects[1].params.get("threshold"),
+            Some(&serde_json::json!(-60))
+        );
+        assert!(
+            !rack.effects[2].params.contains_key("focus"),
+            "invalid focus dropped"
+        );
+        // Invalid keySource dropped.
+        assert!(!rack.effects[3].params.contains_key("keySource"));
+        // Sparse known-kind params are not backfilled with defaults.
+        assert_eq!(rack.effects[4].params.len(), 1);
+        assert_eq!(
+            rack.effects[4].params.get("gainDb"),
+            Some(&serde_json::json!(24))
+        );
+        // Unknown kind: params verbatim, out-of-range value and all.
+        assert_eq!(
+            rack.effects[5].params,
+            BTreeMap::from([
+                ("weird".to_string(), serde_json::json!(9999)),
+                ("label".to_string(), serde_json::json!("keep")),
+            ])
+        );
+
+        // Non-finite volume/pan become None.
+        let mut non_finite = AudioRackView {
+            effects: Vec::new(),
+            volume: Some(f64::NAN),
+            pan: Some(f64::INFINITY),
+        };
+        sanitize_loaded_rack_preset(&mut non_finite);
+        assert_eq!(non_finite.volume, None);
+        assert_eq!(non_finite.pan, None);
+    }
+
+    #[test]
+    fn rack_preset_load_sanitizes_dirty_file_entry() {
+        let dir = rack_preset_temp_dir("load-sanitize");
+        let path = dir.join("audio-rack-presets.json");
+        let mut dirty = two_effect_preset_rack();
+        dirty.volume = Some(99.0);
+        dirty.pan = Some(-99.0);
+        dirty.effects[0]
+            .params
+            .insert("lowGain".to_string(), serde_json::json!(999));
+        dirty.effects[0]
+            .params
+            .insert("bogusKey".to_string(), serde_json::json!(1));
+        dirty.effects[1].id = dirty.effects[0].id.clone();
+        dirty.effects[1]
+            .params
+            .insert("threshold".to_string(), serde_json::json!(-999));
+        dirty.effects[1].params.insert(
+            "keySource".to_string(),
+            serde_json::json!("bus:music"),
+        );
+        while dirty.effects.len() < 14 {
+            let added = make_effect_view(AudioRackEffectKind::Gain, &dirty.effects);
+            dirty.effects.push(added);
+        }
+        // Save writes the dirty rack verbatim; load must harden it.
+        save_rack_preset(&path, "Dirty", &dirty).expect("save dirty preset");
+        let loaded = load_rack_preset(&path, "Dirty")
+            .expect("load dirty preset")
+            .expect("preset present");
+        assert_eq!(loaded.rack.effects.len(), MAX_RACK_EFFECTS);
+        assert_eq!(loaded.rack.volume, Some(4.0));
+        assert_eq!(loaded.rack.pan, Some(-1.0));
+        let ids: std::collections::BTreeSet<&str> =
+            loaded.rack.effects.iter().map(|effect| effect.id.as_str()).collect();
+        assert_eq!(ids.len(), loaded.rack.effects.len(), "duplicate ids deduped");
+        assert_eq!(
+            loaded.rack.effects[0].params.get("lowGain"),
+            Some(&serde_json::json!(24))
+        );
+        assert!(!loaded.rack.effects[0].params.contains_key("bogusKey"));
+        assert_eq!(
+            loaded.rack.effects[1].params.get("threshold"),
+            Some(&serde_json::json!(-60))
+        );
+        assert_eq!(
+            loaded.rack.effects[1].params.get("keySource"),
+            Some(&serde_json::json!("bus:music")),
+            "keySource survives load (not sanitize_rack_params)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_render_repair_preset_picker_no_click_mutates_nothing() {
+        // Picker render smoke (headless, the existing panel pattern):
+        // enabled repair rows show the picker; a bypassed row hides
+        // it with the rest of the editors. No click, no mutation.
+        let mut rack = AudioRackView::default();
+        for kind in [
+            AudioRackEffectKind::DeEss,
+            AudioRackEffectKind::Gate,
+            AudioRackEffectKind::DeHum,
+        ] {
+            assert!(rack.add_effect(kind).is_some(), "{kind:?}");
+        }
+        assert!(rack.set_effect_enabled(2, false), "deHum row bypassed");
+        let bypassed = rack.effects[2].clone();
+        let mut state = AudioRackPanelState::new(rack);
+        let before = state.clone();
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_audio_rack_panel(ui, &mut state);
+                });
+            });
+        }
+        assert_eq!(state, before, "no-click render must not mutate state");
+
+        // Direct row render of the bypassed slot: still no mutation
+        // (the picker lives in the enabled-only params expansion).
+        let mut bypassed_mut = bypassed.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_rack_effect_row(ui, &mut bypassed_mut);
+            });
+        });
+        assert_eq!(bypassed_mut, bypassed);
+    }
+
+    #[test]
+    fn panel_multi_clip_mode_defaults_off_and_gates_preset_section_render() {
+        assert_eq!(
+            MULTI_CLIP_PRESETS_REASON,
+            "Chain presets unavailable in multi-clip mode (edits are not saved)"
+        );
+        let mut state = AudioRackPanelState::from_model(&model_rack());
+        assert!(!state.multi_clip_mode, "single-clip default");
+        assert!(!state.is_multi_clip_mode());
+        state.set_multi_clip_mode(true);
+        assert!(state.multi_clip_mode && state.is_multi_clip_mode());
+        state.preset_names = vec!["My Rack".to_string()];
+        let before = state.clone();
+
+        // Headless render with the gate on: no panic, no mutation
+        // (the section renders only the reason label — see
+        // render_audio_rack_panel).
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_rack_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(state, before, "gated no-click render must not mutate state");
     }
 
     #[test]

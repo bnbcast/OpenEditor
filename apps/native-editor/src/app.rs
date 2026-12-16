@@ -9359,6 +9359,23 @@ pub(crate) fn preview_crop_for_clip(
     }
 }
 
+/// Caption cues the preview pane paints (T3045, the app feed for
+/// the T3040 paint-only rasterizer in `preview.rs`):
+/// `project_file.project.timeline.subtitles` cloned verbatim, or
+/// empty when there is no typed project. Feeding empty is the
+/// clear path: the pane preserves fed cues across source
+/// load/clear (T3040 caller-owned), so only an empty feed removes
+/// a previous project's cues. Hidden cues are KEPT here — the
+/// pane skips them at paint time (T2983 burn-in parity), so
+/// filtering in the app would duplicate that rule. Pure; no I/O.
+pub(crate) fn preview_captions_for_project(
+    project_file: Option<&model::ProjectFile>,
+) -> Vec<model::Subtitle> {
+    project_file
+        .map(|file| file.project.timeline.subtitles.clone())
+        .unwrap_or_default()
+}
+
 /// Preview grab quality (T2302, T2291 quality seam): the header
 /// dropdown's rendition for the pane's frame grabs. Applied app-side
 /// at load time only — `load_preview_for_selection` /
@@ -38538,6 +38555,24 @@ impl NativeEditorApp {
                 .and_then(|props| props.planar.as_ref())
                 .map(|planar| planar.anchor_fractions()),
         );
+        // T3045: feed the timeline caption cues (the T3040
+        // paint-only caption overlay; `set_captions` beside the
+        // planar feed above, as `preview.rs` documents for this
+        // app follow-up). Every frame `central_preview_ui` runs,
+        // matching the planar / `set_effects` / `set_masks` feeds
+        // in this block: one `Vec<Subtitle>` clone per repaint —
+        // repaints happen only on interaction / playback / pump
+        // frames, and the neighbouring masks/warp/effects feeds
+        // already rebuild per frame. No typed project feeds
+        // empty, clearing cues the pane otherwise preserves
+        // across load/clear (T3040 caller-owned). Paint-only: no
+        // grab/pump invalidation — the pane filters the active
+        // window and hidden cues at paint, egui repaints on cue
+        // edits, and the pump/grab paths request repaints while
+        // playing, so the next paint reads the fed cues.
+        self.preview.set_captions(preview_captions_for_project(
+            self.project_file.as_ref(),
+        ));
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):
@@ -57010,6 +57045,89 @@ mod tests {
         assert_eq!(
             app.preview.guides_state(),
             &GuidesState::thirds_and_center()
+        );
+    }
+
+    #[test]
+    fn preview_captions_feed_table_and_central_preview_mirror() {
+        // T3045 pure feed table: no project / no stored cues ->
+        // empty (the clear feed); stored cues clone verbatim,
+        // hidden cues included (the pane filters at paint).
+        assert_eq!(
+            preview_captions_for_project(None),
+            Vec::<model::Subtitle>::new()
+        );
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::horizontal());
+        let mut file = minimal_project_file(&state);
+        assert_eq!(
+            preview_captions_for_project(Some(&file)),
+            Vec::<model::Subtitle>::new(),
+            "no subtitles stored"
+        );
+        let visible = inspector_subtitle_cue_fixture_subtitle();
+        let mut hidden = visible.clone();
+        hidden.id = "sub-hidden".to_string();
+        hidden.hidden = Some(true);
+        file.project.timeline.subtitles.push(visible.clone());
+        file.project.timeline.subtitles.push(hidden.clone());
+        let fed = preview_captions_for_project(Some(&file));
+        assert_eq!(fed, vec![visible, hidden], "verbatim clone, hidden kept");
+        // Clone, not a view: later model edits do not reach `fed`.
+        file.project.timeline.subtitles.clear();
+        assert_eq!(fed.len(), 2);
+
+        // Headless feed through `central_preview_ui` (the
+        // guides-test harness above): the pane mirrors the model
+        // cues over a stale pre-feed, a model edit mirrors on the
+        // next frame with no invalidation call (paint-only), and
+        // dropping the project feeds empty.
+        fn run_central_preview_frame(app: &mut NativeEditorApp) {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.central_preview_ui(ctx),
+            );
+        }
+        let mut app = app_with_inspector_subtitle_cue_clip(true);
+        let mut stale = inspector_subtitle_cue_fixture_subtitle();
+        stale.id = "stale".to_string();
+        stale.text = "Stale".to_string();
+        app.preview.set_captions(vec![stale]);
+        run_central_preview_frame(&mut app);
+        let modelled = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .clone();
+        assert_eq!(modelled.len(), 1);
+        assert_eq!(app.preview.captions_state(), modelled.as_slice());
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles[0]
+            .text = "Edited".to_string();
+        run_central_preview_frame(&mut app);
+        assert_eq!(app.preview.captions_state().len(), 1);
+        assert_eq!(app.preview.captions_state()[0].text, "Edited");
+
+        app.project_file = None;
+        run_central_preview_frame(&mut app);
+        assert!(
+            app.preview.captions_state().is_empty(),
+            "no project feeds empty and clears preserved cues"
         );
     }
 
