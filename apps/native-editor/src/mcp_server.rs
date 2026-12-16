@@ -3406,10 +3406,11 @@ fn handle_rpc_message(
 /// Reader/writer/flush I/O errors are propagated. This function does
 /// not spawn a thread or touch the process's real stdin/stdout;
 /// follow-up app wiring (not part of this change) is expected to spawn
-/// a thread feeding it `io::stdin().lock()` / `io::stdout().lock()`,
-/// and will likely want per-request `Arc<Mutex<NativeMcpState>>`
-/// snapshots plus a live pending sink (as `handle_connection` does) if
-/// stdio mutating tools are to queue rather than only report.
+/// a thread feeding it `io::stdin().lock()` / `io::stdout().lock()`.
+/// (In `StdioProxy` mode mutating tools queue on the GUI host via
+/// the forwarded call; a per-request `Arc<Mutex<NativeMcpState>>`
+/// snapshot plus a live pending sink, as `handle_connection` uses,
+/// would only be needed for same-process Local queueing.)
 ///
 /// Returns the number of non-empty lines processed.
 pub fn run_stdio_reader<R: BufRead, W: Write>(

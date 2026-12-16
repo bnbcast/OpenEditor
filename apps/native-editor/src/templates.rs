@@ -35,7 +35,13 @@
 //! `from_color`/`to_color` stops below are that gradient converted to
 //! RGB (e.g. YouTube Intro: hsl(8) -> hsl(113)). Initials follow the
 //! same file's `initialsFor`: first letters of the first two
-//! alphanumeric words of the name, uppercased.
+//! alphanumeric words of the name, uppercased. The gradient is
+//! painted inside the largest rect with the template's own aspect
+//! ([`TemplateSpec::dimensions`]) that fits the card's thumbnail
+//! slot (T2958, T2903 audit S3; see [`template_thumb_aspect_rect`]),
+//! so vertical templates paint tall thumbs and the quote card a
+//! square one instead of every thumb stretching to the slot's
+//! 16:9; the diagonal band angle is unchanged.
 //!
 //! Wire-up: hold a [`TemplatesState`], call [`show_templates_gallery`]
 //! (or [`show_templates_gallery_panel`]) each frame inside any panel,
@@ -2597,6 +2603,73 @@ fn clip_diagonal(polygon: Vec<Pos2>, origin: Pos2, limit: f32, keep_below: bool)
     clipped
 }
 
+/// Aspect ratio (width / height) a template thumbnail falls back
+/// to when the template dimensions are degenerate (see
+/// [`template_thumb_aspect_rect`]): the gallery slot's own 16:9,
+/// i.e. the pre-T2958 always-wide thumbnail shape.
+pub const TEMPLATE_THUMB_FALLBACK_ASPECT: f32 = 16.0 / 9.0;
+
+/// The rect a template thumbnail paints for a
+/// `template_width` x `template_height` template inside `slot`
+/// (T2958, T2903 audit S3): the largest rect with the template's
+/// own proportions that fits `slot`, centred in it. Pure geometry
+/// (no layout reads), so the fit is unit-testable without a
+/// render. Mirrors `welcome::preset_card_aspect_rect` (the welcome
+/// preset cards' shape fit) with one deliberate difference:
+/// degenerate template dimensions (zero or negative in either
+/// axis) fall back to 16:9 ([`TEMPLATE_THUMB_FALLBACK_ASPECT`])
+/// instead of collapsing to nothing, so a custom spec with broken
+/// dimensions still paints a recognisable wide thumb. A
+/// degenerate slot (non-positive or non-finite width/height)
+/// instead yields a zero-size rect at the slot centre — painting
+/// it draws nothing, never a panic, like
+/// [`paint_diagonal_gradient`]'s own degenerate-rect guard.
+pub fn template_thumb_aspect_rect(
+    template_width: i64,
+    template_height: i64,
+    slot: Rect,
+) -> Rect {
+    if !slot.width().is_finite()
+        || !slot.height().is_finite()
+        || slot.width() <= 0.0
+        || slot.height() <= 0.0
+    {
+        return Rect::from_center_size(slot.center(), Vec2::ZERO);
+    }
+    let ratio = if template_width > 0 && template_height > 0 {
+        template_width as f32 / template_height as f32
+    } else {
+        TEMPLATE_THUMB_FALLBACK_ASPECT
+    };
+    let size = if slot.width() / slot.height() > ratio {
+        Vec2::new(slot.height() * ratio, slot.height())
+    } else {
+        Vec2::new(slot.width(), slot.width() / ratio)
+    };
+    Rect::from_center_size(slot.center(), size)
+}
+
+/// [`template_thumb_aspect_rect`] for a template spec: the spec's
+/// own [`TemplateSpec::dimensions`] fitted into `slot`.
+pub fn template_thumb_rect(spec: &TemplateSpec, slot: Rect) -> Rect {
+    let (width, height) = spec.dimensions();
+    template_thumb_aspect_rect(width, height, slot)
+}
+
+/// Paint `spec`'s diagonal gradient thumbnail inside `slot`: the
+/// gradient bands (see [`paint_diagonal_gradient`]) fill
+/// [`template_thumb_rect`], the largest rect with the template's
+/// aspect that fits the slot, centred in it (T2958). The slot
+/// itself is not painted — for a vertical template the pillarbox
+/// margins at the slot's sides stay transparent. Returns the
+/// painted rect so callers can centre overlay text (the gallery
+/// card's initials) on the gradient rather than the slot.
+pub fn paint_template_thumbnail(painter: &Painter, spec: &TemplateSpec, slot: Rect) -> Rect {
+    let rect = template_thumb_rect(spec, slot);
+    paint_diagonal_gradient(painter, rect, spec.from_color, spec.to_color);
+    rect
+}
+
 /// Paint a diagonal (`from_color` top-left -> `to_color` bottom-right)
 /// gradient over `rect` as a few dozen clipped convex bands, each a
 /// solid interpolated colour. Degenerate rects paint nothing.
@@ -2654,9 +2727,13 @@ pub fn gallery_empty_search_label(query: &str) -> Option<String> {
 /// pill row (All/TikTok/Instagram/YouTube/General with template
 /// counts from the data), and a grid of cards under the active pill.
 ///
-/// Each card paints the template's diagonal gradient thumbnail with
-/// its initials, then shows the name and duration/editable/category
-/// badges plus up to two tag badges (web `TemplateCard` style).
+/// Each card paints the template's diagonal gradient thumbnail —
+/// inside the largest rect with the template's own aspect that
+/// fits the fixed 16:9 thumbnail slot (see
+/// [`paint_template_thumbnail`], T2958), so vertical templates
+/// paint tall thumbs — with its initials, then shows the name and
+/// duration/editable/category badges plus up to two tag badges
+/// (web `TemplateCard` style).
 /// Clicking anywhere on a card (its thumbnail, name, badges or
 /// "Use template" button) returns [`TemplatesAction::UseTemplate`]
 /// with the template id; otherwise [`TemplatesAction::None`]. Pill clicks
@@ -2810,21 +2887,25 @@ fn show_templates_gallery_inner(
                                     Sense::click(),
                                 );
                                 let painter = ui.painter();
-                                paint_diagonal_gradient(
-                                    painter,
-                                    rect,
-                                    template.from_color,
-                                    template.to_color,
-                                );
+                                // T2958 (T2903 S3): paint the gradient in
+                                // the template-aspect rect fitted into
+                                // the fixed 16:9 slot, not stretched over
+                                // the whole slot — vertical templates get
+                                // a tall thumb, the quote card a square
+                                // one. The slot allocation (and its click
+                                // response) is unchanged, so layout and
+                                // whole-card clicking behave as before.
+                                let thumb_rect =
+                                    paint_template_thumbnail(painter, template, rect);
                                 painter.text(
-                                    rect.center() + Vec2::new(1.5, 1.5),
+                                    thumb_rect.center() + Vec2::new(1.5, 1.5),
                                     Align2::CENTER_CENTER,
                                     template.initials,
                                     FontId::proportional(28.0),
                                     Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                                 );
                                 painter.text(
-                                    rect.center(),
+                                    thumb_rect.center(),
                                     Align2::CENTER_CENTER,
                                     template.initials,
                                     FontId::proportional(28.0),
@@ -4530,6 +4611,121 @@ mod tests {
         assert!(clip_diagonal(Vec::new(), origin, 10.0, true).is_empty());
     }
 
+    #[test]
+    fn template_thumb_aspect_rect_fits_slot_preserving_aspect() {
+        // T2958 (T2903 S3): (template_w, template_h, slot_size,
+        // expected_size). The fit is the largest rect with the
+        // template's proportions inside the slot, centred in it;
+        // degenerate template dims fall back to 16:9.
+        let cases: [(i64, i64, [f32; 2], [f32; 2]); 12] = [
+            // Square slot, height-limited (vertical) / width-limited.
+            (1080, 1920, [200.0, 200.0], [112.5, 200.0]),
+            (1920, 1080, [200.0, 200.0], [200.0, 112.5]),
+            (1080, 1080, [200.0, 200.0], [200.0, 200.0]),
+            // Degenerate dims -> the 16:9 fallback, never empty.
+            (0, 1080, [200.0, 200.0], [200.0, 112.5]),
+            (1080, 0, [200.0, 200.0], [200.0, 112.5]),
+            (0, 0, [200.0, 200.0], [200.0, 112.5]),
+            (-1920, 1080, [200.0, 200.0], [200.0, 112.5]),
+            (1920, -1080, [200.0, 200.0], [200.0, 112.5]),
+            // Tall slot, width-limited for every aspect.
+            (1080, 1920, [100.0, 400.0], [100.0, 177.77778]),
+            (1920, 1080, [100.0, 400.0], [100.0, 56.25]),
+            (1080, 1080, [100.0, 400.0], [100.0, 100.0]),
+            (0, 0, [100.0, 400.0], [100.0, 56.25]),
+        ];
+        for (template_w, template_h, slot_size, expected_size) in cases {
+            let slot = Rect::from_min_size(
+                Pos2::new(10.0, 20.0),
+                Vec2::new(slot_size[0], slot_size[1]),
+            );
+            let rect = template_thumb_aspect_rect(template_w, template_h, slot);
+            let label = format!(
+                "{template_w}x{template_h} in {}x{} slot",
+                slot_size[0], slot_size[1]
+            );
+            assert!(
+                (rect.width() - expected_size[0]).abs() < 0.001,
+                "{label}: width {} != {}",
+                rect.width(),
+                expected_size[0]
+            );
+            assert!(
+                (rect.height() - expected_size[1]).abs() < 0.001,
+                "{label}: height {} != {}",
+                rect.height(),
+                expected_size[1]
+            );
+            // Centred in the slot and fully contained by it
+            // (epsilon: 16:9 / 9:16 ratios are not exact in f32).
+            assert!(
+                (rect.center().x - slot.center().x).abs() < 0.001
+                    && (rect.center().y - slot.center().y).abs() < 0.001,
+                "{label}"
+            );
+            assert!(rect.min.x >= slot.min.x - 0.001, "{label}");
+            assert!(rect.min.y >= slot.min.y - 0.001, "{label}");
+            assert!(rect.max.x <= slot.max.x + 0.001, "{label}");
+            assert!(rect.max.y <= slot.max.y + 0.001, "{label}");
+        }
+
+        // A degenerate slot yields a zero-size rect at its centre
+        // (painting it draws nothing), for any template dims.
+        for slot_size in [[0.0, 100.0], [100.0, 0.0], [0.0, 0.0], [-50.0, 100.0]] {
+            let slot = Rect::from_min_size(
+                Pos2::new(10.0, 20.0),
+                Vec2::new(slot_size[0], slot_size[1]),
+            );
+            let rect = template_thumb_aspect_rect(1080, 1920, slot);
+            assert_eq!(rect.size(), Vec2::ZERO, "slot {slot_size:?}");
+            assert_eq!(rect.center(), slot.center(), "slot {slot_size:?}");
+        }
+    }
+
+    #[test]
+    fn template_thumb_rect_uses_each_builtins_aspect() {
+        // T2958: the spec wrapper fits the spec's own dimensions, so
+        // in a square slot vertical builtins paint tall, landscape
+        // ones wide and the quote card square — the pre-T2958
+        // always-16:9 stretch is gone.
+        let slot = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(200.0, 200.0));
+        let wide = [
+            "builtin-youtube-intro",
+            "builtin-lower-third",
+            "builtin-slideshow",
+        ];
+        let tall = [
+            "builtin-tiktok-promo",
+            "builtin-instagram-reel",
+            "builtin-youtube-shorts",
+            "builtin-product-promo",
+            "builtin-countdown",
+        ];
+        for id in wide {
+            let rect = template_thumb_rect(spec(id), slot);
+            assert!(rect.width() > rect.height(), "{id} should paint wide");
+            assert!(
+                (rect.width() / rect.height() - 16.0 / 9.0).abs() < 0.001,
+                "{id}"
+            );
+            let (w, h) = spec(id).dimensions();
+            assert_eq!(rect, template_thumb_aspect_rect(w, h, slot), "{id}");
+        }
+        for id in tall {
+            let rect = template_thumb_rect(spec(id), slot);
+            assert!(rect.height() > rect.width(), "{id} should paint tall");
+            assert!(
+                (rect.width() / rect.height() - 9.0 / 16.0).abs() < 0.001,
+                "{id}"
+            );
+            let (w, h) = spec(id).dimensions();
+            assert_eq!(rect, template_thumb_aspect_rect(w, h, slot), "{id}");
+        }
+        let square = template_thumb_rect(spec("builtin-quote-card"), slot);
+        assert_eq!(square.width(), square.height());
+        assert_eq!(square.size(), slot.size());
+    }
+
     // -- formatting --------------------------------------------------------------
 
     #[test]
@@ -5006,6 +5202,64 @@ mod tests {
                 "available={available_width}, columns={columns}, card_width={card_width}, gap={gap}"
             );
         }
+    }
+
+    #[test]
+    fn template_thumbnail_render_smoke_paints_aspect_rects_and_gallery() {
+        // T2958 headless smoke: painting a thumbnail for a vertical,
+        // a landscape and the square builtin into the gallery's
+        // 16:9 slot returns tall / full-slot / square rects
+        // respectively, and a full gallery frame (All pill, so every
+        // builtin's thumb paints through the new painter) runs
+        // without clicking anything.
+        let ctx = egui::Context::default();
+        let slot = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(320.0, 180.0));
+        let mut tall = Vec2::ZERO;
+        let mut wide = Vec2::ZERO;
+        let mut square = Vec2::ZERO;
+        let mut gallery = TemplatesGalleryState::new();
+
+        // Sentinel proves the frame actually assigned the action.
+        let mut action = TemplatesAction::UseTemplate("builtin-sentinel");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tall = paint_template_thumbnail(
+                    ui.painter(),
+                    spec("builtin-tiktok-promo"),
+                    slot,
+                )
+                .size();
+                wide = paint_template_thumbnail(
+                    ui.painter(),
+                    spec("builtin-youtube-intro"),
+                    slot,
+                )
+                .size();
+                square = paint_template_thumbnail(
+                    ui.painter(),
+                    spec("builtin-quote-card"),
+                    slot,
+                )
+                .size();
+                action = show_templates_gallery_stateful(ui, &mut gallery);
+            });
+        });
+
+        // 9:16 in a 16:9 slot: height-limited, centred pillarbox.
+        assert!((tall.x - 101.25).abs() < 0.001, "tall thumb {tall:?}");
+        assert!((tall.y - 180.0).abs() < 0.001, "tall thumb {tall:?}");
+        // 16:9 fills the slot, as before T2958 (epsilon: the ratio
+        // is not exact in f32).
+        assert!(
+            (wide.x - 320.0).abs() < 0.001 && (wide.y - 180.0).abs() < 0.001,
+            "wide thumb {wide:?}"
+        );
+        // 1:1 fills the slot height, square.
+        assert_eq!(square, Vec2::new(180.0, 180.0));
+
+        assert_eq!(action, TemplatesAction::None);
+        assert_eq!(gallery.query, "");
+        assert_eq!(gallery.state.filter, TemplateCategory::All);
     }
 
     #[test]

@@ -1984,7 +1984,11 @@ fn split_edit_direction_for_chord(
 /// 7, markers) extends it further with plain `M` add-marker-at-
 /// playhead (web `tools.addMarker`) and `Shift+ArrowUp`/
 /// `Shift+ArrowDown` previous/next-marker jumps (web
-/// `tools.prevMarker`/`tools.nextMarker`).
+/// `tools.prevMarker`/`tools.nextMarker`). T2957 (T2888 audit rows
+/// `shift+i`/`shift+o`/`alt+x`) adds the exact-Shift go-to marks
+/// (`playback.goToIn`/`playback.goToOut`, web `goToMark` in
+/// `edit-point-commands.ts:144-152`) and the exact-Alt clear
+/// (`playback.clearInOut`, web `clearInOut` ibid `:155-158`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -1995,6 +1999,15 @@ enum PlayheadKeyAction {
     MarkLoopIn,
     /// `O`: mark the loop out point at the playhead.
     MarkLoopOut,
+    /// `Shift+I`: seek to the loop in point and stop (web
+    /// `playback.goToIn`, T2957).
+    GoToLoopIn,
+    /// `Shift+O`: seek to the loop out point and stop (web
+    /// `playback.goToOut`, T2957).
+    GoToLoopOut,
+    /// `Alt+X`: clear both loop-range endpoints (web
+    /// `playback.clearInOut`, T2957).
+    ClearLoopRange,
     /// `Q`: ripple-trim the target clip(s)' start to the playhead
     /// (web `editing.trimStart`, T2915).
     RippleTrimStartToPlayhead,
@@ -2021,12 +2034,11 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// Exact-plain-modifier rule (the `poll_split_edit_key` /
 /// `poll_multicam_angle_key` precedent): no Shift/Alt/Ctrl/Cmd at
 /// all, so `Ctrl/Cmd+O` stays the app-level Open chord
-/// ([`app_shortcut_for`]), `Shift+I`/`Shift+O` (web go-to-in/out)
-/// stay unclassified, and plain `J`/`K`/`L` stay transport shuttle.
-/// The T2915 `Q`/`W` ripple trims follow the same rule: modified
-/// `Q`/`W` (e.g. `Ctrl+Q`, `Shift+W`) never classify. No native
-/// handler binds plain `Q`/`W` (transport reserves only `J`/`K`/`L`
-/// shuttle), so nothing is shadowed.
+/// ([`app_shortcut_for`]) and plain `J`/`K`/`L` stay transport
+/// shuttle. The T2915 `Q`/`W` ripple trims follow the same rule:
+/// modified `Q`/`W` (e.g. `Ctrl+Q`, `Shift+W`) never classify. No
+/// native handler binds plain `Q`/`W` (transport reserves only
+/// `J`/`K`/`L` shuttle), so nothing is shadowed.
 ///
 /// T2948 adds the one exact-Shift exception: `Shift+ArrowUp`/
 /// `Shift+ArrowDown` (web prev/next marker) classify only with
@@ -2037,6 +2049,20 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// here). No native handler binds plain `M` or the Shift+arrows
 /// (transport reserves only `Shift+Left`/`Shift+Right` ±1s seeks),
 /// so nothing is shadowed.
+///
+/// T2957 adds two more exact-modifier exceptions. `Shift+I`/
+/// `Shift+O` (web `playback.goToIn`/`goToOut`) classify only with
+/// Shift alone — the same `exact_shift_only` gate as the T2948
+/// arrows — so `Ctrl/Cmd+O` stays Open and `Ctrl/Cmd+I` stays
+/// Import ([`app_shortcut_for`] requires a command modifier and
+/// rejects Shift for both, keeping all four chords disjoint).
+/// `Alt+X` (web `playback.clearInOut`) classifies only with Alt
+/// alone — no Shift/Ctrl/Cmd alongside — so `Ctrl/Cmd+X` stays Cut
+/// ([`app_shortcut_for`] requires a command and rejects Alt) and
+/// plain `X` (web mark-clip) stays unclassified here. No native
+/// handler binds `Alt+X` (transport's Alt layer is the brackets
+/// [`transport::loop_nudge_key`] and the split-edit `J`/`L`), so
+/// nothing is shadowed.
 ///
 /// `text_field_focused` is the text-edit guard: while a text field
 /// wants the keyboard the press is ordinary field input (arrow
@@ -2058,7 +2084,12 @@ fn playhead_key_action_for(
         && !modifiers.command
         && !modifiers.mac_cmd
         && !modifiers.alt;
-    if !exact_plain && !exact_shift_only {
+    let exact_alt_only = modifiers.alt
+        && !modifiers.shift
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd;
+    if !exact_plain && !exact_shift_only && !exact_alt_only {
         return None;
     }
     match key {
@@ -2069,7 +2100,10 @@ fn playhead_key_action_for(
         egui::Key::ArrowDown if exact_plain => Some(PlayheadKeyAction::SeekForward5Sec),
         egui::Key::ArrowDown if exact_shift_only => Some(PlayheadKeyAction::JumpToNextMarker),
         egui::Key::I if exact_plain => Some(PlayheadKeyAction::MarkLoopIn),
+        egui::Key::I if exact_shift_only => Some(PlayheadKeyAction::GoToLoopIn),
         egui::Key::O if exact_plain => Some(PlayheadKeyAction::MarkLoopOut),
+        egui::Key::O if exact_shift_only => Some(PlayheadKeyAction::GoToLoopOut),
+        egui::Key::X if exact_alt_only => Some(PlayheadKeyAction::ClearLoopRange),
         egui::Key::Q if exact_plain => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
         egui::Key::W if exact_plain => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
         egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
@@ -34371,6 +34405,25 @@ impl NativeEditorApp {
     /// — like the plain vertical arrows they yield to a focused
     /// non-timeline widget, and no other native handler binds
     /// plain `M` or `Shift+Up`/`Shift+Down`.
+    ///
+    /// T2957: exact-`Shift` `I`/`O` seek to the stored loop in/out
+    /// endpoint and stop, like the marker jumps (a successful seek
+    /// sets no status; an unset — or non-finite/negative, only
+    /// reachable by direct field writes — endpoint is a silent
+    /// no-op with playback untouched, mirroring
+    /// `TransportState::loop_range`'s endpoint validation). The
+    /// native endpoints are independent `Option`s (plain `I`/`O`
+    /// mark them separately), so each go-to reads only its own
+    /// endpoint — unlike web's `getMarkedRange`
+    /// (`premiere-edit-commands.ts:213-218`), which requires a
+    /// complete range because its loop points are plain numbers.
+    /// Exact-`Alt` `X` clears both endpoints via
+    /// `TransportState::clear_loop_range` (previously unwired;
+    /// `loop_enabled`, the playhead and playback untouched, like
+    /// web `clearInOut`) and names it on `status_line`. Like the
+    /// other letters these fire regardless of non-text focus; only
+    /// the classifier's text-edit guard and this poll's
+    /// editor-screen gate stop them.
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -34393,9 +34446,10 @@ impl NativeEditorApp {
             return;
         };
         // Arrows yield to a focused non-timeline widget (see doc);
-        // the I/O/Q/W/M letters fire regardless of non-text focus,
-        // like transport's J/K/L. T2948's Shift+arrows marker jumps
-        // yield with the plain arrows.
+        // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X) fire
+        // regardless of non-text focus, like transport's J/K/L.
+        // T2948's Shift+arrows marker jumps yield with the plain
+        // arrows.
         if matches!(
             action,
             PlayheadKeyAction::SeekBack5Sec
@@ -34436,6 +34490,30 @@ impl NativeEditorApp {
                         .unwrap_or(self.transport.playhead_sec);
                     self.status_line = format!("Loop out marked at {marked:.2}s");
                 }
+            }
+            PlayheadKeyAction::GoToLoopIn => {
+                if let Some(inn) = self
+                    .transport
+                    .loop_in_sec
+                    .filter(|sec| sec.is_finite() && *sec >= 0.0)
+                {
+                    self.transport.seek(inn);
+                    self.transport.stop();
+                }
+            }
+            PlayheadKeyAction::GoToLoopOut => {
+                if let Some(out) = self
+                    .transport
+                    .loop_out_sec
+                    .filter(|sec| sec.is_finite() && *sec >= 0.0)
+                {
+                    self.transport.seek(out);
+                    self.transport.stop();
+                }
+            }
+            PlayheadKeyAction::ClearLoopRange => {
+                self.transport.clear_loop_range();
+                self.status_line = "Loop range cleared".to_string();
             }
             PlayheadKeyAction::RippleTrimStartToPlayhead => {
                 self.apply_ripple_trim_to_playhead(true);
@@ -61814,13 +61892,16 @@ mod tests {
     #[test]
     fn playhead_key_classifier_table_incl_text_guard() {
         // T2902 classifier table: exact-plain Up/Down/I/O classify;
-        // the text-field guard blocks every row; any modifier
-        // (Ctrl/Cmd+O = Open, Shift+I/O) and neighbouring chords
-        // (J shuttle, Escape help-close, `?` help-open) never
-        // classify here. T2948 rows: plain M classifies (modified
-        // M never does), and Shift+Up/Down classify ONLY as the
-        // exact-shift marker jumps — any Shift+Ctrl/Cmd/Alt arrow
-        // combination never classifies.
+        // the text-field guard blocks every row; other modifiers
+        // (Ctrl/Cmd+O = Open) and neighbouring chords (J shuttle,
+        // Escape help-close, `?` help-open) never classify here.
+        // T2948 rows: plain M classifies (modified M never does),
+        // and Shift+Up/Down classify ONLY as the exact-shift
+        // marker jumps — any Shift+Ctrl/Cmd/Alt arrow combination
+        // never classifies. T2957 rows: Shift+I/O classify ONLY as
+        // the exact-shift go-to marks and Alt+X ONLY as the
+        // exact-alt clear — every other modifier combination of
+        // I/O/X never classifies here.
         use egui::Modifiers;
 
         let ctrl = Modifiers {
@@ -61852,6 +61933,16 @@ mod tests {
         let shift_alt = Modifiers {
             shift: true,
             alt: true,
+            ..Modifiers::NONE
+        };
+        let alt_ctrl = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_command = Modifiers {
+            alt: true,
+            command: true,
             ..Modifiers::NONE
         };
 
@@ -61892,8 +61983,23 @@ mod tests {
             (egui::Key::I, ctrl),
             (egui::Key::I, alt),
             (egui::Key::O, alt),
-            (egui::Key::I, shift),
-            (egui::Key::O, shift),
+            // T2957: Shift+I/O classify only exact-shift (see the
+            // positive rows below); any extra modifier refuses.
+            (egui::Key::I, shift_ctrl),
+            (egui::Key::I, shift_command),
+            (egui::Key::I, shift_alt),
+            (egui::Key::O, shift_ctrl),
+            (egui::Key::O, shift_alt),
+            // T2957: Alt+X classify only exact-alt (see below);
+            // plain X (web mark-clip) and every other X form —
+            // incl. Ctrl/Cmd+X = Cut's chords — never classify here.
+            (egui::Key::X, Modifiers::NONE),
+            (egui::Key::X, shift),
+            (egui::Key::X, ctrl),
+            (egui::Key::X, command),
+            (egui::Key::X, shift_alt),
+            (egui::Key::X, alt_ctrl),
+            (egui::Key::X, alt_command),
             // T2948: Shift+arrows classify only exact-shift (see
             // the positive rows below); any extra modifier refuses.
             (egui::Key::ArrowUp, shift_ctrl),
@@ -61952,12 +62058,45 @@ mod tests {
                 "exact-Shift {key:?} must not fire while a text field has focus"
             );
         }
+        // T2957 positive rows: exact-Shift I/O are the web go-to
+        // marks (distinct from the plain mark chords above) and
+        // exact-Alt X is the web clear; the text guard blocks
+        // every row too.
+        for (key, modifiers, expected) in [
+            (egui::Key::I, shift, Some(PlayheadKeyAction::GoToLoopIn)),
+            (egui::Key::O, shift, Some(PlayheadKeyAction::GoToLoopOut)),
+            (
+                egui::Key::X,
+                alt,
+                Some(PlayheadKeyAction::ClearLoopRange),
+            ),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, modifiers, false),
+                expected,
+                "{modifiers:?} + {key:?} must classify"
+            );
+            assert_eq!(
+                playhead_key_action_for(key, modifiers, true),
+                None,
+                "{modifiers:?} + {key:?} must not fire while a text field has focus"
+            );
+        }
         // The modifier-distinct neighbours still classify in their
-        // own handlers: Ctrl+O is Open, plain Escape (no modifiers)
-        // is the help-close press.
+        // own handlers: Ctrl+O is Open, Ctrl+I is Import, Ctrl+X is
+        // Cut, and plain Escape (no modifiers) is the help-close
+        // press.
         assert_eq!(
             app_shortcut_for(egui::Key::O, ctrl),
             Some(AppShortcut::Open)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::I, ctrl),
+            Some(AppShortcut::ImportMedia)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::X, ctrl),
+            Some(AppShortcut::Cut)
         );
         assert!(shortcuts_help::help_close_key_pressed(
             egui::Key::Escape,
@@ -62712,6 +62851,282 @@ mod tests {
         assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
         assert_eq!(app.transport.playhead_sec, 12.0, "Shift+Down must not fire in a text field");
         assert!(!app.dirty && !app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn loop_goto_clear_keys_through_poll() {
+        // T2957 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `playhead_keys_seek_and_mark_through_poll`): Shift+I/O
+        // seek to the stored loop in/out endpoint and stop (like
+        // the T2948 marker jumps — no status), with an unset or
+        // invalid endpoint a silent no-op that leaves playback
+        // untouched; Alt+X clears both endpoints through the
+        // previously unwired `TransportState::clear_loop_range`
+        // (playhead/playback/`loop_enabled` untouched) and names
+        // it on the status line. Guards: plain/Ctrl/Alt+Shift X
+        // and Shift+Ctrl+I forms are inert here (Cut/Import/Open
+        // dispatch lives in `handle_app_shortcuts`), the Welcome
+        // screen ignores all three chords, and a focused text
+        // field keeps them as ordinary input.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            app.transport.playhead_sec = 10.0;
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let shift_ctrl = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Shift+I/O seek to the stored endpoints and stop, like
+        // the marker jumps: playback halts (rate reset by `stop`),
+        // the endpoints survive, and no status is set. An endpoint
+        // past the duration clamps through `transport.seek`.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(25.0));
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 40.0;
+        app.transport.playing = true;
+        app.transport.rate = 2.0;
+        press(&ctx, &mut app, egui::Key::I, shift);
+        assert_eq!(app.transport.playhead_sec, 12.0, "Shift+I seeks to loop in");
+        assert!(!app.transport.playing, "a go-to stops, like a marker jump");
+        assert_eq!(app.transport.rate, 1.0, "stop resets the shuttle rate");
+        assert_eq!(app.transport.loop_in_sec, Some(12.0), "go-to keeps the marks");
+        assert_eq!(app.transport.loop_out_sec, Some(25.0));
+        assert_eq!(app.status_line, "sentinel", "go-to sets no status");
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(app.transport.playhead_sec, 25.0, "Shift+O seeks to loop out");
+        assert!(!app.transport.playing, "a go-to stops");
+        assert!(app.transport.set_loop_out(90.0));
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(
+            app.transport.playhead_sec, 60.0,
+            "an out point past the duration clamps to the end"
+        );
+        assert!(!app.transport.playing);
+
+        // Unset endpoints are silent no-ops (playback untouched,
+        // like a marker jump with no marker that way); a partial
+        // range still serves its own endpoint, and a
+        // non-finite/negative endpoint (direct field writes only)
+        // reads as unset.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.status_line = "sentinel".to_string();
+        app.transport.playing = true;
+        app.transport.rate = 2.0;
+        press(&ctx, &mut app, egui::Key::I, shift);
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(app.transport.playhead_sec, 10.0, "unset: playhead stays");
+        assert!(app.transport.playing, "unset: playback untouched");
+        assert_eq!(app.transport.rate, 2.0);
+        assert_eq!(app.status_line, "sentinel");
+        app.transport.loop_in_sec = Some(12.0);
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(app.transport.playhead_sec, 10.0, "partial: out unset, no-op");
+        assert!(app.transport.playing, "partial: playback untouched");
+        press(&ctx, &mut app, egui::Key::I, shift);
+        assert_eq!(app.transport.playhead_sec, 12.0, "partial: in set, go-to moves");
+        assert!(!app.transport.playing);
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.status_line = "sentinel".to_string();
+        app.transport.loop_in_sec = Some(f64::NAN);
+        app.transport.loop_out_sec = Some(f64::INFINITY);
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::I, shift);
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(app.transport.playhead_sec, 10.0, "invalid endpoints: no-op");
+        assert!(app.transport.playing, "invalid endpoints: playback untouched");
+        assert_eq!(app.status_line, "sentinel");
+
+        // Alt+X clears both endpoints (the previously unwired
+        // `clear_loop_range`): playhead, playback and the loop
+        // toggle are untouched, the status names the clear, and
+        // clearing an already-empty range is idempotent.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(25.0));
+        app.transport.loop_enabled = true;
+        app.transport.playhead_sec = 40.0;
+        app.transport.playing = true;
+        app.transport.rate = 2.0;
+        press(&ctx, &mut app, egui::Key::X, alt);
+        assert_eq!(app.transport.loop_in_sec, None, "Alt+X empties the in point");
+        assert_eq!(app.transport.loop_out_sec, None, "Alt+X empties the out point");
+        assert_eq!(app.transport.loop_range(), None);
+        assert!(app.transport.loop_enabled, "clear leaves the loop toggle alone");
+        assert_eq!(app.transport.playhead_sec, 40.0, "clear does not seek");
+        assert!(app.transport.playing, "clear does not stop playback");
+        assert_eq!(app.transport.rate, 2.0);
+        assert_eq!(app.status_line, "Loop range cleared");
+        press(&ctx, &mut app, egui::Key::X, alt);
+        assert_eq!(app.transport.loop_range(), None, "clearing empty stays empty");
+        assert_eq!(app.status_line, "Loop range cleared");
+        press(&ctx, &mut app, egui::Key::I, shift);
+        assert_eq!(
+            app.transport.playhead_sec, 40.0,
+            "after the clear, Shift+I is the unset no-op"
+        );
+
+        // Modifier neighbours are inert in this poll: plain X,
+        // Ctrl+X (Cut), Alt+Shift+X and Shift+Ctrl+I never clear
+        // or go to (their dispatch, if any, lives elsewhere).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(25.0));
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 40.0;
+        for (key, modifiers) in [
+            (egui::Key::X, Modifiers::NONE),
+            (egui::Key::X, ctrl),
+            (egui::Key::X, alt_shift),
+            (egui::Key::I, shift_ctrl),
+        ] {
+            press(&ctx, &mut app, key, modifiers);
+        }
+        assert_eq!(app.transport.loop_in_sec, Some(12.0));
+        assert_eq!(app.transport.loop_out_sec, Some(25.0));
+        assert_eq!(app.transport.playhead_sec, 40.0);
+        assert_eq!(app.status_line, "sentinel");
+
+        // Welcome screen: the poll is editor-only, so Alt+X keeps
+        // the range and Shift+I/O keep the playhead.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(25.0));
+        app.screen = welcome::AppScreen::Welcome;
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 40.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::X, alt);
+        press(&ctx, &mut app, egui::Key::I, shift);
+        press(&ctx, &mut app, egui::Key::O, shift);
+        assert_eq!(app.transport.loop_in_sec, Some(12.0), "Welcome: Alt+X is inert");
+        assert_eq!(app.transport.loop_out_sec, Some(25.0));
+        assert_eq!(app.transport.playhead_sec, 40.0, "Welcome: Shift+I/O are inert");
+        assert!(app.transport.playing);
+        assert_eq!(app.status_line, "sentinel");
+
+        // Text-field focus: Alt+X and Shift+I/O stay ordinary
+        // field input (the request-focus-then-press harness from
+        // the T2915 test).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(25.0));
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 40.0;
+        app.transport.playing = true;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        for (key, modifiers) in [
+            (egui::Key::X, alt),
+            (egui::Key::I, shift),
+            (egui::Key::O, shift),
+        ] {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_playhead_keys(ctx);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                    });
+                },
+            );
+        }
+        assert_eq!(app.transport.loop_in_sec, Some(12.0), "Alt+X must not fire in a text field");
+        assert_eq!(app.transport.loop_out_sec, Some(25.0));
+        assert_eq!(app.transport.playhead_sec, 40.0, "Shift+I/O must not fire in a text field");
+        assert!(app.transport.playing);
+        assert_eq!(app.status_line, "sentinel");
     }
 
     #[test]
