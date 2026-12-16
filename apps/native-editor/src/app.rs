@@ -1957,6 +1957,57 @@ fn split_edit_direction_for_chord(
     }
 }
 
+/// Playhead key action (T2902, T2888 audit ranked slices 1-2): the
+/// web `arrowup`/`arrowdown` jump5Back/jump5Forward seeks and the
+/// `i`/`o` markLoopStart/markLoopEnd loop marks, classified from one
+/// key press by [`playhead_key_action_for`] and dispatched by
+/// [`NativeEditorApp::poll_playhead_keys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayheadKeyAction {
+    /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
+    SeekBack5Sec,
+    /// `ArrowDown`: seek forward [`PLAYHEAD_JUMP_SEC`] and stop.
+    SeekForward5Sec,
+    /// `I`: mark the loop in point at the playhead.
+    MarkLoopIn,
+    /// `O`: mark the loop out point at the playhead.
+    MarkLoopOut,
+}
+
+/// Seconds jumped by the `ArrowUp`/`ArrowDown` playhead seeks
+/// (T2902; web `playback.jump5Back`/`jump5Forward`).
+const PLAYHEAD_JUMP_SEC: f64 = 5.0;
+
+/// Classify a key press as a playhead key action, or `None` (T2902).
+///
+/// Exact-plain-modifier rule (the `poll_split_edit_key` /
+/// `poll_multicam_angle_key` precedent): no Shift/Alt/Ctrl/Cmd at
+/// all, so `Ctrl/Cmd+O` stays the app-level Open chord
+/// ([`app_shortcut_for`]), `Shift+I`/`Shift+O` (web go-to-in/out)
+/// and `Shift+ArrowUp`/`Shift+ArrowDown` (web prev/next marker)
+/// stay unclassified, and plain `J`/`K`/`L` stay transport shuttle.
+/// `text_field_focused` is the text-edit guard: while a text field
+/// wants the keyboard the press is ordinary field input (arrow
+/// caret movement, typed `i`/`o`), never a playhead action. The
+/// editor-screen and non-text-focus arrow gates live in the poll
+/// (Welcome keeps its own `Up`/`Down` recents navigation there).
+fn playhead_key_action_for(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    text_field_focused: bool,
+) -> Option<PlayheadKeyAction> {
+    if text_field_focused || !modifiers.is_none() {
+        return None;
+    }
+    match key {
+        egui::Key::ArrowUp => Some(PlayheadKeyAction::SeekBack5Sec),
+        egui::Key::ArrowDown => Some(PlayheadKeyAction::SeekForward5Sec),
+        egui::Key::I => Some(PlayheadKeyAction::MarkLoopIn),
+        egui::Key::O => Some(PlayheadKeyAction::MarkLoopOut),
+        _ => None,
+    }
+}
+
 /// Whether `focused` is a timeline widget whose Left/Right arrows
 /// belong to transport/timeline, not egui spatial focus navigation
 /// (T2276, audit P0 #3): the canvas, the ruler, or a clip.
@@ -1984,18 +2035,20 @@ fn is_timeline_focus_lock_id(
 
 /// Focus-lock filter choice for a timeline widget (T2276, audit
 /// P0 #3; egui 0.29.1 `EventFilter`, `data/input.rs:1189-1241`):
-/// when `locked`, only `horizontal_arrows` is set — Left/Right
-/// (any modifiers, incl. the Alt layer's nudge chords) act on the
-/// widget instead of moving focus. Tab, Escape and the vertical
-/// arrows keep their defaults deliberately: Tab/Shift+Tab still
-/// leave the widget, Escape still surrenders focus, and ArrowUp/
-/// ArrowDown still navigate spatially (no vertical-arrow consumer
-/// exists on the timeline today). When not `locked`, the default
-/// (nothing locked) filter. Pure.
+/// when `locked`, `horizontal_arrows` and `vertical_arrows` are
+/// set — Left/Right (any modifiers, incl. the Alt layer's nudge
+/// chords) act on the widget instead of moving focus, and, since
+/// T2902 gave the timeline a vertical-arrow consumer
+/// (`poll_playhead_keys` ±5s seeks), Up/Down do too instead of
+/// spatially navigating away from the canvas on every seek. Tab
+/// and Escape keep their defaults deliberately: Tab/Shift+Tab
+/// still leave the widget and Escape still surrenders focus.
+/// When not `locked`, the default (nothing locked) filter. Pure.
 fn timeline_focus_lock_filter(locked: bool) -> egui::EventFilter {
     if locked {
         egui::EventFilter {
             horizontal_arrows: true,
+            vertical_arrows: true,
             ..Default::default()
         }
     } else {
@@ -31310,13 +31363,13 @@ impl NativeEditorApp {
                             t.clips
                                 .iter()
                                 .find(|c| c.id == cid)
-                                .map(|c| (c.clone(), t.role.clone()))
+                                .map(|c| (c.clone(), t.role.clone(), t.id.clone()))
                         })
                     })
                 });
-            let (model_clip, track_role) = match resolved_clip_and_role {
-                Some((clip, role)) => (Some(clip), role),
-                None => (None, None),
+            let (model_clip, track_role, track_id) = match resolved_clip_and_role {
+                Some((clip, role, tid)) => (Some(clip), role, Some(tid)),
+                None => (None, None, None),
             };
             // T2098 per-clip effects seeding: seed the
             // shared effects/color panel state from THIS clip's stored
@@ -31379,6 +31432,16 @@ impl NativeEditorApp {
                 }
                 None => inspector::ClipProps::new(kind, label.clone()),
             };
+            // T2898: seed the inspector audio-FX snapshot from the
+            // owning track's rack (track rack only — master has no
+            // clip-view surface; see STOP decision in T2898 report).
+            if let Some(tid) = &track_id {
+                props.audio_fx = self
+                    .project_file
+                    .as_ref()
+                    .and_then(|f| crate::audio_rack::rack_panel_state_for_track(f, tid))
+                    .unwrap_or_default();
+            }
             // T2540: multi-clip seed views (loaded only when the
             // >1 selection fully resolves to typed model clips;
             // cloned so no borrow spans the assignments below).
@@ -31398,14 +31461,15 @@ impl NativeEditorApp {
                             resolved = false;
                             break;
                         };
-                        let Some((sel_clip, sel_role)) = self.project_file.as_ref().and_then(|f| {
-                            f.project.timeline.tracks.iter().find_map(|t| {
-                                t.clips
-                                    .iter()
-                                    .find(|c| c.id == sel_cid)
-                                    .map(|c| (c.clone(), t.role.clone()))
-                            })
-                        }) else {
+                        let Some((sel_clip, sel_role, sel_tid)) =
+                            self.project_file.as_ref().and_then(|f| {
+                                f.project.timeline.tracks.iter().find_map(|t| {
+                                    t.clips
+                                        .iter()
+                                        .find(|c| c.id == sel_cid)
+                                        .map(|c| (c.clone(), t.role.clone(), t.id.clone()))
+                                })
+                            }) else {
                             resolved = false;
                             break;
                         };
@@ -31415,14 +31479,19 @@ impl NativeEditorApp {
                             .get(sel_idx)
                             .map(|mc| mc.label.clone())
                             .unwrap_or_default();
-                        views.push(
+                        let mut sel_view =
                             inspector::ClipPropsView::from_model_clip_with_context_and_track_role(
                                 &sel_clip,
                                 sel_kind,
                                 sel_label,
                                 sel_role.as_deref(),
-                            ),
-                        );
+                            );
+                        sel_view.audio_fx = self
+                            .project_file
+                            .as_ref()
+                            .and_then(|f| crate::audio_rack::rack_panel_state_for_track(f, &sel_tid))
+                            .unwrap_or_default();
+                        views.push(sel_view);
                     }
                     if resolved && views.len() == multi_indices.len() {
                         Some(views)
@@ -33339,6 +33408,36 @@ impl NativeEditorApp {
         }
     }
 
+    /// Plain `Escape` closes the shortcuts help (T2902, wiring the
+    /// T793/T2888-audit-defined-but-unwired
+    /// [`shortcuts_help::help_close_key_pressed`]): only while the
+    /// window is open, gated on
+    /// [`shortcuts_help::should_block_help_key`] (text-edit focus
+    /// only) so Escape inside the help window's own search field
+    /// still belongs to the field. Closing is the existing
+    /// mechanism — clearing `shortcuts_help_state.open`, the same
+    /// flag the window close box / Close button bind. OS key-repeat
+    /// is ignored. Polled from `update()` right after
+    /// [`Self::poll_help_open_key`]; read-only (the press is not
+    /// consumed), like the open poll.
+    fn poll_help_close_key(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_help_state.open {
+            return;
+        }
+        if shortcuts_help::should_block_help_key(ctx) {
+            return;
+        }
+        let pressed = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if shortcuts_help::help_close_key_pressed(*key, *modifiers))
+            })
+        });
+        if pressed {
+            self.shortcuts_help_state.open = false;
+        }
+    }
+
     /// Multicam number keys 1-9 (T2456, deferred from T2452; web
     /// parity `MulticamMonitor` keydown): on the Multicam tab, a
     /// plain `1`-`9` press switches the active angle of the clip
@@ -33472,6 +33571,98 @@ impl NativeEditorApp {
         }
     }
 
+    /// `ArrowUp`/`ArrowDown` ±5s seeks and `I`/`O` loop marks
+    /// (T2902, T2888 ranked slices 1-2): `ArrowUp` seeks back
+    /// [`PLAYHEAD_JUMP_SEC`] and stops, `ArrowDown` forward and
+    /// stops (the `transport::handle_shortcuts` Shift+Left/Right
+    /// ±1s seek-and-stop pattern), `I` marks the loop in point at
+    /// the playhead via `TransportState::set_loop_in_at_playhead`,
+    /// and `O` the out point via `set_loop_out_at_playhead` (both
+    /// previously unwired; a successful mark names the stored
+    /// endpoint on `status_line`). Mirrors the
+    /// [`Self::poll_split_edit_key`] poll pattern: editor screen
+    /// only (Welcome keeps its `Up`/`Down` recents navigation),
+    /// text-edit focus gates every key (the classifier's
+    /// `text_field_focused` input; letters stay ordinary text in a
+    /// field), OS repeats never match, and the press is read-only
+    /// — not consumed, because no other native handler binds these
+    /// chords (`Ctrl/Cmd+O` Open is modifier-distinct in
+    /// [`app_shortcut_for`]). One exception to the split-edit
+    /// focus rule: the vertical arrows additionally yield to a
+    /// focused non-timeline widget (a slider keeps its arrows),
+    /// mirroring transport's `should_consume_for_focus` for
+    /// Left/Right — they fire only with nothing focused or a
+    /// timeline canvas/ruler/clip focused
+    /// ([`is_timeline_focus_lock_id`], whose locked filter now
+    /// also covers the vertical arrows so the seek does not
+    /// spatially move focus). Plain `J`/`K`/`L` shuttle and
+    /// `Shift+L` loop toggle stay in transport. Polled from
+    /// `update()` after `handle_app_shortcuts`.
+    fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
+        if !self.screen.is_editor() {
+            return;
+        }
+        let text_field_focused = shortcuts_help::focused_widget_is_text_edit(ctx);
+        let focused = ctx.memory(|m| m.focused());
+        let action = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => playhead_key_action_for(*key, *modifiers, text_field_focused),
+                _ => None,
+            })
+        });
+        let Some(action) = action else {
+            return;
+        };
+        // Arrows yield to a focused non-timeline widget (see doc);
+        // the I/O letters fire regardless of non-text focus, like
+        // transport's J/K/L.
+        if matches!(
+            action,
+            PlayheadKeyAction::SeekBack5Sec | PlayheadKeyAction::SeekForward5Sec
+        ) {
+            let timeline_focused = focused.map_or(true, |id| {
+                is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
+            });
+            if !timeline_focused {
+                return;
+            }
+        }
+        match action {
+            PlayheadKeyAction::SeekBack5Sec => {
+                self.transport.seek_by(-PLAYHEAD_JUMP_SEC);
+                self.transport.stop();
+            }
+            PlayheadKeyAction::SeekForward5Sec => {
+                self.transport.seek_by(PLAYHEAD_JUMP_SEC);
+                self.transport.stop();
+            }
+            PlayheadKeyAction::MarkLoopIn => {
+                if self.transport.set_loop_in_at_playhead() {
+                    let marked = self
+                        .transport
+                        .loop_in_sec
+                        .unwrap_or(self.transport.playhead_sec);
+                    self.status_line = format!("Loop in marked at {marked:.2}s");
+                }
+            }
+            PlayheadKeyAction::MarkLoopOut => {
+                if self.transport.set_loop_out_at_playhead() {
+                    let marked = self
+                        .transport
+                        .loop_out_sec
+                        .unwrap_or(self.transport.playhead_sec);
+                    self.status_line = format!("Loop out marked at {marked:.2}s");
+                }
+            }
+        }
+    }
+
     /// Apply one split-edit extend (`Alt+J`/`Alt+L`, T2573) at the
     /// canonical playhead and land the outcome on
     /// `status_line`/dirty/undo exactly as the brief specifies:
@@ -33552,6 +33743,9 @@ impl NativeEditorApp {
     /// clip/ruler-focused arrows are yielded by transport and read
     /// by the timeline nudge helpers under
     /// `timeline_keys_allowed` (text-edit probe gate, T2275).
+    /// Vertical arrows are locked too (T2902): `poll_playhead_keys`
+    /// reads them for the ±5s seeks under the same
+    /// timeline-focus condition.
     /// Non-timeline focused widgets are untouched: only the
     /// focused id is passed, egui holds a single focused widget,
     /// and the `Memory` guard no-ops unless it is that widget — a
@@ -37953,6 +38147,9 @@ impl eframe::App for NativeEditorApp {
         self.handle_app_shortcuts(ctx);
         // T793/T1240: plain `?` opens shortcuts help (focus-gated).
         self.poll_help_open_key(ctx);
+        // T2902: plain Escape closes shortcuts help while open
+        // (focus-gated like the opener above).
+        self.poll_help_close_key(ctx);
         // T2456: plain 1-9 multicam angle keys (the poll gates
         // screen/tab/text-focus itself). No chord conflict: the app
         // chords above require a command modifier and bind letters
@@ -37963,6 +38160,12 @@ impl eframe::App for NativeEditorApp {
         // plain J/L stay transport shuttle and Ctrl+J stays
         // ToggleCollab in `handle_app_shortcuts` above.
         self.poll_split_edit_key(ctx);
+        // T2902: ArrowUp/ArrowDown ±5s seeks + I/O loop marks
+        // (exact-plain modifiers; the poll gates
+        // screen/text-focus itself). No chord conflict:
+        // Ctrl/Cmd+O stays Open in `handle_app_shortcuts` above
+        // and plain J/K/L stay transport shuttle.
+        self.poll_playhead_keys(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -38953,12 +39156,17 @@ mod tests {
         assert!(!is_timeline_focus_lock_id(clip0, Some(canvas), 0));
         assert!(is_timeline_focus_lock_id(canvas, Some(canvas), 0));
 
-        // Filter choice: locked = horizontal arrows only; Tab,
-        // Escape and vertical arrows keep the defaults so the user
-        // can still Tab away / Esc-surrender / navigate vertically.
+        // Filter choice: locked = horizontal + vertical arrows
+        // (vertical since T2902, whose `poll_playhead_keys` ±5s
+        // seek is the vertical-arrow consumer on timeline
+        // widgets); Tab and Escape keep the defaults so the user
+        // can still Tab away / Esc-surrender.
         let locked = timeline_focus_lock_filter(true);
         assert!(locked.horizontal_arrows, "Left/Right must lock");
-        assert!(!locked.vertical_arrows, "Up/Down stay navigation");
+        assert!(
+            locked.vertical_arrows,
+            "Up/Down must lock (T2902 ±5s seek consumer)"
+        );
         assert!(!locked.tab, "Tab stays navigation");
         assert!(!locked.escape, "Escape still surrenders focus");
         let unlocked = timeline_focus_lock_filter(false);
@@ -59588,6 +59796,248 @@ mod tests {
         assert!((app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6);
         assert!(!app.dirty);
         assert!(!app.collab_open);
+    }
+
+    #[test]
+    fn playhead_key_classifier_table_incl_text_guard() {
+        // T2902 classifier table: exact-plain Up/Down/I/O classify;
+        // the text-field guard blocks every row; any modifier
+        // (Ctrl/Cmd+O = Open, Shift+I/O and Shift+arrows) and
+        // neighbouring chords (J shuttle, Escape help-close, `?`
+        // help-open) never classify here.
+        use egui::Modifiers;
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        for (key, expected) in [
+            (egui::Key::ArrowUp, Some(PlayheadKeyAction::SeekBack5Sec)),
+            (
+                egui::Key::ArrowDown,
+                Some(PlayheadKeyAction::SeekForward5Sec),
+            ),
+            (egui::Key::I, Some(PlayheadKeyAction::MarkLoopIn)),
+            (egui::Key::O, Some(PlayheadKeyAction::MarkLoopOut)),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, Modifiers::NONE, false),
+                expected,
+                "plain {key:?} must classify"
+            );
+            assert_eq!(
+                playhead_key_action_for(key, Modifiers::NONE, true),
+                None,
+                "plain {key:?} must not fire while a text field has focus"
+            );
+        }
+        for (key, modifiers) in [
+            (egui::Key::O, ctrl),
+            (egui::Key::O, command),
+            (egui::Key::I, ctrl),
+            (egui::Key::I, alt),
+            (egui::Key::O, alt),
+            (egui::Key::I, shift),
+            (egui::Key::O, shift),
+            (egui::Key::ArrowUp, shift),
+            (egui::Key::ArrowDown, shift),
+            (egui::Key::ArrowUp, ctrl),
+            (egui::Key::ArrowDown, alt),
+            (egui::Key::J, Modifiers::NONE),
+            (egui::Key::Escape, Modifiers::NONE),
+            (egui::Key::Questionmark, Modifiers::NONE),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, modifiers, false),
+                None,
+                "{key:?} with {modifiers:?} must not classify"
+            );
+        }
+        // The modifier-distinct neighbours still classify in their
+        // own handlers: Ctrl+O is Open, plain Escape (no modifiers)
+        // is the help-close press.
+        assert_eq!(
+            app_shortcut_for(egui::Key::O, ctrl),
+            Some(AppShortcut::Open)
+        );
+        assert!(shortcuts_help::help_close_key_pressed(
+            egui::Key::Escape,
+            Modifiers::NONE
+        ));
+    }
+
+    #[test]
+    fn playhead_keys_seek_and_mark_through_poll() {
+        // T2902 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring the split-edit poll
+        // harness): ArrowDown/ArrowUp seek ∓5s and stop, I/O mark
+        // the loop endpoints at the playhead, Ctrl+O never marks,
+        // and the Welcome screen keeps its own Up/Down (no seek).
+        use egui::{Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            app.transport.playhead_sec = 10.0;
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // ArrowDown seeks +5s and stops; ArrowUp seeks -5s and
+        // stops, clamped at the timeline start.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 15.0);
+        assert!(!app.transport.playing, "jump seek stops, like ±1s seek");
+        press(&ctx, &mut app, egui::Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 10.0);
+        app.transport.playhead_sec = 3.0;
+        press(&ctx, &mut app, egui::Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 0.0, "back-seek clamps at 0");
+
+        // I/O mark the loop endpoints at the playhead (the
+        // previously unwired transport setters); the stored
+        // endpoints land on the status line and loop_enabled is
+        // untouched.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::I, Modifiers::NONE);
+        assert_eq!(app.transport.loop_in_sec, Some(12.0));
+        assert_eq!(app.status_line, "Loop in marked at 12.00s");
+        app.transport.playhead_sec = 25.0;
+        press(&ctx, &mut app, egui::Key::O, Modifiers::NONE);
+        assert_eq!(app.transport.loop_out_sec, Some(25.0));
+        assert_eq!(app.status_line, "Loop out marked at 25.00s");
+        assert!(!app.transport.loop_enabled, "marking does not enable loop");
+
+        // Ctrl+O is Open's chord, never a mark-out (that dispatch
+        // lives in `handle_app_shortcuts`, not this poll).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        press(&ctx, &mut app, egui::Key::O, ctrl);
+        assert_eq!(app.transport.loop_out_sec, None);
+
+        // Welcome screen: the poll is editor-only, so Up/Down stay
+        // with the recents navigation and I/O mark nothing.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        press(&ctx, &mut app, egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 10.0);
+        press(&ctx, &mut app, egui::Key::I, Modifiers::NONE);
+        assert_eq!(app.transport.loop_in_sec, None);
+    }
+
+    #[test]
+    fn escape_closes_open_shortcuts_help_through_poll() {
+        // T2902 poll-level wiring of `help_close_key_pressed`:
+        // plain Escape closes an open help window via the existing
+        // `shortcuts_help_state.open` mechanism; a modified Escape
+        // does not, and Escape while closed changes nothing.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn press_escape(ctx: &egui::Context, app: &mut NativeEditorApp, modifiers: Modifiers) {
+            let key = egui::Key::Escape;
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_help_close_key(ctx),
+            );
+        }
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.shortcuts_help_state.open = true;
+        press_escape(&ctx, &mut app, ctrl);
+        assert!(
+            app.shortcuts_help_state.open,
+            "Ctrl+Escape must not close help"
+        );
+        press_escape(&ctx, &mut app, Modifiers::NONE);
+        assert!(
+            !app.shortcuts_help_state.open,
+            "plain Escape closes open help"
+        );
+        press_escape(&ctx, &mut app, Modifiers::NONE);
+        assert!(
+            !app.shortcuts_help_state.open,
+            "Escape while closed stays closed"
+        );
     }
 
     #[test]
