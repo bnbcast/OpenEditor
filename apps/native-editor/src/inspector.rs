@@ -8508,13 +8508,20 @@ fn show_blending_controls(ui: &mut egui::Ui, props: &mut BlendProps) {
     // Mode combo box (web `Select` shape): every web mode by its
     // `getBlendModeName` label; selection assigns the enum
     // directly (invalid states are unrepresentable).
-    egui::ComboBox::from_label("Blend mode")
-        .selected_text(props.mode.label())
-        .show_ui(ui, |ui| {
-            for mode in BlendModeKind::ALL {
-                ui.selectable_value(&mut props.mode, *mode, mode.label());
-            }
-        });
+    // Label-first combo row (T2889, the welcome.rs frame-rate
+    // pattern): `from_label` paints its label after the button, so
+    // paint the label first in one horizontal row and salt the
+    // combo with the same label-text salt `from_label` derives.
+    ui.horizontal(|ui| {
+        ui.label("Blend mode");
+        egui::ComboBox::from_id_salt("Blend mode")
+            .selected_text(props.mode.label())
+            .show_ui(ui, |ui| {
+                for mode in BlendModeKind::ALL {
+                    ui.selectable_value(&mut props.mode, *mode, mode.label());
+                }
+            });
+    });
     sanitize_blend_props(props);
     // Blend opacity (web parity): the model `blendOpacity`
     // `0..100` slider is offered only for a non-normal mode.
@@ -9007,23 +9014,27 @@ pub fn render_motion_tracking_section(ui: &mut egui::Ui, tracking: &mut MotionTr
             // inspector cannot know whether an analysis is stored
             // on the clip, so the app host refuses honestly when
             // there is none (or it is stale).
-            egui::ComboBox::from_label("Apply mode")
-                .selected_text(match tracking.mode {
-                    crate::tracking::MotionTrackingApplyMode::Follow => "Follow",
-                    crate::tracking::MotionTrackingApplyMode::Pin => "Pin",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut tracking.mode,
-                        crate::tracking::MotionTrackingApplyMode::Follow,
-                        "Follow",
-                    );
-                    ui.selectable_value(
-                        &mut tracking.mode,
-                        crate::tracking::MotionTrackingApplyMode::Pin,
-                        "Pin",
-                    );
-                });
+            // Label-first combo row (T2889 pattern; see Blend mode).
+            ui.horizontal(|ui| {
+                ui.label("Apply mode");
+                egui::ComboBox::from_id_salt("Apply mode")
+                    .selected_text(match tracking.mode {
+                        crate::tracking::MotionTrackingApplyMode::Follow => "Follow",
+                        crate::tracking::MotionTrackingApplyMode::Pin => "Pin",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut tracking.mode,
+                            crate::tracking::MotionTrackingApplyMode::Follow,
+                            "Follow",
+                        );
+                        ui.selectable_value(
+                            &mut tracking.mode,
+                            crate::tracking::MotionTrackingApplyMode::Pin,
+                            "Pin",
+                        );
+                    });
+            });
             sanitize_motion_tracking_props(tracking);
             ui.horizontal(|ui| {
                 ui.label("Offset X");
@@ -9310,57 +9321,68 @@ pub fn render_reframe_section(ui: &mut egui::Ui, reframe: &mut ReframeProps) {
     let _ = egui::CollapsingHeader::new("Auto-reframe")
         .default_open(true)
         .show(ui, |ui| {
-            egui::ComboBox::from_label("Target aspect")
-                .selected_text(reframe.aspect.label())
-                .show_ui(ui, |ui| {
-                    for preset in ReframeAspectPreset::ALL {
-                        ui.selectable_value(&mut reframe.aspect, *preset, preset.label());
-                    }
-                });
-            egui::ComboBox::from_label("Motion")
-                .selected_text(match reframe.motion {
-                    crate::reframe::ReframeMotionPreset::Slower => "Slower",
-                    crate::reframe::ReframeMotionPreset::Default => "Default",
-                    crate::reframe::ReframeMotionPreset::Faster => "Faster",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut reframe.motion,
-                        crate::reframe::ReframeMotionPreset::Slower,
-                        "Slower",
-                    );
-                    ui.selectable_value(
-                        &mut reframe.motion,
-                        crate::reframe::ReframeMotionPreset::Default,
-                        "Default",
-                    );
-                    ui.selectable_value(
-                        &mut reframe.motion,
-                        crate::reframe::ReframeMotionPreset::Faster,
-                        "Faster",
-                    );
-                });
-            egui::ComboBox::from_label("Smoothing")
-                .selected_text(match reframe.smoothing {
-                    crate::reframe::ReframeSmoothing::Exponential => "Exponential",
-                    crate::reframe::ReframeSmoothing::CausalBox { .. } => "Causal box",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut reframe.smoothing,
-                        crate::reframe::ReframeSmoothing::Exponential,
-                        "Exponential",
-                    );
-                    ui.selectable_value(
-                        &mut reframe.smoothing,
-                        crate::reframe::ReframeSmoothing::CausalBox {
-                            window: crate::reframe::legacy_box_window(
-                                crate::reframe::DEFAULT_LEGACY_SMOOTHING,
-                            ),
-                        },
-                        "Causal box",
-                    );
-                });
+            // Label-first combo rows (T2889 pattern; see Blend mode):
+            // three distinct label salts in this Ui, one row each.
+            ui.horizontal(|ui| {
+                ui.label("Target aspect");
+                egui::ComboBox::from_id_salt("Target aspect")
+                    .selected_text(reframe.aspect.label())
+                    .show_ui(ui, |ui| {
+                        for preset in ReframeAspectPreset::ALL {
+                            ui.selectable_value(&mut reframe.aspect, *preset, preset.label());
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Motion");
+                egui::ComboBox::from_id_salt("Motion")
+                    .selected_text(match reframe.motion {
+                        crate::reframe::ReframeMotionPreset::Slower => "Slower",
+                        crate::reframe::ReframeMotionPreset::Default => "Default",
+                        crate::reframe::ReframeMotionPreset::Faster => "Faster",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut reframe.motion,
+                            crate::reframe::ReframeMotionPreset::Slower,
+                            "Slower",
+                        );
+                        ui.selectable_value(
+                            &mut reframe.motion,
+                            crate::reframe::ReframeMotionPreset::Default,
+                            "Default",
+                        );
+                        ui.selectable_value(
+                            &mut reframe.motion,
+                            crate::reframe::ReframeMotionPreset::Faster,
+                            "Faster",
+                        );
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Smoothing");
+                egui::ComboBox::from_id_salt("Smoothing")
+                    .selected_text(match reframe.smoothing {
+                        crate::reframe::ReframeSmoothing::Exponential => "Exponential",
+                        crate::reframe::ReframeSmoothing::CausalBox { .. } => "Causal box",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut reframe.smoothing,
+                            crate::reframe::ReframeSmoothing::Exponential,
+                            "Exponential",
+                        );
+                        ui.selectable_value(
+                            &mut reframe.smoothing,
+                            crate::reframe::ReframeSmoothing::CausalBox {
+                                window: crate::reframe::legacy_box_window(
+                                    crate::reframe::DEFAULT_LEGACY_SMOOTHING,
+                                ),
+                            },
+                            "Causal box",
+                        );
+                    });
+            });
             sanitize_reframe_props(reframe);
             ui.horizontal(|ui| {
                 ui.label("Padding");
@@ -9965,14 +9987,18 @@ fn show_loudness_controls(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
     // leaves custom mode, as on web).
     let mut staged_target = loudness.target_lufs;
     let mut staged_custom = loudness.custom_target;
-    egui::ComboBox::from_label("Target")
-        .selected_text(loudness_target_label(loudness))
-        .show_ui(ui, |ui| {
-            for preset in LOUDNESS_TARGET_PRESETS {
-                ui.selectable_value(&mut staged_target, preset.target_lufs, preset.label);
-            }
-            ui.selectable_value(&mut staged_custom, true, "Custom…");
-        });
+    // Label-first combo row (T2889 pattern; see Blend mode).
+    ui.horizontal(|ui| {
+        ui.label("Target");
+        egui::ComboBox::from_id_salt("Target")
+            .selected_text(loudness_target_label(loudness))
+            .show_ui(ui, |ui| {
+                for preset in LOUDNESS_TARGET_PRESETS {
+                    ui.selectable_value(&mut staged_target, preset.target_lufs, preset.label);
+                }
+                ui.selectable_value(&mut staged_custom, true, "Custom…");
+            });
+    });
     if staged_custom != loudness.custom_target {
         loudness.custom_target = staged_custom;
     }
@@ -10046,13 +10072,17 @@ fn show_essential_sound_controls(ui: &mut egui::Ui, audio_type: &mut AudioTypeKi
     // are unrepresentable). There is no "Effects" entry: `"sfx"`
     // is the web clip-tag spelling ("Effects" is only the hint
     // text / track-role name).
-    egui::ComboBox::from_label("Audio type")
-        .selected_text(audio_type.label())
-        .show_ui(ui, |ui| {
-            for kind in AudioTypeKind::ALL {
-                ui.selectable_value(audio_type, *kind, kind.label());
-            }
-        });
+    // Label-first combo row (T2889 pattern; see Blend mode).
+    ui.horizontal(|ui| {
+        ui.label("Audio type");
+        egui::ComboBox::from_id_salt("Audio type")
+            .selected_text(audio_type.label())
+            .show_ui(ui, |ui| {
+                for kind in AudioTypeKind::ALL {
+                    ui.selectable_value(audio_type, *kind, kind.label());
+                }
+            });
+    });
     *audio_type = sanitize_audio_type_kind(*audio_type);
     ui.label(
         egui::RichText::new(ESSENTIAL_SOUND_TAG_ONLY_NOTE)
@@ -11566,13 +11596,19 @@ fn show_warp_controls(
         // Result combo box (web `Choice` shape): every web
         // result by its label; selection assigns the enum
         // directly (invalid states are unrepresentable).
-        egui::ComboBox::from_label("Result")
-            .selected_text(props.result.label())
-            .show_ui(ui, |ui| {
-                for result in WarpResultKind::ALL {
-                    ui.selectable_value(&mut props.result, *result, result.label());
-                }
-            });
+        // Label-first combo rows (T2889 pattern; see Blend mode):
+        // four distinct label salts in this scoped Ui, one row each;
+        // the enabled scope still greys label and combo together.
+        ui.horizontal(|ui| {
+            ui.label("Result");
+            egui::ComboBox::from_id_salt("Result")
+                .selected_text(props.result.label())
+                .show_ui(ui, |ui| {
+                    for result in WarpResultKind::ALL {
+                        ui.selectable_value(&mut props.result, *result, result.label());
+                    }
+                });
+        });
         sanitize_warp_props(props);
         // Smoothness percent (web parity): a `0..=100`
         // DragValue offered only for Smooth Motion.
@@ -11588,21 +11624,27 @@ fn show_warp_controls(
             });
             sanitize_warp_props(props);
         }
-        egui::ComboBox::from_label("Method")
-            .selected_text(props.method.label())
-            .show_ui(ui, |ui| {
-                for method in WarpMethodKind::ALL {
-                    ui.selectable_value(&mut props.method, *method, method.label());
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label("Method");
+            egui::ComboBox::from_id_salt("Method")
+                .selected_text(props.method.label())
+                .show_ui(ui, |ui| {
+                    for method in WarpMethodKind::ALL {
+                        ui.selectable_value(&mut props.method, *method, method.label());
+                    }
+                });
+        });
         sanitize_warp_props(props);
-        egui::ComboBox::from_label("Framing")
-            .selected_text(props.framing.label())
-            .show_ui(ui, |ui| {
-                for framing in WarpFramingKind::ALL {
-                    ui.selectable_value(&mut props.framing, *framing, framing.label());
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label("Framing");
+            egui::ComboBox::from_id_salt("Framing")
+                .selected_text(props.framing.label())
+                .show_ui(ui, |ui| {
+                    for framing in WarpFramingKind::ALL {
+                        ui.selectable_value(&mut props.framing, *framing, framing.label());
+                    }
+                });
+        });
         sanitize_warp_props(props);
         // Crop Less / Smooth More percent (web parity): a
         // `0..=100` DragValue offered only for crop framings.
@@ -11618,17 +11660,20 @@ fn show_warp_controls(
             });
             sanitize_warp_props(props);
         }
-        egui::ComboBox::from_label("Rolling Shutter Ripple")
-            .selected_text(props.rolling_shutter.label())
-            .show_ui(ui, |ui| {
-                for rolling_shutter in RollingShutterKind::ALL {
-                    ui.selectable_value(
-                        &mut props.rolling_shutter,
-                        *rolling_shutter,
-                        rolling_shutter.label(),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label("Rolling Shutter Ripple");
+            egui::ComboBox::from_id_salt("Rolling Shutter Ripple")
+                .selected_text(props.rolling_shutter.label())
+                .show_ui(ui, |ui| {
+                    for rolling_shutter in RollingShutterKind::ALL {
+                        ui.selectable_value(
+                            &mut props.rolling_shutter,
+                            *rolling_shutter,
+                            rolling_shutter.label(),
+                        );
+                    }
+                });
+        });
         sanitize_warp_props(props);
     });
     if !editors_enabled {
@@ -11932,13 +11977,21 @@ fn show_font_family_picker(
         return;
     }
     let options = font_family_options(font_family, font_entries);
-    egui::ComboBox::from_label(format!("Fonts ({})", options.len()))
-        .selected_text(font_family.clone())
-        .show_ui(ui, |ui| {
-            for family in &options {
-                ui.selectable_value(&mut *font_family, family.clone(), family.as_str());
-            }
-        });
+    // Label-first combo row (T2889 pattern; see Blend mode), except
+    // the salt: the displayed label carries the family count, so
+    // salting with it (as `from_label` did) churned the popup id
+    // whenever the offered count changed. The fixed `"Fonts"` salt
+    // keeps the id stable; the label text is unchanged.
+    ui.horizontal(|ui| {
+        ui.label(format!("Fonts ({})", options.len()));
+        egui::ComboBox::from_id_salt("Fonts")
+            .selected_text(font_family.clone())
+            .show_ui(ui, |ui| {
+                for family in &options {
+                    ui.selectable_value(&mut *font_family, family.clone(), family.as_str());
+                }
+            });
+    });
 }
 
 /// Render the inspector's no-selection empty state (T2694):
@@ -13206,6 +13259,66 @@ mod tests {
         let source = include_str!("inspector.rs");
         assert!(source.contains("crate::fonts::enumerate_fonts()"));
         assert!(source.contains("show_font_family_picker("));
+    }
+
+    #[test]
+    fn inspector_combos_are_label_first_with_stable_salts() {
+        // T2889 pin: every inspector combo is a label-first row
+        // (preceding `ui.label` + label-salted `ComboBox` in one
+        // `ui.horizontal`), never the trailing-label constructor --
+        // no site's popup id was referenced by code or tests, so no
+        // site kept the old form. Needles are built at runtime so
+        // this test's own source cannot satisfy them vacuously.
+        let source = include_str!("inspector.rs");
+        let ctor = ["ComboBox::from", "_id_salt"].concat();
+        let old_ctor = ["ComboBox::from", "_label"].concat();
+        assert!(
+            !source.contains(&old_ctor),
+            "inspector combos must not use the trailing-label constructor"
+        );
+        assert_eq!(
+            source.matches(&ctor).count(),
+            12,
+            "expected the 12 label-first inspector combos"
+        );
+        for label in [
+            "Blend mode",
+            "Apply mode",
+            "Target aspect",
+            "Motion",
+            "Smoothing",
+            "Target",
+            "Audio type",
+            "Result",
+            "Method",
+            "Framing",
+            "Rolling Shutter Ripple",
+        ] {
+            assert!(
+                source.contains(&format!("ui.label(\"{label}\");")),
+                "missing label-first label for {label:?}"
+            );
+            assert!(
+                source.contains(&format!("{ctor}(\"{label}\")")),
+                "missing label-text salt for {label:?}"
+            );
+        }
+        // Fonts: the label text carries the offered-family count, so
+        // it must not double as the salt (the old form churned the
+        // popup id whenever the count changed); the salt is fixed.
+        let fonts_label = ["ui.label(format!(\"Fonts ({", "})\", options.len()));"].concat();
+        assert!(
+            source.contains(&fonts_label),
+            "missing dynamic Fonts count label"
+        );
+        assert!(
+            source.contains(&format!("{ctor}(\"Fonts\")")),
+            "missing fixed Fonts salt"
+        );
+        assert!(
+            !source.contains(&format!("{ctor}(format!(\"Fonts")),
+            "Fonts salt must not be derived from the dynamic label text"
+        );
     }
 
     #[test]

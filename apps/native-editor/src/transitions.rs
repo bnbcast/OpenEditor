@@ -8329,9 +8329,6 @@ mod tests {
             alignment: Some(TransitionAlignment::Center),
             params: BTreeMap::new(),
         };
-        apply_preset_to_state(&mut state, &empty_params);
-        // `state` still holds the first applied cut (direction
-        // down); re-point it at a params-bearing cut first.
         state.set_cut(
             0,
             CutTransition {

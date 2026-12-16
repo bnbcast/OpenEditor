@@ -16406,11 +16406,10 @@ impl NativeEditorApp {
     /// window's button is disabled for a blank draft, so that arm
     /// is only reachable headlessly), the kind canonicalised to
     /// its core wire string, and the duration clamped into the
-    /// kind's own range. Presets carry NO alignment (lib T2413:
-    /// `TransitionPreset` has no alignment field, and applying a
-    /// preset leaves the target cut's alignment untouched), so
-    /// `cut.alignment` is deliberately not copied — a saved preset
-    /// round-trips to a Center cut via `to_cut_transition`. Pure.
+    /// kind's own range. Since T2877 presets also carry the cut's
+    /// alignment + params (web parity): applying a captured preset
+    /// sets them (absent fields on pre-T2877 presets leave the
+    /// target untouched). Pure.
     fn transition_preset_from_cut(
         name: &str,
         cut: &crate::transitions::CutTransition,
@@ -49932,6 +49931,8 @@ mod tests {
             name: "Punch".to_string(),
             kind: "flash".to_string(),
             duration_sec: 99.0,
+            alignment: None,
+            params: std::collections::BTreeMap::new(),
         };
         assert!(NativeEditorApp::apply_transition_preset_to_state(
             &mut state,
@@ -50046,13 +50047,11 @@ mod tests {
     }
 
     #[test]
-    fn transition_preset_from_cut_copies_kind_and_clamped_duration_not_alignment() {
-        // T2491 (MIGRATION 3.6.4 remainder): the "Save preset"
-        // builder copies the cut's kind + per-kind-clamped duration
-        // under the trimmed name. Alignment is NOT carried — the
-        // lib `TransitionPreset` has no alignment field (T2413), so
-        // a preset round-trips to a Center cut regardless of the
-        // source cut's alignment.
+    fn transition_preset_from_cut_copies_kind_duration_alignment_and_params() {
+        // T2491 + T2877 (MIGRATION 3.6.4): the "Save preset" builder
+        // copies kind + per-kind-clamped duration + alignment +
+        // params under the trimmed name (web presets carry params
+        // with alignment inside; native lifts it to the field).
         let cut = crate::transitions::CutTransition {
                             params: std::collections::BTreeMap::new(),
             kind: crate::transitions::TransitionKind::Flash,
@@ -50066,12 +50065,12 @@ mod tests {
         assert_eq!(
             preset.to_cut_transition(),
             crate::transitions::CutTransition {
-                            params: std::collections::BTreeMap::new(),
+                params: std::collections::BTreeMap::new(),
                 kind: crate::transitions::TransitionKind::Flash,
                 duration_sec: 0.3,
-                alignment: crate::transitions::TransitionAlignment::Center,
+                alignment: crate::transitions::TransitionAlignment::Start,
             },
-            "alignment intentionally dropped: preset applies Center"
+            "alignment carried (T2877): preset applies the source alignment"
         );
 
         // Out-of-range durations clamp into the kind's own range
@@ -50124,6 +50123,8 @@ mod tests {
                 name: " Punch ".to_string(),
                 kind: "wipe".to_string(),
                 duration_sec: 0.75,
+                alignment: None,
+                params: std::collections::BTreeMap::new(),
             },
         );
         assert_eq!(
@@ -50194,11 +50195,13 @@ mod tests {
         );
         assert_eq!(
             crate::transitions::load_presets(&path).expect("presets load"),
-            vec![crate::transitions::TransitionPreset::new(
-                "Punch",
-                crate::transitions::TransitionKind::Flash,
-                0.3,
-            )],
+            vec![crate::transitions::TransitionPreset {
+                name: "Punch".to_string(),
+                kind: "flash".to_string(),
+                duration_sec: 0.3,
+                alignment: Some(crate::transitions::TransitionAlignment::Center),
+                params: std::collections::BTreeMap::new(),
+            }],
             "selected cut saved under the trimmed name"
         );
 
@@ -50216,11 +50219,13 @@ mod tests {
         assert_eq!(app.status_line, "Saved preset Punch");
         assert_eq!(
             crate::transitions::load_presets(&path).expect("presets load"),
-            vec![crate::transitions::TransitionPreset::new(
-                "Punch",
-                crate::transitions::TransitionKind::Wipe,
-                0.75,
-            )],
+            vec![crate::transitions::TransitionPreset {
+                name: "Punch".to_string(),
+                kind: "wipe".to_string(),
+                duration_sec: 0.75,
+                alignment: Some(crate::transitions::TransitionAlignment::Center),
+                params: std::collections::BTreeMap::new(),
+            }],
             "same name overwritten, not duplicated"
         );
 
