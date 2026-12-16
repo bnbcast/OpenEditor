@@ -10639,12 +10639,3 @@ mod tests {
         assert_eq!(snapshot[0].label, "a");
     }
 }
-
-    }
-}
-;
-    }
-}
-
-    }
-}
