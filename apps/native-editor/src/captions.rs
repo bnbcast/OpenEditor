@@ -2,20 +2,25 @@
 //! add-at-playhead with next-cue clamping, delete, and style-preset state.
 //!
 //! The view model is [`CaptionCueView`] (start/end seconds, text, optional
-//! speaker, and the read-only `hidden` flag);
+//! speaker, the read-only `hidden` flag, and the read-only per-cue
+//! `style` carrier cloned from `model::Subtitle::style`);
 //! [`crate::model::Subtitle`] is the persistence model. Mapping
 //! is field-for-field on those fields (`start_time`/`end_time`/`text`/
-//! `speaker`/`hidden`); everything else on `Subtitle` (id, style, words,
+//! `speaker`/`hidden`/`style`); everything else on `Subtitle` (id, words,
 //! language, `extra`, ...) is preserved by
 //! [`CaptionCueView::apply_to_model`], which overwrites only the four
-//! panel fields on a clone of an existing subtitle. The carried `hidden`
-//! flag is not panel-editable; it only steers export derivation —
-//! burn-in ASS ([`build_ass_with_style`]) and the CEA-608 SEI schedule
+//! panel fields on a clone of an existing subtitle (so it also preserves
+//! the base subtitle's `style` verbatim, like `hidden`). The carried
+//! `hidden` and `style` values are not panel-editable (style presets
+//! still queue through `pending_style_cards` onto the model); they only
+//! steer export derivation: `style` feeds per-cue burn-in styling in
+//! [`build_ass_with_style`] when the panel ASS style is untouched, and
+//! burn-in ASS ([`build_ass_with_style`]) plus the CEA-608 SEI schedule
 //! ([`caption_frame_schedule`]) skip hidden cues.
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
-//! `apply_to_model` so ids/styles are not lost. The view carries no
-//! `words` (nor id/style/...), so `to_model` necessarily yields
+//! `apply_to_model` so ids are not lost. The view carries no
+//! `words` (nor id/...), so `to_model` necessarily yields
 //! `words: None`: that loss is inherent to a fresh conversion from the
 //! view alone, and the preserving paths are `apply_to_model` (single cue)
 //! and [`apply_captions_to_model`] (whole `project.timeline.subtitles`
@@ -26,7 +31,9 @@
 //! [`style_card_to_model`] maps each onto `Subtitle.style` (a
 //! `model::SubtitleStyle`), and the style row queues cards for the
 //! selected/batch cue(s) in `pending_style_cards` for the integrator to
-//! apply (preview rendering of the mapped style is still separate).
+//! apply onto the model (preview rendering of the mapped style is still
+//! separate; burn-in rendering is [`build_ass_with_style`]'s per-cue
+//! resolution below).
 //!
 //! Wire-up (integrator owns transport): hold a [`CaptionsPanelState`] and
 //! call [`render_captions_panel`] each frame; it returns `Some(start_sec)`
@@ -67,7 +74,13 @@
 //! (`H:MM:SS.cc`, see [`ass_timecode`]) documents; saving the returned
 //! string to a file is the caller's job. ASS output is parameterized by
 //! [`AssStyle`] (whose `Default` is the former fixed T722 style, so
-//! [`build_ass`] is byte-identical to before). [`to_srt`] / [`to_vtt`]
+//! [`build_ass`] is byte-identical to before for unstyled cues). Style
+//! precedence in [`build_ass_with_style`] (T2988, audit G2): an explicit
+//! (non-default) panel style wins byte-identically for every cue; an
+//! untouched default panel style instead defers to each cue's carried
+//! `style` (mapped via `crate::export::ass_style_from_subtitle`, web
+//! `drawCaption`'s per-cue `subtitle.style ?? {}` — see that builder).
+//! [`to_srt`] / [`to_vtt`]
 //! are the import/export pair names for the SRT/WebVTT builders and
 //! delegate to [`build_srt`] / [`build_vtt`] unchanged.
 //!
@@ -277,11 +290,12 @@ fn sanitize_sec(sec: f64) -> f64 {
 
 /// One caption cue as shown/edited by the panel. Field-for-field mirror of
 /// the subset of [`model::Subtitle`] the panel edits, plus the model's
-/// `hidden` flag carried read-only for export derivation (the panel never
-/// toggles it: [`Self::apply_to_model`] preserves the model's value, and
-/// [`Self::from_model`] is the only production constructor that sets it);
-/// see the module docs for how the remaining model fields survive a round
-/// trip.
+/// `hidden` flag and per-cue `style`, both carried read-only for export
+/// derivation (the panel never toggles/edits them directly:
+/// [`Self::apply_to_model`] preserves the model's values, and
+/// [`Self::from_model`] is the only production constructor that sets
+/// them); see the module docs for how the remaining model fields survive
+/// a round trip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptionCueView {
     pub start_sec: f64,
@@ -297,13 +311,36 @@ pub struct CaptionCueView {
     /// remain in the panel list and in the SRT/VTT builders.
     #[serde(default)]
     pub hidden: bool,
+    /// Mirrors `model::Subtitle::style` verbatim (T2988): copied by
+    /// [`Self::from_model`], minted back by [`Self::to_model_with_id`],
+    /// and preserved from the base by [`Self::apply_to_model`] (so a
+    /// manually edited `view.style` is *not* written through that path —
+    /// the model's style stays owned by the preset-card write-back,
+    /// exactly like `hidden`). The panel never edits it directly.
+    ///
+    /// Its only consumer is burn-in style resolution in
+    /// [`build_ass_with_style`]: with an untouched (default) panel
+    /// [`AssStyle`] the cue's style is mapped via
+    /// `crate::export::ass_style_from_subtitle` into a per-cue ASS
+    /// `Style:` line; with an explicit panel style it is ignored there.
+    /// `None` (the [`Self::new`] / import / add-at-playhead value) renders
+    /// with the panel/default style exactly as before this field existed.
+    ///
+    /// Serde: defaulted (pre-field payloads deserialize as `None`) and
+    /// skipped when `None`, mirroring `model::Subtitle::style`, so
+    /// unstyled-cue payloads are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<model::SubtitleStyle>,
 }
 
 impl CaptionCueView {
     /// Faithful constructor: fields are stored as given (no sanitizing), so
     /// a view built from a model value converts back unchanged. The cue is
-    /// visible (`hidden: false`); use [`make_caption_at_playhead`] for
-    /// playhead-based creation, which sanitizes and clamps.
+    /// visible (`hidden: false`) and unstyled (`style: None` — signature
+    /// unchanged, so existing `::new` callers keep compiling; assign
+    /// `style` afterwards or use [`Self::from_model`] for a styled cue);
+    /// use [`make_caption_at_playhead`] for playhead-based creation, which
+    /// sanitizes and clamps.
     pub fn new(
         start_sec: f64,
         end_sec: f64,
@@ -316,11 +353,15 @@ impl CaptionCueView {
             text: text.into(),
             speaker,
             hidden: false,
+            style: None,
         }
     }
 
     /// View from a persistence-model subtitle (copies the four panel fields
-    /// plus `hidden`, via `subtitle.hidden.unwrap_or(false)`).
+    /// plus `hidden`, via `subtitle.hidden.unwrap_or(false)`, and the
+    /// per-cue `style` verbatim — the pass-through the burn-in path
+    /// relies on: callers deriving views from `model::Subtitle`s, as the
+    /// app's `BurnInPlan` sites do, need no extra style plumbing).
     pub fn from_model(subtitle: &model::Subtitle) -> Self {
         Self {
             start_sec: subtitle.start_time,
@@ -328,6 +369,7 @@ impl CaptionCueView {
             text: subtitle.text.clone(),
             speaker: subtitle.speaker.clone(),
             hidden: subtitle.hidden.unwrap_or(false),
+            style: subtitle.style.clone(),
         }
     }
 
@@ -343,15 +385,15 @@ impl CaptionCueView {
     /// optional fields empty, `extra` empty.
     ///
     /// Limitation (words): `CaptionCueView` has no `words` field — it
-    /// carries only start/end/text/speaker/hidden — so there is nothing to
-    /// map from and `words` is hard-coded `None` here; likewise `id` is the
-    /// caller's, and style/animation/speaker_base/language/
-    /// caption_track_id/cue_settings/`extra` are all empty. The one
-    /// model-only field that does round-trip is `hidden`, lossily:
-    /// `Some(true)` iff the view is hidden, `None` otherwise (so a visible
-    /// view mints exactly the model value it minted before the field
-    /// existed). This conversion therefore cannot preserve a source
-    /// subtitle's words.
+    /// carries only start/end/text/speaker/hidden/style — so there is
+    /// nothing to map from and `words` is hard-coded `None` here; likewise
+    /// `id` is the caller's, and animation/speaker_base/language/
+    /// caption_track_id/cue_settings/`extra` are all empty. The carried
+    /// model-only fields that do round-trip are `style` (verbatim clone)
+    /// and `hidden`, lossily: `Some(true)` iff the view is hidden, `None`
+    /// otherwise (so a visible view mints exactly the model value it
+    /// minted before the field existed). This conversion therefore cannot
+    /// preserve a source subtitle's words.
     /// To preserve them, apply onto the existing subtitle instead:
     /// [`Self::apply_to_model`] for one cue, or
     /// [`apply_captions_to_model`] for a whole project vec.
@@ -361,7 +403,7 @@ impl CaptionCueView {
             text: self.text.clone(),
             start_time: self.start_sec,
             end_time: self.end_sec,
-            style: None,
+            style: self.style.clone(),
             words: None,
             animation_style: None,
             speaker: self.speaker.clone(),
@@ -376,7 +418,10 @@ impl CaptionCueView {
 
     /// Clone `base` with the four panel fields overwritten from this view.
     /// Every other field of `base` (id, style, words, language,
-    /// `caption_track_id`, `extra`, ...) is preserved, so
+    /// `caption_track_id`, `extra`, ...) is preserved — including `style`:
+    /// this view's carried `style` is *not* written through here (the
+    /// `hidden` precedent; preset cards reach the model via the
+    /// integrator's `apply_pending_style_cards` path). So
     /// `view.apply_to_model(original) == original` whenever the view came
     /// from `original` via [`Self::from_model`] and was not edited.
     pub fn apply_to_model(&self, base: &model::Subtitle) -> model::Subtitle {
@@ -448,9 +493,10 @@ pub fn views_from_model(subtitles: &[model::Subtitle]) -> Vec<CaptionCueView> {
 
 /// Caption cue views for `project.timeline.subtitles`, in stored order:
 /// a thin wrapper over [`views_from_model`] on that vec. Model-only fields
-/// (id, style, words, language, `extra`, ...) are not carried by the view
-/// (see [`CaptionCueView`]); pair this with [`apply_captions_to_model`] to
-/// write edits back without losing them. Pure.
+/// (id, words, language, `extra`, ...) are not carried by the view (its
+/// per-cue `style` *is* carried, read-only — see [`CaptionCueView`]);
+/// pair this with [`apply_captions_to_model`] to write edits back
+/// without losing the rest. Pure.
 pub fn captions_from_project(project: &model::Project) -> Vec<CaptionCueView> {
     views_from_model(&project.timeline.subtitles)
 }
@@ -645,7 +691,8 @@ pub fn clamped_end_sec(start_sec: f64, existing: &[CaptionCueView]) -> f64 {
 }
 
 /// Pure placement for a new cue at the playhead: sanitized playhead start,
-/// [`clamped_end_sec`] end, `speaker: None`. Does not mutate `existing`.
+/// [`clamped_end_sec`] end, `speaker: None`, `style: None`. Does not
+/// mutate `existing`.
 pub fn make_caption_at_playhead(
     playhead_sec: f64,
     text: impl Into<String>,
@@ -658,6 +705,7 @@ pub fn make_caption_at_playhead(
         text: text.into(),
         speaker: None,
         hidden: false,
+        style: None,
     }
 }
 
@@ -954,9 +1002,10 @@ pub fn nudge_cue_times(cue: &mut CaptionCueView, edge: CueEdge, delta_sec: f64) 
 /// Split the cue at `index` into two cues at `at_sec`, returning `true`
 /// iff the split happened. The left half keeps `index` (its `end_sec`
 /// becomes `at_sec`); the right half is inserted at `index + 1` with
-/// `start_sec = at_sec`, the original `end_sec`, and the same speaker and
-/// `hidden` flag. The list is never re-sorted, so all other cues keep
-/// their order.
+/// `start_sec = at_sec`, the original `end_sec`, and the same speaker,
+/// `hidden` flag and carried `style` (both halves keep the source cue's
+/// style). The list is never re-sorted, so all other cues keep their
+/// order.
 ///
 /// * Guard (reject, don't clamp): `at_sec` must be finite and strictly
 ///   interior (`start_sec < at_sec < end_sec`). An out-of-bounds
@@ -995,12 +1044,13 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
     if !fraction.is_finite() {
         return false;
     }
-    let (left_text, right_text, speaker, hidden) = {
+    let (left_text, right_text, speaker, hidden, style) = {
         let words: Vec<&str> = cue.text.split_whitespace().collect();
         let speaker = cue.speaker.clone();
         let hidden = cue.hidden;
+        let style = cue.style.clone();
         if words.len() < 2 {
-            (cue.text.clone(), cue.text.clone(), speaker, hidden)
+            (cue.text.clone(), cue.text.clone(), speaker, hidden, style)
         } else {
             let n = words.len();
             let left_count = (fraction * n as f64)
@@ -1011,6 +1061,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
                 words[left_count..].join(" "),
                 speaker,
                 hidden,
+                style,
             )
         }
     };
@@ -1024,6 +1075,7 @@ pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -
             text: right_text,
             speaker,
             hidden,
+            style,
         },
     );
     true
@@ -2540,6 +2592,9 @@ fn imported_cue(
         text,
         speaker,
         hidden: false,
+        // Imported cues carry no per-cue style (ASS style lines are
+        // ignored by `parse_ass`; SRT/VTT have none to carry).
+        style: None,
     })
 }
 
@@ -3086,8 +3141,10 @@ pub const ASS_FONT_SIZE: u32 = 48;
 /// [`AssStyle::sanitized`] substitutes for a blank font name.
 pub const ASS_DEFAULT_FONT_NAME: &str = "Arial";
 
-/// Name of the single default style [`build_ass`] emits and references
-/// from every `Dialogue:` line.
+/// Name of the default (panel) style [`build_ass_with_style`] always
+/// emits first; unstyled cues reference it, as does every cue under an
+/// explicit panel style (per-cue `CueStyle<N>` lines may follow it when
+/// the panel style is this default — see [`build_ass_with_style`]).
 pub const ASS_DEFAULT_STYLE_NAME: &str = "Default";
 
 /// `Outline` (border width, in PlayRes units) of the default ASS style.
@@ -3098,7 +3155,7 @@ pub const ASS_OUTLINE_WIDTH: u32 = 2;
 pub const ASS_ALIGNMENT: u32 = 2;
 
 /// Parameterized ASS style for [`build_ass_with_style`]: the fields of
-/// the single emitted `Style:` line (and the `PlayResX`/`PlayResY`
+/// the emitted `Default` `Style:` line (and the `PlayResX`/`PlayResY`
 /// header) that T722 previously hard-coded.
 ///
 /// `AssStyle::default()` is exactly the former fixed style — Arial at
@@ -3106,8 +3163,10 @@ pub const ASS_ALIGNMENT: u32 = 2;
 /// (2), [`ASS_ALIGNMENT`] (2, bottom-center), [`ASS_PLAY_RES_X`]×
 /// [`ASS_PLAY_RES_Y`] (1920x1080) — so [`build_ass`], which delegates
 /// with the default, is byte-identical to the pre-parameterization
-/// output (the golden test in this module locks that). Construct a
-/// custom style with a struct literal over `..AssStyle::default()`;
+/// output for unstyled cues (the golden test in this module locks
+/// that; styled cues resolve per-cue under the default — see
+/// [`build_ass_with_style`]). Construct a custom style with a struct
+/// literal over `..AssStyle::default()`;
 /// [`build_ass_with_style`] sanitizes it internally, and
 /// [`Self::sanitized`] is available standalone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3264,10 +3323,29 @@ fn sanitize_ass_speaker(speaker: &str) -> String {
 
 /// Build a SubStation Alpha (ASS) document from `cues` with the
 /// default style (`AssStyle::default()`). Delegates to
-/// [`build_ass_with_style`], so the output is byte-identical to the
-/// former fixed-style T722 builder. Pure; writes no files.
+/// [`build_ass_with_style`], so unstyled cues render byte-identical to
+/// the former fixed-style T722 builder (styled cues now resolve per-cue
+/// there — see its precedence rules). Pure; writes no files.
 pub fn build_ass(cues: &[CaptionCueView]) -> String {
     build_ass_with_style(cues, &AssStyle::default())
+}
+
+/// Render one ASS `Style:` line (23 fields, Format order, trailing
+/// newline) for `name` from `style`: font name/size/primary colour
+/// (&HAABBGGRR), yellow secondary and black outline/back colours, no
+/// bold/italic/underline/strikeout, 100% scale, no spacing/angle,
+/// border style 1, the style's outline width, shadow 0, the style's
+/// alignment, 10-unit margins, encoding 1. Byte-identical to the line
+/// this builder formerly inlined for its single `Default` style. Pure.
+fn ass_style_line(name: &str, style: &AssStyle) -> String {
+    format!(
+        "Style: {name},{},{},{},&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{},0,{},10,10,10,1\n",
+        style.font_name,
+        style.font_size,
+        style.primary_color_ass(),
+        style.outline_width,
+        style.alignment,
+    )
 }
 
 /// Build a SubStation Alpha (ASS) document from `cues` with `style`,
@@ -3279,7 +3357,7 @@ pub fn build_ass(cues: &[CaptionCueView]) -> String {
 ///   `PlayResX`/`PlayResY` from the (sanitized) style — coordinates
 ///   are authored at that resolution and players scale them to the
 ///   video.
-/// * `[V4+ Styles]`: a single `Default` style whose Fontname, Fontsize,
+/// * `[V4+ Styles]`: a `Default` style whose Fontname, Fontsize,
 ///   PrimaryColour, Outline and Alignment fields come from the style
 ///   (primary colour in ASS `&HAABBGGRR` order, see
 ///   [`AssStyle::primary_color_ass`]); yellow secondary and black
@@ -3287,9 +3365,44 @@ pub fn build_ass(cues: &[CaptionCueView]) -> String {
 ///   scale, no spacing/angle, border style 1, shadow 0 and 10-unit
 ///   margins are fixed. The `Style:` line keeps the exact Format
 ///   field order and count (23 fields) of the fixed builder, with the
-///   style values substituted.
+///   style values substituted. Extra per-cue `Style:` lines may follow
+///   (see the precedence bullet below); `Default` is always first and
+///   unchanged in shape.
+/// * Style precedence (T2988; audit G2 — chosen presets/per-cue styles
+///   formerly never reached burn-in): detection is on the *sanitized*
+///   panel style, `style.sanitized() == AssStyle::default()` (Arial 48,
+///   opaque white, outline 2, alignment 2, 1920x1080 — so a raw style
+///   that merely sanitizes to the default still counts as untouched,
+///   while any real deviation, including a font-size-only panel drag,
+///   counts as explicit). **Explicit (non-default) panel style wins
+///   wholly**: per-cue styles are ignored and the output is
+///   byte-identical to the pre-T2988 builder (single `Default`). When
+///   the panel style is the default, each selectable cue's carried
+///   `CaptionCueView::style` is mapped with
+///   `crate::export::ass_style_from_subtitle` (font family/size, text
+///   colour, stroke width → outline and position → alignment; the
+///   model fields with no `AssStyle` counterpart keep this builder's
+///   fixed values, and model font size is taken at face value in
+///   PlayRes units with no points scaling — web-sized cues such as the
+///   22–32pt presets therefore render at that size on the 1920x1080
+///   PlayRes, see `ass_style_from_subtitle`'s docs). Each *distinct*
+///   mapped style that differs from the default gets one extra
+///   `Style: CueStyle<N>,…` line, numbered from 1 in first-appearance
+///   order over the sorted selectable cues, and that cue's `Dialogue:`
+///   Style field names it instead of `Default`; unstyled cues (and
+///   cues whose mapped style equals the default) stay on `Default`,
+///   so a fully unstyled slice is byte-identical to before. Web has
+///   no panel ASS style to override with: its export path
+///   `drawCaption` (`caption-layout.ts:215-225`) draws every cue from
+///   its own `subtitle.style ?? {}` (per-cue font size at `:218`,
+///   colour at `:225`, position via `layoutCaption` at `:102,144`),
+///   which is exactly the untouched-panel behaviour above; the
+///   explicit-panel-wins rule is the native-only guard for a style the
+///   user deliberately set in this panel (the font-size drag / Copy
+///   ASS style), so it is never silently overridden per cue.
 /// * `[Events]`: one `Dialogue:` line per selectable cue,
-///   `Dialogue: 0,<start>,<end>,Default,,0,0,0,,<text>`, timestamps via
+///   `Dialogue: 0,<start>,<end>,Default,,0,0,0,,<text>` (or the cue's
+///   `CueStyle<N>` name under the precedence rule above), timestamps via
 ///   [`ass_timecode`]. The speaker goes in the `Text` field as a
 ///   `Speaker: ` prefix (sanitized via `sanitize_ass_speaker`) rather
 ///   than the `Name` field, mirroring SRT; the `Name` field is left
@@ -3312,6 +3425,43 @@ pub fn build_ass(cues: &[CaptionCueView]) -> String {
 /// saves the returned UTF-8 string, e.g. as `.ass`).
 pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String {
     let style = style.sanitized();
+    // Selectable cues first: per-cue style lines (numbered in
+    // first-appearance order over this sorted order) must be emitted
+    // in [V4+ Styles], before any Dialogue references them.
+    let visible: Vec<&CaptionCueView> = exportable_cues(cues)
+        .into_iter()
+        .filter(|cue| !cue.hidden)
+        .collect();
+    // Style resolution (see the precedence bullet in the docs above):
+    // only an untouched (sanitized-default) panel style defers to the
+    // per-cue styles; an explicit panel style keeps the legacy
+    // single-`Default` output byte-identical.
+    let panel_is_default = style == AssStyle::default();
+    let mut cue_styles: Vec<(AssStyle, String)> = Vec::new();
+    let mut dialogue_styles: Vec<String> = Vec::with_capacity(visible.len());
+    for cue in &visible {
+        let mapped = if panel_is_default {
+            cue.style
+                .as_ref()
+                .map(crate::export::ass_style_from_subtitle)
+        } else {
+            None
+        };
+        match mapped {
+            // A styled cue mapping to the panel default needs no extra
+            // line: it renders on `Default` like an unstyled cue.
+            Some(mapped) if mapped != style => {
+                if let Some((_, name)) = cue_styles.iter().find(|(known, _)| *known == mapped) {
+                    dialogue_styles.push(name.clone());
+                } else {
+                    let name = format!("CueStyle{}", cue_styles.len() + 1);
+                    cue_styles.push((mapped, name.clone()));
+                    dialogue_styles.push(name);
+                }
+            }
+            _ => dialogue_styles.push(ASS_DEFAULT_STYLE_NAME.to_string()),
+        }
+    }
     let mut out = String::new();
     out.push_str("[Script Info]\n");
     out.push_str("Title: Captions\n");
@@ -3325,26 +3475,22 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
          ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, \
          Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
-    // Style fields, in Format order (23 fields): Default, the style's
-    // font name/size/primary colour (&HAABBGGRR), yellow secondary,
-    // black outline/back, no bold/italic/underline/strikeout, 100%
-    // scale, no spacing/angle, border style 1 (outline + shadow), the
-    // style's outline width, shadow 0, the style's alignment, 10-unit
-    // margins, encoding 1.
-    out.push_str(&format!(
-        "Style: {ASS_DEFAULT_STYLE_NAME},{},{},{},&H0000FFFF,\
-         &H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{},0,{},10,10,10,1\n",
-        style.font_name,
-        style.font_size,
-        style.primary_color_ass(),
-        style.outline_width,
-        style.alignment,
-    ));
+    // Style fields, in Format order (23 fields): the style name, font
+    // name/size/primary colour (&HAABBGGRR), yellow secondary, black
+    // outline/back, no bold/italic/underline/strikeout, 100% scale, no
+    // spacing/angle, border style 1 (outline + shadow), the style's
+    // outline width, shadow 0, the style's alignment, 10-unit margins,
+    // encoding 1 (see `ass_style_line`). `Default` (the panel style)
+    // is always first; per-cue styles follow in first-appearance order.
+    out.push_str(&ass_style_line(ASS_DEFAULT_STYLE_NAME, &style));
+    for (mapped, name) in &cue_styles {
+        out.push_str(&ass_style_line(name, mapped));
+    }
     out.push_str("\n[Events]\n");
     out.push_str(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
-    for cue in exportable_cues(cues).into_iter().filter(|cue| !cue.hidden) {
+    for (cue, style_name) in visible.iter().zip(dialogue_styles.iter()) {
         let body = escape_ass_text(&cue.text);
         let body = match &cue.speaker {
             Some(speaker) if !speaker.trim().is_empty() => {
@@ -3353,7 +3499,7 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
             _ => body,
         };
         out.push_str(&format!(
-            "Dialogue: 0,{},{},{ASS_DEFAULT_STYLE_NAME},,0,0,0,,{body}\n",
+            "Dialogue: 0,{},{style_name},,0,0,0,,{body}\n",
             ass_timecode(cue.start_sec),
             ass_timecode(cue.end_sec),
         ));
@@ -5857,8 +6003,9 @@ pub struct CaptionsPanelState {
     pub style_preset: CaptionStylePreset,
     /// Style cards queued against cue indices by the style row (see
     /// [`Self::apply_style_card_to_selected`]), keyed by cue index at
-    /// click time. [`CaptionCueView`] carries no style field, so this is
-    /// the panel-side bridge to `model::Subtitle::style`: the integrator
+    /// click time. The view's carried `style` is read-only and is *not*
+    /// updated when a card is queued here, so this remains the
+    /// panel-side bridge to `model::Subtitle::style`: the integrator
     /// consumes it on `take_changed()` via
     /// [`Self::apply_pending_style_cards`] (app.rs follow-up), then
     /// [`Self::clear_pending_style_cards`]. Out-of-bounds keys are
@@ -5878,9 +6025,14 @@ pub struct CaptionsPanelState {
     pub replacement: String,
     /// ASS export style used by the panel's "Copy ASS" button (via
     /// [`build_ass_with_style`]; it sanitizes internally). The default
-    /// is the former fixed T722 style (`AssStyle::default()`), so an
-    /// untouched panel copies byte-identical output to the old
-    /// `build_ass`. The export row edits `font_size` only.
+    /// is the former fixed T722 style (`AssStyle::default()`): an
+    /// untouched panel defers to each cue's carried style there (T2988),
+    /// so unstyled cues copy byte-identical output to the old
+    /// `build_ass`. The export row edits `font_size` only — note that
+    /// dragging it off 48 makes this an *explicit* (non-default) panel
+    /// style, which then wins over every per-cue style in burn-in /
+    /// Copy ASS (see [`build_ass_with_style`]'s precedence rule); drag
+    /// it back to the sanitized default to restore per-cue styling.
     pub ass_style: AssStyle,
     /// Whether `cues` was actually mutated through this panel's
     /// methods or render edits since seeding ([`Self::from_model`] /
@@ -6580,7 +6732,11 @@ pub fn render_captions_panel(
     // the egui context. Saving to a file remains the caller's job. The
     // font-size drag value edits `ass_style.font_size` in place (clamped
     // to the sanitized range, as `build_ass_with_style` also sanitizes),
-    // and "Copy ASS" exports with the panel's style.
+    // and "Copy ASS" exports with the panel's style. Font-size-only UI
+    // note (T2988): this drag is the panel's only ASS-style control, and
+    // any value off the sanitized default makes the panel style explicit
+    // — it then overrides per-cue styles in `build_ass_with_style`;
+    // untouched (48) defers to each cue's carried style.
     ui.horizontal(|ui| {
         ui.label("Export:");
         if ui.button("Copy SRT").clicked() {
@@ -6617,6 +6773,18 @@ mod tests {
     fn hidden_cue(start_sec: f64, end_sec: f64, text: &str) -> CaptionCueView {
         CaptionCueView {
             hidden: true,
+            ..cue(start_sec, end_sec, text)
+        }
+    }
+
+    fn styled_cue(
+        start_sec: f64,
+        end_sec: f64,
+        text: &str,
+        style: model::SubtitleStyle,
+    ) -> CaptionCueView {
+        CaptionCueView {
+            style: Some(style),
             ..cue(start_sec, end_sec, text)
         }
     }
@@ -8878,6 +9046,176 @@ mod tests {
         );
         let fields: Vec<&str> = style_line.trim_start_matches("Style: ").split(',').collect();
         assert_eq!(fields.len(), 23, "V4+ Style field count: {fields:?}");
+    }
+
+    // -- ASS per-cue style resolution (T2988, audit G2) -----------------------
+
+    #[test]
+    fn build_ass_default_panel_style_carries_per_cue_styles() {
+        // Bold preset tweaked to top + a stroke, so every mapped field
+        // (font Impact, size 32, #ffff00 -> &H0000FFFF BBGGRR, outline
+        // 5, alignment 8) is exercised; Minimal maps Roboto 22 white.
+        // Input order is scrambled: numbering follows the builder's
+        // sorted (start, end) order, not slice order.
+        let mut bold = style_card_to_model(CaptionStylePreset::Bold);
+        bold.position = "top".to_string();
+        bold.stroke_width = Some(5.0);
+        let cues = vec![
+            styled_cue(4.0, 5.0, "Minimal cue", style_card_to_model(CaptionStylePreset::Minimal)),
+            cue(2.0, 3.0, "Plain"),
+            styled_cue(0.0, 1.5, "Styled", bold.clone()),
+            styled_cue(3.0, 4.0, "Styled again", bold),
+        ];
+        let doc = build_ass_with_style(&cues, &AssStyle::default());
+        // Default line unchanged and first; distinct mapped styles get
+        // CueStyle1/2 in first-appearance (sorted) order; the repeated
+        // Bold style reuses CueStyle1 (no CueStyle3).
+        assert!(doc.contains(
+            "Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1"
+        ), "{doc:?}");
+        assert!(doc.contains(
+            "Style: CueStyle1,Impact,32,&H0000FFFF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,5,0,8,10,10,10,1"
+        ), "{doc:?}");
+        assert!(doc.contains(
+            "Style: CueStyle2,Roboto,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1"
+        ), "{doc:?}");
+        assert_eq!(
+            doc.lines().filter(|line| line.starts_with("Style: ")).count(),
+            3,
+            "{doc:?}"
+        );
+        assert!(!doc.contains("CueStyle3"), "{doc:?}");
+        // PlayRes still comes from the (default) panel style.
+        assert!(doc.contains("PlayResX: 1920"), "{doc:?}");
+        assert!(doc.contains("PlayResY: 1080"), "{doc:?}");
+        // Each Dialogue names its resolved style; plain stays Default.
+        for dialogue in [
+            "Dialogue: 0,0:00:00.00,0:00:01.50,CueStyle1,,0,0,0,,Styled",
+            "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Plain",
+            "Dialogue: 0,0:00:03.00,0:00:04.00,CueStyle1,,0,0,0,,Styled again",
+            "Dialogue: 0,0:00:04.00,0:00:05.00,CueStyle2,,0,0,0,,Minimal cue",
+        ] {
+            assert!(doc.contains(dialogue), "missing {dialogue:?} in {doc:?}");
+        }
+        // Detection is on the sanitized panel style: a raw style that
+        // merely sanitizes to the default still defers per cue.
+        let sanitized_default = AssStyle {
+            font_name: "  Arial  ".to_string(),
+            ..AssStyle::default()
+        };
+        assert_eq!(build_ass_with_style(&cues, &sanitized_default), doc);
+        // `build_ass` is the default-panel delegate, so it agrees.
+        assert_eq!(build_ass(&cues), doc);
+    }
+
+    #[test]
+    fn build_ass_explicit_panel_style_ignores_per_cue_styles_unchanged() {
+        let cues = vec![
+            styled_cue(0.0, 1.5, "Styled", style_card_to_model(CaptionStylePreset::Bold)),
+            cue(2.0, 3.0, "Plain"),
+        ];
+        let unstyled: Vec<CaptionCueView> = cues
+            .iter()
+            .map(|cue| CaptionCueView {
+                style: None,
+                ..cue.clone()
+            })
+            .collect();
+        // Fully explicit panel style (the pre-T2988 custom golden).
+        let explicit = AssStyle {
+            font_name: "Courier New".to_string(),
+            font_size: 72,
+            primary_color: (255, 0, 0),
+            outline_width: 5,
+            alignment: 8,
+            play_res_x: 1280,
+            play_res_y: 720,
+        };
+        let doc = build_ass_with_style(&cues, &explicit);
+        assert_eq!(doc, build_ass_with_style(&unstyled, &explicit));
+        assert!(!doc.contains("CueStyle"), "{doc:?}");
+        assert!(doc.contains(
+            "Style: Default,Courier New,72,&H000000FF,&H0000FFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,5,0,8,10,10,10,1"
+        ), "{doc:?}");
+        assert!(doc.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Styled"), "{doc:?}");
+        // Font-size-only deviation (the panel drag off 48) is likewise
+        // explicit: it wins over per-cue styles, byte-identically.
+        let font_size_only = AssStyle {
+            font_size: 72,
+            ..AssStyle::default()
+        };
+        let doc = build_ass_with_style(&cues, &font_size_only);
+        assert_eq!(doc, build_ass_with_style(&unstyled, &font_size_only));
+        assert!(!doc.contains("CueStyle"), "{doc:?}");
+        assert!(doc.contains("Style: Default,Arial,72,&H00FFFFFF"), "{doc:?}");
+    }
+
+    #[test]
+    fn build_ass_unstyled_and_default_mapping_cues_unchanged() {
+        // No carried style anywhere: single Default line, every
+        // Dialogue on Default (the pre-T2988 shape).
+        let cues = vec![cue(0.0, 1.5, "Hello"), cue(2.0, 3.0, "Again")];
+        let doc = build_ass_with_style(&cues, &AssStyle::default());
+        assert_eq!(doc, build_ass(&cues));
+        assert!(!doc.contains("CueStyle"), "{doc:?}");
+        assert_eq!(
+            doc.lines().filter(|line| line.starts_with("Style: ")).count(),
+            1,
+            "{doc:?}"
+        );
+        assert!(doc.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello"), "{doc:?}");
+        assert!(doc.contains("Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Again"), "{doc:?}");
+
+        // A carried style that maps exactly onto the default (Arial 48
+        // white bottom, no stroke) needs no extra line either.
+        let mut default_like = style_card_to_model(CaptionStylePreset::Pop);
+        default_like.font_family = "Arial".to_string();
+        default_like.font_size = 48.0;
+        default_like.color = "#ffffff".to_string();
+        default_like.position = "bottom".to_string();
+        let cues = vec![styled_cue(0.0, 1.5, "Hello", default_like)];
+        let doc = build_ass_with_style(&cues, &AssStyle::default());
+        assert!(!doc.contains("CueStyle"), "{doc:?}");
+        assert_eq!(
+            doc.lines().filter(|line| line.starts_with("Style: ")).count(),
+            1,
+            "{doc:?}"
+        );
+        assert!(doc.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello"), "{doc:?}");
+    }
+
+    #[test]
+    fn caption_cue_view_style_carrier_roundtrips_model_conversions() {
+        let mut original = model_subtitle();
+        original.style = Some(style_card_to_model(CaptionStylePreset::Pop));
+        let view = CaptionCueView::from_model(&original);
+        assert_eq!(view.style, original.style);
+        // Unedited round trip through the preserving path is exact.
+        assert_eq!(view.apply_to_model(&original), original);
+        // Fresh minting carries the style (and hidden) back losslessly.
+        let minted = view.to_model_with_id("sub-styled");
+        assert_eq!(minted.style, original.style);
+        assert_eq!(CaptionCueView::from_model(&minted), view);
+        // `::new` cues are unstyled, and mint unstyled.
+        assert_eq!(cue(0.0, 1.0, "x").style, None);
+        assert_eq!(cue(0.0, 1.0, "x").to_model().style, None);
+        // `apply_to_model` preserves the *base* style even when the
+        // view's carrier was cleared (the `hidden` precedent).
+        let cleared = CaptionCueView {
+            style: None,
+            ..view.clone()
+        };
+        assert_eq!(cleared.apply_to_model(&original).style, original.style);
+        // Split keeps the source style on both halves.
+        let pop = style_card_to_model(CaptionStylePreset::Pop);
+        let mut cues = vec![styled_cue(0.0, 4.0, "one two three four", pop.clone())];
+        assert!(split_cue_at(&mut cues, 0, 2.0));
+        assert_eq!(cues.len(), 2);
+        assert!(cues.iter().all(|cue| cue.style == Some(pop.clone())), "{cues:?}");
     }
 
     // -- ASS import: parse_ass ------------------------------------------------

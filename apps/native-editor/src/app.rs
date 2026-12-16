@@ -160,7 +160,7 @@
 //! `ViewportInfo::close_requested`) and is vetoed with
 //! [`egui::ViewportCommand::CancelClose`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -239,6 +239,130 @@ impl AppClipClipboard {
     fn is_empty(&self) -> bool {
         self.clips.clips.is_empty()
     }
+}
+
+/// A finished captions translation awaiting the captions-window
+/// write-back (T2986, T2968 audit G3): translated texts (blank/missing
+/// entries already resolved to the source text by
+/// `translated_cues_with_fallback`, web parity
+/// `caption-translate.ts:130`) plus the target language code, index-
+/// aligned with the panel cues at apply time. Stashed by
+/// `apply_captions_translations` WITHOUT touching the panel (or the
+/// source subtitles); consumed exactly once by `captions_window`'s
+/// `take_changed` write-back, which clones the post-write-back source
+/// subtitles and appends the new hidden track
+/// ([`append_translated_caption_track`]). `None` in `blank`, after
+/// consumption, after a no-op apply (nothing changed → no new track),
+/// and on project rebuild.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingCaptionTranslation {
+    /// BCP-47 target code (`captions_translate_target` at apply time);
+    /// becomes each new cue's `language` and the wanted track id.
+    target_code: String,
+    /// Translated cue texts, one per source panel cue (`texts[i]`
+    /// pairs with source subtitle `i`, positionally).
+    texts: Vec<String>,
+}
+
+/// Whole-list subtitle undo entry (T2986): [`undo::SnapshotCommand`]
+/// over the timeline mirror cannot revert subtitle texts (it holds
+/// clips only — the old translate snapshot's documented limit), so a
+/// translate write-back records this instead, over the app's
+/// `undo_subtitles` shared handle. `undo`/`redo` set the handle to the
+/// before/after subtitle vecs and raise the shared `touched` flag;
+/// `restore_subtitles_from_undo_mirror` consumes the flag and copies
+/// the handle back onto the typed model, so clip-only undo/redo steps
+/// (which never touch this handle) can never clobber subtitles with a
+/// stale mirror. `execute` calls `redo` once, so the flag is raised
+/// there too — the write-back clears it again right after executing.
+struct SubtitleSnapshotCommand {
+    handle: undo::SharedClips<model::Subtitle>,
+    touched: Rc<Cell<bool>>,
+    label: String,
+    before: Vec<model::Subtitle>,
+    after: Vec<model::Subtitle>,
+}
+
+impl undo::Undoable for SubtitleSnapshotCommand {
+    fn undo(&mut self) {
+        *self.handle.borrow_mut() = self.before.clone();
+        self.touched.set(true);
+    }
+
+    fn redo(&mut self) {
+        *self.handle.borrow_mut() = self.after.clone();
+        self.touched.set(true);
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// A caption track id no existing cue uses (web
+/// `uniqueCaptionTrackId`, `caption-translate.ts:68-76`): `wanted`
+/// when free, else `{wanted}-2`, `-3`, … (empty `wanted` falls back
+/// to the `"captions"` base). Track identity is the
+/// `caption_track_id` grouping on the subtitles themselves — there is
+/// no separate timeline-track object to create.
+fn unique_caption_track_id(subtitles: &[model::Subtitle], wanted: &str) -> String {
+    let used: HashSet<&str> = subtitles
+        .iter()
+        .map(|cue| cue.caption_track_id.as_deref().unwrap_or(""))
+        .collect();
+    if !wanted.is_empty() && !used.contains(wanted) {
+        return wanted.to_string();
+    }
+    let base = if wanted.is_empty() { "captions" } else { wanted };
+    for n in 2.. {
+        let candidate = format!("{base}-{n}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!("the suffix search always finds a free id")
+}
+
+/// Append `pending` as a NEW hidden caption track (web
+/// `translateCaptionTrack` cue construction,
+/// `caption-translate.ts:124-137`): for each source subtitle `i`
+/// (paired positionally with `pending.texts[i]`), clone it — keeping
+/// timing, style, speaker, cue settings and `extra` — then overwrite
+/// only `id` (`tx-{track_id}-{i}`, suffixed on collision), `text`,
+/// `language`, `caption_track_id` (unique via
+/// [`unique_caption_track_id`]) and `hidden = Some(true)`, and drop
+/// `words` (source word timings no longer line up). Source cues are
+/// never mutated. Returns how many cues were appended (0 when there
+/// are no source subtitles to pair with).
+fn append_translated_caption_track(
+    subtitles: &mut Vec<model::Subtitle>,
+    pending: &PendingCaptionTranslation,
+) -> usize {
+    let track_id = unique_caption_track_id(subtitles, &pending.target_code);
+    let mut used_ids: HashSet<String> = subtitles.iter().map(|cue| cue.id.clone()).collect();
+    let pair_count = pending.texts.len().min(subtitles.len());
+    let mut appended: Vec<model::Subtitle> = Vec::with_capacity(pair_count);
+    for index in 0..pair_count {
+        let mut cue = subtitles[index].clone();
+        let base_id = format!("tx-{track_id}-{index}");
+        let mut id = base_id.clone();
+        let mut suffix = 2;
+        while used_ids.contains(&id) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        used_ids.insert(id.clone());
+        cue.id = id;
+        cue.text = pending.texts[index].clone();
+        cue.words = None;
+        cue.language = Some(pending.target_code.clone());
+        cue.caption_track_id = Some(track_id.clone());
+        cue.hidden = Some(true);
+        appended.push(cue);
+    }
+    let count = appended.len();
+    subtitles.extend(appended);
+    count
 }
 
 /// Source of the frames an export renders (T709): one visual clip's
@@ -9928,10 +10052,37 @@ pub struct NativeEditorApp {
     /// at least one cue text (T2630): `Some` from
     /// `apply_captions_translations` until `captions_window`'s
     /// `take_changed` write-back consumes it, where it becomes the
-    /// ONE `SnapshotCommand` label for the write-back (multicam
-    /// pattern; a no-op apply latches `None` so no fake step is
-    /// recorded). Cleared on project rebuild alongside the receiver.
+    /// ONE undo entry label for the write-back (a no-op apply latches
+    /// `None` so no fake step is recorded). Cleared on project
+    /// rebuild alongside the receiver. Since T2986 the entry is a
+    /// [`SubtitleSnapshotCommand`] over `undo_subtitles` (not a
+    /// timeline-clips snapshot), so undo actually removes the
+    /// appended translated track and redo restores it.
     captions_translate_undo_label: Option<String>,
+    /// Finished translation awaiting its one write-back (T2986):
+    /// stashed by `apply_captions_translations` (panel/source cues
+    /// untouched), consumed by `captions_window`'s write-back, which
+    /// appends it as a new hidden track via
+    /// [`append_translated_caption_track`]. Taken on every
+    /// cue-write-back attempt (including the no-project path) so a
+    /// stale translation can never land in a later project; cleared
+    /// on project rebuild alongside the receiver.
+    pending_caption_translation: Option<PendingCaptionTranslation>,
+    /// Shared-handle mirror of `project.timeline.subtitles` for the
+    /// translate undo entry (T2986, the `undo_markers` pattern):
+    /// a translate write-back executes one [`SubtitleSnapshotCommand`]
+    /// over this handle, and `do_undo`/`do_redo`/history jumps copy it
+    /// back via `restore_subtitles_from_undo_mirror` — gated on
+    /// `undo_subtitles_touched`, so a clip-only undo (which never
+    /// touches this handle) leaves the subtitles exactly as they are
+    /// even if this mirror is stale. Seeded from the model on rebuild.
+    undo_subtitles: undo::SharedClips<model::Subtitle>,
+    /// Raised by [`SubtitleSnapshotCommand`] whenever it applies the
+    /// handle (execute/undo/redo), consumed by
+    /// `restore_subtitles_from_undo_mirror`. The write-back clears it
+    /// right after `execute`, so only a real undo/redo/history jump
+    /// through the translate entry restores subtitles.
+    undo_subtitles_touched: Rc<Cell<bool>>,
     /// Measured word timings of the last successful transcription
     /// whose generated captions have not been written back yet
     /// (T2179, path (b)): set by `poll_transcribe` alongside the
@@ -11611,6 +11762,9 @@ impl NativeEditorApp {
             transcribe_rx: None,
             captions_translate_rx: None,
             captions_translate_undo_label: None,
+            pending_caption_translation: None,
+            undo_subtitles: Rc::new(RefCell::new(Vec::new())),
+            undo_subtitles_touched: Rc::new(Cell::new(false)),
             pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
@@ -15062,6 +15216,8 @@ impl NativeEditorApp {
                 self.restore_markers_from_undo_mirror();
                 // T2640: same automation-lane-mirror restore.
                 self.restore_automation_lanes_from_undo_mirror();
+                // T2986: same subtitles-mirror restore as `do_undo`.
+                self.restore_subtitles_from_undo_mirror();
                 // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
@@ -15354,22 +15510,28 @@ impl NativeEditorApp {
         Ok(())
     }
 
-    /// Replace caption texts with `translations` positionally
-    /// (T2328): `translated_cues_with_fallback` over the live panel
-    /// cues (blank/missing entries keep the original text; times
-    /// and speakers are preserved by the helper), assigned back to
-    /// `captions_panel.cues` like `import_captions_from_path`, with
-    /// `changed` latched for `captions_window`'s `take_changed`
-    /// write-back and retained transcription words cleared (they no
-    /// longer match the cue texts). The status line counts only
-    /// cues whose text actually changed (zip-diff against the
-    /// pre-apply cues, so a blank or identical translation does not
-    /// count). The selection is left in place: indices, times and
-    /// order are unchanged by a positional replace. When at least
-    /// one cue text changed, the undo label for the write-back's
-    /// single `SnapshotCommand` is latched in
+    /// Stage `translations` as a NEW hidden caption track (T2986,
+    /// T2968 audit G3; web `translateCaptionTrack`,
+    /// `caption-translate.ts:124-137`): `translated_cues_with_fallback`
+    /// resolves blank/missing entries to the source text, but the
+    /// result is NOT written back over the panel cues — the source
+    /// texts (panel and, at write-back, the model subtitles) stay
+    /// untouched, and the translated texts are stashed in
+    /// `pending_caption_translation` for `captions_window`'s
+    /// `take_changed` write-back to append as a hidden track
+    /// ([`append_translated_caption_track`]: `language = target`,
+    /// unique `caption_track_id`, `hidden = Some(true)`, words
+    /// dropped). `changed` is latched so that write-back runs; the
+    /// selection is left in place. Retained transcription words are
+    /// NOT cleared: they still pair with the untouched source cues.
+    /// The status line counts only cues whose translated text
+    /// actually differs (zip-diff against the pre-apply cues, so a
+    /// blank or identical translation does not count). When at
+    /// least one cue changed, the undo label for the write-back's
+    /// single subtitles snapshot is latched in
     /// `captions_translate_undo_label` (T2630); a no-op apply (blank,
-    /// identical, missing, or no cues) latches `None`.
+    /// identical, missing, or no cues) latches `None` and stashes
+    /// nothing, so no duplicate track is appended.
     fn apply_captions_translations(&mut self, translations: &[String]) {
         let translated = crate::captions::translated_cues_with_fallback(
             &self.captions_panel.cues,
@@ -15383,9 +15545,6 @@ impl NativeEditorApp {
             .zip(translated.iter())
             .filter(|(old, new)| old.text != new.text)
             .count();
-        self.captions_panel.cues = translated;
-        self.captions_panel.changed = true;
-        self.pending_word_segments = None;
         let code = self.captions_translate_target.clone();
         let label = match crate::captions::TRANSLATION_LANGUAGES
             .iter()
@@ -15394,12 +15553,22 @@ impl NativeEditorApp {
             Some((_, language_label)) => (*language_label).to_string(),
             None => code.clone(),
         };
-        self.captions_translate_undo_label = if changed > 0 {
-            Some(format!("Translate captions to {label} ({code})"))
+        self.captions_panel.changed = true;
+        if changed > 0 {
+            self.pending_caption_translation = Some(PendingCaptionTranslation {
+                texts: translated.iter().map(|cue| cue.text.clone()).collect(),
+                target_code: code.clone(),
+            });
+            self.captions_translate_undo_label =
+                Some(format!("Translate captions to {label} ({code})"));
+            self.status_line = format!(
+                "Translated {changed}/{total} captions to {label} ({code}) as a new hidden track"
+            );
         } else {
-            None
-        };
-        self.status_line = format!("Translated {changed}/{total} captions to {label} ({code})");
+            self.pending_caption_translation = None;
+            self.captions_translate_undo_label = None;
+            self.status_line = format!("Translated {changed}/{total} captions to {label} ({code})");
+        }
     }
 
     /// Start the single-flight captions-translate worker (T2328):
@@ -15777,21 +15946,34 @@ impl NativeEditorApp {
             } else {
                 None
             };
-            // T2630: a translate apply latched its undo label; taken
-            // only with a cue write-back (a style-card-only pass must
-            // not consume it), mirroring `pending_words` above. The
-            // before-mirror is captured here, before the model write,
-            // and executed as ONE `SnapshotCommand` after it settles
-            // (the multicam-record pattern). Honest limit, shared
-            // with loudness normalize: the snapshot holds timeline
-            // mirror clips only, so undo/redo restores the mirror
-            // list — it does not revert the subtitle texts.
+            // T2630/T2986: a translate apply latched its undo label
+            // and stashed the new-track payload; both are taken only
+            // with a cue write-back (a style-card-only pass must not
+            // consume them), mirroring `pending_words` above, and are
+            // consumed on every such attempt (including the
+            // no-project case below) so a stale translation can never
+            // land in a later write-back. The before-subtitles are
+            // captured here, before the model write; after it settles
+            // they become ONE `SubtitleSnapshotCommand` over
+            // `undo_subtitles` (the multicam-record pattern), so
+            // undo/redo genuinely remove/restore the appended
+            // translated track — the old timeline-clips snapshot
+            // could not (it does not hold subtitle texts at all).
             let translate_undo_label = if captions_changed {
                 self.captions_translate_undo_label.take()
             } else {
                 None
             };
-            let before_timeline = self.timeline_clips.clone();
+            let pending_translation = if captions_changed {
+                self.pending_caption_translation.take()
+            } else {
+                None
+            };
+            let before_subtitles: Vec<model::Subtitle> = self
+                .project_file
+                .as_ref()
+                .map(|f| f.project.timeline.subtitles.clone())
+                .unwrap_or_default();
             let mut styled_subtitles = 0usize;
             let applied = {
                 if let Some(f) = self.project_file.as_mut() {
@@ -15807,6 +15989,18 @@ impl NativeEditorApp {
                     styled_subtitles = self
                         .captions_panel
                         .apply_pending_style_cards(&mut f.project.timeline.subtitles);
+                    // T2986: append the translated track AFTER the
+                    // source write-back (and style cards, so the
+                    // clones inherit card styles), pairing each
+                    // stashed text with its post-write-back source
+                    // subtitle. Source cues stay untouched; the new
+                    // cues land hidden with the target language.
+                    if let Some(pending) = pending_translation.as_ref() {
+                        append_translated_caption_track(
+                            &mut f.project.timeline.subtitles,
+                            pending,
+                        );
+                    }
                     true
                 } else {
                     false
@@ -15824,12 +16018,23 @@ impl NativeEditorApp {
                 // with no cue change, stays clean.
                 if captions_changed || styled_subtitles > 0 {
                     if let Some(label) = &translate_undo_label {
-                        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
-                            self.undo_clips.clone(),
-                            label.clone(),
-                            &before_timeline,
-                            &self.timeline_clips,
-                        )));
+                        let after_subtitles: Vec<model::Subtitle> = self
+                            .project_file
+                            .as_ref()
+                            .map(|f| f.project.timeline.subtitles.clone())
+                            .unwrap_or_default();
+                        self.undo_stack.execute(Box::new(SubtitleSnapshotCommand {
+                            handle: self.undo_subtitles.clone(),
+                            touched: self.undo_subtitles_touched.clone(),
+                            label: label.clone(),
+                            before: before_subtitles,
+                            after: after_subtitles,
+                        }));
+                        // `execute` applied the after-state to the
+                        // mirror and raised `touched`; the model
+                        // already holds that state, so clear the flag
+                        // — only a later undo/redo may restore it.
+                        self.undo_subtitles_touched.set(false);
                         self.sync_undo_clips_from_timeline();
                         self.sync_active_sequence_to_store();
                     }
@@ -16064,6 +16269,74 @@ impl NativeEditorApp {
     /// `sync_undo_clips_from_timeline` pattern, for markers; T2625).
     fn sync_undo_markers_from_panel(&mut self) {
         *self.undo_markers.borrow_mut() = self.markers_panel.markers.clone();
+    }
+
+    /// Sync the shared subtitles undo mirror from the typed model
+    /// (the `sync_undo_markers_from_panel` pattern; T2986). Seeded on
+    /// rebuild; the translate write-back's `SubtitleSnapshotCommand`
+    /// keeps the handle at its after-state on execute, so no other
+    /// sync is load-bearing — `restore_subtitles_from_undo_mirror`
+    /// only acts when that command raised `undo_subtitles_touched`.
+    fn sync_undo_subtitles_from_model(&mut self) {
+        let subtitles: Vec<model::Subtitle> = self
+            .project_file
+            .as_ref()
+            .map(|f| f.project.timeline.subtitles.clone())
+            .unwrap_or_default();
+        *self.undo_subtitles.borrow_mut() = subtitles;
+    }
+
+    /// Copy the shared subtitles undo mirror back onto the typed
+    /// model after an undo/redo/history jump went through a
+    /// translate entry (T2986, the
+    /// `restore_markers_from_undo_mirror` pattern): a no-op unless
+    /// `SubtitleSnapshotCommand` raised `undo_subtitles_touched`, so
+    /// clip-only undos never clobber subtitles with a stale mirror.
+    /// The flag is consumed here. On a restore, the captions panel
+    /// cues are reseeded from the restored subtitles (sorted by
+    /// start, like `CaptionsPanelState::from_model`) with selections
+    /// clamped, `changed` is cleared (the panel now mirrors the
+    /// model; a stale pending translation/undo label is dropped so
+    /// it cannot append into the restored state), and the active
+    /// sequence is flushed to the store. Limit: the transcript
+    /// panel keeps its own cue list until its next reseed (project
+    /// rebuild / re-transcription), matching how other external
+    /// subtitle changes reach it. Dirty is the caller's
+    /// (`do_undo`/`do_redo`/history jump already mark dirty).
+    fn restore_subtitles_from_undo_mirror(&mut self) {
+        if !self.undo_subtitles_touched.take() {
+            return;
+        }
+        let restored = self.undo_subtitles.borrow().clone();
+        let applied = {
+            let Some(f) = self.project_file.as_mut() else {
+                return;
+            };
+            if f.project.timeline.subtitles == restored {
+                return;
+            }
+            f.project.timeline.subtitles = restored.clone();
+            true
+        };
+        if !applied {
+            return;
+        }
+        let len = restored.len();
+        let mut cues = crate::captions::views_from_model(&restored);
+        crate::captions::sort_cues(&mut cues);
+        self.captions_panel.cues = cues;
+        self.captions_panel.selected = match self.captions_panel.selected {
+            Some(idx) if idx < len => Some(idx),
+            Some(_) => len.checked_sub(1),
+            None => None,
+        };
+        self.captions_panel
+            .batch_selection
+            .retain(|idx| *idx < len);
+        self.captions_panel.changed = false;
+        self.pending_caption_translation = None;
+        self.captions_translate_undo_label = None;
+        self.sync_active_sequence_to_store();
     }
 
     /// Apply a marker-row seek target to the transport (T2625):
@@ -33724,6 +33997,9 @@ impl NativeEditorApp {
             // T2640: an automation snapshot restores through its
             // own mirror the same way.
             self.restore_automation_lanes_from_undo_mirror();
+            // T2986: a translate snapshot restores through its own
+            // mirror the same way (removes the appended track).
+            self.restore_subtitles_from_undo_mirror();
             // T1261 T4b: undo restores only the mirror; re-sync text
             // timings into the view + model so they cannot diverge.
             for idx in 0..self.timeline_clips.len() {
@@ -33746,6 +34022,8 @@ impl NativeEditorApp {
             self.restore_markers_from_undo_mirror();
             // T2640: see `do_undo`.
             self.restore_automation_lanes_from_undo_mirror();
+            // T2986: see `do_undo`.
+            self.restore_subtitles_from_undo_mirror();
             // T1261 T4b: see `do_undo`.
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);

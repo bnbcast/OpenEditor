@@ -77,16 +77,25 @@
 //!
 //! A [`PeaksCacheKey`] (from [`cache_key_for`] /
 //! [`cache_key_for_with_duration`]) fingerprints a media file by path,
-//! modification time, length, and optional caller-provided duration
-//! bits, so `media_pool`/app-level caches can decide with
+//! modification time, length, and optional duration bits, so
+//! `media_pool`/app-level caches can decide with
 //! [`peaks_cache_stale`] / [`cache_key_matches`] whether peaks
 //! computed earlier are still current without decoding. Since v2 the
 //! sidecar header stores that key and the sidecar readers recompute
-//! it. No current public writer carries a caller duration (the
-//! decode path has none), so written headers stamp duration bits
-//! `0`; the internal key-stamping save accepts a full key, so a
-//! caller holding a duration can stamp
-//! [`cache_key_for_with_duration`] bits instead.
+//! it. The decode worker stamps its sidecars with the *decoded*
+//! duration (the probe-pass sample count at the mono 8 kHz decode
+//! rate — see `decoded_duration_sec`); [`save_peaks_cache`] (whose
+//! API carries no duration) still stamps bits `0`, and a caller
+//! holding a probed duration can stamp it via
+//! [`save_peaks_cache_with_duration`]. Duration bits `0` mean "no
+//! duration known": [`cache_key_matches`] treats `0` as a wildcard
+//! on either side, so legacy v2 sidecars stamped with `0` still
+//! match duration-less readers (path/mtime/length decide), while
+//! two different non-zero durations miss. Readers that know a
+//! probed duration pass it via the `*_with_duration` variants
+//! ([`cached_peaks_for_media_with_duration`],
+//! [`load_peaks_cache_with_duration`],
+//! [`peaks_cache_stale_with_duration`]).
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -1416,7 +1425,11 @@ fn media_path_from_peaks_cache_path(path: &Path) -> Option<PathBuf> {
 /// `crate::project_io::save_project`'s atomic save — which readers
 /// still accept (without a staleness check; see
 /// [`load_peaks_cache`]). This fallback also keeps a save for a
-/// not-yet-existing media path loadable, as v1 saves were.
+/// not-yet-existing media path loadable, as v1 saves were. The
+/// stamped key is duration-less (duration bits `0`, "unknown") —
+/// this API carries no duration; see
+/// [`save_peaks_cache_with_duration`] for stamping a caller-known
+/// duration.
 ///
 /// `buckets`/`peaks` are written as given (no validation here; the
 /// payload `version` is stamped by the format written, not copied
@@ -1438,12 +1451,45 @@ pub fn save_peaks_cache(path: &Path, cache: &PeaksCache) -> Result<(), String> {
     save_peaks_cache_with_key(path, cache, key.as_ref())
 }
 
+/// [`save_peaks_cache`] with a caller-known media duration stamped
+/// into the v2 header: the key is derived from the media file this
+/// sidecar belongs to (see [`save_peaks_cache`]) plus
+/// `duration_sec` via [`cache_key_for_with_duration`], so a later
+/// duration-aware reader ([`cached_peaks_for_media_with_duration`] /
+/// [`load_peaks_cache_with_duration`]) misses when its probed
+/// duration differs from this stamp, and hits on the same duration.
+/// A duration of `0.0` or non-finite stamps bits `0` ("unknown") —
+/// the legacy [`save_peaks_cache`] stamp — which matches any
+/// duration-less reader (see [`cache_key_matches`]). Falls back to
+/// the legacy v1 layout exactly when [`save_peaks_cache`] would (no
+/// key derivable).
+///
+/// Callers holding a probed duration (e.g. `media_pool`'s
+/// `MediaItem::duration_sec`, or a `MediaMetadata` duration) use
+/// this entry point; the decode worker in
+/// [`decode_peaks_for_media`] stamps the duration it decoded
+/// instead (see `decoded_duration_sec`).
+///
+/// # Errors
+///
+/// Same contract as [`save_peaks_cache`].
+pub fn save_peaks_cache_with_duration(
+    path: &Path,
+    cache: &PeaksCache,
+    duration_sec: f64,
+) -> Result<(), String> {
+    let key = media_path_from_peaks_cache_path(path)
+        .and_then(|media_path| cache_key_for_with_duration(&media_path, duration_sec));
+    save_peaks_cache_with_key(path, cache, key.as_ref())
+}
+
 /// [`save_peaks_cache`] with an explicit fingerprint `key`: `Some`
 /// stamps a v2 header from `key` (a caller holding a duration passes
 /// [`cache_key_for_with_duration`] here; [`decode_peaks_for_media`]
-/// passes [`cache_key_for`], its API carrying no duration), `None`
-/// writes the legacy v1 layout. Internal: the public entry point
-/// derives its key from the sidecar path.
+/// passes its pre-decode key re-stamped with the decoded duration
+/// by `peaks_cache_key_for_decoded`), `None` writes the legacy v1
+/// layout. Internal: the public entry points derive their key from
+/// the sidecar path.
 fn save_peaks_cache_with_key(
     path: &Path,
     cache: &PeaksCache,
@@ -1668,23 +1714,66 @@ fn parse_peaks_cache_text(text: &str) -> Option<ParsedPeaksCache> {
 /// path and compared with [`cache_key_matches`]; a mismatch (media
 /// edited, replaced, or gone) or an unreadable recompute is a miss,
 /// not an error, as is a corrupt header. The recompute is
-/// duration-less (duration bits `0`), so a header stamped with a
-/// non-zero duration by a duration-carrying writer would miss here;
-/// no current writer stamps one. A legacy v1 sidecar (headerless,
-/// `version == 1`) is accepted with no fingerprint check: its
-/// values are taken at face value, the documented legacy behaviour
-/// until it is overwritten by a v2 save.
+/// duration-less (duration bits `0` = "unknown"), and
+/// [`cache_key_matches`] treats `0` as a wildcard on either side,
+/// so this reader accepts both legacy v2 headers stamped with `0`
+/// and decode-stamped headers carrying a real duration — path,
+/// mtime, and length decide. A caller holding a probed duration
+/// can additionally enforce it via
+/// [`load_peaks_cache_with_duration`]. A legacy v1 sidecar
+/// (headerless, `version == 1`) is accepted with no fingerprint
+/// check: its values are taken at face value, the documented
+/// legacy behaviour until it is overwritten by a v2 save.
 pub fn load_peaks_cache(path: &Path) -> Option<PeaksCache> {
     load_peaks_cache_with_cap(path, MAX_PEAKS_CACHE_BYTES)
+}
+
+/// [`load_peaks_cache`] with a caller-known (probed) media
+/// duration: the header fingerprint is recomputed with
+/// [`cache_key_for_with_duration`] from the header's path, so a
+/// sidecar stamped with a different non-zero duration misses
+/// (desired — the peaks were computed from a different-length
+/// decode), while a sidecar stamped with bits `0` (legacy v2, or
+/// [`save_peaks_cache`]) or a `0.0`/non-finite `duration_sec` here
+/// (bits `0`, "unknown") matches on path/mtime/length alone (see
+/// [`cache_key_matches`]). Note the comparison is bit-exact: a
+/// container-probed duration that differs from the decode worker's
+/// stamped sample-count duration by even a few samples misses
+/// here (a safe false miss — the caller falls back to decoding),
+/// so callers should pass a duration obtained the same way the
+/// sidecar was stamped when they need hits, not just vetoes.
+///
+/// # Errors
+///
+/// Same contract as [`load_peaks_cache`] (`None`, never a panic).
+pub fn load_peaks_cache_with_duration(
+    path: &Path,
+    duration_sec: f64,
+) -> Option<PeaksCache> {
+    load_peaks_cache_with_cap_and_bits(
+        path,
+        MAX_PEAKS_CACHE_BYTES,
+        peaks_duration_sec_bits(duration_sec),
+    )
 }
 
 /// [`load_peaks_cache`] with an explicit byte cap, factored out so
 /// tests can exercise the oversize rejection with a small cap
 /// instead of writing >8 MiB.
 fn load_peaks_cache_with_cap(path: &Path, cap: u64) -> Option<PeaksCache> {
+    load_peaks_cache_with_cap_and_bits(path, cap, 0)
+}
+
+/// [`load_peaks_cache_with_cap`] recomputing the header fingerprint
+/// with `duration_sec_bits` instead of the duration-less `0`.
+fn load_peaks_cache_with_cap_and_bits(
+    path: &Path,
+    cap: u64,
+    duration_sec_bits: u64,
+) -> Option<PeaksCache> {
     let (cache, key) = load_peaks_cache_parsed_with_cap(path, cap)?;
     if let Some(header_key) = key {
-        let current = cache_key_for(&header_key.path)?;
+        let current = peaks_cache_key_with_bits(&header_key.path, duration_sec_bits)?;
         if !cache_key_matches(&header_key, &current) {
             return None;
         }
@@ -1714,11 +1803,14 @@ fn load_peaks_cache_parsed_with_cap(
 /// bucketization, so a mismatch is a miss, not a conversion).
 ///
 /// For a v2 sidecar the header fingerprint is also recomputed from
-/// `media_path` itself ([`cache_key_for`]) and must match exactly —
-/// path, modification time, length, and (duration-less) duration
-/// bits — so peaks computed from an earlier state of the file, a
-/// copied sidecar, or a missing/unreadable recompute are all a miss,
-/// indistinguishable from no sidecar. A legacy v1 sidecar carries no
+/// `media_path` itself ([`cache_key_for`]) and must match — path,
+/// modification time, and length exactly, duration bits per
+/// [`cache_key_matches`] (this recompute is duration-less, bits
+/// `0` = "unknown", a wildcard, so both legacy `0`-bit headers and
+/// decode-stamped real-duration headers can hit here) — so peaks
+/// computed from an earlier state of the file, a copied sidecar, or
+/// a missing/unreadable recompute are all a miss, indistinguishable
+/// from no sidecar. A legacy v1 sidecar carries no
 /// fingerprint and is accepted on bucket count alone only when
 /// `media_path` does not exist — with no current file to contradict
 /// it (offline, cache-only rendering, as [`load_peaks_cache`] still
@@ -1730,6 +1822,36 @@ fn load_peaks_cache_parsed_with_cap(
 ///
 /// `buckets == 0` is always a miss.
 pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f32>> {
+    cached_peaks_for_media_with_bits(media_path, buckets, 0)
+}
+
+/// [`cached_peaks_for_media`] with a caller-known (probed) media
+/// duration: the header fingerprint is recomputed with
+/// [`cache_key_for_with_duration`], so a sidecar stamped with a
+/// different non-zero duration misses (desired), while a `0`-bit
+/// stamp on either side (legacy v2 / [`save_peaks_cache`], or a
+/// `0.0`/non-finite `duration_sec` here) matches on
+/// path/mtime/length alone — see [`cache_key_matches`] and the
+/// bit-exactness note on [`load_peaks_cache_with_duration`].
+pub fn cached_peaks_for_media_with_duration(
+    media_path: &Path,
+    buckets: usize,
+    duration_sec: f64,
+) -> Option<Vec<f32>> {
+    cached_peaks_for_media_with_bits(
+        media_path,
+        buckets,
+        peaks_duration_sec_bits(duration_sec),
+    )
+}
+
+/// [`cached_peaks_for_media`] recomputing the header fingerprint
+/// with `duration_sec_bits` instead of the duration-less `0`.
+fn cached_peaks_for_media_with_bits(
+    media_path: &Path,
+    buckets: usize,
+    duration_sec_bits: u64,
+) -> Option<Vec<f32>> {
     if buckets == 0 {
         return None;
     }
@@ -1739,7 +1861,7 @@ pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f
     )?;
     match key {
         Some(header_key) => {
-            let current = cache_key_for(media_path)?;
+            let current = peaks_cache_key_with_bits(media_path, duration_sec_bits)?;
             if !cache_key_matches(&header_key, &current) {
                 return None;
             }
@@ -1771,12 +1893,16 @@ pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f
 /// store only peaks/buckets and carry no key.
 ///
 /// Equality is the derived `PartialEq`: every field must match for
-/// two keys to be the same cache entry. `path` is stored exactly as
-/// supplied to the constructor (not canonicalized), so the same file
-/// reached through a different path spelling yields a different key.
-/// `duration_sec_bits == 0` means "no duration known" — it is also
-/// the bits of `0.0` and the mapped value for a non-finite duration
-/// (see [`cache_key_for_with_duration`]), so those cases are
+/// two keys to be the same cache entry — keys carrying different
+/// durations are different *values* (`one != two` for 1.5 s vs
+/// 2.5 s). Cache *matching* ([`cache_key_matches`]) is deliberately
+/// looser on the duration field only (see its docs). `path` is
+/// stored exactly as supplied to the constructor (not
+/// canonicalized), so the same file reached through a different
+/// path spelling yields a different key. `duration_sec_bits == 0`
+/// means "no duration known" — it is also the bits of `0.0` and the
+/// mapped value for a non-finite duration (see
+/// [`cache_key_for_with_duration`]), so those cases are
 /// indistinguishable by design.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeaksCacheKey {
@@ -1789,10 +1915,13 @@ pub struct PeaksCacheKey {
     pub modified_unix_nanos: u128,
     /// File length in bytes (`metadata.len()`).
     pub len_bytes: u64,
-    /// Caller-provided duration in seconds as `f64::to_bits` (see
-    /// [`cache_key_for_with_duration`]); `0` when no duration is
-    /// known ([`cache_key_for`]) or the supplied duration was
-    /// non-finite.
+    /// Duration in seconds as `f64::to_bits` (see
+    /// [`cache_key_for_with_duration`]; the decode worker stamps
+    /// its decoded sample-count duration); `0` when no duration is
+    /// known ([`cache_key_for`], the legacy v2 stamp) or the
+    /// supplied duration was non-finite. In [`cache_key_matches`]
+    /// `0` is a wildcard — "unknown" makes no duration claim — so a
+    /// `0`-bit key matches a real-duration key on the other fields.
     pub duration_sec_bits: u64,
 }
 
@@ -1844,39 +1973,87 @@ pub fn cache_key_for(path: &Path) -> Option<PeaksCacheKey> {
 /// rather than poisoning the cache with per-value NaN bit patterns.
 /// Returns `None` exactly when [`cache_key_for`] would.
 pub fn cache_key_for_with_duration(path: &Path, duration_sec: f64) -> Option<PeaksCacheKey> {
-    let duration_sec_bits = if duration_sec.is_finite() {
+    peaks_cache_key_with_bits(path, peaks_duration_sec_bits(duration_sec))
+}
+
+/// Duration fingerprint bits for `duration_sec`: `to_bits()` when
+/// finite (bit-exact, including the sign of `-0.0`), else `0` —
+/// the "no duration known" value shared with [`cache_key_for`]
+/// and `0.0`. The single mapping behind
+/// [`cache_key_for_with_duration`], the duration-aware readers,
+/// and the decode worker's stamp (see `decoded_duration_sec`),
+/// so writers and readers can never disagree on the encoding.
+/// Pure; unit-tested via [`cache_key_for_with_duration`].
+fn peaks_duration_sec_bits(duration_sec: f64) -> u64 {
+    if duration_sec.is_finite() {
         duration_sec.to_bits()
     } else {
         0
-    };
-    peaks_cache_key_with_bits(path, duration_sec_bits)
+    }
 }
 
 /// Whether two [`PeaksCacheKey`]s identify the same cached peaks.
 ///
-/// This is a thin wrapper over the derived `PartialEq` (`a == b`):
-/// all fields — path, mtime, length, and duration bits — must match.
-/// It exists so cache call sites read as a cache check rather than a
-/// bare equality, and so the comparison has one documented home.
+/// Path, mtime, and length must match exactly. Duration bits are
+/// the one deliberate loosening vs the derived `PartialEq` (keys
+/// as *values* still differ by duration — `a != b` — and `Hash`
+/// is unchanged): bits `0` mean "no duration known"
+/// ([`cache_key_for`], a legacy v2 header, `0.0`, or a non-finite
+/// duration), so `0` on *either* side is a wildcard that makes no
+/// duration claim and cannot veto the match. That is the
+/// back-compat rule that lets a legacy `0`-bit sidecar match an
+/// unknown-duration reader, a decode-stamped real-duration
+/// sidecar match a duration-less reader, and a legacy sidecar
+/// match a duration-aware reader — in each case
+/// path/mtime/length decide. Two different *non-zero* durations
+/// are real, contradictory claims and never match (desired: the
+/// peaks came from a differently-long decode).
+///
+/// Note matching is therefore not transitive: a `0`-bit key
+/// matches both a 1.5 s and a 2.5 s key, which do not match each
+/// other. It is symmetric and reflexive, which is all the cache
+/// call sites (header key vs recomputed key) rely on. Call sites
+/// read as a cache check rather than a bare equality, and the
+/// comparison has one documented home here.
 pub fn cache_key_matches(a: &PeaksCacheKey, b: &PeaksCacheKey) -> bool {
-    a == b
+    a.path == b.path
+        && a.modified_unix_nanos == b.modified_unix_nanos
+        && a.len_bytes == b.len_bytes
+        && (a.duration_sec_bits == 0
+            || b.duration_sec_bits == 0
+            || a.duration_sec_bits == b.duration_sec_bits)
 }
 
 /// Whether the peaks fingerprinted by `cached` are stale for the
 /// media file at `path`: `true` unless recomputing the key for
-/// `path` ([`cache_key_for`]) succeeds and matches `cached` exactly
-/// — so a missing/unreadable file (recompute yields `None`) is
-/// stale, as is any mtime/length change.
+/// `path` ([`cache_key_for`]) succeeds and matches `cached` per
+/// [`cache_key_matches`] — so a missing/unreadable file (recompute
+/// yields `None`) is stale, as is any mtime/length/path change.
 ///
-/// Caveat: the recompute is [`cache_key_for`], whose duration bits
-/// are `0`, so a `cached` key built with
-/// [`cache_key_for_with_duration`] carrying a non-zero finite
-/// duration always reports stale, even for an unchanged file.
-/// Duration-carrying callers should recompute with the same
-/// duration and compare via [`cache_key_matches`], or keep a
-/// separate duration-less key for this check.
+/// The recompute is duration-less (bits `0`), which under
+/// [`cache_key_matches`] is a wildcard: a `cached` key carrying a
+/// real duration (e.g. a decode-stamped sidecar header) is *not*
+/// false-stale here — duration alone never makes it stale, and
+/// mtime/length decide. Callers who know the probed duration and
+/// want it to veto use [`peaks_cache_stale_with_duration`].
 pub fn peaks_cache_stale(cached: &PeaksCacheKey, path: &Path) -> bool {
     cache_key_for(path).is_none_or(|current| !cache_key_matches(cached, &current))
+}
+
+/// [`peaks_cache_stale`] with a caller-known (probed) duration:
+/// the recompute is [`cache_key_for_with_duration`], so a `cached`
+/// key stamped with a different non-zero duration is stale even
+/// when path/mtime/length still match (desired), while a `0`-bit
+/// stamp on either side (or a `0.0`/non-finite `duration_sec`
+/// here) falls back to the path/mtime/length decision — see
+/// [`cache_key_matches`].
+pub fn peaks_cache_stale_with_duration(
+    cached: &PeaksCacheKey,
+    path: &Path,
+    duration_sec: f64,
+) -> bool {
+    cache_key_for_with_duration(path, duration_sec)
+        .is_none_or(|current| !cache_key_matches(cached, &current))
 }
 
 /// One peaks-cache file considered by [`plan_peaks_eviction`] and
@@ -2270,12 +2447,18 @@ pub fn peaks_center_of_mass_fraction(peaks: &[f32]) -> Option<f32> {
 /// and the return type/flow is unchanged.
 ///
 /// Staleness (v2): a successful decode stamps the sidecar header
-/// with [`cache_key_for`] of the media (this API carries no caller
-/// duration, so the duration bits are `0`), and
-/// [`cached_peaks_for_media`] recomputes that fingerprint on the
-/// worker before a hit — if the media file was replaced or edited
-/// in place since the cache was written, the stale sidecar misses
-/// and the file is re-decoded (and the sidecar re-stamped). A legacy
+/// with the pre-decode [`cache_key_for`] fingerprint re-stamped
+/// with the *decoded* duration bits (probe-pass sample count /
+/// [`MONO_DECODE_SAMPLE_RATE`] — see `decoded_duration_sec` and
+/// `peaks_cache_key_for_decoded`), so mtime+length are no longer
+/// the only fingerprint components a fresh decode records. The
+/// worker's own cache check ([`cached_peaks_for_media`]) recomputes
+/// duration-less, but bits `0` are a wildcard in
+/// [`cache_key_matches`], so duration-stamped sidecars still hit
+/// there (and legacy `0`-bit sidecars still hit too) — if the media
+/// file was replaced or edited in place since the cache was
+/// written, the stale sidecar misses and the file is re-decoded
+/// (and the sidecar re-stamped). A legacy
 /// v1 sidecar carries no fingerprint: with the media file present
 /// it misses like any stale sidecar (above), so the successful
 /// decode overwrites it with a v2 one; only with no media file
@@ -2306,30 +2489,34 @@ pub fn decode_peaks_for_media(
                     // decode is multi-pass, so peaks from a mid-decode
                     // swap may span two file states either way).
                     let key_before = cache_key_for(&path);
-                    let peaks = decode_peaks_blocking(&path, buckets);
-                    if !peaks.is_empty() && peaks.len() == buckets {
+                    let decoded = decode_peaks_blocking(&path, buckets);
+                    if !decoded.peaks.is_empty() && decoded.peaks.len() == buckets {
                         // Stamp the v2 header with the pre-decode key
-                        // (from this media path directly; no duration
-                        // is known here, so its duration bits are 0)
+                        // carrying the decoded duration bits (the
+                        // sample count the decode actually delivered)
                         // — only when the file is unchanged since
-                        // before the decode. If the key cannot be
-                        // computed at either point (`None == None`),
-                        // the legacy v1 layout is written instead, as
-                        // before. Best-effort: save errors never
-                        // change the result.
+                        // before the decode (the duration-less
+                        // `key_before` baseline: path/mtime/length).
+                        // If the key cannot be computed at either
+                        // point (`None == None`), the legacy v1
+                        // layout is written instead, as before.
+                        // Best-effort: save errors never change the
+                        // result.
                         if cache_key_for(&path) == key_before {
+                            let stamp_key =
+                                peaks_cache_key_for_decoded(key_before.as_ref(), &decoded);
                             let _ = save_peaks_cache_with_key(
                                 &peaks_cache_path(&path),
                                 &PeaksCache {
                                     version: PEAKS_CACHE_VERSION,
                                     buckets,
-                                    peaks: peaks.clone(),
+                                    peaks: decoded.peaks.clone(),
                                 },
-                                key_before.as_ref(),
+                                stamp_key.as_ref(),
                             );
                         }
                     }
-                    peaks
+                    decoded.peaks
                 }
             };
             let _ = thread_tx.send(peaks);
@@ -2425,7 +2612,54 @@ pub(crate) fn spawn_mono_decode(
     rx
 }
 
-/// Synchronous decode behind [`decode_peaks_for_media`]; empty on error.
+/// Result of [`decode_peaks_blocking`]: the peaks plus the exact
+/// decoded sample count they were computed from. The count is the
+/// probe pass's total (on success the peak pass delivered the same
+/// count — a mismatch is a failed decode with `total_samples == 0`
+/// and empty peaks), at the mono [`MONO_DECODE_SAMPLE_RATE`] rate,
+/// so the decoded duration is
+/// `total_samples / MONO_DECODE_SAMPLE_RATE` (see
+/// `decoded_duration_sec`) — the duration the decode worker stamps
+/// into the sidecar header, with no extra probe. A successful
+/// decode of an empty stream yields `buckets` zero peaks with
+/// `total_samples == 0` (duration `0.0`, i.e. bits `0` = unknown).
+struct DecodedPeaks {
+    peaks: Vec<f32>,
+    total_samples: u64,
+}
+
+/// Duration in seconds of a mono decode stream of `total_samples`
+/// complete samples at [`MONO_DECODE_SAMPLE_RATE`]:
+/// `total_samples / 8000`. `0` samples yield `0.0` (bits `0` =
+/// "unknown" via `peaks_duration_sec_bits`). This is the exact
+/// decoded-stream duration — deliberately not a container/probe
+/// estimate, whose rounding/priming skew the probe pass exists to
+/// avoid (see `decode_peaks_blocking`). Pure; unit-tested directly.
+fn decoded_duration_sec(total_samples: u64) -> f64 {
+    total_samples as f64 / MONO_DECODE_SAMPLE_RATE as f64
+}
+
+/// The sidecar stamp key for a successful decode: `key_before` (the
+/// duration-less pre-decode fingerprint) with its duration bits
+/// replaced by the decoded duration's bits
+/// (`peaks_duration_sec_bits(decoded_duration_sec(..))`), all other
+/// fields unchanged. `None` stays `None` (the worker then writes
+/// the legacy v1 layout, as before); a `0`-sample decode stamps
+/// bits `0`, indistinguishable from the legacy stamp. Pure given
+/// its inputs; unit-tested with a mock `DecodedPeaks`.
+fn peaks_cache_key_for_decoded(
+    key_before: Option<&PeaksCacheKey>,
+    decoded: &DecodedPeaks,
+) -> Option<PeaksCacheKey> {
+    key_before.map(|key| PeaksCacheKey {
+        duration_sec_bits: peaks_duration_sec_bits(decoded_duration_sec(
+            decoded.total_samples,
+        )),
+        ..key.clone()
+    })
+}
+
+/// Synchronous decode behind [`decode_peaks_for_media`]; empty peaks on error.
 ///
 /// Streaming, in two passes over the ffmpeg pipe. The floor partition
 /// behind [`compute_peaks`] depends on the total sample count `n`
@@ -2452,35 +2686,48 @@ pub(crate) fn spawn_mono_decode(
 /// background thread; the result is deterministic for an unchanged
 /// file, and if the peak pass delivers a different sample count than
 /// the probe (file changed between passes), the partition can no
-/// longer be trusted and an empty `Vec` is returned, like any other
+/// longer be trusted and empty peaks are returned, like any other
 /// decode error. A successful decode of an empty/short stream still
-/// yields `buckets` zeros, as before.
+/// yields `buckets` zeros, as before. The returned
+/// `DecodedPeaks.total_samples` is the probe-pass count on
+/// success (the peak pass's count is verified equal), so the caller
+/// can stamp the decoded duration without re-probing.
 ///
 /// Each pass runs under its own [`DECODE_TIMEOUT_PER_PASS`] deadline
 /// (see `stream_decoded_samples_timed`): a hung ffmpeg is killed and
-/// reaped and the whole decode returns empty, exactly like any other
-/// failure — no partial peaks, no sidecar save. Worst case
+/// reaped and the whole decode returns empty peaks, exactly like any
+/// other failure — no partial peaks, no sidecar save. Worst case
 /// end-to-end is therefore about two deadlines (~60 s: a pass-1 hang
 /// ends at ~30 s with no second pass; a pass-2 hang after a slow
 /// pass 1 ends at ~59 s) of the caller's poll loop.
-fn decode_peaks_blocking(path: &Path, buckets: usize) -> Vec<f32> {
+fn decode_peaks_blocking(path: &Path, buckets: usize) -> DecodedPeaks {
+    let failed = || DecodedPeaks {
+        peaks: Vec::new(),
+        total_samples: 0,
+    };
     if buckets == 0 {
-        return Vec::new();
+        return failed();
     }
     let total_samples = match stream_decoded_samples(path, &mut |_| {}) {
         Some(total) => total,
-        None => return Vec::new(),
+        None => return failed(),
     };
     if total_samples == 0 {
-        return vec![0.0_f32; buckets];
+        return DecodedPeaks {
+            peaks: vec![0.0_f32; buckets],
+            total_samples: 0,
+        };
     }
     let mut accumulator = PeakAccumulator::new(total_samples, buckets);
     let seen = stream_decoded_samples(path, &mut |samples| {
         accumulator.push_samples(samples);
     });
     match seen {
-        Some(seen) if seen == total_samples => accumulator.finish(),
-        _ => Vec::new(),
+        Some(seen) if seen == total_samples => DecodedPeaks {
+            peaks: accumulator.finish(),
+            total_samples,
+        },
+        _ => failed(),
     }
 }
 
@@ -6359,13 +6606,187 @@ mod tests {
         assert_eq!(zero.duration_sec_bits, 0.0_f64.to_bits());
         assert_eq!(zero, no_duration);
 
-        // Documented `peaks_cache_stale` caveat: it recomputes via
-        // `cache_key_for` (0 duration bits), so a non-zero-duration
-        // key reports stale even for the unchanged file — compare
-        // those via `cache_key_matches` on a same-duration recompute.
-        assert!(peaks_cache_stale(&one, &media_path));
+        // Zero-bits back-compat (T2990): as *values* the keys differ
+        // (`assert_ne!` above), but `cache_key_matches` treats 0 bits
+        // ("no duration known") as a wildcard on either side — so a
+        // legacy/unknown-duration key matches a real-duration key,
+        // and vice versa, on path/mtime/length alone. Matching is
+        // therefore not transitive (documented): `no_duration`
+        // matches both `one` and `two`, which do not match.
+        assert!(cache_key_matches(&no_duration, &one));
+        assert!(cache_key_matches(&one, &no_duration));
+        assert!(cache_key_matches(&no_duration, &two));
+        assert!(!cache_key_matches(&one, &two));
+
+        // `peaks_cache_stale` recomputes duration-less (`cache_key_for`,
+        // 0 bits = wildcard), so a non-zero-duration key is no longer
+        // false-stale for the unchanged file; the same-duration
+        // recompute still matches exactly.
+        assert!(!peaks_cache_stale(&one, &media_path));
+        assert!(!peaks_cache_stale(&no_duration, &media_path));
         let recomputed = cache_key_for_with_duration(&media_path, 1.5).unwrap();
         assert!(cache_key_matches(&one, &recomputed));
+
+        // The duration-aware stale check enforces a real probed
+        // duration: mismatched real durations are stale (desired),
+        // matching is current, and a legacy 0-bit cached key is not
+        // made stale by a real-duration reader alone.
+        assert!(!peaks_cache_stale_with_duration(&one, &media_path, 1.5));
+        assert!(peaks_cache_stale_with_duration(&one, &media_path, 2.5));
+        assert!(!peaks_cache_stale_with_duration(&no_duration, &media_path, 1.5));
+        assert!(!peaks_cache_stale_with_duration(
+            &one,
+            &media_path,
+            f64::NAN
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoded_peaks_stamp_writes_duration_bits_to_sidecar_header() {
+        // T2990: the decode worker's result carries the exact sample
+        // count, so the stamped duration is samples / 8000 — no
+        // container probe involved.
+        assert_eq!(decoded_duration_sec(0), 0.0);
+        assert_eq!(decoded_duration_sec(8000), 1.0);
+        assert_eq!(decoded_duration_sec(12_000), 1.5);
+
+        let dir = peaks_cache_temp_dir("duration-stamp");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"fake wav bytes for the duration stamp").unwrap();
+        let cache_path = peaks_cache_path(&media_path);
+        let key_before = cache_key_for(&media_path).unwrap();
+
+        // Mock decode result (pattern: hand-built `DecodedPeaks`, as
+        // `decode_peaks_blocking` would return for a 1.5 s stream)
+        // run through the exact helper the worker stamps with.
+        let decoded = DecodedPeaks {
+            peaks: vec![0.5_f32, 0.25],
+            total_samples: 12_000,
+        };
+        let stamp = peaks_cache_key_for_decoded(Some(&key_before), &decoded)
+            .expect("a pre-decode key stamps a duration key");
+        assert_eq!(stamp.duration_sec_bits, 1.5_f64.to_bits());
+        assert_eq!(stamp.path, key_before.path);
+        assert_eq!(stamp.modified_unix_nanos, key_before.modified_unix_nanos);
+        assert_eq!(stamp.len_bytes, key_before.len_bytes);
+        assert_ne!(stamp, key_before);
+        // No pre-decode key -> no stamp (legacy v1 fallback, as
+        // before); a 0-sample decode stamps legacy bits 0.
+        assert!(peaks_cache_key_for_decoded(None, &decoded).is_none());
+        let empty = DecodedPeaks {
+            peaks: vec![0.0_f32; 2],
+            total_samples: 0,
+        };
+        assert_eq!(
+            peaks_cache_key_for_decoded(Some(&key_before), &empty)
+                .unwrap()
+                .duration_sec_bits,
+            0
+        );
+
+        // Writer path the worker uses: the header carries 1.5 s bits.
+        save_peaks_cache_with_key(
+            &cache_path,
+            &PeaksCache {
+                version: PEAKS_CACHE_VERSION,
+                buckets: 2,
+                peaks: decoded.peaks.clone(),
+            },
+            Some(&stamp),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        let (header_line, _) = text.split_once('\n').expect("v2 header line");
+        let header_json = header_line
+            .strip_prefix(PEAKS_CACHE_V2_MAGIC)
+            .expect("v2 magic prefix")
+            .trim();
+        let header: PeaksCacheV2Header = serde_json::from_str(header_json).unwrap();
+        assert_eq!(header.duration_sec_bits, 1.5_f64.to_bits());
+
+        // Unknown-duration (existing) readers still hit the
+        // duration-stamped sidecar (0 bits = wildcard on their side).
+        assert_eq!(
+            cached_peaks_for_media(&media_path, 2),
+            Some(decoded.peaks.clone())
+        );
+        assert!(load_peaks_cache(&cache_path).is_some());
+
+        // Duration-aware readers: the stamped duration hits, a
+        // different real duration misses (desired).
+        assert_eq!(
+            cached_peaks_for_media_with_duration(&media_path, 2, 1.5),
+            Some(decoded.peaks)
+        );
+        assert!(cached_peaks_for_media_with_duration(&media_path, 2, 2.5).is_none());
+        assert!(load_peaks_cache_with_duration(&cache_path, 1.5).is_some());
+        assert!(load_peaks_cache_with_duration(&cache_path, 2.5).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_zero_bit_sidecar_matches_unknown_duration_readers() {
+        // T2990 back-compat: a legacy v2 sidecar stamped with 0 bits
+        // (the `save_peaks_cache` stamp) still matches when the
+        // reader's duration is unknown (0).
+        let dir = peaks_cache_temp_dir("duration-legacy-zero");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"fake wav bytes for the legacy stamp").unwrap();
+        let cache_path = peaks_cache_path(&media_path);
+        let peaks = vec![0.5_f32, 0.25];
+        let cache = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: peaks.len(),
+            peaks: peaks.clone(),
+        };
+        save_peaks_cache(&cache_path, &cache).unwrap();
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        let (header_line, _) = text.split_once('\n').expect("v2 header line");
+        let header_json = header_line
+            .strip_prefix(PEAKS_CACHE_V2_MAGIC)
+            .expect("v2 magic prefix")
+            .trim();
+        let header: PeaksCacheV2Header = serde_json::from_str(header_json).unwrap();
+        assert_eq!(header.duration_sec_bits, 0);
+
+        // Unknown-duration readers (bits 0 on the reader side, via
+        // the legacy APIs or an explicit 0.0/NaN duration) hit.
+        assert_eq!(cached_peaks_for_media(&media_path, 2), Some(peaks.clone()));
+        assert_eq!(
+            cached_peaks_for_media_with_duration(&media_path, 2, 0.0),
+            Some(peaks.clone())
+        );
+        assert_eq!(
+            cached_peaks_for_media_with_duration(&media_path, 2, f64::NAN),
+            Some(peaks.clone())
+        );
+        assert_eq!(load_peaks_cache(&cache_path), Some(cache.clone()));
+        assert_eq!(
+            load_peaks_cache_with_duration(&cache_path, 0.0),
+            Some(cache.clone())
+        );
+
+        // The public duration writer stamps real bits instead, and
+        // duration-aware readers then agree/veto on the duration,
+        // while a duration-less reader still hits (wildcard).
+        save_peaks_cache_with_duration(&cache_path, &cache, 2.5).unwrap();
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        let (header_line, _) = text.split_once('\n').expect("v2 header line");
+        let header_json = header_line
+            .strip_prefix(PEAKS_CACHE_V2_MAGIC)
+            .expect("v2 magic prefix")
+            .trim();
+        let header: PeaksCacheV2Header = serde_json::from_str(header_json).unwrap();
+        assert_eq!(header.duration_sec_bits, 2.5_f64.to_bits());
+        assert_eq!(
+            cached_peaks_for_media_with_duration(&media_path, 2, 2.5),
+            Some(peaks.clone())
+        );
+        assert!(cached_peaks_for_media_with_duration(&media_path, 2, 1.5).is_none());
+        assert_eq!(cached_peaks_for_media(&media_path, 2), Some(peaks));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -667,6 +667,40 @@ pub fn burn_in_probe_ok(probe: Result<bool, String>) -> bool {
     matches!(probe, Ok(true))
 }
 
+/// Recorded error when a CEA-608 SEI embed is requested for a
+/// non-MP4 container (T2989): [`ExportDialogState::confirm_and_start_export`]
+/// aborts with exactly this string BEFORE enqueue, instead of
+/// encoding first and failing named only at queue stage `'sei'`
+/// (the embed pass rewrites a finished MP4; see [`ExportDialogState::sei_embed`]).
+pub const SEI_REQUIRES_MP4_ERROR: &str =
+    "CEA-608 SEI embed requires MP4 output (H.264 MP4); MKV is not supported";
+
+/// Recorded error when a CEA-608 SEI embed is requested at a frame
+/// rate whose resolved CEA-608 rate is not 29.97/30 fps (see
+/// [`sei_fps_ok`]): [`ExportDialogState::confirm_and_start_export`]
+/// aborts with exactly this string BEFORE enqueue (T2989), instead
+/// of encoding first and failing named only downstream.
+pub const SEI_REQUIRES_29_97_OR_30_FPS_ERROR: &str =
+    "CEA-608 SEI embed requires 29.97 or 30 fps";
+
+/// Whether `fps` permits a CEA-608 SEI embed: the rate is resolved
+/// exactly as the schedule builder and the embed pass resolve it
+/// (`crate::captions::resolve_caption_frame_rate`, then
+/// `crate::captions::is_supported_cea608_rate` on the resolved
+/// rate), so e.g. 59.94 -- halved to 29.97 by that resolution --
+/// passes here just as it passes downstream, while rates resolving
+/// elsewhere (24, 25, ...) gate off with
+/// [`SEI_REQUIRES_29_97_OR_30_FPS_ERROR`]. Pure, so the gate is
+/// unit-testable without a schedule or ffmpeg. Confirm reaches
+/// this only after [`settings_error`] has rejected non-finite /
+/// non-positive rates, which the resolver would otherwise snap
+/// to NTSC.
+pub fn sei_fps_ok(fps: f64) -> bool {
+    crate::captions::is_supported_cea608_rate(
+        crate::captions::resolve_caption_frame_rate(fps, None).fps,
+    )
+}
+
 /// Apply a resolution of `width`x`height` to `settings`, setting only
 /// [`ExportSettings::width`] and [`ExportSettings::height`].
 ///
@@ -1412,11 +1446,20 @@ pub struct ExportDialogState {
     /// `settings.sei_embed` is set, and queue stage `'sei'` embeds it
     /// into the muxed MP4 (no re-encode). Honest gates, labelled in
     /// [`Self::ui`]: embedding requires captions to embed, a
-    /// 29.97/30 fps export, and an MP4/H.264 output. Those are
-    /// enforced downstream (the schedule builder's fps check, the
-    /// empty-schedule refusal, and the embed pass's own errors), not
-    /// probe-gated here like burn-in's `subtitles` filter -- the
-    /// embed pass rewrites the finished MP4 and spawns no filter.
+    /// 29.97/30 fps export, and an MP4/H.264 output. The container
+    /// and fps requirements are pre-gated at confirm (T2989, see
+    /// [`Self::confirm_and_start_export`]): SEI on with a non-MP4
+    /// container records [`SEI_REQUIRES_MP4_ERROR`] and an
+    /// unsupported resolved fps (see [`sei_fps_ok`]) records
+    /// [`SEI_REQUIRES_29_97_OR_30_FPS_ERROR`], both before enqueue,
+    /// instead of failing only at queue stage `'sei'` after the
+    /// encode. The remaining requirements (captions to embed, a
+    /// non-empty schedule) are still enforced downstream (the
+    /// schedule builder's empty-schedule refusal and the embed
+    /// pass's own errors) -- the dialog carries no caption cues to
+    /// check here, and the embed pass rewrites the finished MP4
+    /// and spawns no filter, so there is no probe gate like
+    /// burn-in's `subtitles` filter.
     pub sei_embed: bool,
     /// Loudness-normalize toggle edited by the window's
     /// "Loudness normalize" checkbox (default `false`;
@@ -2144,8 +2187,16 @@ impl ExportDialogState {
     /// dialog-confirm -> enqueue -> runner-start wiring.
     ///
     /// Validates the settings first (invalid settings record
-    /// `result = Err(..)`, enqueue nothing, and return `None`); when
-    /// caption burn-in is toggled on, probes the configured ffmpeg for
+    /// `result = Err(..)`, enqueue nothing, and return `None`); next,
+    /// when the SEI embed toggle is on, the SEI pre-gates (T2989): a
+    /// non-MP4 container records [`SEI_REQUIRES_MP4_ERROR`] and an
+    /// fps whose resolved CEA-608 rate is not 29.97/30 (see
+    /// [`sei_fps_ok`]) records
+    /// [`SEI_REQUIRES_29_97_OR_30_FPS_ERROR`], each enqueueing
+    /// nothing and returning `None` before the burn-in probe -- so
+    /// an MKV SEI export refuses at confirm instead of failing
+    /// after the encode at queue stage `'sei'`. When caption
+    /// burn-in is toggled on, probes the configured ffmpeg for
     /// the `subtitles` filter next and likewise aborts (recording
     /// [`BURN_IN_UNAVAILABLE_ERROR`], enqueueing nothing) when the
     /// probe is not affirmative (see [`burn_in_probe_ok`]). Otherwise
@@ -2164,8 +2215,10 @@ impl ExportDialogState {
     /// T2879, the same mirror), so the queued snapshot carries the
     /// intent and the native app path attaches the per-frame
     /// schedule from the persisted flag at export/drain (see
-    /// [`Self::sei_embed`]; no probe gate -- the fps/caption/MP4
-    /// requirements fail named downstream). Likewise the dialog-only export
+    /// [`Self::sei_embed`]; no probe gate -- the container/fps
+    /// requirements are pre-gated above, and the remaining
+    /// caption/schedule requirements fail named downstream).
+    /// Likewise the dialog-only export
     /// range (`range_in_sec`/`range_out_sec`, see
     /// [`Self::effective_range`]) is *not* threaded: [`ExportSettings`]
     /// has no range fields and the runner/extractor take no range
@@ -2195,6 +2248,19 @@ impl ExportDialogState {
     {
         if let Some(error) = settings_error(&self.settings) {
             self.result = Some(Err(error));
+            return None;
+        }
+        // T2989: SEI pre-gates, before the burn-in probe and any
+        // enqueue (the burn-in gate pattern below): embedding needs
+        // an MP4/H.264 output at a supported CEA-608 rate, so an
+        // MKV (or bad-fps) SEI export refuses named here instead of
+        // encoding first and failing at queue stage 'sei'.
+        if self.sei_embed && self.settings.format != ExportFormat::Mp4 {
+            self.result = Some(Err(SEI_REQUIRES_MP4_ERROR.to_string()));
+            return None;
+        }
+        if self.sei_embed && !sei_fps_ok(self.settings.fps) {
+            self.result = Some(Err(SEI_REQUIRES_29_97_OR_30_FPS_ERROR.to_string()));
             return None;
         }
         let program = ffmpeg_program();
@@ -4938,6 +5004,129 @@ mod tests {
                 "total_frames=0 must fail before the provider is called"
             );
         }
+    }
+
+    #[test]
+    fn confirm_and_start_export_sei_gate_table_blocks_mkv_and_bad_fps_before_enqueue() {
+        // T2989 confirm gate table (the invalid-settings confirm
+        // pattern for blocked rows, the loudnorm/SEI `total_frames == 0`
+        // pattern for passing rows, which fail the worker before any
+        // provider call or ffmpeg spawn): SEI on + MKV refuses named
+        // before enqueue; SEI on + MP4 passes the container gate to
+        // the fps check (24 fps refuses named, 29.97/30 -- and 59.94,
+        // which resolves/halves to 29.97 downstream -- enqueue and
+        // start the worker); SEI off is unaffected by either gate,
+        // even at MKV + 24 fps. `blocked` is the exact recorded error.
+        let rows: [(bool, ExportFormat, f64, Option<&str>); 6] = [
+            (true, ExportFormat::Mkv, 30.0, Some(SEI_REQUIRES_MP4_ERROR)),
+            (
+                true,
+                ExportFormat::Mp4,
+                24.0,
+                Some(SEI_REQUIRES_29_97_OR_30_FPS_ERROR),
+            ),
+            (true, ExportFormat::Mp4, 30.0, None),
+            (true, ExportFormat::Mp4, 29.97, None),
+            (true, ExportFormat::Mp4, 59.94, None),
+            (false, ExportFormat::Mkv, 24.0, None),
+        ];
+        for (sei_embed, format, fps, blocked) in rows {
+            let mut state = ExportDialogState {
+                sei_embed,
+                settings: ExportSettings {
+                    format,
+                    fps,
+                    output_path: PathBuf::from(format!("render.{}", format.extension())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let queue = Arc::new(Mutex::new(ExportQueue::new()));
+            let calls = Arc::new(AtomicU64::new(0));
+            let provider_calls = Arc::clone(&calls);
+
+            let started = state.confirm_and_start_export(
+                Arc::clone(&queue),
+                move |_index: u64| -> Result<Vec<u8>, String> {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+                0,
+                3.0,
+                None,
+            );
+            match blocked {
+                Some(error) => {
+                    assert!(
+                        started.is_none(),
+                        "blocked row sei_embed={sei_embed} format={format:?} fps={fps} must not start"
+                    );
+                    assert!(
+                        queue.lock().expect("queue lock").is_empty(),
+                        "blocked row sei_embed={sei_embed} format={format:?} fps={fps} must enqueue nothing"
+                    );
+                    assert_eq!(
+                        state.result,
+                        Some(Err(error.to_string())),
+                        "blocked row sei_embed={sei_embed} format={format:?} fps={fps} must record the named gate error"
+                    );
+                    assert!(
+                        !state.started,
+                        "blocked row sei_embed={sei_embed} format={format:?} fps={fps} must not mark started"
+                    );
+                }
+                None => {
+                    let (_runner, handle) = started.expect(
+                        "passing row must pass the SEI gates and start the export worker",
+                    );
+                    let job_id = handle.join().expect("export worker thread must join");
+                    assert!(
+                        state.started,
+                        "passing row sei_embed={sei_embed} format={format:?} fps={fps} must mark started"
+                    );
+                    let queue = queue.lock().expect("queue lock");
+                    let job = queue.get(job_id).expect("enqueued job");
+                    assert_eq!(
+                        job.settings.sei_embed, sei_embed,
+                        "queued job must carry the SEI toggle (sei_embed={sei_embed})"
+                    );
+                    assert_eq!(
+                        job.settings.format, format,
+                        "queued job must carry the container (sei_embed={sei_embed} fps={fps})"
+                    );
+                    assert_eq!(
+                        job.settings.fps, fps,
+                        "queued job must carry the fps (sei_embed={sei_embed} format={format:?})"
+                    );
+                }
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "provider must not be called (sei_embed={sei_embed} format={format:?} fps={fps})"
+            );
+        }
+    }
+
+    #[test]
+    fn sei_fps_ok_matches_resolved_cea608_rates() {
+        // Resolved-rate semantics (the schedule builder / embed pass
+        // precedent): 29.97 and 30 pass, 59.94 passes because the
+        // resolver halves it to 29.97, and rates resolving elsewhere
+        // gate off with the exact errors confirm records.
+        assert!(sei_fps_ok(30.0));
+        assert!(sei_fps_ok(29.97));
+        assert!(sei_fps_ok(59.94), "59.94 resolves/halves to 29.97");
+        assert!(!sei_fps_ok(24.0));
+        assert!(!sei_fps_ok(25.0));
+        assert_eq!(
+            SEI_REQUIRES_MP4_ERROR,
+            "CEA-608 SEI embed requires MP4 output (H.264 MP4); MKV is not supported"
+        );
+        assert_eq!(
+            SEI_REQUIRES_29_97_OR_30_FPS_ERROR,
+            "CEA-608 SEI embed requires 29.97 or 30 fps"
+        );
     }
 
     #[test]
