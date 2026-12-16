@@ -574,10 +574,21 @@
 //! [`render_inspector`] renders it for audio-carrying kinds from the
 //! [`ClipPropsView::audio_fx`] snapshot. [`model::Clip`] has no rack
 //! field (the model rack lives on the track / timeline master), so
-//! `from_model_clip*` starts `audio_fx` from the empty default and
-//! `apply_to_model_clip` never writes it back; app follow-up: seed
-//! the field with `AudioRackPanelState::from_model(track_or_master_rack)`
-//! and persist with `apply_to_model` where that wiring lands.
+//! the plain `from_model_clip*` seeds start `audio_fx` from the empty
+//! default; the rack-carrying seed variant
+//! [`ClipPropsView::from_model_clip_with_context_and_rack`] (T2898)
+//! clones a caller-resolved panel state into it instead (callers
+//! resolve track/master state with
+//! `crate::audio_rack::rack_panel_state_for_track` /
+//! `rack_panel_state_for_master` — the inspector cannot know that
+//! context from the clip alone). Persistence stays at the app
+//! boundary: `apply_to_model_clip` never writes it back and neither
+//! `changed_fields` list reports it; the app host diffs with
+//! [`audio_fx_differ_from_rack`] and writes with
+//! `AudioRackPanelState::apply_to_model` (preserving the base rack's
+//! `extra` / per-slot automation — never `to_model`, which mints
+//! them empty). App seed/write-back wiring is STOP-reported (see
+//! [`ClipPropsView::audio_fx`]).
 //!
 //! Text font-family picker (T2304): [`ClipPropsView::font_family`]
 //! mirrors `font_size` — default `"Inter"` (the `model::TextStyle`
@@ -3808,12 +3819,19 @@ pub struct ClipPropsView {
     /// `model::Clip` has no rack field — the model rack lives on
     /// `model::Track::audio_rack` / `model::Timeline::master_audio_rack`
     /// — so this is neither read from nor written to the model clip:
-    /// `from_model_clip*` starts it from the empty default
-    /// and [`apply_to_model_clip`](Self::apply_to_model_clip) leaves it
-    /// unwritten, so rebuilding the view resets it. Callers holding a
-    /// track/master rack seed it explicitly via
-    /// `crate::audio_rack::AudioRackPanelState::from_model` and persist
-    /// with `apply_to_model` (app follow-up).
+    /// the plain `from_model_clip*` seeds start it from the empty
+    /// default and [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// leaves it unwritten, so rebuilding the view through those seeds
+    /// resets it. Callers holding a track/master rack state seed it
+    /// through [`from_model_clip_with_context_and_rack`](Self::from_model_clip_with_context_and_rack)
+    /// (T2898, which clones the supplied state), resolve it with
+    /// `crate::audio_rack::rack_panel_state_for_track` /
+    /// `rack_panel_state_for_master`, diff it at apply time with
+    /// [`audio_fx_differ_from_rack`], and persist with
+    /// `AudioRackPanelState::apply_to_model` at the app boundary
+    /// (STOP-reported app hunk). Neither `changed_fields` list ever
+    /// reports it (no model-clip counterpart to compare against —
+    /// the app owns the write-back, like the crop snapshot).
     pub audio_fx: crate::audio_rack::AudioRackPanelState,
     /// Selected section-tab index (T2396): an index into
     /// [`INSPECTOR_SECTION_TITLES`] (tab index == section index,
@@ -4288,7 +4306,10 @@ impl ClipPropsView {
     /// [`nested_sequence_info`]. [`audio_fx`](Self::audio_fx) likewise
     /// starts from the empty default: `model::Clip` has no rack field
     /// to read (the rack lives on the track / timeline master — see
-    /// the field docs). The Transition snapshot
+    /// the field docs; the rack-carrying variant
+    /// [`from_model_clip_with_context_and_rack`](Self::from_model_clip_with_context_and_rack),
+    /// T2898, seeds it from a caller-resolved panel state instead).
+    /// The Transition snapshot
     /// ([`transition`](Self::transition) /
     /// [`transition_cut_index`](Self::transition_cut_index), T2331)
     /// likewise starts unseeded: `model::Clip` has no transition
@@ -4542,6 +4563,58 @@ impl ClipPropsView {
         view
     }
 
+    /// Build a view from a model clip with explicit kind, name, and
+    /// audio-rack context (T2898).
+    ///
+    /// Identical to
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
+    /// except for [`audio_fx`](Self::audio_fx): `rack_state` is cloned
+    /// into the field verbatim (rack slots, bus volume/pan and the
+    /// panel-only state alike), so edits made in the Audio effects
+    /// section start from the owning rack instead of the empty
+    /// default the plain seeds produce. With `rack_state == None`
+    /// this is exactly
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context).
+    ///
+    /// The inspector cannot resolve a rack from the clip alone
+    /// (`model::Clip` has no rack field — the rack lives on
+    /// `model::Track::audio_rack` / `model::Timeline::master_audio_rack`),
+    /// so the caller resolves the state and passes it in, e.g. with
+    /// `crate::audio_rack::rack_panel_state_for_track(project, track_id)`
+    /// for the selected clip's owning track or
+    /// `crate::audio_rack::rack_panel_state_for_master(project)` for
+    /// the timeline master (`None` in both cases when that rack is
+    /// absent — no empty rack is fabricated here either). Like the
+    /// T2872 role variant, this variant only overrides its one field
+    /// group after the plain seed. It carries no track role: a caller
+    /// that also needs role-resolved Essential Sound seeding keeps
+    /// [`from_model_clip_with_context_and_track_role`](Self::from_model_clip_with_context_and_track_role)
+    /// and assigns the cloned `audio_fx` state onto that view (the
+    /// composition the STOP-reported app hunk performs). Write-back
+    /// is not wired here — see [`audio_fx_differ_from_rack`] and
+    /// [`audio_fx`](Self::audio_fx).
+    ///
+    /// App wiring (STOP-reported hunk, T2898): `reconcile_inspector`
+    /// in `app.rs` resolves the typed model clip by id in its seed
+    /// branch but discards the owning track (it keeps only the
+    /// clip clone and the track `role`) — it should also resolve
+    /// that track's rack panel state there (and per member in its
+    /// multi-clip seed loop) and seed `audio_fx` from it instead of
+    /// leaving the empty default.
+    pub fn from_model_clip_with_context_and_rack(
+        clip: &model::Clip,
+        kind: ClipKind,
+        name: impl Into<String>,
+        rack_state: Option<&crate::audio_rack::AudioRackPanelState>,
+    ) -> Self {
+        let mut view = Self::from_model_clip_with_context(clip, kind, name);
+        if let Some(state) = rack_state {
+            view.audio_fx = state.clone();
+        }
+        view.sanitize();
+        view
+    }
+
     /// Write this view's editable fields back into a model clip.
     ///
     /// Writes `clip.volume`, the timing fields `clip.start_time` /
@@ -4629,7 +4702,15 @@ impl ClipPropsView {
     /// `model::Clip` has no rack field — the rack lives on the track /
     /// timeline master — so persistence goes through
     /// `crate::audio_rack::AudioRackPanelState::apply_to_model` at the
-    /// app boundary, not through this adapter.
+    /// app boundary, not through this adapter: the app host seeds the
+    /// snapshot with
+    /// [`from_model_clip_with_context_and_rack`](Self::from_model_clip_with_context_and_rack)
+    /// (T2898), diffs it against the stored track/master rack with
+    /// [`audio_fx_differ_from_rack`], and on a diff writes
+    /// `apply_to_model(base_rack)` back onto that rack (preserving
+    /// the rack's `extra` and per-slot automation/extra — never
+    /// `to_model`, which mints them empty). Neither `changed_fields`
+    /// list reports it (see [`changed_fields`]).
     /// [`speed_rate`](Self::speed_rate) is written here (T2335,
     /// closing the T2285 seam; T2233 pan pattern): when the
     /// `clamp_rate`-sanitized view rate differs from the canonical
@@ -4838,6 +4919,12 @@ impl ClipPropsView {
         // is preserved untouched — the app host writes it via
         // `crate::color::with_hsl_sectors` on an
         // `hsl_sectors_differ_from_model` diff.
+        // `audio_fx` is likewise deliberately not written (T1766
+        // seam, T2898 differ): `model::Clip` has no rack field, so
+        // the clip — `effects`/`audio_effects` included — is
+        // preserved untouched; the app host seeds the snapshot from
+        // the track/master rack and writes it back there on an
+        // `audio_fx_differ_from_rack` diff (see the doc comment).
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -4886,6 +4973,37 @@ fn sanitize_position_value(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Whether an Audio effects snapshot differs from a stored model
+/// audio rack (T2898) — the app host's apply-time diff (the crop
+/// snapshot's [`crop_props_differ_from_model`] precedent; here the
+/// comparison target is the track/master rack itself, since
+/// [`model::Clip`] has no rack field for [`changed_fields`] to
+/// compare against — see [`ClipPropsView::audio_fx`]): `true` when
+/// the snapshot, written onto `rack` with
+/// `AudioRackPanelState::apply_to_model`, would change it.
+///
+/// Compared (exactly as `apply_to_model` writes them): effect ids,
+/// kinds, params and enabled toggles (`bypassed = !enabled`), slot
+/// count and order, and the rack `volume`/`pan`. Never compared:
+/// the snapshot's panel-only state (add-effect menu open, preset
+/// names/draft, preset status/kind — opening the menu or refreshing
+/// presets must never dirty or write), and the model's rack-level
+/// `extra` plus per-slot `automation`/`extra`, which have no
+/// snapshot counterpart and survive a write-back untouched because
+/// the compare canonicalizes through `apply_to_model(rack)` — an
+/// untouched snapshot seeded from `rack` never differs, even when
+/// `rack` carries unknown keys. The app host writes a
+/// differing snapshot back with that same `apply_to_model` (never
+/// `to_model`, which mints empty `extra`/`automation: None`).
+/// Exact `==` on the converted racks, matching the file's
+/// no-epsilon convention. Pure: reads both inputs only.
+pub fn audio_fx_differ_from_rack(
+    snapshot: &crate::audio_rack::AudioRackPanelState,
+    rack: &model::AudioRack,
+) -> bool {
+    snapshot.apply_to_model(rack) != *rack
 }
 
 /// Names of the model-backed view fields whose sanitized value differs
@@ -4948,7 +5066,15 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// `hsl_sectors` (the Color section's sector snapshot, T2784 —
 /// likewise not written back here although the sectors live at
 /// `color_grading.hsl`; the host diffs it via
-/// [`hsl_sectors_differ_from_model`]), and
+/// [`hsl_sectors_differ_from_model`]),
+/// `audio_fx` (the Audio effects rack snapshot, T1766 seeder T2898 —
+/// likewise not written back here; the rack lives on the owning
+/// track / timeline master, not on the clip, so there is no
+/// model-clip value to compare against and the app host owns the
+/// write-back exactly like the crop snapshot: it diffs against the
+/// stored rack via [`audio_fx_differ_from_rack`] and writes with
+/// `AudioRackPanelState::apply_to_model`, so an audio-fx-only edit
+/// does not pass through this list's dirty gate), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -5155,6 +5281,12 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// `hsl_sectors` snapshot (T2784) is likewise never reported
 /// here — it is diffed against the model clip by the app host
 /// via [`hsl_sectors_differ_from_model`], not view-vs-view. The
+/// `audio_fx` rack snapshot (T1766/T2898) is likewise never
+/// reported by either list — it is diffed against the stored
+/// track/master rack by the app host via
+/// [`audio_fx_differ_from_rack`], not view-vs-view (and its
+/// panel-only menu/preset state must never count as a
+/// modification). The
 /// `planar` snapshot (T2674) is likewise never reported by
 /// either list — it has no model counterpart at all (its
 /// Track-button flag is consumed by the app host, not diffed —
@@ -5291,7 +5423,9 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// `preserve_end`, `muted`, text fields, the transition snapshot,
 /// the greenscreen snapshot, the blend snapshot, the anchor
 /// snapshot, the warp snapshot (T2689), the planar snapshot, the
-/// hsl_sectors snapshot (T2784))
+/// hsl_sectors snapshot (T2784), the audio_fx rack snapshot
+/// (T1766/T2898 — this fn carries no rack context, so a clean
+/// refresh never reseeds or clears it))
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), the base speed rate
@@ -16877,6 +17011,259 @@ mod tests {
             .is_some());
         view.apply_to_model_clip(&mut clip);
         assert_eq!(view.audio_fx.rack.len(), 1);
+    }
+
+    /// Model-rack fixture for the T2898 audio-fx seed/differ tests:
+    /// two slots (one enabled with params + automation + slot
+    /// `extra`, one bypassed), bus volume/pan, and a rack-level
+    /// unknown `extra` key the view cannot represent.
+    fn audio_fx_fixture_model_rack() -> crate::model::AudioRack {
+        use std::collections::BTreeMap;
+        crate::model::AudioRack {
+            effects: vec![
+                crate::model::AudioRackEffect {
+                    id: "fx-eq".to_string(),
+                    effect_type: "eq".to_string(),
+                    params: BTreeMap::from([(
+                        "lowShelfGain".to_string(),
+                        serde_json::json!(2.0),
+                    )]),
+                    bypassed: false,
+                    automation: Some(BTreeMap::from([(
+                        "lowShelfGain".to_string(),
+                        vec![crate::model::AutomationPoint {
+                            time: 1.5,
+                            value: 6.0,
+                            extra: BTreeMap::new(),
+                        }],
+                    )])),
+                    extra: BTreeMap::from([(
+                        "note".to_string(),
+                        serde_json::json!("keep me"),
+                    )]),
+                },
+                crate::model::AudioRackEffect {
+                    id: "fx-comp".to_string(),
+                    effect_type: "compressor".to_string(),
+                    params: BTreeMap::new(),
+                    bypassed: true,
+                    automation: None,
+                    extra: BTreeMap::new(),
+                },
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+            extra: BTreeMap::from([(
+                "futureRackKey".to_string(),
+                serde_json::json!(true),
+            )]),
+        }
+    }
+
+    #[test]
+    fn audio_fx_seed_variant_clones_rack_state() {
+        // T2898: the rack-carrying seed clones the caller-resolved
+        // panel state into `audio_fx`; every other field matches the
+        // plain context seed.
+        let clip = sample_model_clip();
+        let rack = audio_fx_fixture_model_rack();
+        let state = crate::audio_rack::AudioRackPanelState::from_model(&rack);
+
+        let mut view = ClipPropsView::from_model_clip_with_context_and_rack(
+            &clip,
+            ClipKind::Audio,
+            "take.wav",
+            Some(&state),
+        );
+        assert_eq!(view.audio_fx, state);
+        assert_eq!(view.audio_fx.rack.len(), 2);
+        assert_eq!(view.audio_fx.rack.effects[0].id, "fx-eq");
+        assert_eq!(view.audio_fx.rack.effects[0].kind, "eq");
+        assert!(view.audio_fx.rack.effects[0].enabled);
+        assert_eq!(
+            view.audio_fx.rack.effects[0].params.get("lowShelfGain"),
+            Some(&serde_json::json!(2.0))
+        );
+        // Model `bypassed: true` seeds as disabled, never inverted.
+        assert!(!view.audio_fx.rack.effects[1].enabled);
+        assert_eq!(view.audio_fx.rack.volume, Some(1.25));
+        assert_eq!(view.audio_fx.rack.pan, Some(-0.5));
+
+        let plain =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
+        assert!(plain.audio_fx.rack.is_empty());
+        assert_eq!(view.name, plain.name);
+        assert_eq!(view.kind, plain.kind);
+        assert_eq!(view.start_sec, plain.start_sec);
+        assert_eq!(view.duration_sec, plain.duration_sec);
+        assert_eq!(view.volume, plain.volume);
+        assert_eq!(view.opacity, plain.opacity);
+        assert_eq!(view.audio_type, plain.audio_type);
+
+        // `None` is exactly the plain seed (empty default rack).
+        let none_view = ClipPropsView::from_model_clip_with_context_and_rack(
+            &clip,
+            ClipKind::Audio,
+            "take.wav",
+            None,
+        );
+        assert_eq!(
+            none_view.audio_fx,
+            crate::audio_rack::AudioRackPanelState::default()
+        );
+
+        // The seed is a clone: editing the view's rack leaves the
+        // caller's state untouched (and now differs from the rack).
+        assert!(view.audio_fx.toggle_effect_enabled(0));
+        assert!(state.rack.effects[0].enabled);
+        assert!(!view.audio_fx.rack.effects[0].enabled);
+        assert!(audio_fx_differ_from_rack(&view.audio_fx, &rack));
+    }
+
+    #[test]
+    fn audio_fx_differ_from_rack_table() {
+        let rack = audio_fx_fixture_model_rack();
+        let seeded = crate::audio_rack::AudioRackPanelState::from_model(&rack);
+
+        // Untouched seeded snapshot never differs — even though the
+        // model rack carries `extra`/automation the view cannot
+        // represent (they canonicalize away via `apply_to_model`).
+        assert!(!audio_fx_differ_from_rack(&seeded, &rack));
+        // Empty vs empty: no diff; empty vs populated rack: diff.
+        let empty_rack = crate::model::AudioRack {
+            effects: Vec::new(),
+            volume: None,
+            pan: None,
+            extra: std::collections::BTreeMap::new(),
+        };
+        assert!(!audio_fx_differ_from_rack(
+            &crate::audio_rack::AudioRackPanelState::default(),
+            &empty_rack
+        ));
+        assert!(audio_fx_differ_from_rack(
+            &crate::audio_rack::AudioRackPanelState::default(),
+            &rack
+        ));
+
+        // Panel-only edits never differ: menu, preset list/draft and
+        // preset status have no model spelling.
+        let mut panel_only = seeded.clone();
+        panel_only.toggle_add_menu();
+        panel_only.preset_names.push("My Preset".to_string());
+        panel_only.preset_name_draft = "My".to_string();
+        panel_only.preset_status = Some("Loaded preset My Preset".to_string());
+        panel_only.preset_status_kind =
+            crate::audio_rack::RackPresetStatusKind::Error;
+        assert!(!audio_fx_differ_from_rack(&panel_only, &rack));
+
+        // Every rack-content edit differs.
+        let mut toggled = seeded.clone();
+        assert!(toggled.toggle_effect_enabled(0));
+        assert!(audio_fx_differ_from_rack(&toggled, &rack), "toggle");
+
+        let mut param_edited = seeded.clone();
+        param_edited.rack.effects[0]
+            .params
+            .insert("lowShelfGain".to_string(), serde_json::json!(9.0));
+        assert!(audio_fx_differ_from_rack(&param_edited, &rack), "params");
+
+        let mut kind_edited = seeded.clone();
+        kind_edited.rack.effects[0].kind = "gain".to_string();
+        assert!(audio_fx_differ_from_rack(&kind_edited, &rack), "kind");
+
+        let mut id_edited = seeded.clone();
+        id_edited.rack.effects[0].id = "fx-renamed".to_string();
+        assert!(audio_fx_differ_from_rack(&id_edited, &rack), "id");
+
+        let mut reordered = seeded.clone();
+        reordered.rack.effects.reverse();
+        assert!(audio_fx_differ_from_rack(&reordered, &rack), "order");
+
+        let mut removed = seeded.clone();
+        assert!(removed.remove_effect(1).is_some());
+        assert!(audio_fx_differ_from_rack(&removed, &rack), "remove");
+
+        let mut added = seeded.clone();
+        assert!(added
+            .add_effect(crate::audio_rack::AudioRackEffectKind::Gain)
+            .is_some());
+        assert!(audio_fx_differ_from_rack(&added, &rack), "add");
+
+        let mut volume_cleared = seeded.clone();
+        volume_cleared.rack.volume = None;
+        assert!(audio_fx_differ_from_rack(&volume_cleared, &rack), "volume");
+
+        let mut pan_edited = seeded.clone();
+        pan_edited.rack.pan = Some(0.25);
+        assert!(audio_fx_differ_from_rack(&pan_edited, &rack), "pan");
+    }
+
+    #[test]
+    fn audio_fx_write_back_apply_preserves_extra_and_automation() {
+        // The write the differ gates: `apply_to_model(base)` keeps
+        // the base rack's `extra` and per-slot automation/extra,
+        // while the fresh `to_model` conversion drops them — the
+        // app boundary must use the former.
+        let rack = audio_fx_fixture_model_rack();
+        let mut snapshot =
+            crate::audio_rack::AudioRackPanelState::from_model(&rack);
+        assert!(snapshot.toggle_effect_enabled(0));
+        assert!(audio_fx_differ_from_rack(&snapshot, &rack));
+
+        let applied = snapshot.apply_to_model(&rack);
+        assert_eq!(applied.extra, rack.extra);
+        assert_eq!(applied.effects[0].automation, rack.effects[0].automation);
+        assert_eq!(applied.effects[0].extra, rack.effects[0].extra);
+        assert!(applied.effects[0].bypassed);
+        assert_eq!(applied.effects[1], rack.effects[1]);
+        assert_eq!(applied.volume, rack.volume);
+        assert_eq!(applied.pan, rack.pan);
+
+        let fresh = snapshot.to_model();
+        assert!(fresh.extra.is_empty());
+        assert_eq!(fresh.effects[0].automation, None);
+        assert!(fresh.effects[0].extra.is_empty());
+    }
+
+    #[test]
+    fn audio_fx_excluded_from_changed_fields_and_apply() {
+        // T2898 pins: an audio-fx-only edit is reported by neither
+        // `changed_fields` list (the app owns write-back via
+        // `audio_fx_differ_from_rack`), `apply_to_model_clip` neither
+        // consumes nor writes it, and a clean refresh preserves it.
+        let mut clip = sample_model_clip();
+        let rack = audio_fx_fixture_model_rack();
+        let state = crate::audio_rack::AudioRackPanelState::from_model(&rack);
+        let baseline = ClipPropsView::from_model_clip_with_context_and_rack(
+            &clip,
+            ClipKind::Audio,
+            "take.wav",
+            Some(&state),
+        );
+        let mut view = baseline.clone();
+        assert!(view.audio_fx.toggle_effect_enabled(0));
+        assert!(view
+            .audio_fx
+            .add_effect(crate::audio_rack::AudioRackEffectKind::Eq)
+            .is_some());
+
+        assert!(changed_fields(&view, &clip).is_empty());
+        assert!(!has_unsynced_changes(&view, &clip));
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        let effects_before = clip.effects.clone();
+        let audio_effects_before = clip.audio_effects.clone();
+        let rack_before = view.audio_fx.clone();
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(view.audio_fx, rack_before);
+        assert_eq!(clip.effects, effects_before);
+        assert_eq!(clip.audio_effects, audio_effects_before);
+
+        // The view is still "clean" by the model-clip lists, so a
+        // refresh runs — and it must not reseed/clear `audio_fx`.
+        assert!(refreshed_from_model(&mut view, &clip));
+        assert_eq!(view.audio_fx, rack_before);
     }
 
     #[test]

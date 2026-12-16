@@ -43,12 +43,16 @@
 //!   undo, `Ctrl`/`Cmd+Shift+Z` / `Ctrl`/`Cmd+Y` redo, and (T2190)
 //!   `Ctrl`/`Cmd+N` new (go to the Welcome screen, same as File > New
 //!   Project), `Ctrl`/`Cmd+A` select all clips, and `Ctrl`/`Cmd+J`
-//!   toggle the Collaboration window. A command modifier (`Ctrl`, `Cmd`
+//!   toggle the Collaboration window, plus (T2535) `Ctrl`/`Cmd+X` cut,
+//!   `Ctrl`/`Cmd+C` copy and `Ctrl`/`Cmd+V` paste the selected clips
+//!   (paste at the playhead, non-ripple; backed by the clip clipboard
+//!   via `cut_selected_clips` / `copy_selected_clips` / `paste_clips`).
+//!   A command modifier (`Ctrl`, `Cmd`
 //!   or `mac_cmd`) is required and `Alt` never matches; Shift is
 //!   required for save-as / Shift+Z redo and rejected for the plain
-//!   Open/Export/Y/New/SelectAll/ToggleCollab chords, so e.g.
-//!   `Ctrl+Shift+N` does nothing. Cut/Copy/Paste (`Ctrl`/`Cmd+X`/`C`/`V`)
-//!   are deliberately unclassified — no clip clipboard backs them yet.
+//!   Open/Export/Y/New/SelectAll/ToggleCollab/Cut/Copy/Paste chords, so
+//!   e.g. `Ctrl+Shift+N` does nothing and there is no
+//!   `Ctrl`/`Cmd+Shift+V` paste-insert chord.
 //! - The split-edit chords in `app::NativeEditorApp::poll_split_edit_key`
 //!   (classified by `app::split_edit_direction_for_chord`; exact `Alt`
 //!   only — no `Ctrl`/`Cmd`/`Shift`, editor screen, ignored while a
@@ -56,17 +60,26 @@
 //!   playhead and `Alt+L` the incoming edit (T2573, over
 //!   `timeline_ops::split_edit_extend_to`). Plain `J`/`L` above stay
 //!   transport shuttle, and `Ctrl/Cmd+J` above stays ToggleCollab.
-//! - This help window itself (T793, D7): plain `?` opens it and plain
-//!   `Escape` closes it, via the pure classifiers
-//!   [`help_open_key_pressed`] / [`help_close_key_pressed`] polled by
-//!   `app` in `update` before the help window renders, gated by
-//!   [`should_block_help_key`] so typing `?` (or pressing `Escape`) in a
-//!   text field never toggles the panel. Shift is deliberately ignored
+//! - The multicam angle chords in `app::poll_multicam_angle_key`
+//!   (classified by `app::multicam_angle_index_for_key`; plain `1`-`9`
+//!   only — no modifiers or OS repeats, editor screen with the
+//!   Multicam tab active, ignored while a text field has focus):
+//!   digit `N` switches the multicam clip's active angle to angle `N`
+//!   (while a live-cut recording pass is open, it instead appends a
+//!   cut to that angle). Each digit has its own row below.
+//! - This help window itself (T793, D7): plain `?` opens it, via the
+//!   pure classifier [`help_open_key_pressed`] polled by `app` in
+//!   `update` before the help window renders, gated by
+//!   [`should_block_help_key`] so typing `?` in a text field never
+//!   opens the panel. Shift is deliberately ignored
 //!   for `?`: on many layouts `?` *is* `Shift+/`, and egui's
 //!   `Key::Questionmark` already accounts for the layout — requiring
-//!   Shift either way would break one family of layouts. The `Escape`
-//!   close reuses the existing `Escape` row's key label (below), so it
-//!   has no separate row — a second `Escape` row would duplicate it.
+//!   Shift either way would break one family of layouts. The plain
+//!   `Escape` close classifier [`help_close_key_pressed`] exists but
+//!   is not polled by `app` yet (T2904 audit): the panel closes via
+//!   its window close box / Close button, so the help close has no
+//!   separate row — a second `Escape` row would duplicate the scoped
+//!   `Escape` row below.
 //! - Scoped widget-local handlers (listed with their scope): `Escape`
 //!   cancels a voiceover countdown/recording (voiceover panel only) and
 //!   returns the timeline tool to Select (timeline only, plain
@@ -74,9 +87,11 @@
 //!   steps to the next transcript search match (transcript search field
 //!   only), opens the selected recent project (Welcome screen only),
 //!   starts the export (export dialog output field only, gated like the
-//!   Export button), and creates a new bin (Media Pool new-bin name
-//!   field only) — all five share the single `Enter` row, as the
-//!   help-close and timeline-select `Escape` share the voiceover row —
+//!   Export button), creates a new bin (Media Pool new-bin name
+//!   field only), and saves a version under the typed name (History
+//!   window version-name field only) — all six share the single
+//!   `Enter` row, as the timeline-select `Escape` shares the
+//!   voiceover row —
 //!   `Shift+Enter` steps to the previous transcript search match
 //!   (transcript panel only; `transcript::render_transcript_panel`),
 //!   plain `Backspace` deletes the selected keyframe (Keyframes panel
@@ -146,15 +161,18 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// Transport rows mirror `transport::handle_shortcuts` (including the
 /// `Alt+[`/`Alt+]` loop trim), timeline rows mirror
 /// `timeline::apply_timeline_editing_key_presses`, app-level rows
-/// mirror `app::app_shortcut_for`/`handle_app_shortcuts` plus the `?`
-/// help opener ([`help_open_key_pressed`], polled in `app::update`; its
-/// plain-`Escape` close shares the scoped `Escape` row's key label, so
-/// it has no row of its own); the `Alt+J`/`Alt+L` rows mirror
-/// `app::poll_split_edit_key` (T2573), and the last six are scoped handlers
+/// mirror `app::app_shortcut_for`/`handle_app_shortcuts` (including
+/// the T2535 `Ctrl/Cmd+X`/`C`/`V` clipboard chords) plus the `?`
+/// help opener ([`help_open_key_pressed`], polled in `app::update`;
+/// the plain-`Escape` [`help_close_key_pressed`] classifier is not
+/// polled there, so the help close has no row of its own); the
+/// `Alt+J`/`Alt+L` rows mirror `app::poll_split_edit_key` (T2573),
+/// the plain `1`-`9` rows mirror `app::poll_multicam_angle_key`
+/// (T2456, Multicam tab only), and the last six are scoped handlers
 /// whose labels name their panel/scope (the transcript next-match,
-/// Welcome recents, export-dialog and Media Pool new-bin `Enter`s
-/// share the AI-chat `Enter` row, and the timeline blade-select
-/// `Escape` shares the voiceover row). Timeline rows also cover the
+/// Welcome recents, export-dialog, Media Pool new-bin and History
+/// version-name `Enter`s share the AI-chat `Enter` row, and the
+/// timeline blade-select `Escape` shares the voiceover row). Timeline rows also cover the
 /// Alt-arrow nudge, `[`/`]` selection cycling, `N` snap toggle and `B`
 /// blade toggle dispatched by the same timeline widget key block. See
 /// the module docs for the modifier-exact and gating rules behind
@@ -216,6 +234,18 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+N", "New project (go to Welcome)"),
     ("Ctrl/Cmd+A", "Select all clips"),
     ("Ctrl/Cmd+J", "Toggle Collaboration window"),
+    ("Ctrl/Cmd+X", "Cut selected clips"),
+    ("Ctrl/Cmd+C", "Copy selected clips"),
+    ("Ctrl/Cmd+V", "Paste clips at playhead"),
+    ("1", "Switch multicam angle 1 (Multicam tab only)"),
+    ("2", "Switch multicam angle 2 (Multicam tab only)"),
+    ("3", "Switch multicam angle 3 (Multicam tab only)"),
+    ("4", "Switch multicam angle 4 (Multicam tab only)"),
+    ("5", "Switch multicam angle 5 (Multicam tab only)"),
+    ("6", "Switch multicam angle 6 (Multicam tab only)"),
+    ("7", "Switch multicam angle 7 (Multicam tab only)"),
+    ("8", "Switch multicam angle 8 (Multicam tab only)"),
+    ("9", "Switch multicam angle 9 (Multicam tab only)"),
     ("?", "Open shortcuts help"),
     (
         "Escape",
@@ -228,7 +258,7 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "Enter",
-        "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only)",
+        "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only); save version (History version-name field only)",
     ),
     (
         "Shift+Enter",
@@ -480,12 +510,15 @@ pub fn help_open_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool
 /// transport/app chords use, so a modified Escape never closes the
 /// panel. Shift is ignored, as in [`help_open_key_pressed`]'s rule.
 ///
-/// Pure classifier for the same `app::update` poll as
-/// [`help_open_key_pressed`]; gate it with [`should_block_help_key`]
-/// too. The panel has no separate `Escape` row in [`SHORTCUTS`]: its
-/// key label would duplicate the scoped voiceover-`Escape` row (the
-/// uniqueness the tests enforce), and the module docs describe the
-/// close binding instead.
+/// Pure classifier defined for a future `app::update` poll alongside
+/// [`help_open_key_pressed`] (T2904 audit: `app` does not currently
+/// poll it — only the opener is polled, in `poll_help_open_key` — so
+/// the panel actually closes via its window close box / Close
+/// button). Gate a future poll with [`should_block_help_key`] too,
+/// like the opener. The panel has no separate `Escape` row in
+/// [`SHORTCUTS`]: its key label would duplicate the scoped
+/// voiceover-`Escape` row (the uniqueness the tests enforce), and the
+/// module docs describe the unpolled close classifier instead.
 pub fn help_close_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> bool {
     key == egui::Key::Escape
         && !modifiers.ctrl
@@ -951,13 +984,15 @@ mod tests {
         // 4 Alt-bracket loop-trim rows) + 2 split-edit (Alt+J/Alt+L,
         // T2573) + 12 timeline (4 editing + 4 Alt-arrow nudges +
         // `[`/`]` cycling + `N` snap, T1240 audit, + `B` blade
-        // toggle) + 11 app-level (7 pre-existing file/edit chords
+        // toggle) + 14 app-level (7 pre-existing file/edit chords
         // incl. both Redo chords + the 3 T2190 chords N/A/J, + the
-        // T793 `?` help opener) + 6 scoped (Escape incl. the timeline
-        // blade-select scope, Up/Down Welcome recents, Enter incl.
-        // the transcript/Welcome/export/Media Pool scopes,
+        // 3 T2535 clipboard chords X/C/V, + the T793 `?` help opener)
+        // + 9 multicam digit rows (`1`-`9`, T2456/T2904) + 6 scoped
+        // (Escape incl. the timeline blade-select scope, Up/Down
+        // Welcome recents, Enter incl. the
+        // transcript/Welcome/export/Media Pool/History scopes,
         // Shift+Enter transcript prev, Backspace keyframes).
-        assert_eq!(SHORTCUTS.len(), 48);
+        assert_eq!(SHORTCUTS.len(), 60);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1047,9 +1082,11 @@ mod tests {
         // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms), plus
         // the T2190 chords (app.rs `app_shortcut_for`): Ctrl/Cmd+N new
         // (Welcome switch), Ctrl/Cmd+A select all clips, Ctrl/Cmd+J
-        // toggle Collaboration — and the T793 `?` help opener (polled
-        // in `app::update` via `help_open_key_pressed`; its
-        // plain-Escape close has no row of its own — see
+        // toggle Collaboration, plus the T2535 clipboard chords
+        // Ctrl/Cmd+X/C/V (T2904) — and the T793 `?` help opener (polled
+        // in `app::update` via `help_open_key_pressed`; the
+        // plain-Escape `help_close_key_pressed` classifier is defined
+        // but not polled there, so it has no row of its own — see
         // `help_key_classifiers_truth_table`).
         for key in [
             "Ctrl/Cmd+O",
@@ -1062,18 +1099,29 @@ mod tests {
             "Ctrl/Cmd+N",
             "Ctrl/Cmd+A",
             "Ctrl/Cmd+J",
+            "Ctrl/Cmd+X",
+            "Ctrl/Cmd+C",
+            "Ctrl/Cmd+V",
             "?",
         ] {
             assert!(has_key(key), "missing app shortcut {key:?}");
+        }
+        // app.rs multicam poll (T2456, `poll_multicam_angle_key` /
+        // `multicam_angle_index_for_key`): plain digits `1`-`9` only
+        // (Multicam tab only), one row per digit.
+        for key in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            assert!(has_key(key), "missing multicam shortcut {key:?}");
         }
         // Scoped handlers, labelled with their panel scope. The single
         // `Enter` row covers the AI-chat send, (transcript.rs) the next
         // transcript search match, (welcome.rs) opening the selected
         // recent, (export_dialog.rs) starting the export from the
-        // output field, and (media_pool.rs) creating a bin from the
-        // new-bin name field; `Shift+Enter` is the previous transcript
-        // match. `Backspace` is the Keyframes-panel keyframe delete and
-        // plain Up/Down are the Welcome recents navigation.
+        // output field, (media_pool.rs) creating a bin from the
+        // new-bin name field, and (app.rs History) saving a version
+        // from the version-name field (T2904); `Shift+Enter` is the
+        // previous transcript match. `Backspace` is the
+        // Keyframes-panel keyframe delete and plain Up/Down are the
+        // Welcome recents navigation.
         for key in [
             "Escape",
             "Up Arrow",
@@ -1094,6 +1142,7 @@ mod tests {
             "Welcome screen only",
             "export dialog output field only",
             "Media Pool new-bin name field only",
+            "History version-name field only",
         ] {
             assert!(
                 enter_action.contains(scope),
@@ -1159,14 +1208,17 @@ mod tests {
             shortcut_for_chord(SHORTCUTS, "ctrl/cmd+a"),
             Some("Select all clips")
         );
-        // Deliberately unclassified in app.rs: Cut/Copy/Paste have no
-        // clip clipboard backing, so no X/C/V rows may be advertised.
-        for key in ["Ctrl/Cmd+X", "Ctrl/Cmd+C", "Ctrl/Cmd+V"] {
-            assert!(!has_key(key), "unclassified chord {key:?} must have no row");
-        }
+        // T2535 (superseding T2190's unclassified note, catalogued
+        // T2904): Cut/Copy/Paste classify in `app_shortcut_for` and
+        // are backed by the clip clipboard, so the plain X/C/V rows
+        // are advertised — but only the plain forms (below).
+        assert_eq!(action_for("Ctrl/Cmd+X"), "Cut selected clips");
+        assert_eq!(action_for("Ctrl/Cmd+C"), "Copy selected clips");
+        assert_eq!(action_for("Ctrl/Cmd+V"), "Paste clips at playhead");
         // Exact-modifier rule: Shift is rejected for the plain
-        // N/A/J (and O/E/Y) chords, so their Shift forms (which do
-        // nothing) must not be advertised either.
+        // N/A/J (and O/E/Y, and the T2535 X/C/V) chords, so their
+        // Shift forms (which do nothing — there is no Shift+V
+        // paste-insert) must not be advertised either.
         for key in [
             "Ctrl/Cmd+Shift+N",
             "Ctrl/Cmd+Shift+A",
@@ -1174,6 +1226,9 @@ mod tests {
             "Ctrl/Cmd+Shift+O",
             "Ctrl/Cmd+Shift+E",
             "Ctrl/Cmd+Shift+Y",
+            "Ctrl/Cmd+Shift+X",
+            "Ctrl/Cmd+Shift+C",
+            "Ctrl/Cmd+Shift+V",
         ] {
             assert!(!has_key(key), "Shift-rejected chord {key:?} must have no row");
         }
@@ -1220,11 +1275,80 @@ mod tests {
         );
         assert_eq!(
             action_for("Enter"),
-            "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only)"
+            "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only); save version (History version-name field only)"
         );
         assert!(
             action_for("Escape").contains("return timeline tool to Select (timeline only)")
         );
+    }
+
+    #[test]
+    fn shortcuts_mirror_t2904_clipboard_multicam_and_history_rows() {
+        // T2904 (T2888 audit §5): catalog sync for chords implemented
+        // but previously absent — the T2535 clipboard chords
+        // (`app_shortcut_for` Cut/Copy/Paste) and the T2456 multicam
+        // digit poll (`multicam_angle_index_for_key`) — plus the
+        // History version-name scope on the shared `Enter` row.
+        // Unimplemented modifier variants must not be advertised.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(action_for("Ctrl/Cmd+X"), "Cut selected clips");
+        assert_eq!(action_for("Ctrl/Cmd+C"), "Copy selected clips");
+        assert_eq!(action_for("Ctrl/Cmd+V"), "Paste clips at playhead");
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "ctrl/cmd+x"),
+            Some("Cut selected clips")
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "paste clips"),
+            vec!["Ctrl/Cmd+V"]
+        );
+        for digit in 1..=9 {
+            let key = digit.to_string();
+            let expected = format!("Switch multicam angle {digit} (Multicam tab only)");
+            assert_eq!(action_for(&key), expected.as_str());
+        }
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "multicam angle"),
+            vec!["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        );
+        // Plain/modifier-exact only: no Shift clipboard forms (no
+        // Shift+V paste-insert) and no modified multicam digits.
+        for key in [
+            "Ctrl/Cmd+Shift+X",
+            "Ctrl/Cmd+Shift+C",
+            "Ctrl/Cmd+Shift+V",
+            "Shift+1",
+            "Ctrl/Cmd+1",
+            "Alt+1",
+        ] {
+            assert!(
+                !has_key(key),
+                "unimplemented chord {key:?} must have no row"
+            );
+        }
+        // History Enter shares the single Enter row (no new row).
+        assert_eq!(
+            SHORTCUTS
+                .iter()
+                .filter(|(k, _)| *k == "Enter")
+                .count(),
+            1,
+            "History Enter must share the single scoped Enter row"
+        );
+        assert!(
+            action_for("Enter").contains("save version (History version-name field only)"),
+            "Enter row must name the History scope: {:?}",
+            action_for("Enter")
+        );
+        // 48 pre-T2904 rows + 3 clipboard + 9 multicam digits.
+        assert_eq!(SHORTCUTS.len(), 60);
+        assert_eq!(shortcut_count(), 60);
     }
 
     #[test]
@@ -1287,6 +1411,28 @@ mod tests {
             "T2190 A before J"
         );
         assert!(
+            index_of("Ctrl/Cmd+J") < index_of("Ctrl/Cmd+X"),
+            "T2190 J before T2535 X"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+X") < index_of("Ctrl/Cmd+C"),
+            "cut before copy"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+C") < index_of("Ctrl/Cmd+V"),
+            "copy before paste"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+V") < index_of("1"),
+            "clipboard chords before multicam digits"
+        );
+        assert!(index_of("1") < index_of("2"), "multicam `1` before `2`");
+        assert!(index_of("8") < index_of("9"), "multicam `8` before `9`");
+        assert!(
+            index_of("9") < index_of("?"),
+            "multicam digits before `?` opener"
+        );
+        assert!(
             index_of("Ctrl/Cmd+J") < index_of("?"),
             "app chords before `?` opener"
         );
@@ -1318,11 +1464,12 @@ mod tests {
         );
         // Count grew from the pre-audit 27 by the 8 T1240 rows plus
         // the 3 T2190 app chords plus the 8 T2273 rows (4 Alt-bracket
-        // loop trim, `B`, Backspace, Welcome Up/Down; also pinned by
-        // the exact-length assert above).
+        // loop trim, `B`, Backspace, Welcome Up/Down) plus the 12
+        // T2904 rows (3 T2535 clipboard chords + 9 multicam digits;
+        // also pinned by the exact-length assert above).
         assert!(
             SHORTCUTS.len() > 38,
-            "T1240/T2190/T2273 additions must grow the list"
+            "T1240/T2190/T2273/T2904 additions must grow the list"
         );
     }
 
@@ -1384,8 +1531,9 @@ mod tests {
         }
 
         // The `?` row advertises exactly the open action, and the
-        // Escape close reuses the single scoped `Escape` row's label —
-        // no second Escape row (see module docs).
+        // (defined but unpolled) Escape-close classifier has no row
+        // of its own — the single scoped `Escape` row stands alone
+        // (see module docs).
         let question_action = SHORTCUTS
             .iter()
             .find(|(k, _)| *k == "?")
@@ -1494,7 +1642,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 48 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 60 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -1520,6 +1668,9 @@ mod tests {
             "Ctrl/Cmd+N",
             "Ctrl/Cmd+A",
             "Ctrl/Cmd+J",
+            "Ctrl/Cmd+X",
+            "Ctrl/Cmd+C",
+            "Ctrl/Cmd+V",
         ];
         for query in ["ctrl", "CTRL", "Ctrl"] {
             let filtered = filter_shortcuts(query);
@@ -1928,13 +2079,14 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 48 SHORTCUTS chord labels by hand
+        // T1800: inspected all 60 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, Shift+L, Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
-        // Ctrl/Cmd+Y and the T2190 Ctrl/Cmd+N/A/J, Alt(+Shift)+arrows,
-        // `[`/`]`, N, B, `?`, Escape, Up/Down Arrow, Enter,
-        // Shift+Enter, Backspace): every label is
+        // Ctrl/Cmd+Y, the T2190 Ctrl/Cmd+N/A/J and the T2535
+        // Ctrl/Cmd+X/C/V, the plain multicam digits `1`-`9`,
+        // Alt(+Shift)+arrows, `[`/`]`, N, B, `?`, Escape, Up/Down
+        // Arrow, Enter, Shift+Enter, Backspace): every label is
         // distinct even after trimming/lowercasing — near-misses such
         // as `L`/`Shift+L` and `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ
         // in the chord itself — so the pinned conflict count is 0.

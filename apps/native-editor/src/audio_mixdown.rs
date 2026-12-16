@@ -3,7 +3,7 @@
 //! renders them into one stereo WAV at 48 kHz.
 //!
 //! Each clip becomes one `-filter_complex` segment
-//! `[i:a]atrim=...,asetpts=PTS-STARTPTS[,atempo-chain],volume=G,pan=stereo|...[,afade...],adelay=ms|ms[a{i}]`;
+//! `[i:a]atrim=...,asetpts=PTS-STARTPTS[,atempo-chain],volume=G,pan=stereo|...[,afade...][,track-fx-chain],adelay=ms|ms[a{i}]`;
 //! (a clip carrying a track or clip pan-automation lane is instead
 //! split at the union of its lane boundaries via `asplit` into one
 //! such segment per sub-segment, each with its own constant pan —
@@ -15,7 +15,9 @@
 //! [`MixdownClip::clip_automation_volume`]);
 //! the segments are mixed with
 //! `amix=inputs=N:duration=longest:normalize=0` (no automatic level
-//! normalisation), brick-wall limited with `alimiter=limit=0.99`, padded
+//! normalisation), followed by the plan-level master rack FX chain
+//! when present (see [`MixdownClip::master_fx_chain`]), brick-wall
+//! limited with `alimiter=limit=0.99`, padded
 //! and trimmed to the furthest timeline end (`apad,atrim=end=<max>`) and
 //! resampled to 48000 Hz into the `[aout]` label, which is mapped to a
 //! `pcm_s16le` WAV (`-f wav`).
@@ -68,6 +70,20 @@
 //! unchanged, while a left-trim or retime of the clip must
 //! rebase/scale the local times (neither transform lives in
 //! this module).
+//!
+//! Rack FX chains (S1, T2887 audit): the extractor snapshots each
+//! track rack's effects through the existing pure builder
+//! (`crate::audio_rack::audio_fx_filter_chain` over
+//! `crate::audio_rack::rack_view_from_model`) onto
+//! [`MixdownClip::track_fx_chain`], spliced into that clip's segment
+//! after trim/`atempo`/volume/pan/fades and before `adelay`; the
+//! master rack's chain is duplicated onto every clip's
+//! [`MixdownClip::master_fx_chain`] and spliced once after `amix`,
+//! before the final brick-wall `alimiter`. Only the builder's six
+//! mapped kinds (gain/EQ/compressor/limiter/gate/lowPass) sound;
+//! the other sixteen kinds (and unknown kinds) contribute nothing,
+//! exactly as documented on `audio_fx_filter_chain` — never faked.
+//! Absent chains render byte-identically to the pre-rack builder.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -223,6 +239,51 @@ pub struct MixdownClip {
     /// present (constant per sub-segment, sampled at its
     /// midpoint, as for the track lane).
     pub clip_automation_pan: Option<AutomationLane>,
+    /// Optional per-track rack FX filter-chain segment (S1, T2887
+    /// audit): a pre-built ffmpeg chain fragment such as
+    /// `"lowshelf=frequency=120:gain=3,equalizer=..."`, produced by
+    /// `crate::audio_rack::audio_fx_filter_chain` from the track's
+    /// `audio_rack` effects via
+    /// `crate::audio_rack::rack_view_from_model` (the extractor
+    /// fills it from `Track.audio_rack`; see
+    /// [`mixdown_clips_from_project_with_skipped`]). Only the six
+    /// kinds that builder maps (gain/EQ/compressor/limiter/gate/
+    /// lowPass) ever appear; unmappable and bypassed slots are
+    /// already absent from the string. `None` (or `Some` of an
+    /// empty/whitespace-only string, which the builder treats as
+    /// absent) renders byte-identically to a clip with no rack.
+    /// When present the builder splices it into the clip's segment
+    /// after `volume`/`pan`/fades and before `adelay` — the
+    /// track-rack stage at the end of the clip processing chain —
+    /// on *every* pan-split sub-segment (dynamics stages such as
+    /// `acompressor`/`agate` therefore restart per sub-segment, the
+    /// same documented step behaviour as the pan split itself).
+    /// Hand-built values must stay inside the segment charset
+    /// (ASCII alphanumerics plus `_ = : , . - +`); anything else
+    /// (whitespace inside the chain, `;`, brackets, quotes — graph
+    /// injection characters) is rejected by name rather than
+    /// spliced into the graph.
+    pub track_fx_chain: Option<String>,
+    /// Optional plan-level master rack FX filter-chain segment
+    /// (S1, T2887 audit): same builder/charset rules as
+    /// [`MixdownClip::track_fx_chain`], but for the master rack
+    /// (`Timeline.master_audio_rack`). The master stage is a
+    /// single post-`amix` insert, so the extractor duplicates the
+    /// *same* string onto every extracted clip and the builder
+    /// requires that uniformity: it splices the chain once, after
+    /// `amix` and before the final brick-wall
+    /// `alimiter=limit=0.99`, and rejects a plan whose clips
+    /// disagree (`clip {i}: master_fx_chain must match clip 0`).
+    /// Hand-built plans must therefore set the same value (or
+    /// `None`) on every clip. `None`/empty renders byte-identically
+    /// to no master rack. The preview extractor
+    /// ([`mixdown_clips_from_project_with_master_override`])
+    /// replaces only the master *gain* factor: this chain is still
+    /// carried and baked into the preview render (the live
+    /// callback applies only the scalar master gain), so master
+    /// FX changes force a re-render via [`mixdown_plan_hash`]
+    /// while master fader moves still do not.
+    pub master_fx_chain: Option<String>,
 }
 
 impl Default for MixdownClip {
@@ -246,6 +307,8 @@ impl Default for MixdownClip {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         }
     }
 }
@@ -542,6 +605,33 @@ const AUTOMATION_VOLUME_MIN: f64 = 0.0;
 const AUTOMATION_VOLUME_MAX: f64 = 4.0;
 const AUTOMATION_PAN_MIN: f64 = -1.0;
 const AUTOMATION_PAN_MAX: f64 = 1.0;
+
+/// Whether `chain` stays inside the rack FX segment charset (S1):
+/// ASCII alphanumerics plus `_ = : , . - +` — exactly the characters
+/// `crate::audio_rack::audio_fx_filter_chain` can emit (filter
+/// names, `key=value` args, comma-joined stages, fixed-point
+/// numbers). Whitespace, `;`, brackets and quotes are excluded so a
+/// hand-built chain can never inject extra graph segments or labels
+/// into the single-argv `-filter_complex` graph. Pure.
+fn fx_chain_is_valid_segment(chain: &str) -> bool {
+    !chain.is_empty()
+        && chain.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'=' | b':' | b',' | b'.' | b'-' | b'+')
+        })
+}
+
+/// A rack FX chain field sanitized the lane way (S1): `None` and
+/// empty/whitespace-only strings are absent (`None`, rendering and
+/// hashing exactly like no chain); anything else is kept verbatim
+/// for the charset check in [`validate_clip`] / the preflight
+/// warnings in [`validate_mixdown_clips`]. Pure.
+fn sanitized_fx_chain(chain: Option<&str>) -> Option<String> {
+    match chain {
+        Some(chain) if !chain.trim().is_empty() => Some(chain.to_string()),
+        _ => None,
+    }
+}
 
 /// A sanitized copy of one automation lane (Phase 2): points with
 /// a non-finite or negative time or a non-finite value are
@@ -876,6 +966,11 @@ struct ValidatedClip {
     /// Sanitized clip pan lane copy, clip-local seconds
     /// (empty = lane absent).
     clip_pan_lane: AutomationLane,
+    /// Sanitized track rack FX segment (`None` = absent).
+    track_fx_chain: Option<String>,
+    /// Sanitized master rack FX segment (`None` = absent);
+    /// plan-level, uniform across clips (checked by the builder).
+    master_fx_chain: Option<String>,
 }
 
 /// Validate one clip, returning its derived filter facts. `index` is
@@ -951,6 +1046,27 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
             clip.timeline_start_sec, effective_duration_sec
         )));
     }
+    // Rack FX segments (S1): empty/whitespace-only sanitizes to
+    // absent (the lane rule); a present chain must stay inside the
+    // segment charset, since it is spliced verbatim into the graph.
+    let track_fx_chain = sanitized_fx_chain(clip.track_fx_chain.as_deref());
+    if let Some(chain) = &track_fx_chain {
+        if !fx_chain_is_valid_segment(chain) {
+            return Err(reject(
+                "track_fx_chain contains characters outside the supported filter-chain segment charset (ASCII alphanumerics plus '_=:,.-+')"
+                    .to_string(),
+            ));
+        }
+    }
+    let master_fx_chain = sanitized_fx_chain(clip.master_fx_chain.as_deref());
+    if let Some(chain) = &master_fx_chain {
+        if !fx_chain_is_valid_segment(chain) {
+            return Err(reject(
+                "master_fx_chain contains characters outside the supported filter-chain segment charset (ASCII alphanumerics plus '_=:,.-+')"
+                    .to_string(),
+            ));
+        }
+    }
     // Linear balance: the favoured side stays at unity and the other
     // side falls to 0 at the hard-pan extreme.
     let left_gain = if clip.pan <= 0.0 { 1.0 } else { 1.0 - clip.pan };
@@ -986,6 +1102,8 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
             AUTOMATION_PAN_MIN,
             AUTOMATION_PAN_MAX,
         ),
+        track_fx_chain,
+        master_fx_chain,
     })
 }
 
@@ -1026,6 +1144,14 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
 ///   underflow), so a non-positive span reports only above.
 /// - `fade_in_sec + fade_out_sec ({a} + {b}) exceeds the clip's effective duration {d}s`
 /// - `timeline end (start {v} + duration {d}) is not finite`
+/// - `track_fx_chain contains characters outside the supported filter-chain segment charset`
+///   (and likewise `master_fx_chain ...`), for a present rack FX
+///   segment outside the charset [`fx_chain_is_valid_segment`]
+///   accepts; empty/whitespace-only chains sanitize to absent and
+///   never warn
+/// - `master_fx_chain must match clip 0 (master chain is plan-level and must be uniform)`
+///   for clip `i > 0` whose sanitized master chain differs from
+///   clip 0's (the builder rejects the plan)
 ///
 /// Dependent checks (effective duration, fade sum, timeline end)
 /// are skipped when a field they derive from already warned, so
@@ -1038,11 +1164,19 @@ fn validate_clip(index: usize, clip: &MixdownClip) -> Result<ValidatedClip, Stri
 /// [`OUTPUT_SAMPLE_RATE_HZ`]), hence no `sample_rate == 0` warning.
 /// The automation lanes are likewise unchecked here: the builder
 /// sanitizes them (drop/clamp/sort/collapse), never rejects, so
-/// they produce no warnings.
+/// they produce no warnings. Rack FX chains (S1) are checked only
+/// for the segment charset and master uniformity above; an
+/// empty/whitespace-only chain sanitizes to absent in both the
+/// builder and the hash and never warns.
 /// An empty `clips` slice yields no warnings -- there is no clip to
 /// index -- while [`build_timeline_mixdown_args`] still rejects an
 /// empty plan. Pure: reads the clips, touches no I/O.
 pub fn validate_mixdown_clips(clips: &[MixdownClip]) -> Vec<String> {
+    // Master uniformity is judged against clip 0's sanitized
+    // chain (the builder's plan-level rule); `None` for an empty
+    // slice / absent clip-0 chain.
+    let clip0_master_fx_chain =
+        clips.first().and_then(|clip| sanitized_fx_chain(clip.master_fx_chain.as_deref()));
     let mut warnings: Vec<String> = Vec::new();
     for (index, clip) in clips.iter().enumerate() {
         let reject = |message: String| format!("clip {index}: {message}");
@@ -1161,6 +1295,33 @@ pub fn validate_mixdown_clips(clips: &[MixdownClip]) -> Vec<String> {
             }
         }
 
+        // Rack FX segments (S1): charset per clip, then master
+        // uniformity against clip 0. Empty chains sanitize to
+        // absent and never warn (see `sanitized_fx_chain`).
+        if let Some(chain) = sanitized_fx_chain(clip.track_fx_chain.as_deref()) {
+            if !fx_chain_is_valid_segment(&chain) {
+                warnings.push(reject(
+                    "track_fx_chain contains characters outside the supported filter-chain segment charset"
+                        .to_string(),
+                ));
+            }
+        }
+        let master_fx_chain = sanitized_fx_chain(clip.master_fx_chain.as_deref());
+        if let Some(chain) = &master_fx_chain {
+            if !fx_chain_is_valid_segment(chain) {
+                warnings.push(reject(
+                    "master_fx_chain contains characters outside the supported filter-chain segment charset"
+                        .to_string(),
+                ));
+            }
+        }
+        if index > 0 && master_fx_chain != clip0_master_fx_chain {
+            warnings.push(reject(
+                "master_fx_chain must match clip 0 (master chain is plan-level and must be uniform)"
+                    .to_string(),
+            ));
+        }
+
         let effective_duration_sec = clip.effective_duration_sec();
         if span_positive && speed_in_range && effective_duration_sec <= 0.0 {
             warnings.push(reject(format!(
@@ -1230,9 +1391,15 @@ pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
 /// left side at unity and scales the right by `1 + pan`; mirrored for
 /// `pan >= 0`), an `afade` in at `st=0` and/or out at
 /// `effective_duration - fade_out` when the corresponding fade is
-/// positive, and `adelay=<timeline_start_ms>|<same>` (always emitted,
-/// `0|0` included, so every segment has the same shape) into `[a{i}]`.
-/// The mix then runs `amix` with `normalize=0`, `alimiter` at `0.99`,
+/// positive, the track rack FX segment
+/// ([`MixdownClip::track_fx_chain`]) when present (S1: post
+/// trim/`atempo`/volume/pan/fades, on every pan-split
+/// sub-segment), and `adelay=<timeline_start_ms>|<same>` (always
+/// emitted, `0|0` included, so every segment has the same shape)
+/// into `[a{i}]`.
+/// The mix then runs `amix` with `normalize=0`, the plan-level
+/// master rack FX segment ([`MixdownClip::master_fx_chain`]) when
+/// present, `alimiter` at `0.99`,
 /// pads with silence and trims to the furthest timeline end across all
 /// clips (`apad,atrim=end=<max>`), and resamples to 48000 Hz.
 ///
@@ -1272,6 +1439,20 @@ pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
 /// alone renders through the same single-lane machinery on its
 /// mapped lane, so absent track lanes stay byte-identical.
 ///
+/// Rack FX chains (S1, only when the sanitized chains are present
+/// — absent/empty chains keep the exact shape above,
+/// byte-identical): a clip's `track_fx_chain` is spliced after
+/// its fades and before `adelay`, on every pan-split sub-segment
+/// identically (the track-rack stage; dynamics stages restart
+/// per sub-segment). The `master_fx_chain` must be uniform across
+/// the whole plan (the extractor duplicates the one master
+/// string onto every clip); it is spliced once after `amix` and
+/// before the final `alimiter=limit=0.99`, so the brick wall
+/// stays last. Chains are taken verbatim — the caller supplies
+/// `crate::audio_rack::audio_fx_filter_chain` output (six mapped
+/// kinds; the other sixteen and unknown kinds are absent from
+/// the string, never faked here).
+///
 /// Notes:
 /// - `-protocol_whitelist file` (T850 pattern, as in
 ///   [`crate::export::build_mixdown_args`]) precedes *every* `-i`:
@@ -1291,9 +1472,13 @@ pub fn first_validation_error(clips: &[MixdownClip]) -> Option<String> {
 /// `-1.0..=1.0` (rejected, not clamped — a wild pan is a caller bug,
 /// and clamping would silently move the image); `speed` outside
 /// `0.25..=4.0` (see [`atempo_chain`]); or fades whose sum exceeds the
-/// clip's post-speed effective duration. Automation lane points
-/// are the exception: they are sanitized (dropped/clamped/sorted/
-/// collapsed, see [`sanitize_automation_lane`]), never rejected.
+/// clip's post-speed effective duration; a present rack FX chain
+/// outside the segment charset (see [`MixdownClip::track_fx_chain`]);
+/// or a non-uniform `master_fx_chain` across clips. Automation
+/// lane points are the exception: they are sanitized
+/// (dropped/clamped/sorted/collapsed, see
+/// [`sanitize_automation_lane`]), never rejected (empty FX chains
+/// likewise sanitize to absent).
 pub fn build_timeline_mixdown_args(
     clips: &[MixdownClip],
     output_wav: &Path,
@@ -1309,6 +1494,17 @@ pub fn build_timeline_mixdown_args(
         .enumerate()
         .map(|(index, clip)| validate_clip(index, clip))
         .collect::<Result<_, _>>()?;
+    // Master FX is plan-level (S1): the extractor duplicates one
+    // string onto every clip, so any disagreement is a caller bug
+    // — reject by name instead of silently picking a winner.
+    let master_fx_chain = validated[0].master_fx_chain.clone();
+    for (index, v) in validated.iter().enumerate().skip(1) {
+        if v.master_fx_chain != master_fx_chain {
+            return Err(format!(
+                "clip {index}: master_fx_chain must match clip 0 (master chain is plan-level; set the same value on every clip)"
+            ));
+        }
+    }
     let max_timeline_end = validated
         .iter()
         .map(|v| v.timeline_end_sec)
@@ -1454,6 +1650,12 @@ pub fn build_timeline_mixdown_args(
                     ));
                 }
             }
+            // Track rack FX (S1): after volume/pan/fades, before
+            // placement — on every pan-split sub-segment alike.
+            if let Some(chain) = &v.track_fx_chain {
+                segment.push(',');
+                segment.push_str(chain);
+            }
             let delay_ms = if seg_index == 0 {
                 v.delay_ms
             } else {
@@ -1474,9 +1676,15 @@ pub fn build_timeline_mixdown_args(
     for label in 0..next_label {
         graph.push_str(&format!("[a{label}]"));
     }
+    graph.push_str(&format!("amix=inputs={next_label}:duration=longest:normalize=0"));
+    // Master rack FX (S1): once, after the mix and before the
+    // final brick-wall limiter.
+    if let Some(chain) = &master_fx_chain {
+        graph.push(',');
+        graph.push_str(chain);
+    }
     graph.push_str(&format!(
-        "amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.99,apad,atrim=end={},aresample={OUTPUT_SAMPLE_RATE_HZ}[aout]",
-        next_label,
+        ",alimiter=limit=0.99,apad,atrim=end={},aresample={OUTPUT_SAMPLE_RATE_HZ}[aout]",
         fmt_sec(max_timeline_end)
     ));
 
@@ -1684,6 +1892,25 @@ fn extractor_clamped_gain(value: f64) -> f64 {
 fn extractor_rack_gain(rack: Option<&model::AudioRack>) -> f64 {
     rack.and_then(|rack| rack.volume)
         .map_or(1.0, extractor_clamped_gain)
+}
+
+/// One rack's FX filter-chain segment (S1, T2887 audit): the
+/// existing pure builder
+/// `crate::audio_rack::audio_fx_filter_chain` over the model rack
+/// converted with `crate::audio_rack::rack_view_from_model`
+/// (enabled slots in rack order; bypassed slots, the sixteen
+/// unmappable kinds and unknown kinds contribute nothing — see
+/// that builder's docs for the per-kind mapping and its limits).
+/// `None` for an absent rack or a rack with no contributing
+/// effect, which renders byte-identically to no rack FX. The
+/// extractor holds `&Track`/`&Timeline` directly (a
+/// `model::Project`, not a `ProjectFile`), so it converts the
+/// rack it already has instead of the id-lookup helpers
+/// `rack_view_for_track` / `rack_view_for_master`.
+fn extractor_rack_fx_chain(rack: Option<&model::AudioRack>) -> Option<String> {
+    rack.and_then(|rack| {
+        crate::audio_rack::audio_fx_filter_chain(&crate::audio_rack::rack_view_from_model(rack))
+    })
 }
 
 /// Sanitize a model time/length into a non-negative one: finite
@@ -2051,6 +2278,15 @@ pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 ///   builder then ignores it in favour of the lane(s) (Phase 2:
 ///   a track pan lane replaces this track-rack stage, a clip pan
 ///   lane replaces the clip stage, both multiply per segment).
+/// - `track_fx_chain` / `master_fx_chain` (S1, T2887 audit): the
+///   rack FX segment from [`extractor_rack_fx_chain`] — the track
+///   rack's chain for `track_fx_chain`, the master rack's chain
+///   duplicated onto every clip for `master_fx_chain` (the builder
+///   splices it once post-`amix`). `None` when the rack is absent
+///   or no enabled effect maps (bypassed/unmappable/unknown slots
+///   and neutral gain/EQ stages are already omitted by the
+///   builder), rendering byte-identically to the pre-rack
+///   extractor.
 /// - `automation_volume` / `automation_pan` (Phase 2):
 ///   `Track.automation` lanes (absolute linear volume `0..=4`,
 ///   rest `1.0`; pan `-1..=1`, rest `0.0`), sanitized and — per
@@ -2128,7 +2364,11 @@ pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 /// candidates.
 ///
 /// Not read: linked-clip automation fallback / live ducking
-/// (see the `clip_automation_*` bullet above), rack/clip effects
+/// (see the `clip_automation_*` bullet above), rack effects other
+/// than the six kinds `audio_fx_filter_chain` maps (S1: those six
+/// *are* read, via `track_fx_chain`/`master_fx_chain`; the other
+/// sixteen kinds, unknown kinds and per-effect automation are
+/// skipped by that builder, never faked), clip audio effects
 /// other than the pan effect, buses/sends/routing, reversed
 /// playback direction, and fade origins/transitions (see above).
 /// Pure:
@@ -2154,6 +2394,11 @@ pub fn mixdown_clips_from_project_with_skipped(
 /// the playback callback instead of being folded in twice; master
 /// fader moves then change neither these gains nor
 /// [`mixdown_plan_hash`], so they never force a preview re-render.
+/// The override replaces *only* the master gain factor: the
+/// master rack FX chain is still carried onto every clip (and
+/// hashed, and baked into the preview render by the builder) —
+/// the live callback applies only the scalar gain, so nothing is
+/// applied twice.
 pub fn mixdown_clips_from_project_with_master_override(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
@@ -2179,6 +2424,10 @@ fn mixdown_clips_from_project_with_skipped_impl(
         Some(value) => extractor_clamped_gain(value),
         None => extractor_rack_gain(timeline.master_audio_rack.as_ref()),
     };
+    // Master FX (S1): carried regardless of `master_override`
+    // (which replaces only the gain factor above) and duplicated
+    // onto every clip; the builder splices it once post-`amix`.
+    let master_fx_chain = extractor_rack_fx_chain(timeline.master_audio_rack.as_ref());
     let any_solo = timeline.tracks.iter().any(|track| {
         !track.hidden
             && track.solo
@@ -2200,6 +2449,7 @@ fn mixdown_clips_from_project_with_skipped_impl(
             continue;
         }
         let track_gain = extractor_rack_gain(track.audio_rack.as_ref());
+        let track_fx_chain = extractor_rack_fx_chain(track.audio_rack.as_ref());
         let (automation_volume, automation_pan) = extractor_track_automation_lanes(
             track,
             track_gain,
@@ -2279,6 +2529,8 @@ fn mixdown_clips_from_project_with_skipped_impl(
                 automation_pan: automation_pan.clone(),
                 clip_automation_volume,
                 clip_automation_pan,
+                track_fx_chain: track_fx_chain.clone(),
+                master_fx_chain: master_fx_chain.clone(),
             });
         }
     }
@@ -2324,6 +2576,9 @@ pub fn mixdown_clips_from_project(
 /// - Gain/pan/fade/speed/source mapping, capability, and the
 ///   skipped-count rules are otherwise identical to the flat
 ///   extractor, baked master gain included (`None` override).
+///   Rack FX chains follow the same rule (S1): the filtered
+///   clone keeps the master rack, so stem clips carry the track
+///   chain and the (uniform) master chain like the full mix.
 ///
 /// An out-of-range `track_index` yields `(vec![], 0)`. Pure: clones
 /// the project in memory, calls the resolver, touches no I/O.
@@ -2655,12 +2910,18 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
 ///    point by `time.to_bits()` and `value.to_bits()` (each
 ///    `u64` little-endian, separator-joined like every other
 ///    field; clip-lane times hash as stored, clip-local).
-///    Adding the lanes was a deliberate layout change each time:
-///    the track lanes changed every non-empty plan's hash (the
-///    pinned two-clip golden was recomputed), and appending the
-///    clip lanes did so again (golden recomputed), while the
-///    empty-plan hash below is unchanged (the prefix is
-///    untouched).
+///    Then the two rack FX segments (S1), track then master: each
+///    as one length-prefixed field (`u64` little-endian byte
+///    length + the string bytes; `None`/empty encode length `0`,
+///    indistinguishable, as both render absent — the master
+///    string is hashed per clip as stored, i.e. duplicated, like
+///    every other per-clip field). Adding the lanes was a
+///    deliberate layout change each time: the track lanes changed
+///    every non-empty plan's hash (the pinned two-clip golden was
+///    recomputed), appending the clip lanes did so again (golden
+///    recomputed), and appending the two FX fields did so again
+///    (golden recomputed), while the empty-plan hash below is
+///    unchanged (the prefix is untouched).
 ///
 /// The empty plan hashes the two prefix fields only, so
 /// `mixdown_plan_hash(&[])` is the defined constant the FNV-1a of
@@ -2720,6 +2981,17 @@ pub fn mixdown_plan_hash(clips: &[MixdownClip]) -> u64 {
                 hash = fnv1a64_update(hash, &[SEPARATOR]);
                 hash = fnv1a64_update(hash, &value.to_bits().to_le_bytes());
             }
+        }
+        // Rack FX segments (S1): track then master, each
+        // length-prefixed like `source` above (sanitized first,
+        // so empty/whitespace-only chains encode length 0 exactly
+        // like `None` — they render identically, chain absent).
+        for chain in [&clip.track_fx_chain, &clip.master_fx_chain] {
+            let sanitized = sanitized_fx_chain(chain.as_deref());
+            let bytes = sanitized.as_deref().unwrap_or("").as_bytes();
+            hash = fnv1a64_update(hash, &[SEPARATOR]);
+            hash = fnv1a64_update(hash, &(bytes.len() as u64).to_le_bytes());
+            hash = fnv1a64_update(hash, bytes);
         }
     }
     hash
@@ -2986,6 +3258,8 @@ mod tests {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         }
     }
 
@@ -3082,6 +3356,8 @@ mod tests {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         };
         let args = build_ok(&[clip]);
         // Effective duration 3.0s: fade-out starts at 3.0 - 0.5 = 2.5;
@@ -3125,6 +3401,8 @@ mod tests {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         };
         let args = build_ok(&[first, second]);
         // Second clip: 4s of source at 2x = 2s effective, so its
@@ -3154,6 +3432,122 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(str_args(&args), expected);
+    }
+
+    // --- rack FX chains (S1, T2887 audit) --------------------------------------
+
+    #[test]
+    fn rack_fx_track_chain_spliced_after_pan_and_fades_before_adelay() {
+        // The golden_single_clip shape plus a track rack EQ chain:
+        // the chain lands after fades and before adelay, and the
+        // absent master chain leaves the mix stage untouched.
+        let mut clip = base_clip();
+        clip.source_in_sec = 0.5;
+        clip.source_out_sec = 3.5;
+        clip.gain = 0.5;
+        clip.pan = -0.5;
+        clip.fade_in_sec = 0.25;
+        clip.fade_out_sec = 0.5;
+        clip.track_fx_chain = Some(
+            "lowshelf=frequency=120:gain=3,equalizer=frequency=800:width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4"
+                .to_string(),
+        );
+        assert_eq!(
+            filter_of(&build_ok(&[clip])),
+            "[0:a]atrim=start=0.500000:end=3.500000,asetpts=PTS-STARTPTS,volume=0.5,pan=stereo|FL=1*FL|FR=0.5*FR,afade=t=in:st=0:d=0.250000,afade=t=out:st=2.500000:d=0.500000,lowshelf=frequency=120:gain=3,equalizer=frequency=800:width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4,adelay=0|0[a0];[a0]amix=inputs=1:duration=longest:normalize=0,alimiter=limit=0.99,apad,atrim=end=3.000000,aresample=48000[aout]"
+        );
+    }
+
+    #[test]
+    fn rack_fx_master_chain_spliced_after_amix_before_final_limiter() {
+        // The golden_two_clips shape plus a uniform master rack
+        // limiter chain: spliced once after amix, before the
+        // final brick-wall alimiter.
+        let mut first = base_clip();
+        first.master_fx_chain = Some("alimiter=limit=0.7943:release=150".to_string());
+        let mut second = base_clip();
+        second.source = PathBuf::from("b.wav");
+        second.source_in_sec = 1.0;
+        second.source_out_sec = 5.0;
+        second.timeline_start_sec = 2.0;
+        second.gain = 0.25;
+        second.pan = 1.0;
+        second.fade_in_sec = 0.5;
+        second.fade_out_sec = 0.5;
+        second.speed = 2.0;
+        second.master_fx_chain = Some("alimiter=limit=0.7943:release=150".to_string());
+        assert_eq!(
+            filter_of(&build_ok(&[first, second])),
+            "[0:a]atrim=start=0.000000:end=4.000000,asetpts=PTS-STARTPTS,volume=1,pan=stereo|FL=1*FL|FR=1*FR,adelay=0|0[a0];[1:a]atrim=start=1.000000:end=5.000000,asetpts=PTS-STARTPTS,atempo=2,volume=0.25,pan=stereo|FL=0*FL|FR=1*FR,afade=t=in:st=0:d=0.500000,afade=t=out:st=1.500000:d=0.500000,adelay=2000|2000[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.7943:release=150,alimiter=limit=0.99,apad,atrim=end=4.000000,aresample=48000[aout]"
+        );
+    }
+
+    #[test]
+    fn rack_fx_absent_and_empty_chains_are_byte_identical() {
+        // None, Some("") and whitespace-only chains all render
+        // the legacy graph (also pinned by the golden argv tests
+        // above, which carry no chains at all).
+        let legacy = build_ok(&[base_clip()]);
+        let mut empty = base_clip();
+        empty.track_fx_chain = Some(String::new());
+        empty.master_fx_chain = Some("   ".to_string());
+        assert_eq!(build_ok(&[empty]), legacy);
+    }
+
+    #[test]
+    fn rack_fx_track_chain_repeats_on_every_pan_split_segment() {
+        let mut clip = base_clip();
+        clip.automation_pan = Some(vec![(0.0, -1.0), (2.0, 1.0), (4.0, 0.0)]);
+        clip.track_fx_chain = Some("lowpass=frequency=12000".to_string());
+        let graph = filter_of(&build_ok(&[clip]));
+        assert_eq!(graph.matches(",lowpass=frequency=12000,adelay=").count(), 2, "{graph}");
+    }
+
+    #[test]
+    fn rack_fx_chains_reject_bad_charset_and_nonuniform_master() {
+        // Graph-injection characters in a hand-built chain are a
+        // named caller error, never spliced verbatim.
+        let mut bad_track = base_clip();
+        bad_track.track_fx_chain = Some("volume=1;evil".to_string());
+        let err = build_timeline_mixdown_args(&[bad_track], Path::new("out.wav")).unwrap_err();
+        assert!(
+            err.contains("clip 0: track_fx_chain contains characters outside"),
+            "{err}"
+        );
+
+        let mut bad_master = base_clip();
+        bad_master.master_fx_chain = Some("volume=1[evil]".to_string());
+        let err = build_timeline_mixdown_args(&[bad_master], Path::new("out.wav")).unwrap_err();
+        assert!(
+            err.contains("clip 0: master_fx_chain contains characters outside"),
+            "{err}"
+        );
+
+        // The master chain is plan-level: clips must agree.
+        let mut first = base_clip();
+        first.master_fx_chain = Some("volume=2".to_string());
+        let second = base_clip();
+        let err =
+            build_timeline_mixdown_args(&[first, second], Path::new("out.wav")).unwrap_err();
+        assert!(err.contains("clip 1: master_fx_chain must match clip 0"), "{err}");
+    }
+
+    #[test]
+    fn validate_mixdown_clips_warns_on_fx_charset_and_master_mismatch() {
+        let mut first = base_clip();
+        first.master_fx_chain = Some("volume=2".to_string());
+        let mut second = base_clip();
+        second.track_fx_chain = Some("x;y".to_string());
+        second.master_fx_chain = Some("volume=3".to_string());
+        assert_eq!(
+            validate_mixdown_clips(&[first, second]),
+            vec![
+                "clip 1: track_fx_chain contains characters outside the supported filter-chain segment charset"
+                    .to_string(),
+                "clip 1: master_fx_chain must match clip 0 (master chain is plan-level and must be uniform)"
+                    .to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -3880,6 +4274,76 @@ mod tests {
     }
 
     #[test]
+    fn extractor_rack_fx_chains_from_track_and_master_racks() {
+        // S1: enabled mappable slots become chains through
+        // audio_fx_filter_chain; a bypassed gain and an enabled
+        // reverb (unmappable) contribute nothing.
+        let mut track = fx_track("t1", vec![fx_clip("c1", "m1", "t1")]);
+        track["audioRack"] = serde_json::json!({
+            "effects": [
+                {"id": "eq1", "type": "eq", "bypassed": false,
+                 "params": {"lowGain": 3, "midGain": -2, "midFreq": 800,
+                            "midQ": 2, "highGain": 4}},
+                {"id": "g1", "type": "gain", "bypassed": true,
+                 "params": {"gainDb": 6}},
+                {"id": "r1", "type": "reverb", "bypassed": false,
+                 "params": {"wetLevel": 0.5}}
+            ],
+            "volume": 0.5, "pan": 0
+        });
+        let mut project = fx_project(vec![track], vec![], None);
+        project.timeline.master_audio_rack = Some(
+            serde_json::from_value(serde_json::json!({
+                "effects": [
+                    {"id": "lim1", "type": "limiter", "bypassed": false,
+                     "params": {"ceiling": -2, "release": 0.15}}
+                ],
+                "volume": 0.5, "pan": 0
+            }))
+            .expect("master rack JSON must parse"),
+        );
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!((clips.len(), skipped), (1, 0));
+        assert_eq!(
+            clips[0].track_fx_chain.as_deref(),
+            Some("lowshelf=frequency=120:gain=3,equalizer=frequency=800:width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4")
+        );
+        assert_eq!(
+            clips[0].master_fx_chain.as_deref(),
+            Some("alimiter=limit=0.7943:release=150")
+        );
+        // Both chains land in the graph: track after pan/fades,
+        // master once after amix.
+        let graph = filter_of(&build_ok(&clips));
+        assert!(
+            graph.contains(
+                ",lowshelf=frequency=120:gain=3,equalizer=frequency=800:width_type=q:width=2:gain=-2,highshelf=frequency=6000:gain=4,adelay="
+            ),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("normalize=0,alimiter=limit=0.7943:release=150,alimiter=limit=0.99"),
+            "{graph}"
+        );
+        // The preview override replaces only the master gain
+        // factor (0.5 track * 1.0 override = 0.5, vs baked 0.25);
+        // the master FX chain is still carried.
+        let (preview, _) = mixdown_clips_from_project_with_master_override(
+            &project,
+            &|media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav"))),
+            Some(1.0),
+        );
+        assert_eq!(preview[0].master_fx_chain, clips[0].master_fx_chain);
+        assert!((preview[0].gain - 0.5).abs() < 1e-6, "gain {}", preview[0].gain);
+
+        // No racks anywhere: both chains absent (legacy plan).
+        let project = fx_project(vec![fx_one_clip_track("t1")], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(clips[0].track_fx_chain, None);
+        assert_eq!(clips[0].master_fx_chain, None);
+    }
+
+    #[test]
     fn extractor_gain_defaults_unity_and_sanitizes_factors() {
         // No racks anywhere, no clip volume key (serde default 1.0):
         // every factor is unity.
@@ -4457,6 +4921,8 @@ mod tests {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         }
     }
 
@@ -4482,7 +4948,7 @@ mod tests {
     #[test]
     fn mixdown_plan_hash_flips_on_each_field() {
         // Each mutator changes exactly one hashed field of an
-        // otherwise populated clip; the hash must flip (13 cases).
+        // otherwise populated clip; the hash must flip (15 cases).
         let base_hash = mixdown_plan_hash(&[populated_clip()]);
         let cases: Vec<(&str, Box<dyn Fn(&mut MixdownClip)>)> = vec![
             ("source", Box::new(|c: &mut MixdownClip| c.source = PathBuf::from("other.wav"))),
@@ -4516,6 +4982,18 @@ mod tests {
                 "clip_automation_pan",
                 Box::new(|c: &mut MixdownClip| {
                     c.clip_automation_pan = Some(vec![(1.0, -0.5)]);
+                }),
+            ),
+            (
+                "track_fx_chain",
+                Box::new(|c: &mut MixdownClip| {
+                    c.track_fx_chain = Some("volume=1.9953".to_string());
+                }),
+            ),
+            (
+                "master_fx_chain",
+                Box::new(|c: &mut MixdownClip| {
+                    c.master_fx_chain = Some("volume=1.9953".to_string());
                 }),
             ),
         ];
@@ -4573,12 +5051,16 @@ mod tests {
         // (base_clip) and b.wav (source 1..5 at timeline 2, gain
         // 0.25, pan 1, 0.5s fades, 2x) the length-prefixed source,
         // f64 bits, f32 bits and fade bits, then the Phase-2 lane
-        // point counts (0/0/0/0: all four lanes absent), 0xFF between
-        // fields. Deliberate layout changes: 5925636384577853980
-        // (pre-lane) -> 10553491606981374520 (track lanes) ->
-        // 8757711520005414108 (clip lanes appended, still 0 counts
-        // here). A deliberate layout change must update this
-        // consciously.
+        // point counts (0/0/0/0: all four lanes absent), then the
+        // S1 FX segment lengths (0/0 per clip: both chains absent),
+        // 0xFF between fields. Deliberate layout changes:
+        // 5925636384577853980 (pre-lane) -> 10553491606981374520
+        // (track lanes) -> 8757711520005414108 (clip lanes
+        // appended, still 0 counts here) -> 9960016139285549240
+        // (rack FX fields appended, still 0 lengths here; verified
+        // by a Python mirror of the layout, which first reproduced
+        // the 8757711520005414108 golden). A deliberate layout
+        // change must update this consciously.
         let second = MixdownClip {
             source: PathBuf::from("b.wav"),
             source_in_sec: 1.0,
@@ -4593,10 +5075,12 @@ mod tests {
             automation_pan: None,
             clip_automation_volume: None,
             clip_automation_pan: None,
+            track_fx_chain: None,
+            master_fx_chain: None,
         };
         assert_eq!(
             mixdown_plan_hash(&[base_clip(), second]),
-            8_757_711_520_005_414_108_u64
+            9_960_016_139_285_549_240_u64
         );
     }
 
@@ -5108,6 +5592,27 @@ mod tests {
         empty.clip_automation_pan = Some(Vec::new());
         assert_eq!(
             mixdown_plan_hash(&[empty]),
+            mixdown_plan_hash(&[base_clip()])
+        );
+    }
+
+    #[test]
+    fn mixdown_plan_hash_treats_none_and_empty_fx_chains_alike() {
+        // Both render chain-absent, so both hash identically;
+        // a present chain flips the hash (see the field flips).
+        let mut empty = base_clip();
+        empty.track_fx_chain = Some(String::new());
+        empty.master_fx_chain = Some(String::new());
+        assert_eq!(
+            mixdown_plan_hash(&[empty]),
+            mixdown_plan_hash(&[base_clip()])
+        );
+        // Whitespace-only sanitizes to absent too (builder and hash).
+        let mut blank = base_clip();
+        blank.track_fx_chain = Some("   ".to_string());
+        blank.master_fx_chain = Some("\t".to_string());
+        assert_eq!(
+            mixdown_plan_hash(&[blank]),
             mixdown_plan_hash(&[base_clip()])
         );
     }
