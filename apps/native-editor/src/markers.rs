@@ -7044,7 +7044,15 @@ mod tests {
 
         // Source endpoints are inclusive per web (:64): markers exactly
         // at in/out resolve to the timeline start/end, and markers
-        // within EPS outside them still resolve (clipped to the edge).
+        // within EPS outside them still resolve. Per web (:65-68) only
+        // the start is clamped up to `in` and the end down to `out`, so
+        // a point marker just before `in` keeps timeline_time
+        // 10 - 5e-7 (its unclamped end) — strictly before `at-in`, not
+        // a tie — while one just after `out` lands on exactly 15.0 (its
+        // clamped end), tying `at-out`. Web sorts by timelineTime only
+        // (:73; JS sort is stable, Rust `sort_by` likewise, no secondary
+        // key): the 15.0 tie keeps input order, the 9.9999995 sorts
+        // first on value alone.
         let mut edges = cm_clip("c");
         edges.markers = Some(vec![
             cm_marker("at-in", 20.0, None),
@@ -7056,13 +7064,24 @@ mod tests {
         ]);
         let out = resolve_clip_markers(&edges, None);
         let ids: Vec<&str> = out.iter().map(|r| r.marker.id.as_str()).collect();
-        // Stable sort: the two timeline-10.0 markers keep input order.
-        assert_eq!(ids, vec!["at-in", "eps-before-in", "at-out", "eps-after-out"]);
-        assert_cm_close(out[0].timeline_time, 10.0);
+        assert_eq!(
+            ids,
+            vec!["eps-before-in", "at-in", "at-out", "eps-after-out"]
+        );
+        assert_cm_close_msg(
+            out[0].timeline_time,
+            10.0 - 5e-7,
+            "EPS-before-in: unclamped end wins min(a, b) (web :65-68)",
+        );
         assert_cm_close(out[0].source_time, 20.0);
-        assert_cm_close_msg(out[1].timeline_time, 10.0, "EPS-before-in clips to the edge");
+        assert_cm_close(out[1].timeline_time, 10.0);
+        assert_cm_close(out[1].source_time, 20.0);
         assert_cm_close_msg(out[2].timeline_time, 15.0, "out point maps to timeline end");
-        assert_cm_close(out[3].timeline_time, 15.0 + 5e-7);
+        assert_cm_close_msg(
+            out[3].timeline_time,
+            15.0,
+            "EPS-after-out: clamped end ties at-out",
+        );
         assert_cm_close(out[3].source_time, 25.0 + 5e-7);
     }
 

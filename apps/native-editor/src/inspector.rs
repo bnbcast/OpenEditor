@@ -17978,9 +17978,14 @@ mod tests {
     #[test]
     fn audio_fx_write_back_apply_preserves_extra_and_automation() {
         // The write the differ gates: `apply_to_model(base)` keeps
-        // the base rack's `extra` and per-slot automation/extra,
-        // while the fresh `to_model` conversion drops them — the
-        // app boundary must use the former.
+        // the base rack's `extra` and per-slot automation/extra.
+        // Since T3074 the view carries those fields too
+        // (`from_model` clones them into the snapshot), so a fresh
+        // `to_model` conversion of a model-seeded snapshot emits
+        // them verbatim instead of dropping them — but the app
+        // boundary still writes edits with `apply_to_model`, which
+        // also preserves base carriers for views that were not
+        // seeded from the base.
         let rack = audio_fx_fixture_model_rack();
         let mut snapshot =
             crate::audio_rack::AudioRackPanelState::from_model(&rack);
@@ -17996,10 +18001,13 @@ mod tests {
         assert_eq!(applied.volume, rack.volume);
         assert_eq!(applied.pan, rack.pan);
 
+        // T3074 rack-v2 carriers: `extra` preserved from the model
+        // through snapshot -> apply -> fresh, automation preserved.
         let fresh = snapshot.to_model();
-        assert!(fresh.extra.is_empty());
-        assert_eq!(fresh.effects[0].automation, None);
-        assert!(fresh.effects[0].extra.is_empty());
+        assert_eq!(fresh.extra, rack.extra);
+        assert_eq!(fresh.effects[0].automation, rack.effects[0].automation);
+        assert_eq!(fresh.effects[0].extra, rack.effects[0].extra);
+        assert_eq!(fresh, applied);
     }
 
     #[test]

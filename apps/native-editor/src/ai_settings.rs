@@ -3355,40 +3355,49 @@ mod tests {
         // keyless custom preset (no API-key warning), and a model is
         // always set here. `api_key_set` is varied to pin that the
         // transport warnings are key-independent (both transport
-        // gates fire before/regardless of any key being sent).
+        // gates fire before/regardless of any key being sent). The
+        // one exception is the OpenAI row: its URL is the `openai`
+        // preset's own, so `preset_for_settings` recovers that
+        // key-requiring preset for `compatible` too — with no key
+        // set it carries the API-key warning (before the transport
+        // warning) in addition to the TLS warning. That row's third
+        // element flags exactly that; every other row is `false`
+        // (off-preset → keyless custom, or a keyless preset URL).
         let https = HTTPS_REQUIRES_TLS_WARNING.to_string();
         let non_loopback = NON_LOOPBACK_HTTP_WARNING.to_string();
-        let cases: [(&str, Option<String>); 22] = [
+        // (base_url, transport warning, API-key warning when unset)
+        let cases: [(&str, Option<String>, bool); 22] = [
             // https: any host (loopback included) — TLS backend absent.
-            ("https://api.openai.com/v1", Some(https.clone())),
-            ("https://example.com/v1", Some(https.clone())),
-            ("https://127.0.0.1:1234/v1", Some(https.clone())),
-            ("https://localhost:1234/v1", Some(https.clone())),
-            ("https://[::1]:1234/v1", Some(https.clone())),
-            ("HTTPS://EXAMPLE.COM/v1", Some(https.clone())),
+            // On-preset (openai) URL: API-key warning too when unset.
+            ("https://api.openai.com/v1", Some(https.clone()), true),
+            ("https://example.com/v1", Some(https.clone()), false),
+            ("https://127.0.0.1:1234/v1", Some(https.clone()), false),
+            ("https://localhost:1234/v1", Some(https.clone()), false),
+            ("https://[::1]:1234/v1", Some(https.clone()), false),
+            ("HTTPS://EXAMPLE.COM/v1", Some(https.clone()), false),
             // http to a non-loopback host: cleartext guard refuses.
-            ("http://example.com/v1", Some(non_loopback.clone())),
-            ("http://api.example.com/v1", Some(non_loopback.clone())),
-            ("http://192.168.1.10:1234/v1", Some(non_loopback.clone())),
-            ("http://10.0.0.1/v1", Some(non_loopback.clone())),
-            ("http://8.8.8.8/v1", Some(non_loopback.clone())),
-            ("http://localhost.evil.com/v1", Some(non_loopback.clone())),
-            ("http://[2606:4700:4700::1111]/v1", Some(non_loopback.clone())),
-            ("http://127.1/v1", Some(non_loopback.clone())),
+            ("http://example.com/v1", Some(non_loopback.clone()), false),
+            ("http://api.example.com/v1", Some(non_loopback.clone()), false),
+            ("http://192.168.1.10:1234/v1", Some(non_loopback.clone()), false),
+            ("http://10.0.0.1/v1", Some(non_loopback.clone()), false),
+            ("http://8.8.8.8/v1", Some(non_loopback.clone()), false),
+            ("http://localhost.evil.com/v1", Some(non_loopback.clone()), false),
+            ("http://[2606:4700:4700::1111]/v1", Some(non_loopback.clone()), false),
+            ("http://127.1/v1", Some(non_loopback.clone()), false),
             // http to a canonical loopback host: servable, no warning.
-            ("http://127.0.0.1:11434/v1", None),
-            ("http://127.0.0.2:11434/v1", None),
-            ("http://localhost:11434/v1", None),
-            ("http://LOCALHOST.:1234/v1", None),
-            ("http://api.localhost:9999/v1", None),
-            ("http://[::1]:11434/v1", None),
-            ("http://[0:0:0:0:0:0:0:1]/v1", None),
+            ("http://127.0.0.1:11434/v1", None, false),
+            ("http://127.0.0.2:11434/v1", None, false),
+            ("http://localhost:11434/v1", None, false),
+            ("http://LOCALHOST.:1234/v1", None, false),
+            ("http://api.localhost:9999/v1", None, false),
+            ("http://[::1]:11434/v1", None, false),
+            ("http://[0:0:0:0:0:0:0:1]/v1", None, false),
             // Invalid base URLs: no transport warning (the blocking
             // `validate_settings` error covers them; nothing echoes).
-            ("ftp://example.com/v1", None),
+            ("ftp://example.com/v1", None, false),
             // (the invalid-with-space case is pinned separately below)
         ];
-        for (base_url, expected) in &cases {
+        for (base_url, expected, api_key_warning_when_unset) in &cases {
             for api_key_set in [false, true] {
                 let settings = AiSettings {
                     provider: "compatible".to_string(),
@@ -3397,10 +3406,18 @@ mod tests {
                     api_key_set,
                     ..Default::default()
                 };
-                let expected_warnings: Vec<String> = match expected {
-                    Some(warning) => vec![warning.clone()],
-                    None => Vec::new(),
-                };
+                // API-key warning first (model is always set here),
+                // then the transport warning — the order documented
+                // on `settings_warnings`. Only the on-preset OpenAI
+                // row ever prefixes the key warning (when unset);
+                // the transport warning itself is key-independent.
+                let mut expected_warnings: Vec<String> = Vec::new();
+                if !api_key_set && *api_key_warning_when_unset {
+                    expected_warnings.push(API_KEY_REQUIRED_WARNING.to_string());
+                }
+                if let Some(warning) = expected {
+                    expected_warnings.push(warning.clone());
+                }
                 assert_eq!(
                     settings_warnings(&settings),
                     expected_warnings,
