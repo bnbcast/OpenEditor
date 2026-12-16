@@ -600,6 +600,32 @@
 //! them empty). App seed/write-back wiring is STOP-reported (see
 //! [`ClipPropsView::audio_fx`]).
 //!
+//! Subtitle-cue section (T3034, migration — web `SubtitleInspector`):
+//! [`render_subtitle_cue_section`] mounts in [`render_inspector`]
+//! last (after Text) whenever the view carries a
+//! [`ClipPropsView::subtitle_cue`] snapshot, mirroring the web
+//! subtitle inspector's per-cue edits (font size, text colour,
+//! alignment, position, background) over the captions panel's
+//! selected cue. Read-first verdict (T3034): there is NO
+//! `captions::CaptionCueViewStyle` type — the per-cue carrier is
+//! `CaptionCueView::style: Option<model::SubtitleStyle>`
+//! (`captions.rs`, T2988; font family/size, CSS colour strings,
+//! `position: "top" | "center" | "bottom"`), with horizontal
+//! alignment on the sibling `model::Subtitle::cue_settings.align`.
+//! The inspector view carried no cue context at all:
+//! `from_model_clip*` receives only a `model::Clip` (which has no
+//! subtitles) and [`ClipPropsView::new`] has no clip, so the new
+//! field starts `None` in every constructor and the app host must
+//! seed it (STOP-reported hunk — see
+//! [`ClipPropsView::subtitle_cue`]). Like Motion Tracking it has
+//! no [`INSPECTOR_SECTION_TITLES`] tab entry, so tab count and
+//! numbering are unchanged. App-boundary seam (like
+//! [`audio_fx`](ClipPropsView::audio_fx)): edits mutate only the
+//! snapshot; it is never written by `apply_to_model_clip` and
+//! never reported by either `changed_fields` list — the host
+//! diffs with [`subtitle_cue_props_differ_from_model_subtitle`]
+//! and writes with [`SubtitleCueProps::apply_to_subtitle`].
+//!
 //! Text font-family picker (T2304): [`ClipPropsView::font_family`]
 //! mirrors `font_size` — default `"Inter"` (the `model::TextStyle`
 //! default), seeded to that default by `from_model_clip*` because
@@ -677,6 +703,7 @@
 
 use crate::model;
 use egui::{DragValue, Grid, ScrollArea, SidePanel, Slider, TextEdit};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Minimum clip scale, in percent.
@@ -857,6 +884,29 @@ pub const MULTICAM_APPLY_NOTE: &str =
 /// [`ClipPropsView::crop`]); `apply_to_model_clip` never writes it.
 pub const CROP_APPLY_NOTE: &str =
     "Crop lives on this clip's transform — edits save via the app's inspector apply (the model adapter preserves the stored crop untouched)";
+/// Minimum subtitle-cue font size: the ASS builder's sanitized floor
+/// (`crate::captions::AssStyle::sanitized` clamps `Fontsize` to
+/// `12..=200`, the range burn-in actually consumes).
+pub const MIN_SUBTITLE_FONT_SIZE: f64 = 12.0;
+/// Maximum subtitle-cue font size (see [`MIN_SUBTITLE_FONT_SIZE`]).
+pub const MAX_SUBTITLE_FONT_SIZE: f64 = 200.0;
+/// Default subtitle-cue font size for an unstyled cue: the ASS
+/// builder default (`crate::captions::ASS_FONT_SIZE`, 48), which is
+/// what an unstyled cue (`model::Subtitle::style == None`) renders
+/// with — the resolved seed's unstyled value.
+pub const DEFAULT_SUBTITLE_FONT_SIZE: f64 = 48.0;
+/// Honest scope note shown in the Subtitle section (T3034): the
+/// style lives on the selected caption cue
+/// (`model::Project::timeline.subtitles[i].style` / `cue_settings`),
+/// not on this clip — the section only edits the view snapshot and
+/// persistence is the app host's apply (see
+/// [`ClipPropsView::subtitle_cue`]). Font size, text colour and
+/// position feed native burn-in via
+/// `crate::export::ass_style_from_subtitle`; alignment and the
+/// background box are stored on the cue model but no native burn-in
+/// consumer reads them yet.
+pub const SUBTITLE_CUE_APPLY_NOTE: &str =
+    "Subtitle style lives on the selected cue, not this clip — edits save via the app's inspector apply; alignment + background box are stored on the cue but have no native burn-in consumer yet";
 /// Minimum loudness target, in LUFS (web `MIN_LOUDNESS_TARGET_LUFS`
 /// in `loudness-normalizer.ts`; the custom target slider/field range
 /// in `PrimaryAudioProperties.tsx`).
@@ -3843,6 +3893,57 @@ pub struct ClipPropsView {
     /// reports it (no model-clip counterpart to compare against —
     /// the app owns the write-back, like the crop snapshot).
     pub audio_fx: crate::audio_rack::AudioRackPanelState,
+    /// Subtitle-cue style snapshot for the Subtitle section
+    /// (T3034; web `SubtitleInspector` parity): the captions
+    /// panel's *selected cue* style (font size, text colour,
+    /// position, alignment, background — see [`SubtitleCueProps`]);
+    /// `None` on every view the existing constructors build. Only
+    /// shown when `Some` (see [`render_inspector`], after Text —
+    /// like Motion Tracking it has no tab-bar title).
+    ///
+    /// Seeding verdict (read-first, T3034): BEFORE this slice the
+    /// view carried no subtitle/cue context at all — no field held
+    /// a selected cue or index, and `from_model_clip*` receives
+    /// only a `model::Clip` (+ kind/name/track-role/rack context),
+    /// which has no subtitles: cues live project-level on
+    /// `model::Project::timeline.subtitles` (`model::Subtitle`,
+    /// per-cue style `Option<model::SubtitleStyle>` carried by
+    /// `crate::captions::CaptionCueView::style`), and the
+    /// *selected* cue lives on the app-held
+    /// `crate::captions::CaptionsPanelState::selected` (an index
+    /// into its sorted `cues`). So, following the
+    /// [`audio_fx`](Self::audio_fx) / transition precedents,
+    /// `from_model_clip*` and [`ClipPropsView::new`] seed `None`
+    /// (no project/captions context to read), and the resolved
+    /// seed is [`subtitle_cue_props_from_model_subtitle`] /
+    /// [`SubtitleCueProps::from_model_subtitle`].
+    ///
+    /// App-boundary seam (like [`audio_fx`](Self::audio_fx)):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write the snapshot anywhere and
+    /// neither `changed_fields` list reports it (a `model::Clip`
+    /// has no subtitle to compare against — the host diff is
+    /// against the cue's `model::Subtitle`); `refreshed_from_model`
+    /// likewise preserves it untouched. Persistence is the app
+    /// host's job (STOP-reported `app.rs` hunks): seed in
+    /// `reconcile_inspector` beside the T2898 `audio_fx` seed from
+    /// `captions_panel.selected` over
+    /// `project.timeline.subtitles[cue_index]` (the positional
+    /// pairing contract `apply_pending_style_cards` already
+    /// uses), clear it in `merge_inspector_seed_views` (a
+    /// single-cue snapshot cannot merge across clips), and apply
+    /// in `apply_inspector_to_model_clip` beside the audio_fx
+    /// block — when
+    /// [`subtitle_cue_props_differ_from_model_subtitle`] reports a
+    /// diff, [`SubtitleCueProps::apply_to_subtitle`] onto
+    /// `subtitles[props.cue_index]` (mirroring the new style back
+    /// into `captions_panel.cues[cue_index].style`), joining the
+    /// section-only dirty tail. Until those hunks land the
+    /// section simply never appears in the app (it renders only
+    /// from a manually seeded snapshot, as in this module's
+    /// tests). Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_subtitle_cue_props`].
+    pub subtitle_cue: Option<SubtitleCueProps>,
     /// Selected section-tab index (T2396): an index into
     /// [`INSPECTOR_SECTION_TITLES`] (tab index == section index,
     /// T2106/T2157), default `0` (`"Timing"`), clamped into
@@ -3918,6 +4019,11 @@ impl ClipPropsView {
             nested_sequence_id: None,
             nested_sequence_name: None,
             audio_fx: crate::audio_rack::AudioRackPanelState::default(),
+            // Subtitle-cue snapshot (T3034): no clip and no
+            // captions-panel/project context to seed from, so the
+            // section stays absent until the app host seeds it
+            // (see `subtitle_cue`).
+            subtitle_cue: None,
             inspector_tab: 0,
         }
     }
@@ -4058,6 +4164,13 @@ impl ClipPropsView {
         // on the model side, downstream of this snapshot.
         if let Some(sectors) = self.hsl_sectors.as_mut() {
             sanitize_hsl_sectors_props(sectors);
+        }
+        // Subtitle-cue snapshot (T3034): font size clamped to the
+        // ASS range, colours clamped, hidden background colour
+        // canonicalized to transparent-black (see
+        // `sanitize_subtitle_cue_props`). `Some` stays `Some`.
+        if let Some(subtitle_cue) = self.subtitle_cue.as_mut() {
+            sanitize_subtitle_cue_props(subtitle_cue);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -4522,6 +4635,12 @@ impl ClipPropsView {
             // starts empty; callers seed it via
             // `AudioRackPanelState::from_model` (see the field docs).
             audio_fx: crate::audio_rack::AudioRackPanelState::default(),
+            // Subtitle-cue snapshot (T3034): this context carries
+            // no project/captions panel, and `model::Clip` has no
+            // subtitles to read a selected cue from, so the
+            // snapshot starts unseeded — the app host seeds it
+            // (see `subtitle_cue`).
+            subtitle_cue: None,
             // Section-tab navigation (T2396) is view-only state with
             // no model counterpart, so a freshly built view starts
             // on the first tab (`"Timing"`).
@@ -5016,6 +5135,508 @@ pub fn audio_fx_differ_from_rack(
     snapshot.apply_to_model(rack) != *rack
 }
 
+/// Clamp a subtitle-cue font size into
+/// [`MIN_SUBTITLE_FONT_SIZE`]..=[`MAX_SUBTITLE_FONT_SIZE`] (the ASS
+/// builder's sanitized `Fontsize` range — see
+/// [`crate::captions::AssStyle::sanitized`]); non-finite input
+/// falls back to [`DEFAULT_SUBTITLE_FONT_SIZE`].
+pub fn clamp_subtitle_font_size(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE)
+    } else {
+        DEFAULT_SUBTITLE_FONT_SIZE
+    }
+}
+
+/// Vertical placement of a subtitle cue (T3034): the web
+/// `SubtitleInspector` Position radio (`style.position`), stored
+/// on [`model::SubtitleStyle::position`] as
+/// `"top" | "center" | "bottom"` and mapped by
+/// `crate::export::ass_style_from_subtitle` onto the ASS numpad
+/// alignment (`8` / `5` / `2`, all horizontally centred — the
+/// model carries no horizontal position in the style).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubtitlePositionKind {
+    /// `"top"` — ASS alignment 8 (top-centre).
+    Top,
+    /// `"center"` — ASS alignment 5 (middle-centre).
+    Center,
+    /// `"bottom"` — ASS alignment 2 (bottom-centre; also the
+    /// fallback for absent/unknown stored spellings, matching the
+    /// export mapping's builder-default fallback).
+    #[default]
+    Bottom,
+}
+
+impl SubtitlePositionKind {
+    /// Every position, in combo display order.
+    pub const ALL: [Self; 3] = [Self::Top, Self::Center, Self::Bottom];
+
+    /// Display label (web Position radio labels).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Center => "Center",
+            Self::Bottom => "Bottom",
+        }
+    }
+
+    /// Storage spelling on [`model::SubtitleStyle::position`].
+    pub fn to_model_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Center => "center",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    /// Read a stored `position` spelling: trimmed, case-insensitive;
+    /// anything else (including empty/absent-equivalent spellings)
+    /// reads as the [`Default`] Bottom — the export mapping's
+    /// fallback (`ass_style_from_subtitle`).
+    pub fn from_model_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "top" => Self::Top,
+            "center" => Self::Center,
+            _ => Self::Bottom,
+        }
+    }
+}
+
+/// Horizontal alignment of a subtitle cue (T3034): the web
+/// inspector's Cue "Align" select, stored on
+/// [`model::CueSettings::align`] as
+/// `"start" | "center" | "end" | "left" | "right"` (web default
+/// `"center"`). No native ASS burn-in consumer reads cue settings
+/// (see [`SUBTITLE_CUE_APPLY_NOTE`]); the value is model state for
+/// exporters that honour WebVTT cue settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubtitleAlignKind {
+    /// `"start"`.
+    Start,
+    /// `"center"` (the web `cue.align ?? "center"` default; also
+    /// the read for an absent/unknown stored spelling).
+    #[default]
+    Center,
+    /// `"end"`.
+    End,
+    /// `"left"`.
+    Left,
+    /// `"right"`.
+    Right,
+}
+
+impl SubtitleAlignKind {
+    /// Every alignment, in combo display order (web select order).
+    pub const ALL: [Self; 5] = [Self::Start, Self::Center, Self::End, Self::Left, Self::Right];
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Center => "Center",
+            Self::End => "End",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    /// Storage spelling on [`model::CueSettings::align`].
+    pub fn to_model_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Read a stored `align` spelling: trimmed, case-insensitive;
+    /// anything else reads as the [`Default`] Center.
+    pub fn from_model_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "start" => Self::Start,
+            "end" => Self::End,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Center,
+        }
+    }
+}
+
+/// Subtitle-cue style snapshot for the Subtitle section (T3034):
+/// an editable, inspector-local clone of the selected cue's style
+/// fields, stored on [`ClipPropsView::subtitle_cue`]. This struct
+/// writes nothing to the model itself — see that field for the
+/// seeding verdict and the app-boundary apply seam.
+///
+/// Carrier mapping (read-first, T3034 — there is no
+/// `captions::CaptionCueViewStyle`; the per-cue style carrier is
+/// `crate::captions::CaptionCueView::style`, an
+/// `Option<model::SubtitleStyle>`): `font_size` /
+/// `text_color` / `background_color` / `position` edit the
+/// `model::SubtitleStyle` fields of the same names (colours are
+/// CSS strings there, `[f32; 4]` here — see
+/// [`parse_css_color_rgba`] / [`css_color_from_rgba`]);
+/// `show_background` is derived state (the model spells "no box"
+/// as `background_color: "transparent"`); `align` edits the
+/// sibling `model::Subtitle::cue_settings.align`. Fields the
+/// section does not edit (font family, highlight/stroke/shadow,
+/// box padding/radius, safe margin, style `extra`, and every
+/// other cue-settings field) have no snapshot counterpart and
+/// are preserved verbatim by
+/// [`apply_to_subtitle`](Self::apply_to_subtitle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtitleCueProps {
+    /// Index of the cue this snapshot was seeded from, in the
+    /// captions panel's cue list (the identity
+    /// `CaptionsPanelState::selected` named at seed time, under
+    /// the positional pairing contract
+    /// `crate::captions::apply_captions_to_model` uses). The app
+    /// host resolves `project.timeline.subtitles[cue_index]` at
+    /// apply time; a stale index simply resolves to no cue there
+    /// and writes nothing. Never diffed (both differ sides carry
+    /// the same index by construction).
+    pub cue_index: usize,
+    /// Cue font size, on the model's points scale, clamped to
+    /// [`MIN_SUBTITLE_FONT_SIZE`]..=[`MAX_SUBTITLE_FONT_SIZE`] by
+    /// [`sanitize_subtitle_cue_props`]. Maps to
+    /// `model::SubtitleStyle::font_size` (rounded to the ASS
+    /// integer at burn-in by `ass_style_from_subtitle`).
+    pub font_size: f64,
+    /// Text colour as straight RGBA (`0..=1` per channel). Maps
+    /// to `model::SubtitleStyle::color` written as `#rrggbb` —
+    /// the model's colour is alpha-less on the burn-in path
+    /// (`parse_hex_rgb` rejects `rgba(...)` and falls back to
+    /// white), so an alpha picked here is dropped on apply
+    /// rather than written through unactionably.
+    pub text_color: [f32; 4],
+    /// Vertical placement (web Position) — see
+    /// [`SubtitlePositionKind`]. Maps to
+    /// `model::SubtitleStyle::position`.
+    pub position: SubtitlePositionKind,
+    /// Horizontal alignment (web Cue Align) — see
+    /// [`SubtitleAlignKind`]. Maps to
+    /// `model::Subtitle::cue_settings.align`.
+    pub align: SubtitleAlignKind,
+    /// Whether a background box is shown behind the cue text.
+    /// `false` writes `background_color: "transparent"` on apply;
+    /// while `false`, [`sanitize_subtitle_cue_props`]
+    /// canonicalizes `background_color` to transparent black so
+    /// an invisible colour can never differ.
+    pub show_background: bool,
+    /// Background-box colour as straight RGBA (`0..=1`); only
+    /// meaningful while `show_background` is set. Written as
+    /// `#rrggbb` when opaque, else `rgba(r, g, b, a)` (the web
+    /// inspector's spelling). No native burn-in consumer reads
+    /// it yet (the ASS builder emits a fixed `BackColour` — see
+    /// [`SUBTITLE_CUE_APPLY_NOTE`]).
+    pub background_color: [f32; 4],
+}
+
+impl SubtitleCueProps {
+    /// Resolved snapshot from a model subtitle (T3034) — the
+    /// seeding entry point (see also
+    /// [`subtitle_cue_props_from_model_subtitle`]). A stored
+    /// `model::SubtitleStyle` seeds field-for-field (colours
+    /// parsed leniently: unparseable text colours read as opaque
+    /// white, the burn-in fallback; unparseable backgrounds as
+    /// `rgba(0, 0, 0, 0.7)`, the web `backgroundChannels`
+    /// fallback; unknown positions Bottom, unknown aligns
+    /// Center). An absent style seeds the resolved burn-in
+    /// defaults — size [`DEFAULT_SUBTITLE_FONT_SIZE`], opaque
+    /// white text, no background box, Bottom — exactly what an
+    /// unstyled cue renders with (web parity: the inspector
+    /// spreads its `DEFAULT_STYLE` under the cue's style). The
+    /// result is sanitized, so a snapshot seeded from `subtitle`
+    /// never differs from it (see
+    /// [`subtitle_cue_props_differ_from_model_subtitle`]). Pure:
+    /// reads `subtitle` only.
+    pub fn from_model_subtitle(subtitle: &model::Subtitle, cue_index: usize) -> Self {
+        let align = subtitle
+            .cue_settings
+            .as_ref()
+            .and_then(|cue_settings| cue_settings.align.as_deref())
+            .map(SubtitleAlignKind::from_model_str)
+            .unwrap_or_default();
+        let mut props = match &subtitle.style {
+            Some(style) => {
+                let (show_background, background_color) = if style
+                    .background_color
+                    .trim()
+                    .eq_ignore_ascii_case("transparent")
+                {
+                    (false, [0.0, 0.0, 0.0, 0.0])
+                } else if let Some(color) = parse_css_color_rgba(&style.background_color) {
+                    (true, color)
+                } else {
+                    (true, [0.0, 0.0, 0.0, 0.7])
+                };
+                Self {
+                    cue_index,
+                    font_size: style.font_size,
+                    text_color: parse_css_color_rgba(&style.color)
+                        .unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                    position: SubtitlePositionKind::from_model_str(&style.position),
+                    align,
+                    show_background,
+                    background_color,
+                }
+            }
+            None => Self {
+                cue_index,
+                font_size: DEFAULT_SUBTITLE_FONT_SIZE,
+                text_color: [1.0, 1.0, 1.0, 1.0],
+                position: SubtitlePositionKind::Bottom,
+                align,
+                show_background: false,
+                background_color: [0.0, 0.0, 0.0, 0.0],
+            },
+        };
+        props.sanitize();
+        props
+    }
+
+    /// Sanitize this snapshot in place (see
+    /// [`sanitize_subtitle_cue_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_subtitle_cue_props(self);
+    }
+
+    /// A sanitized clone of this snapshot.
+    pub fn sanitized(&self) -> Self {
+        let mut clean = self.clone();
+        clean.sanitize();
+        clean
+    }
+
+    /// The `model::SubtitleStyle` this snapshot writes (T3034):
+    /// the four edited fields over `base` when one is stored —
+    /// font family, the optional highlight/stroke/shadow/box/
+    /// safe-margin fields and the style `extra` map are preserved
+    /// verbatim — or a style minted from the burn-in defaults
+    /// when the cue was unstyled (font family
+    /// [`crate::captions::ASS_DEFAULT_FONT_NAME`], every optional
+    /// field `None`, `extra` empty). Text colour alpha is dropped
+    /// (see [`text_color`](Self::text_color)).
+    pub fn to_model_style(&self, base: Option<&model::SubtitleStyle>) -> model::SubtitleStyle {
+        let clean = self.sanitized();
+        let color = css_color_from_rgba(clean.text_color, false);
+        let background_color = if clean.show_background {
+            css_color_from_rgba(clean.background_color, true)
+        } else {
+            "transparent".to_string()
+        };
+        match base {
+            Some(base) => {
+                let mut style = base.clone();
+                style.font_size = clean.font_size;
+                style.color = color;
+                style.background_color = background_color;
+                style.position = clean.position.to_model_str().to_string();
+                style
+            }
+            None => model::SubtitleStyle {
+                font_family: crate::captions::ASS_DEFAULT_FONT_NAME.to_string(),
+                font_size: clean.font_size,
+                color,
+                background_color,
+                position: clean.position.to_model_str().to_string(),
+                highlight_color: None,
+                upcoming_color: None,
+                stroke_color: None,
+                stroke_width: None,
+                shadow_color: None,
+                shadow_blur: None,
+                shadow_offset_x: None,
+                shadow_offset_y: None,
+                box_padding_x: None,
+                box_padding_y: None,
+                box_radius: None,
+                safe_margin: None,
+                extra: BTreeMap::new(),
+            },
+        }
+    }
+
+    /// Write this snapshot onto a model subtitle (T3034) — the
+    /// app host's apply-time write (STOP-reported hunk, see
+    /// [`ClipPropsView::subtitle_cue`]): `style` is replaced by
+    /// [`to_model_style`](Self::to_model_style) over the stored
+    /// style, and `cue_settings.align` is set to this snapshot's
+    /// alignment over the stored cue settings (every other
+    /// cue-settings field and `extra` preserved; settings are
+    /// minted when the cue carries none — applying an align is a
+    /// real edit by construction of the differ). Every other
+    /// subtitle field (id, times, text, words, track, …) is
+    /// untouched. Pure: reads `self` only.
+    pub fn apply_to_subtitle(&self, subtitle: &mut model::Subtitle) {
+        subtitle.style = Some(self.to_model_style(subtitle.style.as_ref()));
+        let mut cue_settings = subtitle.cue_settings.clone().unwrap_or(model::CueSettings {
+            line: None,
+            snap_to_lines: None,
+            line_align: None,
+            position: None,
+            position_align: None,
+            size: None,
+            align: None,
+            extra: BTreeMap::new(),
+        });
+        cue_settings.align = Some(self.align.to_model_str().to_string());
+        subtitle.cue_settings = Some(cue_settings);
+    }
+}
+
+/// Sanitize a [`SubtitleCueProps`] snapshot in place (T3034): the
+/// font size goes through [`clamp_subtitle_font_size`], both
+/// colours through `clamp_rgba`, and a hidden background's colour
+/// canonicalizes to transparent black `[0.0, 0.0, 0.0, 0.0]` (the
+/// colour is invisible while `show_background` is off, so it must
+/// never read as a difference). The position/align enums and
+/// `cue_index` are valid by construction and pass through
+/// untouched.
+pub fn sanitize_subtitle_cue_props(props: &mut SubtitleCueProps) {
+    props.font_size = clamp_subtitle_font_size(props.font_size);
+    props.text_color = clamp_rgba(props.text_color);
+    props.background_color = clamp_rgba(props.background_color);
+    if !props.show_background {
+        props.background_color = [0.0, 0.0, 0.0, 0.0];
+    }
+}
+
+/// Resolved subtitle-cue snapshot from a model subtitle (T3034) —
+/// free-function form of
+/// [`SubtitleCueProps::from_model_subtitle`] (the
+/// `crop_props_from_model_clip` precedent), for the app host's
+/// seed call. Pure.
+pub fn subtitle_cue_props_from_model_subtitle(
+    subtitle: &model::Subtitle,
+    cue_index: usize,
+) -> SubtitleCueProps {
+    SubtitleCueProps::from_model_subtitle(subtitle, cue_index)
+}
+
+/// Whether a subtitle-cue snapshot differs from a stored model
+/// subtitle (T3034) — the app host's apply-time diff (the
+/// [`audio_fx_differ_from_rack`] precedent; the comparison target
+/// is the cue itself, since `model::Clip` has no subtitle): `true`
+/// when the snapshot's sanitized fields differ from the resolved
+/// snapshot seeded by [`subtitle_cue_props_from_model_subtitle`]
+/// over `subtitle` (at the snapshot's own `cue_index`, which is
+/// therefore never compared). Resolved comparison means
+/// representation-only differences never differ: an uppercase or
+/// shorthand hex spelling, an absent style vs the seeded defaults,
+/// an absent `cue_settings.align` vs Center, or an out-of-range
+/// stored font size vs its clamped seed all compare clean, so an
+/// untouched seeded snapshot never writes or dirties. Exact `==`
+/// on sanitized snapshots, matching the file's no-epsilon
+/// convention. Pure: reads both inputs only.
+pub fn subtitle_cue_props_differ_from_model_subtitle(
+    props: &SubtitleCueProps,
+    subtitle: &model::Subtitle,
+) -> bool {
+    props.sanitized()
+        != SubtitleCueProps::from_model_subtitle(subtitle, props.cue_index)
+}
+
+/// Parse a CSS colour string into straight RGBA (`0..=1` per
+/// channel) for the Subtitle section's pickers (T3034): `#RGB`,
+/// `#RRGGBB` and `#RRGGBBAA` hex (case-insensitive), `rgb()` /
+/// `rgba()` with numeric (non-percentage) channels, and the
+/// keyword `transparent` (transparent black). Anything else —
+/// colour names, percentages, 4-/8-digit forms other than the
+/// above — returns `None`; callers substitute their documented
+/// fallback (white text / web-fallback background in
+/// [`SubtitleCueProps::from_model_subtitle`]). Pure.
+fn parse_css_color_rgba(value: &str) -> Option<[f32; 4]> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("transparent") {
+        return Some([0.0, 0.0, 0.0, 0.0]);
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |digits: &str| -> Option<f32> {
+            u8::from_str_radix(digits, 16)
+                .ok()
+                .map(|byte| f32::from(byte) / 255.0)
+        };
+        return match hex.len() {
+            3 => {
+                let expand_nibble = |index: usize| -> Option<f32> {
+                    let digit = u8::from_str_radix(&hex[index..index + 1], 16).ok()?;
+                    Some(f32::from(digit * 17) / 255.0)
+                };
+                Some([
+                    expand_nibble(0)?,
+                    expand_nibble(1)?,
+                    expand_nibble(2)?,
+                    1.0,
+                ])
+            }
+            6 => Some([
+                channel(&hex[0..2])?,
+                channel(&hex[2..4])?,
+                channel(&hex[4..6])?,
+                1.0,
+            ]),
+            8 => Some([
+                channel(&hex[0..2])?,
+                channel(&hex[2..4])?,
+                channel(&hex[4..6])?,
+                channel(&hex[6..8])?,
+            ]),
+            _ => None,
+        };
+    }
+    let lower = value.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))?;
+    let inner = inner.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let channel_255 = |text: &str| -> Option<f32> {
+        let number: f32 = text.parse().ok()?;
+        Some((number / 255.0).clamp(0.0, 1.0))
+    };
+    let alpha = if parts.len() == 4 {
+        parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some([
+        channel_255(parts[0])?,
+        channel_255(parts[1])?,
+        channel_255(parts[2])?,
+        alpha,
+    ])
+}
+
+/// Format straight RGBA (`0..=1` per channel) as a CSS colour
+/// string for [`SubtitleCueProps::to_model_style`] (T3034):
+/// `"#rrggbb"` (lowercase) when opaque — or whenever
+/// `include_alpha` is false (the text colour, whose model
+/// spelling is alpha-less) — else `"rgba(r, g, b, a)"` with the
+/// alpha trimmed of trailing zeros. Channels round to the
+/// nearest byte. Pure.
+fn css_color_from_rgba(rgba: [f32; 4], include_alpha: bool) -> String {
+    let color = clamp_rgba(rgba);
+    let channel = |value: f32| -> u8 { (value * 255.0).round() as u8 };
+    let (red, green, blue) = (channel(color[0]), channel(color[1]), channel(color[2]));
+    if include_alpha && color[3] < 1.0 {
+        let alpha = format!("{:.3}", color[3]);
+        let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
+        format!("rgba({red}, {green}, {blue}, {alpha})")
+    } else {
+        format!("#{red:02x}{green:02x}{blue:02x}")
+    }
+}
+
 /// Names of the model-backed view fields whose sanitized value differs
 /// from the corresponding [`model::Clip`] value (dirty detection for
 /// inspector sync-back, T1252; guards the T946 rebuild hazard).
@@ -5084,7 +5705,14 @@ pub fn audio_fx_differ_from_rack(
 /// write-back exactly like the crop snapshot: it diffs against the
 /// stored rack via [`audio_fx_differ_from_rack`] and writes with
 /// `AudioRackPanelState::apply_to_model`, so an audio-fx-only edit
-/// does not pass through this list's dirty gate), and
+/// does not pass through this list's dirty gate),
+/// `subtitle_cue` (the Subtitle section's selected-cue snapshot,
+/// T3034 — likewise not written back here; the cue lives on the
+/// project, not on the clip, so there is no model-clip value to
+/// compare against and the app host owns the write-back exactly
+/// like the audio_fx snapshot: it diffs against the cue via
+/// [`subtitle_cue_props_differ_from_model_subtitle`] and writes
+/// with [`SubtitleCueProps::apply_to_subtitle`]), and
 /// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache and the `inspector_tab`
@@ -5300,7 +5928,11 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// `planar` snapshot (T2674) is likewise never reported by
 /// either list — it has no model counterpart at all (its
 /// Track-button flag is consumed by the app host, not diffed —
-/// see [`ClipPropsView::planar`]).
+/// see [`ClipPropsView::planar`]). The `subtitle_cue` snapshot
+/// (T3034) is likewise never reported by either list — it is
+/// diffed against the selected cue's `model::Subtitle` by the app
+/// host via [`subtitle_cue_props_differ_from_model_subtitle`],
+/// not view-vs-view.
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -5435,7 +6067,8 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// snapshot, the warp snapshot (T2689), the planar snapshot, the
 /// hsl_sectors snapshot (T2784), the audio_fx rack snapshot
 /// (T1766/T2898 — this fn carries no rack context, so a clean
-/// refresh never reseeds or clears it))
+/// refresh never reseeds or clears it), the subtitle_cue snapshot
+/// (T3034 — likewise no cue context here, preserved untouched))
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), the base speed rate
@@ -10582,7 +11215,9 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// Motion Tracking / HSL-sector precedent — tab count and
 /// numbering unchanged): the `"Essential Sound"` section (T2825,
 /// between `"Audio"` and `"Loudness"` above; see
-/// [`ClipPropsView::audio_type`]). Conditional
+/// [`ClipPropsView::audio_type`]) and the `"Subtitle"` section
+/// (T3034, after `"Text"`; see [`ClipPropsView::subtitle_cue`]).
+/// Conditional
 /// sections keep their existing `render_inspector` gating; a given
 /// clip renders only the subset in rows 1–17 that its kind/snapshots
 /// qualify for, in this relative order.
@@ -12099,6 +12734,113 @@ pub fn render_audio_effects_section(
         });
 }
 
+/// Render the Subtitle section (T3034): a "Subtitle" collapsing
+/// section over a [`SubtitleCueProps`] snapshot — the selected
+/// cue's number, a font-size slider, text-colour and
+/// background-colour pickers (the background picker only while
+/// the box is shown), the Alignment and Position combo boxes, and
+/// [`SUBTITLE_CUE_APPLY_NOTE`]. Sanitized first and after each
+/// editor row.
+///
+/// Honest scope: this fn only edits view state — persistence is
+/// the app host's apply (see [`ClipPropsView::subtitle_cue`]),
+/// and font family / outline / shadow / box controls the web
+/// inspector offers are not duplicated here (they stay preserved
+/// model fields the captions panel's style cards own). The
+/// snapshot's `cue_index` is displayed (`"Cue N"`, 1-based) as
+/// the ONLY identity shown — the section never invents cue text
+/// or times it was not seeded with. [`render_inspector`] calls
+/// this whenever the view carries a snapshot, after Text; also
+/// callable standalone.
+pub fn render_subtitle_cue_section(ui: &mut egui::Ui, props: &mut SubtitleCueProps) {
+    sanitize_subtitle_cue_props(props);
+    let _ = egui::CollapsingHeader::new("Subtitle")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_subtitle_cue_controls(ui, props);
+        });
+}
+
+/// Subtitle-cue controls without the section heading (factored
+/// out of [`render_subtitle_cue_section`] like the
+/// crop/greenscreen/blending controls): cue number, font-size
+/// slider, text-colour picker, Alignment + Position combos,
+/// background toggle + colour, and the apply note. Sanitizes
+/// first (idempotent) and after each editor row.
+fn show_subtitle_cue_controls(ui: &mut egui::Ui, props: &mut SubtitleCueProps) {
+    sanitize_subtitle_cue_props(props);
+    ui.label(format!("Cue {}", props.cue_index.saturating_add(1)));
+    ui.add(
+        Slider::new(
+            &mut props.font_size,
+            MIN_SUBTITLE_FONT_SIZE..=MAX_SUBTITLE_FONT_SIZE,
+        )
+        .text("Font size")
+        .clamping(egui::SliderClamping::Always)
+        .custom_formatter(|value, _| format!("{value:.0}")),
+    );
+    sanitize_subtitle_cue_props(props);
+    show_subtitle_color_row(ui, "Text color", &mut props.text_color);
+    // Alignment combo (web Cue "Align" select): every stored
+    // spelling by label; selection assigns the enum directly
+    // (label-first combo row, the T2889 blend-mode pattern).
+    ui.horizontal(|ui| {
+        ui.label("Alignment");
+        egui::ComboBox::from_id_salt("Subtitle alignment")
+            .selected_text(props.align.label())
+            .show_ui(ui, |ui| {
+                for align in SubtitleAlignKind::ALL {
+                    ui.selectable_value(&mut props.align, align, align.label());
+                }
+            });
+    });
+    // Position combo (web Position radio): vertical placement.
+    ui.horizontal(|ui| {
+        ui.label("Position");
+        egui::ComboBox::from_id_salt("Subtitle position")
+            .selected_text(props.position.label())
+            .show_ui(ui, |ui| {
+                for position in SubtitlePositionKind::ALL {
+                    ui.selectable_value(&mut props.position, position, position.label());
+                }
+            });
+    });
+    sanitize_subtitle_cue_props(props);
+    ui.checkbox(&mut props.show_background, "Background")
+        .on_hover_text("Show a background box behind the cue text");
+    if props.show_background {
+        show_subtitle_color_row(ui, "Background color", &mut props.background_color);
+        sanitize_subtitle_cue_props(props);
+    }
+    ui.label(egui::RichText::new(SUBTITLE_CUE_APPLY_NOTE).small().weak());
+}
+
+/// One straight-RGBA colour-picker row for the Subtitle section
+/// (T3034): label-first, the egui colour button over the
+/// `0..=1` channels (the Text section's background colour
+/// widget), written back only on an actual pick so the `u8`
+/// round-trip never quantizes an untouched snapshot's channels
+/// (the green-screen key-colour pattern).
+fn show_subtitle_color_row(ui: &mut egui::Ui, label: &str, color: &mut [f32; 4]) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut picked = crate::text_clip::color32_from_rgba(*color);
+        let response = egui::widgets::color_picker::color_edit_button_srgba(
+            ui,
+            &mut picked,
+            egui::widgets::color_picker::Alpha::OnlyBlend,
+        );
+        if response.changed() {
+            *color = [
+                f32::from(picked.r()) / 255.0,
+                f32::from(picked.g()) / 255.0,
+                f32::from(picked.b()) / 255.0,
+                f32::from(picked.a()) / 255.0,
+            ];
+        }
+    });
+}
+
 /// Render the font-family picker (T2304): an egui combo box over the
 /// deduped families of `font_entries` (see [`font_family_options`]),
 /// labelled with the offered-family count (`"Fonts (N)"`).
@@ -12903,6 +13645,21 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             });
                         }
                     });
+                ui.add_space(8.0);
+            }
+
+            // Subtitle cue (T3034): last, after Text, and shown
+            // for every kind whenever the view carries a
+            // subtitle-cue snapshot (seeded by the app host from
+            // the captions panel's selected cue — see
+            // `subtitle_cue`; the clip's kind is irrelevant to
+            // cue styling). The section edits the snapshot only;
+            // its own `SUBTITLE_CUE_APPLY_NOTE` says as much
+            // in-panel. Like Motion Tracking it has no tab-bar
+            // title (no `pending_inspector_tab_scroll` and no
+            // `INSPECTOR_SECTION_TITLES` entry).
+            if let Some(subtitle_cue) = clip.subtitle_cue.as_mut() {
+                render_subtitle_cue_section(ui, subtitle_cue);
                 ui.add_space(8.0);
             }
         });
@@ -17451,6 +18208,307 @@ mod tests {
             });
         });
         assert_eq!(view.audio_fx, edited);
+    }
+
+    // --- subtitle cue section (T3034) ---
+
+    /// Styled cue fixture: Roboto 22 white-on-transparent, bottom,
+    /// align left, with preservation canaries (stroke width, style
+    /// `extra`, cue line) the apply test asserts survive.
+    fn subtitle_cue_fixture_subtitle() -> crate::model::Subtitle {
+        crate::model::Subtitle {
+            id: "sub-1".to_string(),
+            text: "Hello".to_string(),
+            start_time: 1.0,
+            end_time: 2.0,
+            style: Some(crate::model::SubtitleStyle {
+                font_family: "Roboto".to_string(),
+                font_size: 22.0,
+                color: "#FFFFFF".to_string(),
+                background_color: "transparent".to_string(),
+                position: "bottom".to_string(),
+                highlight_color: None,
+                upcoming_color: None,
+                stroke_color: None,
+                stroke_width: Some(3.0),
+                shadow_color: None,
+                shadow_blur: None,
+                shadow_offset_x: None,
+                shadow_offset_y: None,
+                box_padding_x: None,
+                box_padding_y: None,
+                box_radius: None,
+                safe_margin: None,
+                extra: std::collections::BTreeMap::from([(
+                    "keep".to_string(),
+                    serde_json::Value::Bool(true),
+                )]),
+            }),
+            words: None,
+            animation_style: None,
+            speaker: None,
+            speaker_base: None,
+            language: None,
+            caption_track_id: None,
+            hidden: None,
+            cue_settings: Some(crate::model::CueSettings {
+                line: Some(90.0),
+                snap_to_lines: None,
+                line_align: None,
+                position: None,
+                position_align: None,
+                size: None,
+                align: Some("left".to_string()),
+                extra: std::collections::BTreeMap::new(),
+            }),
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn subtitle_cue_seed_resolves_styled_and_unstyled_cues() {
+        let sub = subtitle_cue_fixture_subtitle();
+        let props = subtitle_cue_props_from_model_subtitle(&sub, 4);
+        assert_eq!(props.cue_index, 4);
+        assert_eq!(props.font_size, 22.0);
+        assert_eq!(props.text_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(props.position, SubtitlePositionKind::Bottom);
+        assert_eq!(props.align, SubtitleAlignKind::Left);
+        assert!(!props.show_background, "transparent bg seeds hidden");
+        assert_eq!(props.background_color, [0.0, 0.0, 0.0, 0.0]);
+
+        // rgba() background: shown, alpha carried.
+        let mut rgba_bg = subtitle_cue_fixture_subtitle();
+        rgba_bg
+            .style
+            .as_mut()
+            .expect("styled fixture")
+            .background_color = "rgba(0, 0, 0, 0.8)".to_string();
+        let props = subtitle_cue_props_from_model_subtitle(&rgba_bg, 0);
+        assert!(props.show_background);
+        assert!((props.background_color[3] - 0.8).abs() < 1e-6);
+
+        // Unstyled cue: resolved burn-in defaults (web DEFAULT_STYLE
+        // spread semantics), absent align reads Center.
+        let mut bare = subtitle_cue_fixture_subtitle();
+        bare.style = None;
+        bare.cue_settings = None;
+        let props = subtitle_cue_props_from_model_subtitle(&bare, 1);
+        assert_eq!(props.font_size, DEFAULT_SUBTITLE_FONT_SIZE);
+        assert_eq!(props.text_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(props.position, SubtitlePositionKind::Bottom);
+        assert_eq!(props.align, SubtitleAlignKind::Center);
+        assert!(!props.show_background);
+    }
+
+    #[test]
+    fn subtitle_cue_props_differ_table() {
+        let sub = subtitle_cue_fixture_subtitle();
+        let seeded = subtitle_cue_props_from_model_subtitle(&sub, 2);
+        // Untouched seed (incl. the fixture's uppercase "#FFFFFF")
+        // is differ-clean: resolved comparison, no representation
+        // churn.
+        assert!(!subtitle_cue_props_differ_from_model_subtitle(
+            &seeded, &sub
+        ));
+
+        let mut edited = seeded.clone();
+        edited.font_size = 30.0;
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        let mut edited = seeded.clone();
+        edited.text_color = [1.0, 0.0, 0.0, 1.0];
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        let mut edited = seeded.clone();
+        edited.position = SubtitlePositionKind::Top;
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        let mut edited = seeded.clone();
+        edited.align = SubtitleAlignKind::Right;
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        let mut edited = seeded.clone();
+        edited.show_background = true;
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        // A hidden background colour canonicalizes away under
+        // sanitize and never differs.
+        let mut edited = seeded.clone();
+        edited.background_color = [1.0, 0.0, 0.0, 1.0];
+        assert!(!subtitle_cue_props_differ_from_model_subtitle(
+            &edited, &sub
+        ));
+
+        // Out-of-range stored font size seeds clamped, so the seed
+        // of such a cue is differ-clean against it.
+        let mut big = subtitle_cue_fixture_subtitle();
+        big.style.as_mut().expect("styled fixture").font_size = 999.0;
+        let seeded_big = subtitle_cue_props_from_model_subtitle(&big, 0);
+        assert_eq!(seeded_big.font_size, MAX_SUBTITLE_FONT_SIZE);
+        assert!(!subtitle_cue_props_differ_from_model_subtitle(
+            &seeded_big, &big
+        ));
+    }
+
+    #[test]
+    fn subtitle_cue_apply_preserves_unedited_fields() {
+        let mut sub = subtitle_cue_fixture_subtitle();
+        let mut props = subtitle_cue_props_from_model_subtitle(&sub, 0);
+        props.font_size = 36.0;
+        props.text_color = [1.0, 0.0, 0.0, 1.0];
+        props.position = SubtitlePositionKind::Top;
+        props.align = SubtitleAlignKind::End;
+        props.show_background = true;
+        props.background_color = [0.0, 0.0, 0.0, 0.5];
+        props.apply_to_subtitle(&mut sub);
+
+        let style = sub.style.as_ref().expect("style applied");
+        assert_eq!(style.font_family, "Roboto", "family preserved");
+        assert_eq!(style.font_size, 36.0);
+        assert_eq!(style.color, "#ff0000");
+        assert_eq!(style.position, "top");
+        assert_eq!(style.background_color, "rgba(0, 0, 0, 0.5)");
+        assert_eq!(style.stroke_width, Some(3.0), "optionals preserved");
+        assert!(style.extra.contains_key("keep"), "style extra preserved");
+        let cue_settings = sub.cue_settings.as_ref().expect("cue settings");
+        assert_eq!(cue_settings.line, Some(90.0), "cue fields preserved");
+        assert_eq!(cue_settings.align.as_deref(), Some("end"));
+
+        // Round-trip: the applied subtitle reseeds to the same
+        // snapshot, so the differ gate goes clean.
+        assert!(!subtitle_cue_props_differ_from_model_subtitle(
+            &props, &sub
+        ));
+
+        // Unstyled cue: apply materializes the burn-in-default
+        // style (Arial family) and cue settings.
+        let mut bare = subtitle_cue_fixture_subtitle();
+        bare.style = None;
+        bare.cue_settings = None;
+        let mut props = subtitle_cue_props_from_model_subtitle(&bare, 1);
+        props.font_size = 28.0;
+        props.apply_to_subtitle(&mut bare);
+        let style = bare.style.as_ref().expect("style materialized");
+        assert_eq!(style.font_family, crate::captions::ASS_DEFAULT_FONT_NAME);
+        assert_eq!(style.background_color, "transparent");
+        assert_eq!(
+            bare.cue_settings
+                .as_ref()
+                .and_then(|settings| settings.align.as_deref()),
+            Some("center")
+        );
+    }
+
+    #[test]
+    fn subtitle_cue_section_renders_controls_and_absent_without_cue() {
+        fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape_texts(child, texts);
+                    }
+                }
+                egui::Shape::Text(text_shape) => {
+                    texts.push(text_shape.galley.text().to_string());
+                }
+                _ => {}
+            }
+        }
+        let make_input = |time: f64, height: f32| egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, height),
+            )),
+            ..Default::default()
+        };
+
+        // Seeded cue: the standalone section renders every control
+        // (heading, cue number, font-size slider label, both
+        // colour rows, both combos, background toggle) and a
+        // no-click render mutates nothing.
+        let sub = subtitle_cue_fixture_subtitle();
+        let mut props = subtitle_cue_props_from_model_subtitle(&sub, 0);
+        props.show_background = true;
+        let before = props.clone();
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for frame in 0..3 {
+            let output = ctx.run(make_input(f64::from(frame) * 0.25, 600.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_subtitle_cue_section(ui, &mut props);
+                });
+            });
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+        }
+        assert_eq!(props, before, "no-click render must not mutate");
+        for expected in [
+            "Subtitle",
+            "Cue 1",
+            "Text color",
+            "Alignment",
+            "Position",
+            "Background",
+            "Background color",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "{expected} rendered; texts: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("Font size")),
+            "font-size slider rendered; texts: {texts:?}"
+        );
+
+        // Edit through the rendered snapshot state: the differ
+        // against the model cue now fires (the app seam).
+        props.font_size = 30.0;
+        assert!(subtitle_cue_props_differ_from_model_subtitle(
+            &props, &sub
+        ));
+
+        // Full inspector: seeded snapshot mounts the section
+        // (tall screen so the last section is painted); without a
+        // snapshot the section is absent.
+        for seeded in [true, false] {
+            let mut view = ClipPropsView::new(ClipKind::Video, "clip.mov");
+            if seeded {
+                view.subtitle_cue =
+                    Some(subtitle_cue_props_from_model_subtitle(&sub, 0));
+            }
+            let mut selected = Some(view);
+            let mut texts = Vec::new();
+            let ctx = egui::Context::default();
+            for frame in 0..3 {
+                let output = ctx.run(make_input(f64::from(frame) * 0.25, 4000.0), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_inspector(ui, &mut selected);
+                    });
+                });
+                for clipped in &output.shapes {
+                    collect_shape_texts(&clipped.shape, &mut texts);
+                }
+            }
+            let has_subtitle = texts.iter().any(|text| text == "Subtitle");
+            assert_eq!(
+                has_subtitle, seeded,
+                "Subtitle section presence (seeded={seeded}); texts: {texts:?}"
+            );
+        }
     }
 
     #[test]

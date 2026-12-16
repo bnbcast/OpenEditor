@@ -2078,10 +2078,11 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
     }
 }
 
-/// Classify a key press as a split-edit extend chord (T2573):
-/// exact-`Alt` `J`/`L` only, dispatched by
-/// [`NativeEditorApp::poll_split_edit_key`] to
-/// `timeline_ops::split_edit_extend_to` (T2570).
+/// Classify a key press as a fixed-frame split-edit cut chord
+/// (T3031 Hybrid-A, ci-logs/T3022-altjl-decision.md §5.2; formerly
+/// T2573's extend classifier): exact-`Alt` `J`/`L` only, dispatched
+/// by [`NativeEditorApp::poll_split_edit_cut_key`] to
+/// `timeline_ops::split_edit_cut_offset`.
 ///
 /// Plain `J`/`L` stay shuttle in `transport::shuttle_key_for`, which
 /// rejects any Alt press and leaves `Alt+J`/`Alt+L` unconsumed for
@@ -2090,10 +2091,10 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
 /// mirror image of the `!ctrl`/`!command`/`!mac_cmd` rejection here),
 /// so the two `J` chords can never collide. Shift also disqualifies
 /// (`Shift+L` is transport's loop toggle, `Shift+J` a no-op there).
-fn split_edit_direction_for_chord(
+fn split_edit_cut_kind_for_chord(
     key: egui::Key,
     modifiers: egui::Modifiers,
-) -> Option<crate::timeline_ops::SplitEditDirection> {
+) -> Option<crate::timeline_ops::SplitEditCutKind> {
     if !modifiers.alt
         || modifiers.shift
         || modifiers.ctrl
@@ -2103,10 +2104,43 @@ fn split_edit_direction_for_chord(
         return None;
     }
     match key {
-        egui::Key::J => Some(crate::timeline_ops::SplitEditDirection::J),
-        egui::Key::L => Some(crate::timeline_ops::SplitEditDirection::L),
+        egui::Key::J => Some(crate::timeline_ops::SplitEditCutKind::J),
+        egui::Key::L => Some(crate::timeline_ops::SplitEditCutKind::L),
         _ => None,
     }
+}
+
+/// Classify a key press as the plain-`E` Extend Edit chord (T3031
+/// Hybrid-A; web `editing.extendEdit`, default binding `e`):
+/// exact-plain modifiers (`Modifiers::NONE`) + `E` only, dispatched
+/// by [`NativeEditorApp::poll_extend_edit_key`] to
+/// `timeline_ops::split_edit_extend_to` (T2570) with the direction
+/// derived from the selected clip's nearest edge.
+///
+/// Disjointness: `Ctrl/Cmd+E` Export requires a command modifier in
+/// [`app_shortcut_for`] (which also rejects Alt and Shift for this
+/// chord), so plain `E` cannot collide with it. `Shift+E`
+/// (video-only) and `Alt+E` (audio-only) intentionally do **not**
+/// classify in v1 — sub-decision D2 (parent ruling): side-filtered
+/// extend is deferred, and this plain `E` stays unfiltered exactly
+/// like the pre-T3031 `Alt+J`/`Alt+L` extend. No other native
+/// handler binds plain `E`, so the press stays read-only like the
+/// cut poll's.
+fn extend_edit_for_chord(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    key == egui::Key::E && modifiers.is_none()
+}
+
+/// Clamp a J/L-cut frame count to the web store's `1..=300` range
+/// (T3031 D4; `editor-workspace-store.ts:167-169`). The count itself
+/// is session-only app state (see
+/// `NativeEditorApp::split_edit_frames`): default
+/// [`crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES`], clamped here
+/// at apply time, never persisted in this slice.
+fn clamp_split_edit_frames(frames: u32) -> u32 {
+    frames.clamp(
+        crate::timeline_ops::MIN_SPLIT_EDIT_FRAMES,
+        crate::timeline_ops::MAX_SPLIT_EDIT_FRAMES,
+    )
 }
 
 /// Playhead key action (T2902, T2888 audit ranked slices 1-2): the
@@ -2204,7 +2238,7 @@ const PLAYHEAD_ALT_SHIFT_STEP_FRAMES: f64 = 5.0;
 
 /// Classify a key press as a playhead key action, or `None` (T2902).
 ///
-/// Exact-plain-modifier rule (the `poll_split_edit_key` /
+/// Exact-plain-modifier rule (the `poll_split_edit_cut_key` /
 /// `poll_multicam_angle_key` precedent): no Shift/Alt/Ctrl/Cmd at
 /// all, so `Ctrl/Cmd+O` stays the app-level Open chord
 /// ([`app_shortcut_for`]) and plain `J`/`K`/`L` stay transport
@@ -2351,7 +2385,7 @@ enum AddEditKeyAction {
 /// Classify a key press as an add-edit chord, or `None` (T2952).
 ///
 /// Exact-modifier rules mirror the T2902+ classifier/poll patterns
-/// ([`playhead_key_action_for`] / [`split_edit_direction_for_chord`]):
+/// ([`playhead_key_action_for`] / [`split_edit_cut_kind_for_chord`]):
 /// Shift is required for both variants, so plain `K` stays the
 /// transport shuttle stop (`transport::shuttle_key_for` accepts only
 /// the exact-plain chord and leaves `Shift+K` a no-op there —
@@ -9569,6 +9603,15 @@ pub struct NativeEditorApp {
     /// width the header Fit button uses. Cleared on consume and by
     /// the Cmd/Ctrl+N welcome switch. Not persisted.
     pending_timeline_fit: bool,
+    /// J/L-cut length in frames (T3031 D4): session-only state,
+    /// defaulting to
+    /// [`crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES`] (12) every
+    /// session — mirroring web's plain (non-persisted) zustand store
+    /// — and clamped to `1..=300` at apply time by
+    /// [`clamp_split_edit_frames`]. Deliberately **not** persisted in
+    /// this slice (no `settings.rs` field); a persisted setting is a
+    /// separable follow-up.
+    split_edit_frames: u32,
     pub media_pool: media_pool::MediaPool,
     /// Whether the docked media-pool `SidePanel` (`media_pool_panel`)
     /// is showing (T2295 rail): toggled by the rail's Pool button;
@@ -11811,6 +11854,9 @@ impl NativeEditorApp {
             timeline_view: transport::TimelineViewState::default(),
             // T2939: no fit request latched at construction.
             pending_timeline_fit: false,
+            // T3031 D4: session-only split-edit frames start at the
+            // web default (12); clamped 1..=300 at apply time.
+            split_edit_frames: crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES,
             media_pool: media_pool::MediaPool::new(),
             // T2295: docked pool/inspector start visible (prior
             // always-on behaviour); the rail toggles them.
@@ -32615,8 +32661,9 @@ impl NativeEditorApp {
     /// snapshot sections (Transition/Multicam/Crop/Blend/Anchor/
     /// Warp/Masking/GreenScreen/Loudness) merge via the
     /// `inspector::merge_*` unanimity helpers (unanimous → kept,
-    /// mixed → cleared/hidden, Masking → unresolved placeholder)
-    /// and only the speed ramp is cleared unconditionally.
+    /// mixed → cleared/hidden, Masking → unresolved placeholder);
+    /// only the speed ramp and the single-cue subtitle snapshot
+    /// (`subtitle_cue`, T3035) are cleared unconditionally.
     fn merge_inspector_seed_views(
         views: &[inspector::ClipPropsView],
     ) -> inspector::ClipPropsView {
@@ -32692,6 +32739,10 @@ impl NativeEditorApp {
         merged.masks = inspector::merge_mask_props(views);
         merged.greenscreen = inspector::merge_greenscreen_props(views);
         merged.loudness = inspector::merge_loudness_props(views);
+        // T3035: a single-cue snapshot cannot merge across clips —
+        // cleared unconditionally like the speed ramp (merged starts
+        // as views[0], so keeping it would leak the first clip's cue).
+        merged.subtitle_cue = None;
         merged.speed_keyframes.clear();
         merged
     }
@@ -33075,6 +33126,27 @@ impl NativeEditorApp {
                     .and_then(|f| crate::audio_rack::rack_panel_state_for_track(f, tid))
                     .unwrap_or_default();
             }
+            // T3035: seed the Subtitle section's snapshot from the
+            // captions panel's selected cue over the model subtitle
+            // at the same (positional) index — the pairing contract
+            // `apply_pending_style_cards` already uses. No selection
+            // (or a stale out-of-bounds one, against either list)
+            // seeds `None` and the section stays hidden. Seeding
+            // alone never dirties; write-back lives in
+            // `apply_inspector_to_model_clip`. In multi-clip mode
+            // this primary seed is replaced by the merged view,
+            // which clears `subtitle_cue` (see
+            // `merge_inspector_seed_views`).
+            let subtitle_cue_index = self
+                .captions_panel
+                .selected
+                .filter(|&idx| idx < self.captions_panel.cues.len());
+            props.subtitle_cue = subtitle_cue_index.and_then(|cue_index| {
+                self.project_file
+                    .as_ref()
+                    .and_then(|f| f.project.timeline.subtitles.get(cue_index))
+                    .map(|s| inspector::subtitle_cue_props_from_model_subtitle(s, cue_index))
+            });
             // T2540: multi-clip seed views (loaded only when the
             // >1 selection fully resolves to typed model clips;
             // cloned so no borrow spans the assignments below).
@@ -33528,6 +33600,20 @@ impl NativeEditorApp {
     /// (including panel-only preset/menu edits) never writes or
     /// dirties, and multi-clip mode never reaches that block (the
     /// batch path above does not persist `audio_fx`).
+    ///
+    /// T3035: the Subtitle section's snapshot (`subtitle_cue`,
+    /// seeded in `reconcile_inspector` from the captions panel's
+    /// selected cue) persists here too, at the project level (the
+    /// cue lives on `timeline.subtitles`, not on the clip): diffed
+    /// against `subtitles[props.cue_index]` via
+    /// `inspector::subtitle_cue_props_differ_from_model_subtitle`
+    /// and, on a diff, written with
+    /// `SubtitleCueProps::apply_to_subtitle`, mirroring the new
+    /// style back into `captions_panel.cues[cue_index].style`. Like
+    /// `audio_fx` it is absent from `inspector::changed_fields`, so
+    /// a subtitle-only edit joins the section-only dirty tail
+    /// below; multi-clip mode never reaches that block (diverted to
+    /// `apply_inspector_multi` and cleared by the merge).
     fn apply_inspector_to_model_clip(&mut self) -> bool {
         let Some(idx) = self.selected_clip else {
             return false;
@@ -33601,6 +33687,11 @@ impl NativeEditorApp {
         let mut greenscreen_applied = false;
         let mut blend_applied = false;
         let mut audio_fx_applied = false;
+        let mut subtitle_cue_applied = false;
+        // T3035: `(cue_index, new style)` captured at the subtitle
+        // write, mirrored into the captions panel once the model
+        // borrow has dropped (see the block after the mut block).
+        let mut subtitle_style_mirror: Option<(usize, Option<model::SubtitleStyle>)> = None;
         // T2907: audio-FX write-back guard, the effects/speed
         // multi-clip precedent (`write_back_effects_if_changed`):
         // active multi-clip mode diverted to `apply_inspector_multi`
@@ -33754,6 +33845,44 @@ impl NativeEditorApp {
                         }) = applied;
                     audio_fx_applied = true;
                 }
+            }
+        }
+        // T3035: Subtitle-cue write-back (after the mut block, which
+        // early-returns with no typed project / no resolved track —
+        // the audio_fx gating above). The cue lives project-level on
+        // `timeline.subtitles`, not on the clip/track the block
+        // mutated, so this runs once that block's borrows have
+        // dropped: `view` is the props snapshot cloned at entry, so
+        // the differ/apply below borrow only `view` + `project_file`
+        // and the panel mirror afterwards borrows only
+        // `captions_panel` — no borrow spans the two writes.
+        // Differ-gated exactly like crop/audio_fx: an untouched
+        // seeded snapshot never writes or dirties; a real edit lands
+        // via `apply_to_subtitle` (every unedited style /
+        // cue-settings field preserved), and the resulting style
+        // mirrors back into `captions_panel.cues[cue_index].style`
+        // (the panel's burn-in derivation carrier — mirroring style
+        // only; the panel latch stays untouched because
+        // `apply_captions_to_model` preserves the model's style
+        // from the base subtitle either way). Runs before every
+        // `mark_dirty` below, so their autosave snapshots include
+        // the write (T1248 §0.2). Multi-clip mode never reaches
+        // here (diverted to `apply_inspector_multi` above).
+        if let Some(p) = &view.subtitle_cue {
+            let cue_index = p.cue_index;
+            if let Some(f) = self.project_file.as_mut() {
+                if let Some(subtitle) = f.project.timeline.subtitles.get_mut(cue_index) {
+                    if inspector::subtitle_cue_props_differ_from_model_subtitle(p, subtitle) {
+                        p.apply_to_subtitle(subtitle);
+                        subtitle_cue_applied = true;
+                        subtitle_style_mirror = Some((cue_index, subtitle.style.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((cue_index, style)) = &subtitle_style_mirror {
+            if let Some(cue) = self.captions_panel.cues.get_mut(*cue_index) {
+                cue.style = style.clone();
             }
         }
         // T2929: inspector rack writes overwrite rack volume/pan —
@@ -33910,12 +34039,13 @@ impl NativeEditorApp {
                 }
             }
         }
-        // T2549/T2907: section-only edits (crop/greenscreen/blend/
-        // warp/hsl_sectors/audio_fx, no clip/transition change) still
+        // T2549/T2907/T3035: section-only edits (crop/greenscreen/
+        // blend/warp/hsl_sectors/audio_fx/subtitle_cue, no clip/
+        // transition change) still
         // sync undo + dirty here; when either fired above their
         // autosave snapshots already include the section writes (they
-        // ran inside the mut block, before both).
-        if (crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied)
+        // ran before both: inside the mut block, subtitle just after).
+        if (crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied || subtitle_cue_applied)
             && !clip_changed
             && !transition_applied
             && !multicam_applied
@@ -33923,7 +34053,7 @@ impl NativeEditorApp {
             self.sync_undo_clips_from_timeline();
             self.mark_dirty();
         }
-        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied
+        clip_changed || transition_applied || multicam_applied || crop_applied || greenscreen_applied || blend_applied || warp_applied || hsl_sectors_applied || audio_fx_applied || subtitle_cue_applied
     }
 
     // -- editing actions -----------------------------------------------
@@ -35360,11 +35490,12 @@ impl NativeEditorApp {
         self.switch_selected_clip_angle(&angle.id);
     }
 
-    /// Alt+J / Alt+L split-edit extend to the playhead (T2573; web
-    /// Alt+J/L cut chords over the T2570
-    /// `timeline_ops::split_edit_extend_to` core): exact-Alt `J`
-    /// extends the outgoing (left) edit, `L` the incoming (right)
-    /// edit, to the canonical transport playhead. Mirrors the
+    /// Alt+J / Alt+L fixed-frame split-edit cuts (T3031 Hybrid-A;
+    /// web `editing.jCut`/`editing.lCut` over
+    /// `timeline_ops::split_edit_cut_offset`): exact-Alt `J` makes
+    /// the audio cut lead the reference cut by the session frame
+    /// count, `L` makes it trail — measured from the reference edge,
+    /// never from the playhead. Mirrors the
     /// [`Self::poll_multicam_angle_key`] poll pattern: editor screen
     /// only, text-edit focus gates the keys (the letters stay
     /// ordinary text in a field), OS repeats never match, and the
@@ -35374,15 +35505,15 @@ impl NativeEditorApp {
     /// plain `J`/`L` keep shuttling there. Polled from `update()`
     /// after `handle_app_shortcuts` (whose `Ctrl+J` ToggleCollab
     /// chord is modifier-distinct: see
-    /// [`split_edit_direction_for_chord`]).
-    fn poll_split_edit_key(&mut self, ctx: &egui::Context) {
+    /// [`split_edit_cut_kind_for_chord`]).
+    fn poll_split_edit_cut_key(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
         }
         if shortcuts_help::focused_widget_is_text_edit(ctx) {
             return;
         }
-        let direction = ctx.input(|input| {
+        let kind = ctx.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Key {
                     key,
@@ -35390,12 +35521,58 @@ impl NativeEditorApp {
                     repeat: false,
                     modifiers,
                     ..
-                } => split_edit_direction_for_chord(*key, *modifiers),
+                } => split_edit_cut_kind_for_chord(*key, *modifiers),
                 _ => None,
             })
         });
-        if let Some(direction) = direction {
-            self.apply_split_edit_extend(direction);
+        if let Some(kind) = kind {
+            self.apply_split_edit_cut(kind);
+        }
+    }
+
+    /// Plain `E` extend edit to the playhead (T3031 Hybrid-A; web
+    /// `editing.extendEdit` over the T2570
+    /// `timeline_ops::split_edit_extend_to` core, direction derived
+    /// by [`crate::timeline_ops::split_edit_extend_direction_for`]):
+    /// moves the selected edit's nearest edge to the canonical
+    /// transport playhead. Mirrors [`Self::poll_split_edit_cut_key`]:
+    /// editor screen only, text-edit focus gates the key (the letter
+    /// stays ordinary text in a field), OS repeats never match, and
+    /// the press is read-only — not consumed, because no other
+    /// native handler binds plain `E` (`Ctrl/Cmd+E` Export is
+    /// modifier-distinct in [`app_shortcut_for`]: see
+    /// [`extend_edit_for_chord`]). `Shift+E`/`Alt+E` (web's
+    /// side-filtered extends) deliberately do not classify in v1
+    /// (D2); the poll tests pin their inertness. Polled from
+    /// `update()` beside the cut poll, after
+    /// `handle_app_shortcuts`.
+    fn poll_extend_edit_key(&mut self, ctx: &egui::Context) {
+        if !self.screen.is_editor() {
+            return;
+        }
+        if shortcuts_help::focused_widget_is_text_edit(ctx) {
+            return;
+        }
+        let extend = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => {
+                    if extend_edit_for_chord(*key, *modifiers) {
+                        Some(())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+        });
+        if extend.is_some() {
+            self.apply_split_edit_extend();
         }
     }
 
@@ -35408,7 +35585,7 @@ impl NativeEditorApp {
     /// and `O` the out point via `set_loop_out_at_playhead` (both
     /// previously unwired; a successful mark names the stored
     /// endpoint on `status_line`). Mirrors the
-    /// [`Self::poll_split_edit_key`] poll pattern: editor screen
+    /// [`Self::poll_split_edit_cut_key`] poll pattern: editor screen
     /// only (Welcome keeps its `Up`/`Down` recents navigation),
     /// text-edit focus gates every key (the classifier's
     /// `text_field_focused` input; letters stay ordinary text in a
@@ -35540,7 +35717,7 @@ impl NativeEditorApp {
         // press (the arrow yield below), and plain `Alt+Left`/
         // `Right` stays unconsumed for the widget's one-frame nudge.
         if !text_field_focused {
-            let alt_shift_arrows_on_timeline = focused.map_or(true, |id| {
+            let alt_shift_arrows_on_timeline = focused.is_none_or(|id| {
                 is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
             });
             ctx.input_mut(|input| {
@@ -35585,7 +35762,7 @@ impl NativeEditorApp {
                 | PlayheadKeyAction::SeekBack5Frames
                 | PlayheadKeyAction::SeekForward5Frames
         ) {
-            let timeline_focused = focused.map_or(true, |id| {
+            let timeline_focused = focused.is_none_or(|id| {
                 is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
             });
             if !timeline_focused {
@@ -35683,7 +35860,7 @@ impl NativeEditorApp {
     /// `Cmd/Ctrl+Shift+K` add edit on all tracks (T2952, T2888 audit
     /// slice; web `editing.addEdit` / `editing.addEditAllTracks` —
     /// see [`add_edit_key_action_for`]). Mirrors the
-    /// [`Self::poll_split_edit_key`] / [`Self::poll_playhead_keys`]
+    /// [`Self::poll_split_edit_cut_key`] / [`Self::poll_playhead_keys`]
     /// poll pattern: editor screen only (web mounts
     /// `useKeyboardShortcuts` in the editor only), text-edit focus
     /// gates the chord through the classifier's `text_field_focused`
@@ -36210,26 +36387,201 @@ impl NativeEditorApp {
         };
     }
 
-    /// Apply one split-edit extend (`Alt+J`/`Alt+L`, T2573) at the
-    /// canonical playhead and land the outcome on
-    /// `status_line`/dirty/undo exactly as the brief specifies:
-    /// `Extended` re-syncs the undo clips and marks dirty (the op is
-    /// net-zero in slice length, so no `clip_media` follow-through
-    /// is owed — unlike `apply_split_result`'s split inserts);
-    /// `Refused` surfaces the op's web-verbatim message untouched;
-    /// `NoOp` explains that the edit already sits at the playhead
-    /// (or cannot extend further). The outcome carries no edge
-    /// face, so the status word derives from the direction per the
-    /// T2570 semantics (`J` → outgoing, `L` → incoming) and names
-    /// the requested playhead.
-    fn apply_split_edit_extend(
-        &mut self,
-        direction: crate::timeline_ops::SplitEditDirection,
-    ) {
+    /// Track indices that are audio, for the J/L-cut op's
+    /// moving/reference partition (T3031): the typed project's track
+    /// row order is `TimelineClip.track`, so a model track's
+    /// `track_type == Audio` decides where a model track exists and
+    /// per-track `clip_media[kind == Audio]` is the fallback where
+    /// none does — the derivation precedent of the voiceover
+    /// `track_is_audio` computation (without its locked/occupied
+    /// filters, which are voiceover-placement rules, not track-type
+    /// facts).
+    fn split_edit_audio_tracks(&self) -> Vec<usize> {
+        let track_count = self
+            .project_file
+            .as_ref()
+            .map_or(0, |f| f.project.timeline.tracks.len())
+            .max(
+                self.timeline_clips
+                    .iter()
+                    .map(|clip| clip.track + 1)
+                    .max()
+                    .unwrap_or(0),
+            );
+        (0..track_count)
+            .filter(|&track| {
+                match self
+                    .project_file
+                    .as_ref()
+                    .and_then(|f| f.project.timeline.tracks.get(track))
+                {
+                    Some(model_track) => model_track.track_type == model::TrackType::Audio,
+                    None => self.timeline_clips.iter().enumerate().any(|(index, clip)| {
+                        clip.track == track
+                            && self
+                                .clip_media
+                                .get(index)
+                                .is_some_and(|m| m.kind == inspector::ClipKind::Audio)
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// Frame rate for the J/L-cut offset conversion (T3031): the
+    /// typed project's `settings.frame_rate` when usable, else the
+    /// transport's effective rate (itself normalized with a 30fps
+    /// fallback — the op re-checks `<= 0`/non-finite → 30.0 as well).
+    fn split_edit_frame_rate(&self) -> f64 {
+        if let Some(f) = &self.project_file {
+            let rate = f.project.settings.frame_rate;
+            if rate.is_finite() && rate > 0.0 {
+                return rate;
+            }
+        }
+        self.transport.frame_rate()
+    }
+
+    /// Apply one fixed-frame split-edit cut (`Alt+J`/`Alt+L`, T3031
+    /// Hybrid-A) and land the outcome on
+    /// `status_line`/dirty/undo, mirroring
+    /// [`Self::apply_ripple_trim_to_playhead`]'s follow-through: the
+    /// op runs on a working clone (a refusal therefore leaves the
+    /// timeline untouched even before the op's own atomicity); on
+    /// `Cut` exactly one [`undo::SnapshotCommand`] (`"J-cut"` /
+    /// `"L-cut"` — web's plan labels) is executed over the undo
+    /// mirror + re-synced, every changed clip is text-synced
+    /// ([`Self::sync_and_apply_text_clip_at`]), the typed model is
+    /// synced from the mirror ([`Self::sync_typed_from_mirror`], the
+    /// T2806 source-out re-derive included), the active sequence is
+    /// flushed, and the project is marked dirty. One press is one
+    /// history entry; refused/NoOp presses push nothing and never
+    /// coalesce. `clip_media` needs no follow-through: the cut op is
+    /// net-zero in slice length (unlike `apply_split_result`'s split
+    /// inserts, whose clear-the-stack semantics would also destroy
+    /// the one-entry grouping). `Refused` surfaces the op's
+    /// web-verbatim message untouched; `NoOp` uses web's per-kind
+    /// already-that-far wording (`split-edit-commands.ts:141-143`).
+    /// D1: the linked-selection toggle is not consulted (web parity —
+    /// group membership alone defines the pair); D4: `frames` is the
+    /// session-only [`Self::split_edit_frames`] clamped `1..=300`.
+    fn apply_split_edit_cut(&mut self, kind: crate::timeline_ops::SplitEditCutKind) {
         let playhead = self.transport.playhead_sec as f32;
         let locked_tracks = self.locked_track_indices();
+        let audio_tracks = self.split_edit_audio_tracks();
+        let frames = clamp_split_edit_frames(self.split_edit_frames);
+        let frame_rate = self.split_edit_frame_rate();
+        let before = self.timeline_clips.clone();
+        let mut working = before.clone();
+        let outcome = crate::timeline_ops::split_edit_cut_offset(
+            &mut working,
+            self.selected_clip,
+            playhead,
+            kind,
+            frames,
+            frame_rate,
+            &audio_tracks,
+            &locked_tracks,
+        );
+        match outcome {
+            crate::timeline_ops::SplitEditCutOutcome::Cut { indices } => {
+                self.timeline_clips = working;
+                let label = match kind {
+                    crate::timeline_ops::SplitEditCutKind::J => "J-cut",
+                    crate::timeline_ops::SplitEditCutKind::L => "L-cut",
+                };
+                self.undo_stack
+                    .execute(Box::new(undo::SnapshotCommand::with_replace(
+                        self.undo_clips.clone(),
+                        label,
+                        &before,
+                        &self.timeline_clips,
+                    )));
+                self.sync_undo_clips_from_timeline();
+                for &index in &indices {
+                    self.sync_and_apply_text_clip_at(index);
+                }
+                self.sync_typed_from_mirror();
+                self.mark_dirty();
+                let _ = self.sync_active_sequence_to_store();
+                self.status_line = match kind {
+                    crate::timeline_ops::SplitEditCutKind::J => {
+                        format!("J-cut: audio leads {frames}f")
+                    }
+                    crate::timeline_ops::SplitEditCutKind::L => {
+                        format!("L-cut: audio trails {frames}f")
+                    }
+                };
+            }
+            crate::timeline_ops::SplitEditCutOutcome::Refused(message) => {
+                self.status_line = message;
+            }
+            crate::timeline_ops::SplitEditCutOutcome::NoOp => {
+                self.status_line = match kind {
+                    crate::timeline_ops::SplitEditCutKind::J => {
+                        "The audio cut is already that far ahead, or can't move any further."
+                            .to_string()
+                    }
+                    crate::timeline_ops::SplitEditCutKind::L => {
+                        "The audio cut is already that far behind, or can't move any further."
+                            .to_string()
+                    }
+                };
+            }
+        }
+    }
+
+    /// Apply one plain-`E` split-edit extend (T3031 Hybrid-A) at the
+    /// canonical playhead and land the outcome on
+    /// `status_line`/dirty/undo: `Extended` re-syncs the undo clips
+    /// and marks dirty (the op is net-zero in slice length — its gap
+    /// fabrication splits-and-trims — so no `clip_media`
+    /// follow-through is owed, unlike `apply_split_result`'s split
+    /// inserts); `Refused` surfaces the op's web-verbatim message
+    /// untouched; `NoOp` explains that the edit already sits at the
+    /// playhead (or cannot extend further). The outcome carries no
+    /// edge face, so the status word derives from the direction per
+    /// the T2570 semantics (`J` → outgoing, `L` → incoming) and names
+    /// the requested playhead.
+    ///
+    /// T3031 changes: the direction is no longer a chord — it is
+    /// derived from the selected clip's edge nearest the playhead
+    /// ([`crate::timeline_ops::split_edit_extend_direction_for`], web
+    /// `chooseNudgeEdge`); plain `E` is unfiltered across tracks
+    /// (D2: `Shift+E`/`Alt+E` side filters deferred, exactly like the
+    /// pre-T3031 `Alt+J`/`Alt+L` extend); the T2570 gap fabrication
+    /// is retained (D3); and the follow-through is upgraded (D5) to
+    /// the ripple-trim pattern — the op runs on a working clone and
+    /// a success executes exactly one
+    /// [`undo::SnapshotCommand`] (`"Extend edit"`) plus text sync,
+    /// typed-model sync and the active-sequence flush, instead of
+    /// the former undo-mirror-only resync that left the typed model
+    /// stale until some later sync.
+    fn apply_split_edit_extend(&mut self) {
+        let playhead = self.transport.playhead_sec as f32;
+        let direction = crate::timeline_ops::split_edit_extend_direction_for(
+            &self.timeline_clips,
+            self.selected_clip,
+            self.transport.playhead_sec,
+        );
+        let Some(direction) = direction else {
+            // No direction only for the op's own refusal cases, in
+            // the op's precedence order (no selection, then
+            // non-finite playhead, then stale selection).
+            self.status_line = if self.selected_clip.is_none() {
+                "Select a clip to extend its edit.".to_string()
+            } else if !self.transport.playhead_sec.is_finite() {
+                "The playhead position is invalid.".to_string()
+            } else {
+                "This timeline item is no longer available.".to_string()
+            };
+            return;
+        };
+        let locked_tracks = self.locked_track_indices();
+        let before = self.timeline_clips.clone();
+        let mut working = before.clone();
         let outcome = crate::timeline_ops::split_edit_extend_to(
-            &mut self.timeline_clips,
+            &mut working,
             self.selected_clip,
             playhead,
             direction,
@@ -36237,13 +36589,26 @@ impl NativeEditorApp {
             &locked_tracks,
         );
         match outcome {
-            crate::timeline_ops::SplitEditOutcome::Extended { .. } => {
+            crate::timeline_ops::SplitEditOutcome::Extended { indices } => {
                 let dir_word = match direction {
                     crate::timeline_ops::SplitEditDirection::J => "outgoing",
                     crate::timeline_ops::SplitEditDirection::L => "incoming",
                 };
+                self.timeline_clips = working;
+                self.undo_stack
+                    .execute(Box::new(undo::SnapshotCommand::with_replace(
+                        self.undo_clips.clone(),
+                        "Extend edit",
+                        &before,
+                        &self.timeline_clips,
+                    )));
                 self.sync_undo_clips_from_timeline();
+                for &index in &indices {
+                    self.sync_and_apply_text_clip_at(index);
+                }
+                self.sync_typed_from_mirror();
                 self.mark_dirty();
+                let _ = self.sync_active_sequence_to_store();
                 self.status_line =
                     format!("Split edit: extended {dir_word} edit to {playhead:.2}s");
             }
@@ -40761,11 +41126,15 @@ impl eframe::App for NativeEditorApp {
         // chords above require a command modifier and bind letters
         // only, never digits.
         self.poll_multicam_angle_key(ctx);
-        // T2573: Alt+J/Alt+L split-edit extend (exact-Alt only; the
-        // poll gates screen/text-focus itself). No chord conflict:
-        // plain J/L stay transport shuttle and Ctrl+J stays
-        // ToggleCollab in `handle_app_shortcuts` above.
-        self.poll_split_edit_key(ctx);
+        // T3031 Hybrid-A: Alt+J/Alt+L fixed-frame split-edit cuts
+        // (exact-Alt only; the poll gates screen/text-focus itself).
+        // No chord conflict: plain J/L stay transport shuttle and
+        // Ctrl+J stays ToggleCollab in `handle_app_shortcuts` above.
+        // Plain E extend-to-playhead rides the next poll (exact-plain
+        // only; Ctrl/Cmd+E Export stays in `handle_app_shortcuts`
+        // above, Shift+E/Alt+E side filters deferred per D2).
+        self.poll_split_edit_cut_key(ctx);
+        self.poll_extend_edit_key(ctx);
         // T2902: ArrowUp/ArrowDown ±5s seeks + I/O loop marks
         // (exact-plain modifiers; the poll gates
         // screen/text-focus itself). No chord conflict:
@@ -42926,6 +43295,233 @@ mod tests {
             Some(before),
             "audio_fx edit must not reach the track rack in multi mode"
         );
+    }
+
+    /// Styled cue fixture for the T3035 inspector subtitle tests:
+    /// Roboto 22 white-on-transparent, bottom, align left, with a
+    /// stroke-width canary the apply test asserts survives.
+    fn inspector_subtitle_cue_fixture_subtitle() -> model::Subtitle {
+        model::Subtitle {
+            id: "sub-1".to_string(),
+            text: "Hello".to_string(),
+            start_time: 1.0,
+            end_time: 2.0,
+            style: Some(model::SubtitleStyle {
+                font_family: "Roboto".to_string(),
+                font_size: 22.0,
+                color: "#FFFFFF".to_string(),
+                background_color: "transparent".to_string(),
+                position: "bottom".to_string(),
+                highlight_color: None,
+                upcoming_color: None,
+                stroke_color: None,
+                stroke_width: Some(3.0),
+                shadow_color: None,
+                shadow_blur: None,
+                shadow_offset_x: None,
+                shadow_offset_y: None,
+                box_padding_x: None,
+                box_padding_y: None,
+                box_radius: None,
+                safe_margin: None,
+                extra: std::collections::BTreeMap::new(),
+            }),
+            words: None,
+            animation_style: None,
+            speaker: None,
+            speaker_base: None,
+            language: None,
+            caption_track_id: None,
+            hidden: None,
+            cue_settings: Some(model::CueSettings {
+                line: None,
+                snap_to_lines: None,
+                line_align: None,
+                position: None,
+                position_align: None,
+                size: None,
+                align: Some("left".to_string()),
+                extra: std::collections::BTreeMap::new(),
+            }),
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Blank app rebuilt from a typed project with one track clip
+    /// (`clip-audiofx` on track 0 — the
+    /// `app_with_inspector_audio_rack_clip` fixture) and one model
+    /// subtitle cue: styled, or bare (`style` / `cue_settings`
+    /// absent) when `styled` is false. `rebuild_from_project` seeds
+    /// `captions_panel` from the cue with no selection.
+    fn app_with_inspector_subtitle_cue_clip(styled: bool) -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let clip = model_clip_for_pool(
+            "clip-audiofx".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "AudioFx".to_string(),
+            0.0,
+            4.0,
+        );
+        file.project.timeline.tracks[0].clips.push(clip);
+        let mut subtitle = inspector_subtitle_cue_fixture_subtitle();
+        if !styled {
+            subtitle.style = None;
+            subtitle.cue_settings = None;
+        }
+        file.project.timeline.subtitles.push(subtitle);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn inspector_subtitle_cue_seed_populates_from_selected_cue() {
+        // T3035 seed: reconcile seeds `subtitle_cue` from
+        // `captions_panel.selected` over the model subtitle at that
+        // index — field-for-field for a styled cue, the resolved
+        // burn-in defaults for an unstyled one — without dirtying.
+        let styled_sub = inspector_subtitle_cue_fixture_subtitle();
+        let mut app = app_with_inspector_subtitle_cue_clip(true);
+        app.captions_panel.selected = Some(0);
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(
+            props.subtitle_cue,
+            Some(inspector::subtitle_cue_props_from_model_subtitle(
+                &styled_sub, 0
+            )),
+            "seeded snapshot is the selected cue's resolved props"
+        );
+        let cue = props.subtitle_cue.as_ref().expect("seeded cue");
+        assert_eq!(cue.cue_index, 0);
+        assert_eq!(cue.font_size, 22.0);
+        assert_eq!(cue.align, inspector::SubtitleAlignKind::Left);
+        assert!(!cue.show_background, "transparent bg seeds hidden");
+        assert!(!app.dirty, "seeding alone must not dirty");
+
+        let mut app = app_with_inspector_subtitle_cue_clip(false);
+        app.captions_panel.selected = Some(0);
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let cue = app
+            .inspector_props
+            .as_ref()
+            .expect("seeded view")
+            .subtitle_cue
+            .as_ref()
+            .expect("seeded cue");
+        assert_eq!(
+            cue.font_size,
+            inspector::DEFAULT_SUBTITLE_FONT_SIZE,
+            "unstyled cue seeds the burn-in default size"
+        );
+        assert_eq!(cue.text_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(cue.position, inspector::SubtitlePositionKind::Bottom);
+        assert_eq!(cue.align, inspector::SubtitleAlignKind::Center);
+        assert!(!cue.show_background);
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn inspector_subtitle_cue_seed_none_without_selection() {
+        // T3035: no selected caption cue (or a stale out-of-bounds
+        // one) seeds no snapshot — the section stays hidden.
+        for selected in [None, Some(99)] {
+            let mut app = app_with_inspector_subtitle_cue_clip(true);
+            app.captions_panel.selected = selected;
+            app.selected_clip = Some(0);
+            app.reconcile_inspector();
+            let props = app.inspector_props.as_ref().expect("seeded view");
+            assert_eq!(
+                props.subtitle_cue, None,
+                "selected={selected:?} seeds nothing"
+            );
+            assert!(!app.dirty, "seeding alone must not dirty");
+        }
+    }
+
+    #[test]
+    fn inspector_subtitle_cue_apply_writes_model_mirror_and_dirties() {
+        // T3035: a subtitle-only edit persists to the model subtitle
+        // at the snapshot's cue index via `apply_to_subtitle`
+        // (unedited style fields preserved), mirrors the new style
+        // back into the captions panel cue, and dirties through the
+        // section-only tail; a second pump is differ-clean.
+        let mut app = app_with_inspector_subtitle_cue_clip(true);
+        app.captions_panel.selected = Some(0);
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        {
+            let cue = app
+                .inspector_props
+                .as_mut()
+                .expect("seeded view")
+                .subtitle_cue
+                .as_mut()
+                .expect("seeded cue");
+            cue.font_size = 36.0;
+            cue.text_color = [1.0, 0.0, 0.0, 1.0];
+            cue.align = inspector::SubtitleAlignKind::Right;
+        }
+        assert!(
+            app.apply_inspector_to_model_clip(),
+            "subtitle-only edit must apply"
+        );
+        assert!(app.dirty, "subtitle write-back must dirty");
+        let subtitle = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles[0];
+        let style = subtitle.style.as_ref().expect("written style");
+        assert_eq!(style.font_size, 36.0, "edited font size landed");
+        assert_eq!(style.color, "#ff0000", "edited text colour landed");
+        assert_eq!(style.font_family, "Roboto", "unedited family preserved");
+        assert_eq!(style.stroke_width, Some(3.0), "unedited optional preserved");
+        assert_eq!(
+            subtitle
+                .cue_settings
+                .as_ref()
+                .and_then(|settings| settings.align.as_deref()),
+            Some("right"),
+            "edited align landed on cue settings"
+        );
+        assert_eq!(
+            app.captions_panel.cues[0].style.as_ref(),
+            Some(style),
+            "panel mirror carries the new style"
+        );
+        app.dirty = false;
+        assert!(
+            !app.apply_inspector_to_model_clip(),
+            "in-sync snapshot must not re-apply"
+        );
+        assert!(!app.dirty, "differ-clean re-apply must not dirty");
+    }
+
+    #[test]
+    fn inspector_subtitle_cue_merge_clears_snapshot() {
+        // T3035: `merge_inspector_seed_views` clears the single-cue
+        // snapshot unconditionally (merged starts as views[0], so
+        // keeping it would leak the first clip's cue into multi).
+        let sub = inspector_subtitle_cue_fixture_subtitle();
+        let mut first =
+            inspector::ClipPropsView::new(inspector::ClipKind::Video, "a".to_string());
+        first.subtitle_cue =
+            Some(inspector::subtitle_cue_props_from_model_subtitle(&sub, 0));
+        let mut second =
+            inspector::ClipPropsView::new(inspector::ClipKind::Video, "b".to_string());
+        second.subtitle_cue =
+            Some(inspector::subtitle_cue_props_from_model_subtitle(&sub, 1));
+        let merged = NativeEditorApp::merge_inspector_seed_views(&[first, second]);
+        assert_eq!(merged.subtitle_cue, None, "merge clears the cue snapshot");
     }
 
     /// Seed the fixture clip's loudness readouts (T2586): select
@@ -64214,10 +64810,14 @@ mod tests {
     }
 
     #[test]
-    fn split_edit_direction_classifier_is_exact_alt_jl_only() {
-        // T2573 classifier table: exact-Alt J/L are the split-edit
+    fn split_edit_cut_classifier_is_exact_alt_jl_and_extend_is_exact_plain_e() {
+        // T3031 Hybrid-A classifier tables (superseding the T2573
+        // direction table): exact-Alt J/L are the fixed-frame cut
         // chords; plain J/L stay transport shuttle, Ctrl+J stays
         // ToggleCollab, and every compounded modifier disqualifies.
+        // Plain E alone is the extend chord; Shift+E/Alt+E (D2
+        // deferred side filters) and Ctrl+E (Export) never classify
+        // as extend.
         use egui::Modifiers;
 
         let alt = Modifiers {
@@ -64248,23 +64848,32 @@ mod tests {
             shift: true,
             ..Modifiers::NONE
         };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
 
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::J, alt),
-            Some(crate::timeline_ops::SplitEditDirection::J)
+            split_edit_cut_kind_for_chord(egui::Key::J, alt),
+            Some(crate::timeline_ops::SplitEditCutKind::J)
         );
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::L, alt),
-            Some(crate::timeline_ops::SplitEditDirection::L)
+            split_edit_cut_kind_for_chord(egui::Key::L, alt),
+            Some(crate::timeline_ops::SplitEditCutKind::L)
         );
         // Plain J/L are shuttle (`transport::shuttle_key_for`), never
-        // a split-edit chord here.
+        // a split-edit cut chord here.
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::J, Modifiers::NONE),
+            split_edit_cut_kind_for_chord(egui::Key::J, Modifiers::NONE),
             None
         );
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::L, Modifiers::NONE),
+            split_edit_cut_kind_for_chord(egui::Key::L, Modifiers::NONE),
             None
         );
         // Ctrl+J is ToggleCollab (app-level), modifier-distinct from
@@ -64273,40 +64882,72 @@ mod tests {
             app_shortcut_for(egui::Key::J, ctrl),
             Some(AppShortcut::ToggleCollab)
         );
-        assert_eq!(split_edit_direction_for_chord(egui::Key::J, ctrl), None);
+        assert_eq!(split_edit_cut_kind_for_chord(egui::Key::J, ctrl), None);
         assert_eq!(app_shortcut_for(egui::Key::J, alt), None);
         // Compounded modifiers never match (Shift+L is transport's
         // loop toggle; Alt+Ctrl/Cmd belong to app-level handlers).
         for modifiers in [alt_ctrl, alt_command, alt_mac_cmd, alt_shift] {
             assert_eq!(
-                split_edit_direction_for_chord(egui::Key::J, modifiers),
+                split_edit_cut_kind_for_chord(egui::Key::J, modifiers),
                 None,
                 "Alt-compounded J must not classify: {modifiers:?}"
             );
             assert_eq!(
-                split_edit_direction_for_chord(egui::Key::L, modifiers),
+                split_edit_cut_kind_for_chord(egui::Key::L, modifiers),
                 None,
                 "Alt-compounded L must not classify: {modifiers:?}"
             );
         }
-        // Other keys under exact Alt are not split-edit chords.
+        // Other keys under exact Alt are not split-edit cut chords.
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::K, alt),
+            split_edit_cut_kind_for_chord(egui::Key::K, alt),
             None,
             "Alt+K must not classify"
         );
         assert_eq!(
-            split_edit_direction_for_chord(egui::Key::S, alt),
+            split_edit_cut_kind_for_chord(egui::Key::S, alt),
             None,
             "Alt+S must not classify"
         );
+
+        // T3031 extend chord: exact-plain E only.
+        assert!(
+            extend_edit_for_chord(egui::Key::E, Modifiers::NONE),
+            "plain E is the extend chord"
+        );
+        for modifiers in [shift, alt, ctrl, ctrl_shift] {
+            assert!(
+                !extend_edit_for_chord(egui::Key::E, modifiers),
+                "modified E must not classify as extend (D2/Ctrl+E disjoint): {modifiers:?}"
+            );
+        }
+        // Ctrl+E stays Export (app-level), modifier-distinct both ways;
+        // Ctrl+Shift+E is neither (Export rejects Shift for E).
+        assert_eq!(
+            app_shortcut_for(egui::Key::E, ctrl),
+            Some(AppShortcut::Export)
+        );
+        assert_eq!(app_shortcut_for(egui::Key::E, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::E, Modifiers::NONE), None);
+        // Other keys under exact-plain are not the extend chord.
+        assert!(!extend_edit_for_chord(egui::Key::J, Modifiers::NONE));
+        assert!(!extend_edit_for_chord(egui::Key::F, Modifiers::NONE));
+
+        // T3031 D4: session frames clamp to the web 1..=300 range.
+        assert_eq!(clamp_split_edit_frames(0), 1);
+        assert_eq!(clamp_split_edit_frames(12), 12);
+        assert_eq!(clamp_split_edit_frames(300), 300);
+        assert_eq!(clamp_split_edit_frames(999), 300);
     }
 
     #[test]
     fn split_edit_extend_applies_outcomes_to_status_dirty_and_undo() {
-        // T2573: `apply_split_edit_extend` over the T2570 core with
-        // the two-clip app fixture (mirrors the `timeline_ops`
-        // split-edit tests: a 0..4 | b 4..8 on track 0).
+        // T3031: `apply_split_edit_extend` (plain-E path) over the
+        // T2570 core with the two-clip app fixture (mirrors the
+        // `timeline_ops` split-edit tests: a 0..4 | b 4..8 on track
+        // 0). Direction is derived from the selected clip's nearest
+        // edge (web `chooseNudgeEdge`): playhead in the second clip
+        // → outgoing/J, in the first → incoming/L.
         fn two_clip_app() -> NativeEditorApp {
             let mut app = NativeEditorApp::blank(settings::Settings::default());
             for (start, label, id) in [(0.0f32, "a", "clip-a"), (4.0, "b", "clip-b")] {
@@ -64330,13 +64971,14 @@ mod tests {
             app
         }
 
-        // Alt+J with the playhead inside the second clip extends the
-        // outgoing edit to it: net-zero length, undo re-synced,
+        // Plain E with the playhead inside the second clip extends
+        // the outgoing edit to it: net-zero length, undo re-synced,
         // dirty, `clip_media` untouched.
         let mut app = two_clip_app();
         app.transport.playhead_sec = 6.0;
         assert!(!app.dirty, "harness: blank app starts clean");
-        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        let before_extend = app.timeline_clips.clone();
+        app.apply_split_edit_extend();
         assert_eq!(app.timeline_clips.len(), 2, "extend is net-zero length");
         assert!((app.timeline_clips[0].duration_sec - 6.0).abs() < 1e-6);
         assert!((app.timeline_clips[1].start_sec - 6.0).abs() < 1e-6);
@@ -64357,12 +64999,22 @@ mod tests {
             vec![Some("clip-a".to_string()), Some("clip-b".to_string())],
             "no clip_media changes on extend"
         );
+        // T3031 D5: exactly one SnapshotCommand ("Extend edit") —
+        // undo restores the pre-extend clips verbatim.
+        assert_eq!(app.undo_stack.undo_len(), 1, "extend is one undo step");
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("Extend edit"));
+        app.do_undo();
+        assert_eq!(
+            app.timeline_clips, before_extend,
+            "undo restores the pre-extend timeline"
+        );
+        assert_eq!(app.undo_stack.undo_len(), 0);
 
-        // Alt+L mirrors it from the other side: the incoming edit
-        // extends back to a playhead inside the first clip.
+        // The mirror case: a playhead in the first clip extends the
+        // incoming edit back to it.
         let mut app = two_clip_app();
         app.transport.playhead_sec = 2.0;
-        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::L);
+        app.apply_split_edit_extend();
         assert_eq!(app.timeline_clips.len(), 2);
         assert!((app.timeline_clips[0].duration_sec - 2.0).abs() < 1e-6);
         assert!((app.timeline_clips[1].start_sec - 2.0).abs() < 1e-6);
@@ -64379,8 +65031,9 @@ mod tests {
         assert!(app.timeline.toggle_track_locked(0));
         app.transport.playhead_sec = 6.0;
         let before = app.timeline_clips.clone();
-        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        app.apply_split_edit_extend();
         assert_eq!(app.timeline_clips, before, "refusal is atomic");
+        assert_eq!(app.undo_stack.undo_len(), 0, "a refusal pushes no undo step");
         assert_eq!(
             app.status_line,
             "Unlock the affected tracks before editing."
@@ -64392,8 +65045,9 @@ mod tests {
         let mut app = two_clip_app();
         app.transport.playhead_sec = 4.0;
         let before = app.timeline_clips.clone();
-        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        app.apply_split_edit_extend();
         assert_eq!(app.timeline_clips, before);
+        assert_eq!(app.undo_stack.undo_len(), 0, "a no-op pushes no undo step");
         assert_eq!(
             app.status_line,
             "The edit is already at the playhead, or can't extend any further."
@@ -64402,31 +65056,321 @@ mod tests {
     }
 
     #[test]
-    fn alt_j_extends_through_poll_but_plain_and_ctrl_j_do_not() {
-        // T2573 poll-level wiring (mirrors the multicam poll harness:
+    fn split_edit_cut_apply_cases_video_audio_selection_fps_clamp_and_noop_wording() {
+        // T3031 apply-level cases (report §7): J/L cuts from a
+        // video-side and an audio-side selection both move only the
+        // audio; the typed project's frame rate drives the offset;
+        // the session frame count clamps 1..=300 at apply time; and
+        // a repeat press is the per-kind NoOp wording with no second
+        // undo entry (idempotency at app level).
+        fn linked_app(selected: usize) -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            let rows = [
+                (0usize, 0.0f32, "video-a", inspector::ClipKind::Video, true),
+                (1usize, 0.0f32, "audio-a", inspector::ClipKind::Audio, true),
+                (0usize, 4.0f32, "video-b", inspector::ClipKind::Video, false),
+                (1usize, 4.0f32, "audio-b", inspector::ClipKind::Audio, false),
+            ];
+            for (track, start, label, kind, grouped) in rows {
+                let mut clip =
+                    timeline::TimelineClip::new(track, start, 4.0, label, egui::Color32::RED);
+                if grouped {
+                    clip = clip.with_group_id("av-1");
+                }
+                app.timeline_clips.push(clip);
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: Some(format!("clip-{label}")),
+                    model_media_id: None,
+                    path: None,
+                    kind,
+                    text_id: None,
+                });
+            }
+            app.selected_clip = Some(selected);
+            app.timeline.selected = Some(selected);
+            app.transport.playhead_sec = 0.5;
+            app
+        }
+
+        // Video-side selection, L-cut: one SnapshotCommand, audio
+        // only, undo restores the pre-cut timeline verbatim.
+        let mut app = linked_app(0);
+        let before_cut = app.timeline_clips.clone();
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
+        assert_eq!(app.timeline_clips[0], before_cut[0], "video reference verbatim");
+        assert_eq!(app.timeline_clips[2], before_cut[2], "video neighbour verbatim");
+        assert!((app.timeline_clips[1].duration_sec - 4.4).abs() < 1e-6);
+        assert!((app.timeline_clips[3].start_sec - 4.4).abs() < 1e-6);
+        assert_eq!(app.status_line, "L-cut: audio trails 12f");
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 1, "one press, one undo step");
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("L-cut"));
+        app.do_undo();
+        assert_eq!(app.timeline_clips, before_cut, "undo restores the pre-cut clips");
+
+        // Audio-side selection, J-cut: identical geometry, J wording.
+        let mut app = linked_app(1);
+        let video_a = app.timeline_clips[0].clone();
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::J);
+        assert_eq!(app.timeline_clips[0], video_a, "video reference verbatim");
+        assert!((app.timeline_clips[1].duration_sec - 3.6).abs() < 1e-6);
+        assert!((app.timeline_clips[3].start_sec - 3.6).abs() < 1e-6);
+        assert!((app.timeline_clips[3].duration_sec - 4.4).abs() < 1e-6);
+        assert_eq!(app.status_line, "J-cut: audio leads 12f");
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("J-cut"));
+
+        // Custom fps via the typed project settings: 12f @25fps is
+        // 0.48s, so the audio cut lands at 4.48s.
+        let mut app = linked_app(0);
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.settings.frame_rate = 25.0;
+        app.project_file = Some(file);
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
+        assert!(
+            (app.timeline_clips[1].duration_sec - 4.48).abs() < 1e-4,
+            "12f @25fps = 0.48s past the 4s cut, got {}",
+            app.timeline_clips[1].duration_sec
+        );
+        assert_eq!(app.status_line, "L-cut: audio trails 12f");
+
+        // D4 clamp at apply time: a session count of 0 reads as 1f.
+        let mut app = linked_app(0);
+        app.split_edit_frames = 0;
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
+        assert_eq!(app.status_line, "L-cut: audio trails 1f");
+        assert!((app.timeline_clips[1].duration_sec - (4.0 + 1.0 / 30.0)).abs() < 1e-4);
+
+        // Repeat presses: per-kind NoOp wording, no geometry change,
+        // no second undo entry.
+        let mut app = linked_app(0);
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::J);
+        let after_j = app.timeline_clips.clone();
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::J);
+        assert_eq!(
+            app.status_line,
+            "The audio cut is already that far ahead, or can't move any further."
+        );
+        assert_eq!(app.timeline_clips, after_j);
+        assert_eq!(app.undo_stack.undo_len(), 1, "repeat J-cut pushes nothing");
+
+        let mut app = linked_app(0);
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
+        let after_l = app.timeline_clips.clone();
+        app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
+        assert_eq!(
+            app.status_line,
+            "The audio cut is already that far behind, or can't move any further."
+        );
+        assert_eq!(app.timeline_clips, after_l);
+        assert_eq!(app.undo_stack.undo_len(), 1, "repeat L-cut pushes nothing");
+    }
+
+    #[test]
+    fn alt_jl_make_fixed_cut_through_poll_but_plain_and_ctrl_j_do_not() {
+        // T3031 poll-level wiring (mirrors the multicam poll harness:
         // release-then-press injection, handler inside `ctx.run`):
-        // Alt+J extends through `poll_split_edit_key`, while plain J
-        // (transport shuttle) and Ctrl+J (ToggleCollab) never extend
-        // through this poll.
+        // Alt+L on a linked A/V fixture moves only the audio +12f
+        // through `poll_split_edit_cut_key` (one undo push), plain J
+        // (transport shuttle) and Ctrl+J (ToggleCollab) never cut
+        // through this poll, and Alt+J on an unlinked fixture lands
+        // the web linked-refusal verbatim with no dirty/undo.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn linked_ready(selected: usize) -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            let rows = [
+                (0usize, 0.0f32, "video-a", inspector::ClipKind::Video, true),
+                (1usize, 0.0f32, "audio-a", inspector::ClipKind::Audio, true),
+                (0usize, 4.0f32, "video-b", inspector::ClipKind::Video, false),
+                (1usize, 4.0f32, "audio-b", inspector::ClipKind::Audio, false),
+            ];
+            for (track, start, label, kind, grouped) in rows {
+                let mut clip =
+                    timeline::TimelineClip::new(track, start, 4.0, label, egui::Color32::RED);
+                if grouped {
+                    clip = clip.with_group_id("av-1");
+                }
+                app.timeline_clips.push(clip);
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: Some(format!("clip-{label}")),
+                    model_media_id: None,
+                    path: None,
+                    kind,
+                    text_id: None,
+                });
+            }
+            app.selected_clip = Some(selected);
+            app.timeline.selected = Some(selected);
+            app.transport.playhead_sec = 0.5;
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_split_edit_cut_key(ctx),
+            );
+        }
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Alt+L: audio trails the 4s reference cut by 12f; video
+        // verbatim; exactly one undo push.
+        let ctx = egui::Context::default();
+        let mut app = linked_ready(0);
+        let video_a = app.timeline_clips[0].clone();
+        let video_b = app.timeline_clips[2].clone();
+        press(&ctx, &mut app, egui::Key::L, alt);
+        assert!((app.timeline_clips[1].duration_sec - 4.4).abs() < 1e-6);
+        assert!((app.timeline_clips[3].start_sec - 4.4).abs() < 1e-6);
+        assert!((app.timeline_clips[3].duration_sec - 3.6).abs() < 1e-6);
+        assert_eq!(app.timeline_clips[0], video_a, "video reference verbatim");
+        assert_eq!(app.timeline_clips[2], video_b, "video neighbour verbatim");
+        assert_eq!(app.status_line, "L-cut: audio trails 12f");
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 1, "one SnapshotCommand grouping");
+        assert_eq!(
+            *app.undo_clips.borrow(),
+            app.timeline_clips,
+            "undo clips re-synced from the timeline"
+        );
+
+        // A repeat Alt+L through the poll is the idempotent NoOp:
+        // behind-wording, no second undo entry.
+        press(&ctx, &mut app, egui::Key::L, alt);
+        assert_eq!(
+            app.status_line,
+            "The audio cut is already that far behind, or can't move any further."
+        );
+        assert!((app.timeline_clips[1].duration_sec - 4.4).abs() < 1e-6);
+        assert_eq!(app.undo_stack.undo_len(), 1, "repeat press pushes nothing");
+
+        // Alt+J from the audio side: audio leads by 12f.
+        let ctx = egui::Context::default();
+        let mut app = linked_ready(1);
+        press(&ctx, &mut app, egui::Key::J, alt);
+        assert!((app.timeline_clips[1].duration_sec - 3.6).abs() < 1e-6);
+        assert!((app.timeline_clips[3].start_sec - 3.6).abs() < 1e-6);
+        assert_eq!(app.status_line, "J-cut: audio leads 12f");
+        assert!(app.dirty);
+
+        // Plain J: the poll leaves it alone (shuttle is transport's;
+        // asserted there) — no cut, no status, no dirty.
+        let ctx = egui::Context::default();
+        let mut app = linked_ready(0);
+        let status_before = app.status_line.clone();
+        press(&ctx, &mut app, egui::Key::J, Modifiers::NONE);
+        assert!((app.timeline_clips[1].duration_sec - 4.0).abs() < 1e-6);
+        assert_eq!(app.status_line, status_before);
+        assert!(!app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 0);
+
+        // Ctrl+J: ToggleCollab's chord — the poll must not cut
+        // (nor toggle; that dispatch lives in `handle_app_shortcuts`).
+        let ctx = egui::Context::default();
+        let mut app = linked_ready(0);
+        press(&ctx, &mut app, egui::Key::J, ctrl);
+        assert!((app.timeline_clips[1].duration_sec - 4.0).abs() < 1e-6);
+        assert!(!app.dirty);
+        assert!(!app.collab_open);
+
+        // Alt+J on an unlinked fixture: the web linked-pair refusal
+        // verbatim, clips untouched, no dirty, no undo push.
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.screen = welcome::AppScreen::Editor;
+        for (start, label) in [(0.0f32, "a"), (4.0f32, "b")] {
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                start,
+                4.0,
+                label,
+                egui::Color32::RED,
+            ));
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: None,
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        }
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.transport.playhead_sec = 0.5;
+        let before = app.timeline_clips.clone();
+        press(&ctx, &mut app, egui::Key::J, alt);
+        assert_eq!(app.timeline_clips, before, "refusal is atomic");
+        assert_eq!(
+            app.status_line,
+            "A split edit needs linked video and audio clips. Separate the audio first."
+        );
+        assert!(!app.dirty, "a refusal is not an edit");
+        assert_eq!(app.undo_stack.undo_len(), 0, "a refusal pushes no undo step");
+    }
+
+    #[test]
+    fn plain_e_extends_through_poll_but_ctrl_alt_shift_e_do_not() {
+        // T3031 poll-level wiring: plain E extends the nearest edge
+        // to the playhead through `poll_extend_edit_key`; Ctrl+E
+        // (Export's chord, dispatched in `handle_app_shortcuts`)
+        // never extends through this poll, and Alt+E/Shift+E stay
+        // inert in v1 (D2 side-filter deferral pinned consciously).
         use egui::{Event, Modifiers, RawInput};
 
         fn ready() -> NativeEditorApp {
             let mut app = NativeEditorApp::blank(settings::Settings::default());
             app.screen = welcome::AppScreen::Editor;
-            app.timeline_clips.push(timeline::TimelineClip::new(
-                0,
-                0.0,
-                4.0,
-                "a",
-                egui::Color32::RED,
-            ));
-            app.timeline_clips.push(timeline::TimelineClip::new(
-                0,
-                4.0,
-                4.0,
-                "b",
-                egui::Color32::GREEN,
-            ));
+            for (start, label) in [(0.0f32, "a"), (4.0f32, "b")] {
+                app.timeline_clips.push(timeline::TimelineClip::new(
+                    0,
+                    start,
+                    4.0,
+                    label,
+                    egui::Color32::RED,
+                ));
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: None,
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+            }
             app.selected_clip = Some(1);
             app.timeline.selected = Some(1);
             app.transport.playhead_sec = 6.0;
@@ -64460,23 +65404,29 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| app.poll_split_edit_key(ctx),
+                |ctx| app.poll_extend_edit_key(ctx),
             );
         }
 
-        let alt = Modifiers {
-            alt: true,
-            ..Modifiers::NONE
-        };
         let ctrl = Modifiers {
             ctrl: true,
             ..Modifiers::NONE
         };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
 
-        // Alt+J: extends the outgoing edit to the playhead at 6s.
+        // Plain E: the selected clip's nearest edge (equidistant on
+        // b at 6s → right/outgoing) extends to the playhead, one
+        // undo step.
         let ctx = egui::Context::default();
         let mut app = ready();
-        press(&ctx, &mut app, egui::Key::J, alt);
+        press(&ctx, &mut app, egui::Key::E, Modifiers::NONE);
         assert!((app.timeline_clips[0].duration_sec - 6.0).abs() < 1e-6);
         assert!((app.timeline_clips[1].start_sec - 6.0).abs() < 1e-6);
         assert_eq!(
@@ -64484,25 +65434,22 @@ mod tests {
             "Split edit: extended outgoing edit to 6.00s"
         );
         assert!(app.dirty);
+        assert_eq!(app.undo_stack.undo_len(), 1, "one SnapshotCommand grouping");
 
-        // Plain J: the poll leaves it alone (shuttle is transport's;
-        // asserted there) — no extend, no status, no dirty.
-        let ctx = egui::Context::default();
-        let mut app = ready();
-        let status_before = app.status_line.clone();
-        press(&ctx, &mut app, egui::Key::J, Modifiers::NONE);
-        assert!((app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6);
-        assert_eq!(app.status_line, status_before);
-        assert!(!app.dirty);
-
-        // Ctrl+J: ToggleCollab's chord — the poll must not extend
-        // (nor toggle; that dispatch lives in `handle_app_shortcuts`).
-        let ctx = egui::Context::default();
-        let mut app = ready();
-        press(&ctx, &mut app, egui::Key::J, ctrl);
-        assert!((app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6);
-        assert!(!app.dirty);
-        assert!(!app.collab_open);
+        // Ctrl+E / Alt+E / Shift+E: inert through the extend poll.
+        for modifiers in [ctrl, alt, shift] {
+            let ctx = egui::Context::default();
+            let mut app = ready();
+            let status_before = app.status_line.clone();
+            press(&ctx, &mut app, egui::Key::E, modifiers);
+            assert!(
+                (app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6,
+                "modified E must not extend: {modifiers:?}"
+            );
+            assert_eq!(app.status_line, status_before);
+            assert!(!app.dirty);
+            assert_eq!(app.undo_stack.undo_len(), 0);
+        }
     }
 
     #[test]

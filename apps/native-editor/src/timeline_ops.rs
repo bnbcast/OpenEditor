@@ -2437,7 +2437,10 @@ pub fn split_selected_linked(
 }
 
 // ---------------------------------------------------------------------------
-// T2570 (MIGRATION 3.4.3 remainder): J/L split-edit extend to playhead
+// T2570 (MIGRATION 3.4.3 remainder): split-edit extend to playhead;
+// T3031 (Hybrid-A, ci-logs/T3022-altjl-decision.md): the fixed-frame
+// J/L-cut op below (`split_edit_cut_offset`) takes the web `Alt+J`/`Alt+L`
+// chords, and this extend core moves to plain `E` (its web chord)
 // ---------------------------------------------------------------------------
 //
 // Web semantics verified read-only before writing this op — three distinct
@@ -2515,7 +2518,13 @@ pub fn split_selected_linked(
 //   `makeSplitEdit`, which centres on a linked A/V pair and moves only the
 //   audio side a fixed frame count, this op extends *every* expanded
 //   member to `at_sec` — it is the Extend Edit shape, not the Alt+J/L
-//   fixed-frame cut; see the mapping above.)
+//   fixed-frame cut; see the mapping above. T3031 Hybrid-A: that cut is
+//   now [`split_edit_cut_offset`] below on `Alt+J`/`Alt+L`, and this op
+//   is dispatched by plain `E` with its direction derived by
+//   [`split_edit_extend_direction_for`]. Sub-decision D3 (parent ruling
+//   for T3031): the gap-fabrication divergence described above is
+//   **retained** for `E` — this op stays frozen so its eight T2570 op
+//   tests stand untouched; the cut op instead clamps at the gap wall.)
 // - **Clamping.** `at_sec` is clamped into the pair's valid interval
 //   `[outgoing.start + min_duration, incoming.end - min_duration]` (either
 //   bound absent when that side has no clip — free-space extension — with
@@ -2537,8 +2546,13 @@ pub fn split_selected_linked(
 
 /// Which face of the selected cut a split-edit extend moves (T2570):
 /// `J` extends the outgoing (left) clip's end to the target time, `L`
-/// extends the incoming (right) clip's start to it. See the T2570 section
-/// docs for how this maps to the web Extend Edit / Alt+J/L-cut behaviours.
+/// extends the incoming (right) clip's start to it. This is an internal
+/// extend face selector only (T3031 Hybrid-A): plain `E` derives it from
+/// the selected clip's nearest edge via
+/// [`split_edit_extend_direction_for`]; it no longer names a chord (the
+/// fixed-frame `Alt+J`/`Alt+L` cuts use [`SplitEditCutKind`] instead —
+/// reusing this enum there would re-encode the face-vs-side confusion
+/// Hybrid-A removes). See the T2570 section docs for the web mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitEditDirection {
     /// Move the outgoing clip's end edge to the target time.
@@ -2676,6 +2690,41 @@ fn split_edit_pair_adjacent(clips: &[TimelineClip], outgoing: usize, incoming: u
     let (_, outgoing_end_sec) = edit_clip_span_sec(&clips[outgoing]);
     let (incoming_start_sec, _) = edit_clip_span_sec(&clips[incoming]);
     (incoming_start_sec - outgoing_end_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC
+}
+
+/// The [`SplitEditDirection`] for a plain-`E` extend of `selected` to
+/// `at_sec` (T3031 Hybrid-A): web `chooseNudgeEdge`
+/// (`split-edit-commands.ts:54-69,80` — the Extend Edit handler picks
+/// the edge nearest the playhead on the primary clip, ties to the
+/// right edge). Right edge → [`SplitEditDirection::J`] (the outgoing
+/// face), left edge → [`SplitEditDirection::L`] (the incoming face).
+/// This is deliberately the pure nearest-edge rule, **not**
+/// [`split_edit_right_edge_is_cut`]'s touching-edge-first `pickCutEdge`
+/// rule (that one still locates each member's cut pair inside
+/// [`split_edit_extend_to`] and [`split_edit_cut_offset`]).
+///
+/// `at_sec` is sanitized like the neighbouring ops (a negative finite
+/// value reads as `0.0`). Returns `None` for no/stale selection or a
+/// non-finite `at_sec` — the caller surfaces the corresponding
+/// [`split_edit_extend_to`] refusal string for that case.
+pub fn split_edit_extend_direction_for(
+    clips: &[TimelineClip],
+    selected: Option<usize>,
+    at_sec: f64,
+) -> Option<SplitEditDirection> {
+    if !at_sec.is_finite() {
+        return None;
+    }
+    let clip = clips.get(selected?)?;
+    let (start_sec, end_sec) = edit_clip_span_sec(clip);
+    let at_sec = at_sec.max(0.0);
+    // `chooseNudgeEdge`: left only when strictly nearer the start;
+    // equidistant lands on the right edge.
+    if (at_sec - start_sec).abs() >= (at_sec - end_sec).abs() {
+        Some(SplitEditDirection::J)
+    } else {
+        Some(SplitEditDirection::L)
+    }
 }
 
 /// Extend the selected cut to `at_sec` (T2570 split-edit extend; see the
@@ -2910,6 +2959,363 @@ pub fn split_edit_extend_to(
         SplitEditOutcome::NoOp
     } else {
         SplitEditOutcome::Extended { indices }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T3031 (Hybrid-A per ci-logs/T3022-altjl-decision.md §5.1): fixed-frame
+// J/L split-edit cuts on Alt+J/Alt+L
+// ---------------------------------------------------------------------------
+//
+// Web semantics (`makeSplitEdit` in `split-edit-commands.ts:124-146`,
+// planner `planSplitEdit` in `packages/core/src/editing/split-edit.ts:
+// 480-517`): the *audio* side's cut is placed a fixed frame count
+// (`frames`, default [`DEFAULT_SPLIT_EDIT_FRAMES`]) **before** (J-cut,
+// audio leads) or **after** (L-cut, audio trails) the reference (first
+// non-audio member's) cut edge, converted at the project frame rate and
+// never snapped to the frame grid. The offset is re-measured from the
+// reference edge on every press, so a repeat press at the target is a
+// no-op (idempotent) and J↔L switches re-measure instead of
+// accumulating. Linked video+audio is mandatory: the op refuses
+// verbatim (`"A split edit needs linked video and audio clips.
+// Separate the audio first."`) unless the selected clip's group holds
+// both an audio member and a non-audio reference. Parent rulings for
+// this slice: D1 — the linked-selection toggle is **not** consulted
+// (web parity; `makeSplitEdit` never reads it — group membership alone
+// defines the members); D2 — side-filtered `E` stays deferred (the
+// plain-`E` extend path is unfiltered, exactly like the pre-T3031
+// `Alt+J`/`Alt+L` extend); the gap rules below deliberately differ
+// from [`split_edit_extend_to`]'s retained D3 fabrication: a cut that
+// would cross a gap instead **clamps at the gap wall** (web
+// `resolveMove` gap walls), never fabricates a cut in the neighbour.
+//
+// Native limitations carried over from the T2570 docs: a `TimelineClip`
+// has no source in/out points or fps, so there is no source-handle
+// clamp (the typed write-back re-derives source-out per T2806) and
+// speed-ramped/frozen clips are not refused (the mirror has no
+// ramp/freeze fields; ignored in v1 exactly like the extend op).
+// Minimum length reuses [`ripple_trim_min_duration_sec`]; slice length
+// and clip labels are preserved (web `moveEdge` identity).
+
+/// Default J/L-cut length in frames (web
+/// `packages/core/src/editing/split-edit.ts:34`).
+pub const DEFAULT_SPLIT_EDIT_FRAMES: u32 = 12;
+
+/// Smallest J/L-cut length in frames (web store clamp `1..=300`,
+/// `editor-workspace-store.ts:167-169`).
+pub const MIN_SPLIT_EDIT_FRAMES: u32 = 1;
+
+/// Largest J/L-cut length in frames (web store clamp `1..=300`).
+pub const MAX_SPLIT_EDIT_FRAMES: u32 = 300;
+
+/// Which fixed-frame split-edit cut [`split_edit_cut_offset`] makes
+/// (T3031): `J` places the audio cut `frames` **before** the reference
+/// cut (audio leads), `L` places it `frames` **after** (audio trails).
+/// Deliberately not [`SplitEditDirection`] — that enum names an extend
+/// face (outgoing/incoming); this one names which side leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitEditCutKind {
+    /// Audio leads: target is the reference edge minus the offset.
+    J,
+    /// Audio trails: target is the reference edge plus the offset.
+    L,
+}
+
+/// Outcome of [`split_edit_cut_offset`] (T3031): the audio (plus any
+/// rolled same-track neighbour) indices that moved, an atomic
+/// web-verbatim refusal, or a genuine no-op (every audio edge already
+/// sits at the target within tolerance, or clamped back onto its
+/// current face by the gap wall / minimum-length floor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitEditCutOutcome {
+    /// The cut landed: final slice indices of every clip whose facing
+    /// edge changed (audio members and, where rolled, their adjacent
+    /// same-track neighbours), sorted ascending and de-duplicated.
+    /// Slice length never changes.
+    Cut {
+        /// Final slice indices of the clips that moved.
+        indices: Vec<usize>,
+    },
+    /// Nothing was mutated: no selection, stale selection, no linked
+    /// video+audio pair, or a clip that would move sits on a locked
+    /// track. The message is the web planner's/commands' verbatim
+    /// refusal for the corresponding case.
+    Refused(String),
+    /// Nothing was mutated because every audio member's cut already
+    /// sits at the (clamped) target within
+    /// [`TOUCHING_AT_TIME_EPS_SEC`].
+    NoOp,
+}
+
+/// One audio track's planned J/L-cut move (T3031, private): the cut
+/// pair on that track (`SplitEditDirection`-style outgoing/incoming),
+/// whether an adjacent neighbour rolls with the audio face, and the
+/// clamped target time the audio face lands on.
+struct SplitEditCutPlan {
+    outgoing: Option<usize>,
+    incoming: Option<usize>,
+    roll_neighbour: bool,
+    target_sec: f64,
+}
+
+/// Make a fixed-frame J/L split-edit cut (T3031 Hybrid-A; see the
+/// T3031 section docs for the full web mapping): move each linked
+/// **audio** member's cut edge to the reference (first non-audio
+/// member's) same-named edge time ± `frames / frame_rate` seconds
+/// (`J` −, `L` +), exactly, with no frame snapping. The reference side
+/// never moves.
+///
+/// `selected` is the positional selection used by `timeline.rs` (an
+/// index into `clips`). Members are the selected clip's whole
+/// [`group_clip_indices`] group **regardless of any linked-selection
+/// toggle** (D1, web parity), or just the selected clip when
+/// ungrouped. `audio_tracks` is the caller-derived set of track
+/// indices that are audio (`TimelineClip.track` row indices; the app
+/// derives it from the typed project with a `clip_media` fallback —
+/// see `app.rs`). `playhead_sec` is the edge-selection fallback only
+/// (touching edge wins, else nearest, ties right — the same-named edge
+/// then applies to reference and moving members alike); it is never
+/// the target. A non-finite or `<= 0` `frame_rate` falls back to
+/// `30.0` (web `frameRateOf`), and a negative/non-finite
+/// `playhead_sec` sanitizes to `0.0` like the neighbouring ops.
+/// `frames` is taken as given (the app clamps it to
+/// `1..=300` — [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]).
+///
+/// Geometry per audio member: an adjacent same-track neighbour rolls
+/// its facing edge with the audio edge; across a gap only the audio
+/// face moves, clamped at the gap wall (the next/prev same-track
+/// start/end, or `0.0`) — no fabrication. Targets are also clamped by
+/// both pieces' minimum-duration floors. All plans are computed and
+/// lock-validated before any mutation: a moving or rolled clip on a
+/// `locked_tracks` track refuses the whole op atomically with
+/// `"Unlock the affected tracks before editing."`.
+///
+/// Returns [`SplitEditCutOutcome::Cut`] with the moved indices,
+/// [`SplitEditCutOutcome::NoOp`] when every audio edge already sits at
+/// the target (the idempotency mechanism), or
+/// [`SplitEditCutOutcome::Refused`] for no selection (`"Select a clip
+/// at the cut first."`), a stale selection (`"This timeline item is
+/// no longer available."`), a missing linked partner (`"A split edit
+/// needs linked video and audio clips. Separate the audio first."`),
+/// or a locked track — the web verbatim strings for each case.
+pub fn split_edit_cut_offset(
+    clips: &mut Vec<TimelineClip>,
+    selected: Option<usize>,
+    playhead_sec: f32,
+    kind: SplitEditCutKind,
+    frames: u32,
+    frame_rate: f64,
+    audio_tracks: &[usize],
+    locked_tracks: &[usize],
+) -> SplitEditCutOutcome {
+    let Some(selected_index) = selected else {
+        return SplitEditCutOutcome::Refused("Select a clip at the cut first.".to_owned());
+    };
+    let Some(anchor) = clips.get(selected_index) else {
+        return SplitEditCutOutcome::Refused(
+            "This timeline item is no longer available.".to_owned(),
+        );
+    };
+    // D1 (web parity): group membership alone defines the members —
+    // the linked-selection toggle is never consulted here.
+    let members: Vec<usize> = match anchor
+        .group_id
+        .as_deref()
+        .filter(|group_id| !group_id.is_empty())
+    {
+        Some(group_id) => group_clip_indices(clips, group_id),
+        None => vec![selected_index],
+    };
+    let moving: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&index| audio_tracks.contains(&clips[index].track))
+        .collect();
+    let reference = members
+        .iter()
+        .copied()
+        .find(|&index| !audio_tracks.contains(&clips[index].track));
+    let (moving, reference) = match (moving.is_empty(), reference) {
+        (false, Some(reference)) => (moving, reference),
+        _ => {
+            return SplitEditCutOutcome::Refused(
+                "A split edit needs linked video and audio clips. Separate the audio first."
+                    .to_owned(),
+            )
+        }
+    };
+
+    // Edge (`pickCutEdge` on the selected member; the same-named edge
+    // applies to the reference and every moving member) and target
+    // (reference edge ± fixed frame offset, exact).
+    let playhead_sec = sanitize_non_negative(playhead_sec) as f64;
+    let right_edge = split_edit_right_edge_is_cut(clips, selected_index, playhead_sec);
+    let (reference_start_sec, reference_end_sec) = edit_clip_span_sec(&clips[reference]);
+    let reference_edge_sec = if right_edge {
+        reference_end_sec
+    } else {
+        reference_start_sec
+    };
+    let frame_rate = if frame_rate.is_finite() && frame_rate > 0.0 {
+        frame_rate
+    } else {
+        30.0
+    };
+    let offset_sec = f64::from(frames) / frame_rate;
+    let desired_target_sec = match kind {
+        SplitEditCutKind::J => reference_edge_sec - offset_sec,
+        SplitEditCutKind::L => reference_edge_sec + offset_sec,
+    };
+
+    // Plan every audio member against the entry geometry first: no
+    // clip is mutated until all plans exist and the lock check passes.
+    let mut plans: Vec<SplitEditCutPlan> = Vec::new();
+    for &audio in &moving {
+        let (audio_start_sec, audio_end_sec) = edit_clip_span_sec(&clips[audio]);
+        let (outgoing, incoming, face_sec, lower_bound_sec, upper_bound_sec, roll_neighbour) =
+            if right_edge {
+                let incoming = split_edit_next_same_track(clips, audio);
+                let roll_neighbour = incoming
+                    .is_some_and(|index| split_edit_pair_adjacent(clips, audio, index));
+                let lower_bound_sec = audio_start_sec
+                    + ripple_trim_min_duration_sec(audio_end_sec - audio_start_sec);
+                let upper_bound_sec = match incoming {
+                    // Adjacent: the rolled neighbour's minimum-duration
+                    // floor bounds the shared cut.
+                    Some(index) if roll_neighbour => {
+                        let (start_sec, end_sec) = edit_clip_span_sec(&clips[index]);
+                        end_sec - ripple_trim_min_duration_sec(end_sec - start_sec)
+                    }
+                    // Gap: the wall is the neighbour's start — clamp
+                    // there, never fabricate a cut across the gap.
+                    Some(index) => edit_clip_span_sec(&clips[index]).0,
+                    None => f64::INFINITY,
+                };
+                (
+                    Some(audio),
+                    incoming,
+                    audio_end_sec,
+                    lower_bound_sec,
+                    upper_bound_sec,
+                    roll_neighbour,
+                )
+            } else {
+                let outgoing = split_edit_prev_same_track(clips, audio);
+                let roll_neighbour = outgoing
+                    .is_some_and(|index| split_edit_pair_adjacent(clips, index, audio));
+                let upper_bound_sec = audio_end_sec
+                    - ripple_trim_min_duration_sec(audio_end_sec - audio_start_sec);
+                let lower_bound_sec = match outgoing {
+                    Some(index) if roll_neighbour => {
+                        let (start_sec, end_sec) = edit_clip_span_sec(&clips[index]);
+                        start_sec + ripple_trim_min_duration_sec(end_sec - start_sec)
+                    }
+                    // Gap: the wall is the neighbour's end; with no
+                    // neighbour the timeline start bounds the face.
+                    Some(index) => edit_clip_span_sec(&clips[index]).1,
+                    None => 0.0,
+                };
+                (
+                    outgoing,
+                    Some(audio),
+                    audio_start_sec,
+                    lower_bound_sec,
+                    upper_bound_sec,
+                    roll_neighbour,
+                )
+            };
+        if lower_bound_sec > upper_bound_sec {
+            continue;
+        }
+        let target_sec = desired_target_sec.clamp(lower_bound_sec, upper_bound_sec);
+        // Idempotency: an audio edge already at the (clamped) target
+        // contributes nothing; every member skipped is a NoOp.
+        if (target_sec - face_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC {
+            continue;
+        }
+        // Two audio members can address the same track pair; plan once.
+        if plans
+            .iter()
+            .any(|plan| plan.outgoing == outgoing && plan.incoming == incoming)
+        {
+            continue;
+        }
+        plans.push(SplitEditCutPlan {
+            outgoing,
+            incoming,
+            roll_neighbour,
+            target_sec,
+        });
+    }
+    if plans.is_empty() {
+        return SplitEditCutOutcome::NoOp;
+    }
+
+    // Atomic lock gate before any mutation: every clip a face move
+    // would touch — the moving audio face and any rolled neighbour
+    // (same track as its pair, checked here by index regardless) —
+    // must sit on an unlocked track.
+    for plan in &plans {
+        for index in [plan.outgoing, plan.incoming].into_iter().flatten() {
+            if locked_tracks.contains(&clips[index].track) {
+                return SplitEditCutOutcome::Refused(
+                    "Unlock the affected tracks before editing.".to_owned(),
+                );
+            }
+        }
+    }
+
+    // Apply. The cut never inserts or removes a clip, so the planned
+    // indices stay valid across plans and the slice length is
+    // preserved; only the moving audio face and any rolled neighbour
+    // facing edge change.
+    let mut indices: Vec<usize> = Vec::new();
+    for plan in &plans {
+        let target_sec = plan.target_sec;
+        if right_edge {
+            // The audio member is the outgoing clip; its end lands on
+            // the target and an adjacent incoming neighbour rolls.
+            if let Some(outgoing) = plan.outgoing {
+                let (outgoing_start_sec, _) = edit_clip_span_sec(&clips[outgoing]);
+                if plan.roll_neighbour {
+                    if let Some(incoming) = plan.incoming {
+                        let (_, incoming_end_sec) = edit_clip_span_sec(&clips[incoming]);
+                        clips[incoming].start_sec = clamp_non_negative_to_f32(target_sec);
+                        clips[incoming].duration_sec =
+                            clamp_non_negative_to_f32(incoming_end_sec - target_sec);
+                        indices.push(incoming);
+                    }
+                }
+                clips[outgoing].duration_sec =
+                    clamp_non_negative_to_f32(target_sec - outgoing_start_sec);
+                indices.push(outgoing);
+            }
+        } else {
+            // The audio member is the incoming clip; its start lands
+            // on the target and an adjacent outgoing neighbour rolls.
+            if let Some(incoming) = plan.incoming {
+                let (_, incoming_end_sec) = edit_clip_span_sec(&clips[incoming]);
+                if plan.roll_neighbour {
+                    if let Some(outgoing) = plan.outgoing {
+                        let (outgoing_start_sec, _) = edit_clip_span_sec(&clips[outgoing]);
+                        clips[outgoing].duration_sec =
+                            clamp_non_negative_to_f32(target_sec - outgoing_start_sec);
+                        indices.push(outgoing);
+                    }
+                }
+                clips[incoming].start_sec = clamp_non_negative_to_f32(target_sec);
+                clips[incoming].duration_sec =
+                    clamp_non_negative_to_f32(incoming_end_sec - target_sec);
+                indices.push(incoming);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() {
+        SplitEditCutOutcome::NoOp
+    } else {
+        SplitEditCutOutcome::Cut { indices }
     }
 }
 
@@ -6668,5 +7074,411 @@ mod tests {
         approx(clips[1].start_sec, 6.0);
         approx(clips[1].duration_sec, 2.0);
         assert_eq!(clips[1].label, "b");
+    }
+
+    // --- T3031: fixed-frame J/L split-edit cuts (Hybrid-A) -------------------
+
+    fn split_edit_cut_av_fixture() -> Vec<TimelineClip> {
+        // Linked outgoing A/V pair (tracks 0/1, group av-1) ahead of the
+        // next pair at the 4s cut.
+        vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio-b"),
+        ]
+    }
+
+    #[test]
+    fn split_edit_cut_l_moves_only_audio_twelve_frames_and_is_idempotent() {
+        assert_eq!(DEFAULT_SPLIT_EDIT_FRAMES, 12);
+        assert_eq!(MIN_SPLIT_EDIT_FRAMES, 1);
+        assert_eq!(MAX_SPLIT_EDIT_FRAMES, 300);
+        // L-cut @30fps: audio trails the 4s reference cut by 12f (0.4s)
+        // to 4.4s; only the audio track moves (its adjacent neighbour
+        // rolls), the video clips are verbatim. Playhead at 0 proves
+        // the touching right edge wins even with the playhead far away.
+        let mut clips = split_edit_cut_av_fixture();
+        let video_a = clips[0].clone();
+        let video_b = clips[2].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::L,
+            12,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1, 3] });
+        assert_eq!(clips.len(), 4, "slice length preserved");
+        assert_eq!(clips[0], video_a, "reference never moves");
+        assert_eq!(clips[2], video_b, "video neighbour never moves");
+        approx(clips[1].start_sec, 0.0);
+        approx(clips[1].duration_sec, 4.4);
+        approx(clips[3].start_sec, 4.4);
+        approx(clips[3].duration_sec, 3.6);
+        assert_eq!(clips[1].label, "audio-a");
+        assert_eq!(clips[3].label, "audio-b");
+
+        // Idempotent: the offset re-measures from the reference edge,
+        // so a repeat press at the target is a NoOp, verbatim clips.
+        let after_cut = clips.clone();
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(0), 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::NoOp
+        );
+        assert_eq!(clips, after_cut);
+
+        // Switching to J re-measures from the reference (4.0 - 0.4),
+        // never accumulates from the L position (would land on 4.0).
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(0), 0.0, SplitEditCutKind::J, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::Cut { indices: vec![1, 3] }
+        );
+        approx(clips[1].duration_sec, 3.6);
+        approx(clips[3].start_sec, 3.6);
+        approx(clips[3].duration_sec, 4.4);
+        let after_j = clips.clone();
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(0), 0.0, SplitEditCutKind::J, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::NoOp
+        );
+        assert_eq!(clips, after_j);
+    }
+
+    #[test]
+    fn split_edit_cut_j_from_audio_selection_and_incoming_side() {
+        // Selected from the audio side: the same outgoing cut moves.
+        // J-cut: audio leads the next clip's head — the audio cut sits
+        // 12f before the 4s reference cut, at 3.6s.
+        let mut clips = split_edit_cut_av_fixture();
+        let video_a = clips[0].clone();
+        let video_b = clips[2].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(1),
+            1.0,
+            SplitEditCutKind::J,
+            12,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1, 3] });
+        assert_eq!(clips[0], video_a);
+        assert_eq!(clips[2], video_b);
+        approx(clips[1].duration_sec, 3.6);
+        approx(clips[3].start_sec, 3.6);
+        approx(clips[3].duration_sec, 4.4);
+
+        // Incoming side: the linked pair is the *next* clips (group
+        // av-2 at 4..8 on both tracks); the touching left edge is the
+        // cut edge, so J targets reference start 4.0 - 0.4 = 3.6 and
+        // the previous audio clip rolls back with it.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "video-a"),
+            labelled_clip(1, 0.0, 4.0, "audio-a"),
+            labelled_grouped(0, 4.0, 4.0, "video-b", "av-2"),
+            labelled_grouped(1, 4.0, 4.0, "audio-b", "av-2"),
+        ];
+        let video_a = clips[0].clone();
+        let video_b = clips[2].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(2),
+            7.0,
+            SplitEditCutKind::J,
+            12,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1, 3] });
+        assert_eq!(clips[0], video_a, "reference side never moves");
+        assert_eq!(clips[2], video_b);
+        approx(clips[1].duration_sec, 3.6);
+        approx(clips[3].start_sec, 3.6);
+        approx(clips[3].duration_sec, 4.4);
+    }
+
+    #[test]
+    fn split_edit_cut_refusals_linked_mandatory_and_atomic_locks() {
+        let mut clips = split_edit_cut_av_fixture();
+        let before = clips.clone();
+        // No selection / stale selection: web-verbatim, untouched.
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, None, 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::Refused("Select a clip at the cut first.".to_owned())
+        );
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(9), 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::Refused("This timeline item is no longer available.".to_owned())
+        );
+        // Ungrouped selection (video-b): no linked audio partner.
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(2), 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::Refused(
+                "A split edit needs linked video and audio clips. Separate the audio first."
+                    .to_owned()
+            )
+        );
+        assert_eq!(clips, before);
+
+        // Audio-only group: moving members exist but no reference.
+        let mut audio_only = vec![labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1")];
+        assert_eq!(
+            split_edit_cut_offset(&mut audio_only, Some(0), 0.0, SplitEditCutKind::J, 12, 30.0, &[1], &[]),
+            SplitEditCutOutcome::Refused(
+                "A split edit needs linked video and audio clips. Separate the audio first."
+                    .to_owned()
+            )
+        );
+
+        // Locked audio track: atomic refusal, clips verbatim.
+        let mut clips = split_edit_cut_av_fixture();
+        let before = clips.clone();
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(0), 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[1]),
+            SplitEditCutOutcome::Refused("Unlock the affected tracks before editing.".to_owned())
+        );
+        assert_eq!(clips, before, "locked refusal mutates nothing");
+        // A locked *reference* (video) track does not refuse: the
+        // reference never moves, so nothing writes to that track.
+        assert_eq!(
+            split_edit_cut_offset(&mut clips, Some(0), 0.0, SplitEditCutKind::L, 12, 30.0, &[1], &[0]),
+            SplitEditCutOutcome::Cut { indices: vec![1, 3] }
+        );
+        approx(clips[1].duration_sec, 4.4);
+    }
+
+    #[test]
+    fn split_edit_cut_gap_clamps_at_wall_without_fabricating() {
+        // Right edge across a gap: audio-a 0..4, gap, audio-b 6..10.
+        // A 90f L-cut would target 7.0 — inside audio-b — but the cut
+        // clamps at the gap wall (audio-b's start, 6.0); the neighbour
+        // is never split or trimmed (no D3-style fabrication here).
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 6.0, 4.0, "audio-b"),
+        ];
+        let audio_b = clips[3].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::L,
+            90,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1] });
+        assert_eq!(clips.len(), 4);
+        approx(clips[1].duration_sec, 6.0);
+        assert_eq!(clips[3], audio_b, "gap neighbour untouched");
+
+        // Within the gap the single face extends freely to the target
+        // and the neighbour still does not move.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 6.0, 4.0, "audio-b"),
+        ];
+        let audio_b = clips[3].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::L,
+            12,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1] });
+        approx(clips[1].duration_sec, 4.4);
+        assert_eq!(clips[3], audio_b);
+
+        // Left edge across a gap (mirror): audio-a 0..2, gap,
+        // audio-b 6..10 grouped with video-b 4..8. A 90f J-cut would
+        // target 1.0; it clamps at the wall (audio-a's end, 2.0).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "video-a"),
+            labelled_clip(1, 0.0, 2.0, "audio-a"),
+            labelled_grouped(0, 4.0, 4.0, "video-b", "av-2"),
+            labelled_grouped(1, 6.0, 4.0, "audio-b", "av-2"),
+        ];
+        let audio_a = clips[1].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(2),
+            7.0,
+            SplitEditCutKind::J,
+            90,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![3] });
+        approx(clips[3].start_sec, 2.0);
+        approx(clips[3].duration_sec, 8.0);
+        assert_eq!(clips[1], audio_a, "gap neighbour untouched");
+    }
+
+    #[test]
+    fn split_edit_cut_min_duration_floor_off_grid_and_fps_fallback() {
+        // Minimum-length floor: the audio member is only 0.2s long
+        // (3.8..4.0); a J-cut target of 3.6 would invert it, so the
+        // face clamps to start + floor (0.1s) and the neighbour rolls
+        // to the same clamped cut.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 3.8, 0.2, "audio-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio-b"),
+        ];
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::J,
+            12,
+            30.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1, 3] });
+        approx(clips[1].duration_sec, 0.1);
+        approx(clips[3].start_sec, 3.9);
+        approx(clips[3].duration_sec, 4.1);
+
+        // Off-grid exactness: 12f @25fps is 0.48s — the audio cut
+        // lands exactly there, never snapped to a frame boundary of
+        // the source clips.
+        let mut clips = split_edit_cut_av_fixture();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::L,
+            12,
+            25.0,
+            &[1],
+            &[],
+        );
+        assert_eq!(outcome, SplitEditCutOutcome::Cut { indices: vec![1, 3] });
+        approx(clips[1].duration_sec, 4.48);
+        approx(clips[3].start_sec, 4.48);
+
+        // Frame-rate fallback: non-finite / non-positive rates read as
+        // 30fps (web `frameRateOf`), giving the same 0.4s offset.
+        for bad_rate in [0.0, -30.0, f64::NAN, f64::INFINITY] {
+            let mut clips = split_edit_cut_av_fixture();
+            let outcome = split_edit_cut_offset(
+                &mut clips,
+                Some(0),
+                0.0,
+                SplitEditCutKind::L,
+                12,
+                bad_rate,
+                &[1],
+                &[],
+            );
+            assert_eq!(
+                outcome,
+                SplitEditCutOutcome::Cut { indices: vec![1, 3] },
+                "rate {bad_rate}"
+            );
+            approx(clips[1].duration_sec, 4.4);
+        }
+    }
+
+    #[test]
+    fn split_edit_cut_multiple_audio_members_all_move_reference_never_moves() {
+        // Two audio tracks (1 and 2) grouped with the video reference:
+        // every audio member's same-named edge moves to the target and
+        // every adjacent audio neighbour rolls; the reference pair is
+        // carried verbatim.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 4.0, "video-a", "av-1"),
+            labelled_grouped(1, 0.0, 4.0, "audio1-a", "av-1"),
+            labelled_grouped(2, 0.0, 4.0, "audio2-a", "av-1"),
+            labelled_clip(0, 4.0, 4.0, "video-b"),
+            labelled_clip(1, 4.0, 4.0, "audio1-b"),
+            labelled_clip(2, 4.0, 4.0, "audio2-b"),
+        ];
+        let video_a = clips[0].clone();
+        let video_b = clips[3].clone();
+        let outcome = split_edit_cut_offset(
+            &mut clips,
+            Some(0),
+            0.0,
+            SplitEditCutKind::L,
+            12,
+            30.0,
+            &[1, 2],
+            &[],
+        );
+        assert_eq!(
+            outcome,
+            SplitEditCutOutcome::Cut { indices: vec![1, 2, 4, 5] }
+        );
+        assert_eq!(clips[0], video_a, "reference never moves");
+        assert_eq!(clips[3], video_b, "reference neighbour never moves");
+        for index in [1usize, 2] {
+            approx(clips[index].duration_sec, 4.4);
+        }
+        for index in [4usize, 5] {
+            approx(clips[index].start_sec, 4.4);
+            approx(clips[index].duration_sec, 3.6);
+        }
+    }
+
+    #[test]
+    fn split_edit_extend_direction_for_uses_nearest_edge_ties_right() {
+        // T3031: web `chooseNudgeEdge` on the selected clip — the edge
+        // nearest the playhead wins, ties to the right edge. No
+        // touching-edge preference here (that is `pickCutEdge`, used
+        // inside the ops themselves).
+        let clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+        ];
+        // Playhead in the second clip: right (outgoing/J) — including
+        // the equidistant tie on b at 6.0.
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(1), 6.0),
+            Some(SplitEditDirection::J)
+        );
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(0), 6.0),
+            Some(SplitEditDirection::J)
+        );
+        // Playhead nearer b's start: left (incoming/L).
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(1), 2.0),
+            Some(SplitEditDirection::L)
+        );
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(0), 0.0),
+            Some(SplitEditDirection::L)
+        );
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(0), 2.0),
+            Some(SplitEditDirection::J),
+            "equidistant on a ties to the right edge"
+        );
+        // No/stale selection and non-finite targets have no direction.
+        assert_eq!(split_edit_extend_direction_for(&clips, None, 6.0), None);
+        assert_eq!(split_edit_extend_direction_for(&clips, Some(9), 6.0), None);
+        assert_eq!(
+            split_edit_extend_direction_for(&clips, Some(0), f64::NAN),
+            None
+        );
     }
 }

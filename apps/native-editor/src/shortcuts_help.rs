@@ -62,13 +62,26 @@
 //!   (T2939) Fit/Import chords, so
 //!   e.g. `Ctrl+Shift+N` does nothing and there is no
 //!   `Ctrl`/`Cmd+Shift+V` paste-insert chord.
-//! - The split-edit chords in `app::NativeEditorApp::poll_split_edit_key`
-//!   (classified by `app::split_edit_direction_for_chord`; exact `Alt`
+//! - The split-edit chords in `app::NativeEditorApp::poll_split_edit_cut_key`
+//!   (classified by `app::split_edit_cut_kind_for_chord`; exact `Alt`
 //!   only — no `Ctrl`/`Cmd`/`Shift`, editor screen, ignored while a
-//!   text field has focus): `Alt+J` extends the outgoing edit to the
-//!   playhead and `Alt+L` the incoming edit (T2573, over
-//!   `timeline_ops::split_edit_extend_to`). Plain `J`/`L` above stay
-//!   transport shuttle, and `Ctrl/Cmd+J` above stays ToggleCollab.
+//!   text field has focus): `Alt+J` makes the audio cut lead the
+//!   reference (video) cut and `Alt+L` makes it trail, both by the
+//!   session frame count from the reference cut — 12 frames by
+//!   default (`timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES`, clamped
+//!   `1..=300` at apply time), never from the playhead, which only
+//!   picks the edge when no same-track neighbour touches it
+//!   (`timeline_ops::split_edit_cut_offset`). Plain `E` (exact plain
+//!   modifiers only, classified by `app::extend_edit_for_chord` and
+//!   polled by `app::poll_extend_edit_key`, same editor/text-focus
+//!   gates) extends the selected edit's nearest edge to the
+//!   playhead (the T2573 extend core over
+//!   `timeline_ops::split_edit_extend_to`, re-chorded here in
+//!   T3031 Hybrid-A). Plain `J`/`L` above stay transport shuttle,
+//!   and `Ctrl/Cmd+J` above stays ToggleCollab. Plain `E` is
+//!   disjoint from the `Ctrl/Cmd+E` Export chord above by modifier,
+//!   and `Shift+E`/`Alt+E` (web's side-filtered extends) deliberately
+//!   do not classify in v1 (D2) — neither has a row below.
 //! - The multicam angle chords in `app::poll_multicam_angle_key`
 //!   (classified by `app::multicam_angle_index_for_key`; plain `1`-`9`
 //!   only — no modifiers or OS repeats, editor screen with the
@@ -271,7 +284,10 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// `app::update`;
 /// the plain-`Escape` [`help_close_key_pressed`] classifier is not
 /// polled there, so the help close has no row of its own); the
-/// `Alt+J`/`Alt+L` rows mirror `app::poll_split_edit_key` (T2573),
+/// `Alt+J`/`Alt+L` fixed-frame J/L-cut rows mirror
+/// `app::poll_split_edit_cut_key` (T3031) and the plain `E` extend
+/// row immediately after them mirrors `app::poll_extend_edit_key`
+/// (T3031, the T2573 extend core re-chorded from `Alt+J`/`Alt+L`),
 /// the plain `1`-`9` rows mirror `app::poll_multicam_angle_key`
 /// (T2456, Multicam tab only), the `I`/`O` loop-mark, the T2957
 /// exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out and
@@ -313,8 +329,9 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("J", "Shuttle reverse"),
     ("K", "Shuttle stop"),
     ("L", "Shuttle forward"),
-    ("Alt+J", "Extend outgoing edit to playhead"),
-    ("Alt+L", "Extend incoming edit to playhead"),
+    ("Alt+J", "J-cut (audio leads)"),
+    ("Alt+L", "L-cut (audio trails)"),
+    ("E", "Extend edit to playhead"),
     ("Shift+L", "Toggle loop"),
     ("I", "Mark loop in point at playhead (editor only)"),
     ("O", "Mark loop out point at playhead (editor only)"),
@@ -1090,7 +1107,7 @@ fn render_shortcuts_help_inner(
                 "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, B and N do not).",
             ));
             ui.label(t(
-                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip, Alt+[ / Alt+] (+Shift) expand the loop trim in transport and Alt+J / Alt+L (exact Alt only) extend the selected edit to the playhead in the editor, Shift+I / Shift+O (exact Shift only) go to the loop in/out point and Alt+X (exact Alt only) clears the loop range in the editor, Shift+K (exact Shift only) adds an edit at the playhead on targeted tracks and Ctrl/Cmd+Shift+K on every unlocked track in the editor, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
+                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip, Alt+[ / Alt+] (+Shift) expand the loop trim in transport and Alt+J / Alt+L (exact Alt only) make the fixed-frame J-cut / L-cut in the editor (the audio cut leads / trails the reference cut by the session frame count, 12 frames by default) while plain E (exact plain only) extends the selected edit to the playhead in the editor, Shift+I / Shift+O (exact Shift only) go to the loop in/out point and Alt+X (exact Alt only) clears the loop range in the editor, Shift+K (exact Shift only) adds an edit at the playhead on targeted tracks and Ctrl/Cmd+Shift+K on every unlocked track in the editor, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
             ));
             ui.label(t(
                 "Shortcuts are ignored while a text field has keyboard focus.",
@@ -1140,7 +1157,10 @@ mod tests {
         // in/out, `Alt+X` clears the loop range, editor only) in
         // the loop cluster + the 2 T2952 add-edit rows (`Shift+K`
         // targeted tracks, `Ctrl/Cmd+Shift+K` every unlocked track,
-        // editor only) after the marker jumps) + 2 split-edit (Alt+J/Alt+L, T2573) + 12
+        // editor only) after the marker jumps) + 3 split-edit (the
+        // 2 fixed-frame J/L-cuts Alt+J/Alt+L + the plain-`E` extend
+        // immediately after them, T3031 Hybrid-A re-chording the
+        // T2573 Alt+J/Alt+L extend) + 12
         // timeline-block (4 editing + 2 plain Alt-arrow nudges + 2
         // T3028 Alt+Shift five-frame seeks — pre-existing rows
         // reworded in place, count unchanged — + `[`/`]`
@@ -1158,7 +1178,7 @@ mod tests {
         // Backspace keyframes). The T2902 plain arrows add no rows:
         // they share the Up/Down rows (the T2948 Shift+arrows are
         // distinct chords with their own rows).
-        assert_eq!(SHORTCUTS.len(), 74);
+        assert_eq!(SHORTCUTS.len(), 75);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1189,10 +1209,15 @@ mod tests {
         assert_eq!(action_for("J"), "Shuttle reverse");
         assert_eq!(action_for("K"), "Shuttle stop");
         assert_eq!(action_for("L"), "Shuttle forward");
-        // T2573: the exact-Alt forms are the split-edit chords, not
-        // shuttle (plain J/L above keep the shuttle actions).
-        assert_eq!(action_for("Alt+J"), "Extend outgoing edit to playhead");
-        assert_eq!(action_for("Alt+L"), "Extend incoming edit to playhead");
+        // T2573/T3031: the exact-Alt forms are the fixed-frame
+        // split-edit J/L-cuts (audio leads / trails the reference
+        // cut by the session frame count, 12 frames by default),
+        // not shuttle and no longer extends; plain J/L above keep
+        // the shuttle actions. Plain `E` (exact plain only) carries
+        // the extend-to-playhead behaviour re-chorded here (T3031).
+        assert_eq!(action_for("Alt+J"), "J-cut (audio leads)");
+        assert_eq!(action_for("Alt+L"), "L-cut (audio trails)");
+        assert_eq!(action_for("E"), "Extend edit to playhead");
     }
 
     #[test]
@@ -1250,11 +1275,26 @@ mod tests {
         for key in ["Delete", "Shift+Delete", "Ctrl/Cmd+D", "Ctrl/Cmd+B"] {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
         }
-        // app.rs split-edit poll (T2573, `split_edit_direction_for_chord`:
-        // exact Alt only): Alt+J extends the outgoing edit, Alt+L the
-        // incoming edit; plain J/L above stay shuttle.
-        for key in ["Alt+J", "Alt+L"] {
+        // app.rs split-edit polls (T3031 Hybrid-A:
+        // `split_edit_cut_kind_for_chord` exact Alt only for the
+        // cuts, `extend_edit_for_chord` exact plain only for `E`):
+        // Alt+J makes the audio cut lead the reference cut and
+        // Alt+L makes it trail, both by the session frame count
+        // (12 frames by default) measured from the reference cut;
+        // plain `E` extends the selected edit's nearest edge to
+        // the playhead. Plain J/L above stay shuttle, and plain
+        // `E` is modifier-distinct from the `Ctrl/Cmd+E` Export
+        // chord below. `Shift+E`/`Alt+E` (web's side-filtered
+        // extends) deliberately do not classify in v1 (D2) and
+        // must have no rows.
+        for key in ["Alt+J", "Alt+L", "E"] {
             assert!(has_key(key), "missing split-edit shortcut {key:?}");
+        }
+        for key in ["Shift+E", "Alt+E"] {
+            assert!(
+                !has_key(key),
+                "deferred side-filtered extend chord {key:?} must have no row"
+            );
         }
         // timeline.rs widget key block (T900/T1044/T1067, T1240 audit):
         // plain Alt-arrow nudges; the Alt+Shift rows in this same
@@ -1615,9 +1655,10 @@ mod tests {
         // `Shift+I`/`Shift+O`/`Alt+X` go-to/clear-loop rows on
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the `Shift+K` targeted / `Ctrl/Cmd+Shift+K`
-        // all-unlocked add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // all-unlocked add-edit rows, for 74; T3031 then added
+        // the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -1737,9 +1778,10 @@ mod tests {
         // rows on the same poll, for 69; T2957 then added the
         // `Shift+I`/`Shift+O`/`Alt+X` go-to/clear-loop rows on
         // the same poll (catalogued T2960), for 72; T2952 then
-        // added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // added the 2 add-edit rows, for 74; T3031 then added
+        // the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -1828,9 +1870,10 @@ mod tests {
         // rows on the same poll, for 69; T2957 then added the
         // `Shift+I`/`Shift+O`/`Alt+X` go-to/clear-loop rows on
         // the same poll (catalogued T2960), for 72; T2952 then
-        // added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // added the 2 add-edit rows, for 74; T3031 then added
+        // the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -1914,9 +1957,10 @@ mod tests {
         // T2948 then added the `M`/`Shift+Up`/`Shift+Down` marker
         // rows, for 69; T2957 then added the `Shift+I`/`Shift+O`/
         // `Alt+X` go-to/clear-loop rows (catalogued T2960), for 72;
-        // T2952 then added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // T2952 then added the 2 add-edit rows, for 74; T3031
+        // then added the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2044,9 +2088,10 @@ mod tests {
         // 66 rows at T2939 + the 3 T2948 marker chords = 69;
         // T2957 then added the `Shift+I`/`Shift+O`/`Alt+X`
         // go-to/clear-loop rows (catalogued T2960), for 72;
-        // T2952 then added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // T2952 then added the 2 add-edit rows, for 74; T3031
+        // then added the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2184,9 +2229,10 @@ mod tests {
             "`Shift+I`/`Shift+O`/`Alt+X` must not duplicate any existing chord"
         );
         // 69 rows at T2948 + the 3 T2957 go-to/clear chords = 72;
-        // T2952 then added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // T2952 then added the 2 add-edit rows, for 74; T3031
+        // then added the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2320,9 +2366,10 @@ mod tests {
         );
         // 72 rows at T2957; T2967 rewords the pre-existing `[`/`]`
         // rows in place, so that change alone left the count at 72;
-        // T2952 then added the 2 add-edit rows, for 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // T2952 then added the 2 add-edit rows, for 74; T3031
+        // then added the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2476,9 +2523,11 @@ mod tests {
         // Recounted at edit time (T3028): the catalog already held
         // 74 rows (72 at T2957/T2967 + the 2 T2952 add-edit rows);
         // T3028 rewords the pre-existing Alt+Shift rows in place,
-        // so the count stays 74 — no rows added or removed.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // so that change alone left the count at 74; T3031 then
+        // added the plain `E` extend row (and re-chorded the
+        // Alt+J/Alt+L rows in place), for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2602,9 +2651,9 @@ mod tests {
         );
         // 72 rows at T2960/T2967 + the 2 T2952 add-edit chords
         // (after the marker jumps, before the Alt-bracket trim)
-        // = 74.
-        assert_eq!(SHORTCUTS.len(), 74);
-        assert_eq!(shortcut_count(), 74);
+        // = 74; T3031 then added the plain `E` extend row, for 75.
+        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(shortcut_count(), 75);
     }
 
     #[test]
@@ -2637,6 +2686,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing shortcut entry for {key:?}"))
         };
         assert!(index_of("Space") < index_of("Delete"), "transport before timeline");
+        assert!(
+            index_of("Alt+L") < index_of("E"),
+            "T3031 L-cut before plain-`E` extend"
+        );
+        assert!(
+            index_of("E") < index_of("Shift+L"),
+            "T3031 plain-`E` extend before loop toggle"
+        );
         assert!(
             index_of("Shift+L") < index_of("I"),
             "loop toggle before T2902 loop-in mark"
@@ -2814,10 +2871,12 @@ mod tests {
         // catalogued T2960) plus the 2 T2952 rows (`Shift+K`
         // targeted-tracks and `Ctrl/Cmd+Shift+K` every-unlocked-
         // track add-edit on their own poll, after the marker
-        // jumps), pinned exactly by the length asserts above.
+        // jumps) plus the 1 T3031 row (plain `E` extend, between
+        // the Alt+L cut and `Shift+L`), pinned exactly by the
+        // length asserts above.
         assert!(
             SHORTCUTS.len() > 72,
-            "T1240/T2190/T2273/T2904/T2902/T2915/T2939/T2948/T2957/T2952 additions must grow the list past 72"
+            "T1240/T2190/T2273/T2904/T2902/T2915/T2939/T2948/T2957/T2952/T3031 additions must grow the list past 72"
         );
     }
 
@@ -2990,7 +3049,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 74 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 75 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -3430,8 +3489,9 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 74 SHORTCUTS chord labels by hand
-        // (Space, J/K/L, Alt+J/Alt+L, Shift+L, the T2902 plain
+        // T1800: inspected all 75 SHORTCUTS chord labels by hand
+        // (Space, J/K/L, Alt+J/Alt+L, the T3031 plain `E` extend,
+        // Shift+L, the T2902 plain
         // `I`/`O` loop marks, the T2957 exact-Shift
         // `Shift+I`/`Shift+O` go-to marks and exact-Alt `Alt+X`
         // clear, the T2915 plain `Q`/`W` ripple trims,
@@ -3450,11 +3510,13 @@ mod tests {
         // Enter, Shift+Enter, Backspace): every label is distinct
         // even after trimming/lowercasing — near-misses such as
         // `L`/`Shift+L`, `K`/`Shift+K`/`Ctrl/Cmd+Shift+K`,
-        // `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I`,
+        // `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I`, `E`/`Ctrl/Cmd+E`,
         // `I`/`Shift+I`, `O`/`Shift+O`, `Ctrl/Cmd+X`/`Alt+X`,
         // `Up Arrow`/`Shift+Up Arrow` and
         // `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ in the chord
-        // itself — so the pinned conflict count is 0.
+        // itself — so the pinned conflict count is 0. (The deferred
+        // `Shift+E`/`Alt+E` side-filtered extends have no rows, so
+        // plain `E` collides with nothing.)
         let conflicts = find_shortcut_conflicts(SHORTCUTS);
         assert_eq!(
             conflicts.len(),
