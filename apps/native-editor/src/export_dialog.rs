@@ -701,6 +701,48 @@ pub fn sei_fps_ok(fps: f64) -> bool {
     )
 }
 
+/// Maximum characters kept in
+/// [`ExportDialogState::caption_track_label`] (T3072). Mirrors the
+/// captions panel's `MAX_CAPTION_TRACK_FILTER_LEN` (`64` in
+/// `captions.rs`) exactly -- trim first, then cap by `char` -- copied
+/// here rather than imported so this dialog mirrors the panel's
+/// sanitize rule without depending on captions-panel state.
+pub const CAPTION_TRACK_LABEL_MAX_CHARS: usize = 64;
+
+/// Sanitize a caption-track label (T3072): `None` stays `None`;
+/// `Some(raw)` is trimmed (Unicode whitespace) and capped at
+/// [`CAPTION_TRACK_LABEL_MAX_CHARS`] chars; an empty/whitespace-only
+/// result becomes `None` (all tracks). Interior characters are
+/// preserved verbatim. Mirrors `captions.rs`'s panel track-filter
+/// sanitize rule without importing captions state. Pure.
+fn sanitize_caption_track_label(label: Option<&str>) -> Option<String> {
+    let raw = label?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(
+            trimmed
+                .chars()
+                .take(CAPTION_TRACK_LABEL_MAX_CHARS)
+                .collect(),
+        )
+    }
+}
+
+/// Read-only display text for the caption track the burn-in/SEI
+/// toggles will use (T3072): sanitized via
+/// [`sanitize_caption_track_label`], so `None`/empty/whitespace yields
+/// exactly `"Caption track: All tracks"` and `Some(id)` yields
+/// `"Caption track: {id} (panel filter)"` with the trimmed/capped id
+/// verbatim. Pure.
+pub fn caption_track_display_label(label: Option<&str>) -> String {
+    match sanitize_caption_track_label(label) {
+        None => "Caption track: All tracks".to_string(),
+        Some(id) => format!("Caption track: {id} (panel filter)"),
+    }
+}
+
 /// Apply a resolution of `width`x`height` to `settings`, setting only
 /// [`ExportSettings::width`] and [`ExportSettings::height`].
 ///
@@ -1386,7 +1428,8 @@ pub enum PresetStatusKind {
 /// State for the export dialog window: the settings being edited, the
 /// caption burn-in toggle (persisted via `settings`, T2569), the
 /// CEA-608 SEI embed toggle (likewise persisted via `settings`,
-/// T2879) and the
+/// T2879), the caller-supplied caption-track label shown beside
+/// those toggles (T3072) and the
 /// dialog-only loudness-normalize toggle, the
 /// dialog-only export-range fields, the dialog-only HDR colour
 /// choices, caller-supplied source dimensions and named-preset UI
@@ -1461,6 +1504,36 @@ pub struct ExportDialogState {
     /// and spawns no filter, so there is no probe gate like
     /// burn-in's `subtitles` filter.
     pub sei_embed: bool,
+    /// Caption track the burn-in/SEI toggles will use, as shown by
+    /// the read-only label beside them in [`Self::ui`] (T3072):
+    /// `None` = all tracks, `Some(id)` = the captions panel's track
+    /// filter snapshot (rendered as `"{id} (panel filter)"`; see
+    /// [`caption_track_display_label`]).
+    ///
+    /// Caller-supplied display context (default `None`;
+    /// [`Self::new`] also starts `None`, and [`Self::reset`] clears
+    /// it back to `None` -- the app re-supplies it on the next open):
+    /// the app sets it at dialog open from the captions panel's
+    /// sanitized track filter via [`Self::set_caption_track_label`]
+    /// (app wiring is a follow-up, see that setter). Assign through
+    /// that setter rather than directly so the value is trimmed /
+    /// capped at [`CAPTION_TRACK_LABEL_MAX_CHARS`] (the captions
+    /// panel sanitize rule, mirrored locally); reads re-sanitize via
+    /// [`Self::sanitized_caption_track_label`] regardless.
+    ///
+    /// Dialog-state only, by design (the `loudnorm` /
+    /// [`Self::source_dimensions`] precedent): unlike the
+    /// `burn_in_captions`/`sei_embed` twins this is deliberately
+    /// *not* a field of [`ExportSettings`] (no such settings field
+    /// exists) and is *not* written by
+    /// [`Self::snapshot_settings_json`] (see
+    /// [`settings_to_json_value`]), so persisted settings/queue
+    /// snapshots are unchanged and
+    /// [`Self::restore_settings_json`] leaves it untouched. The
+    /// burn-in/SEI derivation itself (which cues each track filter
+    /// keeps) already lives app-side; this field only makes the
+    /// chosen track visible in the dialog.
+    pub caption_track_label: Option<String>,
     /// Loudness-normalize toggle edited by the window's
     /// "Loudness normalize" checkbox (default `false`;
     /// [`Self::reset`] clears it).
@@ -1694,6 +1767,7 @@ impl ExportDialogState {
             settings,
             burn_in_captions: false,
             sei_embed,
+            caption_track_label: None,
             loudnorm: false,
             range_in_sec: None,
             range_out_sec: None,
@@ -1743,6 +1817,40 @@ impl ExportDialogState {
             .collect();
     }
 
+    /// Set the caption-track label shown beside the burn-in/SEI
+    /// toggles (see the `caption_track_label` field doc): `label` is
+    /// sanitized exactly like the captions panel's track filter
+    /// (trimmed, capped at [`CAPTION_TRACK_LABEL_MAX_CHARS`] chars,
+    /// empty/whitespace becoming `None` = all tracks), stored, and
+    /// returned. Interior characters are preserved verbatim. The
+    /// rule is mirrored locally (`sanitize_caption_track_label`)
+    /// rather than imported from captions-panel state.
+    ///
+    /// App follow-up (not wired in this module): the app's
+    /// open-export path supplies the panel filter snapshot on every
+    /// open, next to [`Self::set_source_dimensions`] /
+    /// [`Self::refresh_presets`], e.g.
+    ///
+    /// ```text
+    /// // app.rs, open_export_dialog (follow-up integrator):
+    /// export_dialog.set_caption_track_label(
+    ///     self.captions_panel.sanitized_track_filter().as_deref(),
+    /// );
+    /// // (then shown via export_window -> export_dialog.ui(...))
+    /// ```
+    pub fn set_caption_track_label(&mut self, label: Option<&str>) -> Option<String> {
+        self.caption_track_label = sanitize_caption_track_label(label);
+        self.caption_track_label.clone()
+    }
+
+    /// The stored [`Self::caption_track_label`] re-sanitized on read
+    /// (trim/cap/empty-to-`None`, as [`Self::set_caption_track_label`]),
+    /// so a directly assigned value renders the same as a setter
+    /// value. Pure read; mutates nothing.
+    pub fn sanitized_caption_track_label(&self) -> Option<String> {
+        sanitize_caption_track_label(self.caption_track_label.as_deref())
+    }
+
     /// Snapshot only the settings fields of this dialog as JSON (see
     /// [`settings_to_json_value`]), for persisting the user's export
     /// choices. The `started`/`progress`/`result` run state is
@@ -1768,7 +1876,12 @@ impl ExportDialogState {
     /// likewise deliberately *not* included: it is caller-supplied
     /// dialog context (not an [`ExportSettings`] field, see the field
     /// doc), re-supplied via [`Self::set_source_dimensions`] on the
-    /// next open rather than restored from a snapshot. The
+    /// next open rather than restored from a snapshot.
+    /// `caption_track_label` is likewise deliberately *not*
+    /// included: it is caller-supplied panel-filter context (not an
+    /// [`ExportSettings`] field, see the field doc), re-supplied via
+    /// [`Self::set_caption_track_label`] on the next open rather than
+    /// restored from a snapshot. The
     /// named-preset UI fields (`preset_names` / `preset_name_draft` /
     /// `preset_status` / `preset_status_kind` / `current_preset_name`)
     /// are likewise deliberately *not* included:
@@ -1797,7 +1910,7 @@ impl ExportDialogState {
     /// `burn_in_captions` toggle, `loudnorm`,
     /// `range_in_sec`/`range_out_sec`, the HDR choices
     /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
-    /// `source_dimensions`, the named-preset fields
+    /// `source_dimensions`, `caption_track_label`, the named-preset fields
     /// (`preset_names`/`preset_name_draft`/`preset_status`/
     /// `preset_status_kind`/`current_preset_name`), and
     /// `started`/`progress`/`result` are left untouched (restoring
@@ -2086,7 +2199,9 @@ impl ExportDialogState {
     /// Clear `started`/`progress`/`result`, the `burn_in_captions`
     /// dialog toggle (the flag itself persists via settings, T2569),
     /// the `sei_embed` dialog toggle (likewise persisted via
-    /// settings, T2879)
+    /// settings, T2879), the caller-supplied `caption_track_label`
+    /// (back to `None` = all tracks; the app re-supplies the panel
+    /// filter on the next open, T3072)
     /// and the dialog-only `loudnorm` toggle, the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
     /// the dialog-only HDR choices (`hdr_color_primaries`/
@@ -2115,6 +2230,7 @@ impl ExportDialogState {
         self.result = None;
         self.burn_in_captions = false;
         self.sei_embed = false;
+        self.caption_track_label = None;
         self.loudnorm = false;
         self.range_in_sec = None;
         self.range_out_sec = None;
@@ -2430,6 +2546,11 @@ impl ExportDialogState {
         let mut burn_in_captions = self.burn_in_captions;
         let mut loudnorm = self.loudnorm;
         let mut sei_embed = self.sei_embed;
+        // Read-only caption-track text for the label beside the
+        // burn-in/SEI toggles (T3072): re-sanitized on read so a
+        // directly assigned label renders exactly like a setter one.
+        let caption_track_text =
+            caption_track_display_label(self.sanitized_caption_track_label().as_deref());
         ui.horizontal(|ui| {
             ui.label("Format:");
             for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
@@ -2463,6 +2584,11 @@ impl ExportDialogState {
                     "Embeds CEA-608 caption SEI into MP4 at export; requires \
                      captions and 29.97/30 fps H.264 MP4",
                 );
+            // Caption track the burn-in/SEI toggles will use (T3072):
+            // read-only, always shown beside the toggles so the chosen
+            // track is visible before either is switched on. A
+            // headless/no-click render leaves it untouched.
+            ui.label(caption_track_text.as_str());
         });
         self.settings.format = format;
         self.burn_in_captions = burn_in_captions;
@@ -3709,6 +3835,153 @@ mod tests {
     }
 
     #[test]
+    fn caption_track_label_setter_sanitizes_round_trips_and_stays_out_of_snapshots() {
+        // T3072: the label mirrors the captions panel's track-filter
+        // sanitize rule (trim, cap at 64 chars, empty -> `None` = all
+        // tracks) without importing captions-panel state.
+        assert_eq!(CAPTION_TRACK_LABEL_MAX_CHARS, 64);
+        let mut state = ExportDialogState::default();
+        assert_eq!(state.caption_track_label, None);
+        assert_eq!(state.sanitized_caption_track_label(), None);
+        assert_eq!(
+            caption_track_display_label(state.sanitized_caption_track_label().as_deref()),
+            "Caption track: All tracks"
+        );
+        assert_eq!(
+            caption_track_display_label(None),
+            "Caption track: All tracks"
+        );
+        assert_eq!(
+            caption_track_display_label(Some("")),
+            "Caption track: All tracks"
+        );
+        assert_eq!(
+            caption_track_display_label(Some("   ")),
+            "Caption track: All tracks"
+        );
+
+        // Trim + store + return.
+        assert_eq!(
+            state.set_caption_track_label(Some("  es  ")),
+            Some("es".to_string())
+        );
+        assert_eq!(state.caption_track_label, Some("es".to_string()));
+        assert_eq!(
+            state.sanitized_caption_track_label(),
+            Some("es".to_string())
+        );
+        assert_eq!(
+            caption_track_display_label(state.sanitized_caption_track_label().as_deref()),
+            "Caption track: es (panel filter)"
+        );
+        assert_eq!(
+            caption_track_display_label(Some("  es ")),
+            "Caption track: es (panel filter)"
+        );
+
+        // Interior characters preserved verbatim (trim is ends-only).
+        assert_eq!(
+            state.set_caption_track_label(Some(" pt-BR x ")),
+            Some("pt-BR x".to_string())
+        );
+
+        // Empty/whitespace/`None` all collapse to all-tracks.
+        for input in [None, Some(""), Some("   "), Some("\t \n")] {
+            assert_eq!(state.set_caption_track_label(input), None, "{input:?}");
+            assert_eq!(state.caption_track_label, None);
+            assert_eq!(state.sanitized_caption_track_label(), None);
+        }
+
+        // Cap is by char, not byte: an overlong multi-byte id keeps
+        // exactly CAPTION_TRACK_LABEL_MAX_CHARS chars.
+        let long = format!("  {}  ", "é".repeat(CAPTION_TRACK_LABEL_MAX_CHARS + 10));
+        assert_eq!(
+            state.set_caption_track_label(Some(&long)),
+            Some("é".repeat(CAPTION_TRACK_LABEL_MAX_CHARS))
+        );
+        assert_eq!(
+            state
+                .caption_track_label
+                .as_ref()
+                .expect("capped id stored")
+                .chars()
+                .count(),
+            CAPTION_TRACK_LABEL_MAX_CHARS
+        );
+
+        // Direct assignment re-sanitizes on read.
+        state.caption_track_label = Some("  fr ".to_string());
+        assert_eq!(
+            state.sanitized_caption_track_label(),
+            Some("fr".to_string())
+        );
+        state.caption_track_label = Some(String::new());
+        assert_eq!(state.sanitized_caption_track_label(), None);
+
+        // Dialog-state only: never in the settings snapshot, and a
+        // restore leaves it untouched.
+        state.set_caption_track_label(Some("es"));
+        let snapshot = state.snapshot_settings_json();
+        let object = snapshot.as_object().expect("snapshot is an object");
+        assert!(!object.contains_key("caption_track_label"));
+        let mut restored = ExportDialogState::default();
+        restored
+            .restore_settings_json(&snapshot)
+            .expect("snapshot must restore");
+        assert_eq!(
+            restored.caption_track_label, None,
+            "snapshot carries no caption track to restore"
+        );
+        restored.set_caption_track_label(Some("es"));
+        restored
+            .restore_settings_json(&snapshot)
+            .expect("snapshot must restore");
+        assert_eq!(
+            restored.caption_track_label,
+            Some("es".to_string()),
+            "restore must not touch caption_track_label"
+        );
+
+        // `reset` clears it back to all-tracks.
+        restored.reset();
+        assert_eq!(restored.caption_track_label, None);
+    }
+
+    #[test]
+    fn dialog_ui_caption_track_label_render_smoke_both_modes() {
+        // T3072 house-pattern smoke: pin the exact read-only text
+        // rendered beside the burn-in/SEI toggles, then prove a
+        // no-click headless pass in both modes (all tracks / panel
+        // filter) leaves the whole dialog state unchanged.
+        assert_eq!(
+            caption_track_display_label(None),
+            "Caption track: All tracks"
+        );
+        assert_eq!(
+            caption_track_display_label(Some("es")),
+            "Caption track: es (panel filter)"
+        );
+        let ctx = Context::default();
+        for label in [None, Some("es")] {
+            let mut state = ExportDialogState::default();
+            state.burn_in_captions = true;
+            state.settings.burn_in_captions = true;
+            state.sei_embed = true;
+            state.settings.sei_embed = true;
+            state.set_caption_track_label(label);
+            let before = state.clone();
+            let mut clicked = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clicked = state.ui(ui, 90);
+                });
+            });
+            assert!(!clicked, "no click in a headless pass");
+            assert_eq!(state, before, "render must not mutate state for {label:?}");
+        }
+    }
+
+    #[test]
     fn settings_json_roundtrips_full_settings() {
         let mut settings = ExportSettings::new("final.mp4");
         settings.width = 1280;
@@ -3982,6 +4255,7 @@ mod tests {
             "colorTransfer",
             "colorSpace",
             "source_dimensions",
+            "caption_track_label",
             "current_preset_name",
         ] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");

@@ -58,7 +58,12 @@
 //! volume/pan lanes onto [`MixdownClip::clip_automation_volume`] /
 //! [`MixdownClip::clip_automation_pan`], and the builder renders
 //! all four (smooth volume expressions; pan as a documented
-//! constant-per-sub-segment step). Web composition, mirrored
+//! constant-per-sub-segment step). A clip carrying a parseable
+//! `metadata.liveDucking` config additionally gets the web
+//! live-ducking overlay synthesized read-time onto its volume
+//! lane (stored lane × dialogue-extent envelope from the
+//! full/original tracks, T3085 L2 — see the extractor docs).
+//! Web composition, mirrored
 //! here: a clip lane is an *absolute* value on the clip's own
 //! gain/pan node — it replaces the clip-volume / clip-pan base
 //! there and then multiplies through the track node's lane
@@ -89,6 +94,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::ducking;
 use crate::model;
 
 /// Sample rate of the mixdown WAV, in Hz.
@@ -219,6 +225,11 @@ pub struct MixdownClip {
     /// shift; a left-trim must subtract the trim from the local
     /// times (dropping points before the new start) and a
     /// retime must scale them — neither transform lives here.
+    /// The extractor may fill this lane with a read-time
+    /// synthesized live-ducking lane (see
+    /// [`mixdown_clips_from_project_with_skipped`]) for clips
+    /// carrying `metadata.liveDucking`; it obeys exactly these
+    /// domain/replacement rules.
     pub clip_automation_volume: Option<AutomationLane>,
     /// Optional clip pan-automation lane snapshot:
     /// `(clip_local_sec, pan)` points, values nominally
@@ -2131,12 +2142,15 @@ fn extractor_track_automation_lanes(
 /// `baseVolume` the web gain node is seeded with) and the pan
 /// anchor is the clip pan effect value ([`extractor_clip_pan`],
 /// the web `basePan`). Absent lanes and lanes that sanitize to
-/// empty yield `None` (lane absent, legacy gain/pan). The direct
-/// lane only: web's linked-clip fallback and live-ducking
-/// overlay (`resolveClipVolumeAutomation` /
-/// `resolveClipPanAutomation` in `clip-audio-resolution.ts`)
-/// are not read, mirroring this extractor's direct-only clip
-/// pan/gain sourcing. Returns `(volume, pan)`.
+/// empty yield `None` (lane absent, legacy gain/pan). This fn
+/// returns the direct lanes only: web's linked-clip fallback
+/// (`resolveClipVolumeAutomation` /
+/// `resolveClipPanAutomation` in `clip-audio-resolution.ts`) is
+/// not read, mirroring this extractor's direct-only clip
+/// pan/gain sourcing — but the volume lane's live-ducking
+/// overlay IS read, synthesized read-time onto this lane by
+/// [`extractor_clip_volume_with_live_ducking`] in the extractor
+/// impl (T3085 L2). Returns `(volume, pan)`.
 fn extractor_clip_automation_lanes(
     clip: &model::Clip,
     volume_anchor: f64,
@@ -2177,6 +2191,82 @@ fn extractor_clip_automation_lanes(
         ))
     };
     (volume, pan)
+}
+
+/// One clip's volume lane with read-time live ducking applied
+/// (T3085 L2; audit §4) — web `resolveClipVolumeAutomation`'s
+/// `applyLiveDuckingToLane(clip, timeline, baseLane)`
+/// (`clip-audio-resolution.ts:121-125`, `live-ducking.ts:130-155`)
+/// over the direct lane from [`extractor_clip_automation_lanes`]:
+/// when `clip.metadata.liveDucking` parses
+/// ([`ducking::live_ducking_settings`]), the ducking envelope
+/// from the dialogue spans in `dialogue_sources` (computed once
+/// per extraction over the full/original tracks, the clip
+/// itself excluded by id) is *multiplied* into the stored lane
+/// — or into the scalar `clip_gain` when the clip has no stored
+/// lane — via [`ducking::apply_ducking_to_lane`], then
+/// extractor-sanitized/anchored like a direct lane. Precedence
+/// is the literal web multiply (audit decision D1(i)): a baked
+/// lane and a live config stack exactly as web resolves them;
+/// synthesis is read-time only and never mutates the stored
+/// lane or any ducking record. The clip window is the emitted
+/// one (`extractor_non_negative_time(clip.start_time)`,
+/// validated `clip.duration`), so synthesized local times align
+/// with the builder's `timeline_start_sec + local` mapping.
+/// Absent/disabled/malformed config, no dialogue spans, or no
+/// plateau overlap ([`ducking::has_plateau_overlap`]) returns
+/// `direct_volume` untouched — byte-identical argv/hash to the
+/// pre-L2 extractor. The pan lane is never touched here; web's
+/// linked-clip fallback remains unimplemented (documented
+/// divergence, unchanged).
+fn extractor_clip_volume_with_live_ducking(
+    clip: &model::Clip,
+    clip_gain: f64,
+    direct_volume: Option<AutomationLane>,
+    dialogue_sources: &[(f64, f64, String)],
+) -> Option<AutomationLane> {
+    let Some(settings) = ducking::live_ducking_settings(clip.metadata.as_ref()) else {
+        return direct_volume;
+    };
+    let spans: Vec<(f64, f64)> = dialogue_sources
+        .iter()
+        .filter(|(_, _, source_id)| source_id.as_str() != clip.id.as_str())
+        .map(|(start, end, _)| (*start, *end))
+        .collect();
+    if spans.is_empty() {
+        return direct_volume;
+    }
+    let clip_start_sec = extractor_non_negative_time(clip.start_time);
+    let extents = ducking::compute_ducking_extents(&spans, &settings);
+    if !ducking::has_plateau_overlap(&extents, clip_start_sec, clip.duration) {
+        return direct_volume;
+    }
+    let stored = clip
+        .automation
+        .as_ref()
+        .and_then(|automation| extractor_lane_tuples(&automation.volume))
+        .unwrap_or_default();
+    let synthesized = sanitize_automation_lane(
+        Some(&ducking::apply_ducking_to_lane(
+            &stored,
+            clip_gain,
+            &extents,
+            clip_start_sec,
+            clip.duration,
+            &settings,
+        )),
+        AUTOMATION_VOLUME_MIN,
+        AUTOMATION_VOLUME_MAX,
+    );
+    if synthesized.is_empty() {
+        return direct_volume;
+    }
+    Some(anchor_automation_lane(
+        synthesized,
+        clip_gain,
+        AUTOMATION_VOLUME_MIN,
+        AUTOMATION_VOLUME_MAX,
+    ))
 }
 
 /// Whether a media item can contribute audio, porting web
@@ -2257,7 +2347,8 @@ pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 ///   volume-automation lane is present (Phase 2, see below), where
 ///   the track factor drops out (`clip.volume × master` only) and
 ///   the lane envelope carries the track stage, and except when a
-///   clip volume-automation lane is present, where the clip
+///   clip volume-automation lane is present (direct or
+///   live-ducking-synthesized, T3085 L2), where the clip
 ///   factor likewise drops out (both lanes present: master only;
 ///   the two lane envelopes multiply through in the builder).
 ///   `Clip.volume` is a
@@ -2316,8 +2407,23 @@ pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 ///   the builder); a present clip pan lane replaces the clip
 ///   pan stage in the builder (multiplying through the track
 ///   pan lane when both are present). Absent/empty lanes yield
-///   `None` and the legacy gain/pan. Direct lanes only: web's
-///   linked-clip fallback and live ducking are not read.
+///   `None` and the legacy gain/pan. Web's linked-clip fallback
+///   is not read. Live ducking IS read (T3085 L2): a clip whose
+///   `metadata.liveDucking` parses to enabled settings (web
+///   `enabled !== false`, per-field defaults/clamps — see
+///   [`ducking::live_ducking_settings`]) gets a synthesized
+///   volume lane: the stored lane (or scalar `Clip.volume` when
+///   it has none) multiplied by the ducking envelope of the
+///   dialogue spans over the full timeline tracks — for stems,
+///   the ORIGINAL project's tracks, so a stem keeps its duck
+///   (web `bakeLiveDucking` precedent) — with the clip itself
+///   excluded as a source and a plateau-overlap gate. This is
+///   the literal web multiply (decision D1(i)): a baked lane
+///   and a live config stack exactly as web resolves them;
+///   synthesis is read-time only. Absent/disabled/malformed
+///   config or no plateau overlap returns the direct lane
+///   byte-identically, and a synthesized lane excludes the
+///   clip factor from `gain` exactly like a direct lane.
 /// - `fade_in_sec` / `fade_out_sec`: `Clip.fade.fade_in` /
 ///   `fade_out` (seconds, timeline domain), sanitized to finite
 ///   positive-or-zero via [`extractor_non_negative_time`]; an absent
@@ -2363,8 +2469,9 @@ pub type MixdownClipsWithSkipped = (Vec<MixdownClip>, usize);
 /// capability are *not* counted as skipped: they were never
 /// candidates.
 ///
-/// Not read: linked-clip automation fallback / live ducking
-/// (see the `clip_automation_*` bullet above), rack effects other
+/// Not read: linked-clip automation fallback
+/// (see the `clip_automation_*` bullet above; live ducking IS
+/// read read-time there, T3085 L2), rack effects other
 /// than the six kinds `audio_fx_filter_chain` maps (S1: those six
 /// *are* read, via `track_fx_chain`/`master_fx_chain`; the other
 /// sixteen kinds, unknown kinds and per-effect automation are
@@ -2378,7 +2485,12 @@ pub fn mixdown_clips_from_project_with_skipped(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> MixdownClipsWithSkipped {
-    mixdown_clips_from_project_with_skipped_impl(project, media_paths, None)
+    mixdown_clips_from_project_with_skipped_impl(
+        project,
+        media_paths,
+        None,
+        &project.timeline.tracks,
+    )
 }
 
 /// Extract [`MixdownClip`]s like
@@ -2408,16 +2520,22 @@ pub fn mixdown_clips_from_project_with_master_override(
         project,
         media_paths,
         master_override.map(f64::from),
+        &project.timeline.tracks,
     )
 }
 
 /// Shared extractor body. `master_override: None` = baked master
 /// rack gain (the existing wrappers' behaviour, byte-identical);
 /// `Some(value)` = sanitized caller-supplied master factor.
+/// `ducking_tracks` is the live-ducking dialogue context
+/// (T3085 L2): the full/preview paths pass the project's own
+/// tracks; the stem callers pass the ORIGINAL project's tracks
+/// so filtering to one track cannot silently un-duck a stem.
 fn mixdown_clips_from_project_with_skipped_impl(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     master_override: Option<f64>,
+    ducking_tracks: &[model::Track],
 ) -> MixdownClipsWithSkipped {
     let timeline = &project.timeline;
     let master_gain = match master_override {
@@ -2436,6 +2554,11 @@ fn mixdown_clips_from_project_with_skipped_impl(
                 .iter()
                 .any(|clip| extractor_clip_is_audio_capable(project, track.track_type, clip))
     });
+    // Live-ducking context (T3085 L2): dialogue spans computed
+    // once from `ducking_tracks` (see the impl docs) and shared
+    // by every clip's overlay, each target excluding itself by
+    // source id.
+    let dialogue_sources = ducking::dialogue_span_sources(ducking_tracks);
 
     let mut clips: Vec<MixdownClip> = Vec::new();
     let mut skipped: usize = 0;
@@ -2495,8 +2618,21 @@ fn mixdown_clips_from_project_with_skipped_impl(
             // node). Each absent lane is the legacy fold for that
             // factor, so both-absent is byte-identical.
             let clip_gain = extractor_clamped_gain(clip.volume);
-            let (clip_automation_volume, clip_automation_pan) =
+            let (direct_clip_automation_volume, clip_automation_pan) =
                 extractor_clip_automation_lanes(clip, clip_gain);
+            // Live-ducking overlay (T3085 L2): a parseable
+            // `metadata.liveDucking` synthesizes stored-lane ×
+            // envelope onto the volume lane at this same splice
+            // (the synthesized lane then excludes the clip factor
+            // from `gain` below exactly like a direct lane);
+            // every other clip keeps its direct lane untouched.
+            // The pan lane is passed through unchanged.
+            let clip_automation_volume = extractor_clip_volume_with_live_ducking(
+                clip,
+                clip_gain,
+                direct_clip_automation_volume,
+                &dialogue_sources,
+            );
             let gain = if automation_volume.is_some() {
                 if clip_automation_volume.is_some() {
                     master_gain as f32
@@ -2579,6 +2715,12 @@ pub fn mixdown_clips_from_project(
 ///   Rack FX chains follow the same rule (S1): the filtered
 ///   clone keeps the master rack, so stem clips carry the track
 ///   chain and the (uniform) master chain like the full mix.
+/// - Live ducking (T3085 L2): the dialogue context comes from
+///   the ORIGINAL project's tracks, so a music stem keeps its
+///   duck under dialogue on another track (web
+///   `bakeLiveDucking`-before-isolating precedent, audit D2);
+///   only the trigger context changes — the solo-isolation
+///   semantics above are unchanged.
 ///
 /// An out-of-range `track_index` yields `(vec![], 0)`. Pure: clones
 /// the project in memory, calls the resolver, touches no I/O.
@@ -2592,7 +2734,14 @@ pub fn mixdown_clips_for_track(
     };
     let mut filtered = project.clone();
     filtered.timeline.tracks = vec![track.clone()];
-    mixdown_clips_from_project_with_skipped_impl(&filtered, media_paths, None)
+    // Ducking context is the ORIGINAL tracks (T3085 L2/D2), not
+    // the single-track clone — see the docs above.
+    mixdown_clips_from_project_with_skipped_impl(
+        &filtered,
+        media_paths,
+        None,
+        &project.timeline.tracks,
+    )
 }
 
 /// Extract [`MixdownClip`]s for the first timeline track whose
@@ -2670,10 +2819,14 @@ pub fn stem_clips_by_track(
     let mut stems: Vec<MixdownStem> = Vec::new();
     for track in &project.timeline.tracks {
         filtered.timeline.tracks = vec![track.clone()];
+        // Original tracks as ducking context (T3085 L2/D2):
+        // `filtered` holds only this track, which would lose
+        // every dialogue trigger on other tracks.
         let (clips, _skipped) = mixdown_clips_from_project_with_skipped_impl(
             &filtered,
             media_paths,
             None,
+            &project.timeline.tracks,
         );
         if !clips.is_empty() {
             stems.push((track.id.clone(), clips));
@@ -5550,6 +5703,238 @@ mod tests {
         assert_eq!(clips[0].clip_automation_volume, None);
         assert_eq!(clips[0].clip_automation_pan, None);
         assert_eq!(clips[0].pan, 0.25);
+    }
+
+    // --- live ducking read-time synthesis (T3085 L2) --------------------------
+
+    fn assert_live_duck_lane(actual: &Option<AutomationLane>, expected: &[(f64, f64)]) {
+        let actual = actual.expect("synthesized live-duck lane present");
+        assert_eq!(actual.len(), expected.len(), "lane {actual:?}");
+        for ((a_time, a_value), (e_time, e_value)) in actual.iter().zip(expected.iter()) {
+            assert!((a_time - e_time).abs() < 1e-9, "time {a_time} != {e_time}");
+            assert!((a_value - e_value).abs() < 1e-9, "value {a_value} != {e_value}");
+        }
+    }
+
+    fn live_duck_music_clip(volume: f64, metadata: Option<serde_json::Value>) -> serde_json::Value {
+        let mut clip = fx_clip("music", "m-music", "t-music");
+        clip["duration"] = serde_json::json!(20.0);
+        clip["outPoint"] = serde_json::json!(20.0);
+        clip["volume"] = serde_json::json!(volume);
+        if let Some(metadata) = metadata {
+            clip["metadata"] = metadata;
+        }
+        clip
+    }
+
+    fn live_duck_metadata() -> serde_json::Value {
+        serde_json::json!({"liveDucking": {
+            "enabled": true, "amountDb": 12, "attackMs": 300,
+            "releaseMs": 300, "holdMs": 200
+        }})
+    }
+
+    /// Music track (the given clip) plus a dialogue-role track
+    /// holding one clip at `dialogue_start` for `dialogue_duration`.
+    fn live_duck_project(
+        music: serde_json::Value,
+        dialogue_start: f64,
+        dialogue_duration: f64,
+    ) -> model::Project {
+        let mut dialogue = fx_clip("d1", "m-dlg", "t-dlg");
+        dialogue["startTime"] = serde_json::json!(dialogue_start);
+        dialogue["duration"] = serde_json::json!(dialogue_duration);
+        dialogue["outPoint"] = serde_json::json!(dialogue_duration);
+        let mut dialogue_track = fx_track("t-dlg", vec![dialogue]);
+        dialogue_track["role"] = serde_json::json!("dialogue");
+        fx_project(
+            vec![fx_track("t-music", vec![music]), dialogue_track],
+            vec![],
+            None,
+        )
+    }
+
+    #[test]
+    fn extractor_live_ducking_synthesizes_lane_without_stored_lane() {
+        // Live-only project (no baked lane at all): the canonical
+        // fixture — music 0..20 at scalar volume 0.5, dialogue
+        // 5..9, web defaults — synthesizes scalar × envelope with
+        // the 0.3 s ramps (mirrors ducking.rs's
+        // `apply_multiplies_existing_lane_and_scalar_volume`).
+        let g = 10f64.powf(-12.0 / 20.0);
+        let project = live_duck_project(
+            live_duck_music_clip(0.5, Some(live_duck_metadata())),
+            5.0,
+            4.0,
+        );
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!((clips.len(), skipped), (2, 0));
+        assert_live_duck_lane(
+            &clips[0].clip_automation_volume,
+            &[
+                (0.0, 0.5),
+                (4.7, 0.5),
+                (5.0, 0.5 * g),
+                (9.0, 0.5 * g),
+                (9.3, 0.5),
+                (20.0, 0.5),
+            ],
+        );
+        // The synthesized lane replaces the clip factor in the
+        // folded gain, exactly like a direct lane (no racks:
+        // track 1 * master 1, not * clip 0.5).
+        assert_eq!(clips[0].gain, 1.0);
+        // The dialogue clip itself carries no duck.
+        assert_eq!(clips[1].clip_automation_volume, None);
+        // The plan builds with a smooth volume expression.
+        let graph = filter_of(&build_ok(&clips));
+        assert!(graph.contains("eval=frame"), "{graph}");
+    }
+
+    #[test]
+    fn extractor_baked_plus_live_is_literal_multiply() {
+        // Decision D1(i) pin: a stored (baked) lane and a live
+        // config MULTIPLY, exactly as web resolves both-present
+        // projects — even with a baked-duck record marker present
+        // in metadata (no baked-suppresses-live). Stored lane
+        // (0,1)->(20,2) × defaults envelope over dialogue 5..9:
+        // plateau at local 5 reads 1.25*g (neither the baked 1.25
+        // nor the envelope-alone g).
+        let g = 10f64.powf(-12.0 / 20.0);
+        let mut music = live_duck_music_clip(
+            0.8,
+            Some(serde_json::json!({
+                "liveDucking": {"enabled": true, "amountDb": 12,
+                                "attackMs": 300, "releaseMs": 300, "holdMs": 200},
+                "essentialSound": {"ducking": {"appliedVolumeLane": [
+                    {"time": 0.0, "value": 1.0}, {"time": 20.0, "value": 2.0}
+                ]}}
+            })),
+        );
+        music["automation"] = serde_json::json!({
+            "volume": [{"time": 0.0, "value": 1.0}, {"time": 20.0, "value": 2.0}]
+        });
+        let project = live_duck_project(music, 5.0, 4.0);
+        let (clips, skipped) = fx_extract(&project);
+        assert_eq!((clips.len(), skipped), (2, 0));
+        assert_live_duck_lane(
+            &clips[0].clip_automation_volume,
+            &[
+                (0.0, 1.0),
+                (4.7, 1.235),
+                (5.0, 1.25 * g),
+                (9.0, 1.45 * g),
+                (9.3, 1.465),
+                (20.0, 2.0),
+            ],
+        );
+        // Lane present (synthesized): clip factor 0.8 excluded.
+        assert_eq!(clips[0].gain, 1.0);
+    }
+
+    #[test]
+    fn extractor_stem_keeps_live_duck_from_original_tracks() {
+        // Decision D2 pin: stem extraction filters to one track,
+        // but the ducking context is the ORIGINAL tracks, so the
+        // music stem keeps the duck the dialogue track triggers
+        // in the full mix (web bakeLiveDucking precedent).
+        let g = 10f64.powf(-12.0 / 20.0);
+        let project = live_duck_project(
+            live_duck_music_clip(0.5, Some(live_duck_metadata())),
+            5.0,
+            4.0,
+        );
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+        let (full, _) = mixdown_clips_from_project_with_skipped(&project, &resolver);
+        let full_music_lane = full[0].clip_automation_volume.clone();
+
+        let (stem, skipped) = mixdown_clips_for_track(&project, 0, &resolver);
+        assert_eq!((stem.len(), skipped), (1, 0));
+        assert_eq!(stem[0].clip_automation_volume, full_music_lane);
+        assert_live_duck_lane(
+            &stem[0].clip_automation_volume,
+            &[
+                (0.0, 0.5),
+                (4.7, 0.5),
+                (5.0, 0.5 * g),
+                (9.0, 0.5 * g),
+                (9.3, 0.5),
+                (20.0, 0.5),
+            ],
+        );
+
+        let stems = stem_clips_by_track(&project, &resolver);
+        let music_stem = stems
+            .iter()
+            .find(|(track_id, _)| track_id.as_str() == "t-music")
+            .expect("music stem present");
+        assert_eq!(music_stem.1[0].clip_automation_volume, full_music_lane);
+    }
+
+    #[test]
+    fn extractor_live_ducking_inactive_keeps_direct_lane_and_hash() {
+        // Disabled config: direct lane returned untouched.
+        let mut music = live_duck_music_clip(
+            0.8,
+            Some(serde_json::json!({"liveDucking": {"enabled": false}})),
+        );
+        music["automation"] = serde_json::json!({
+            "volume": [{"time": 0.0, "value": 0.5}]
+        });
+        let (clips, _) = fx_extract(&live_duck_project(music, 5.0, 4.0));
+        assert_eq!(clips[0].clip_automation_volume, Some(vec![(0.0, 0.5)]));
+
+        // Malformed config blob: legacy path, no lane, clip
+        // factor folded into gain as before.
+        let music = live_duck_music_clip(
+            0.5,
+            Some(serde_json::json!({"liveDucking": "nope"})),
+        );
+        let (clips, _) = fx_extract(&live_duck_project(music, 5.0, 4.0));
+        assert_eq!(clips[0].clip_automation_volume, None);
+        assert_eq!(clips[0].gain, 0.5);
+
+        // No plateau overlap (dialogue wholly after the music
+        // clip, ramps included): the plan is byte-identical to
+        // the same project with no live config at all, hash
+        // included; moving the dialogue under the clip flips the
+        // hash (the synthesized lane is hashed).
+        let (no_config, _) = fx_extract(&live_duck_project(
+            live_duck_music_clip(0.5, None),
+            25.0,
+            4.0,
+        ));
+        let (no_overlap, _) = fx_extract(&live_duck_project(
+            live_duck_music_clip(0.5, Some(live_duck_metadata())),
+            25.0,
+            4.0,
+        ));
+        assert_eq!(no_overlap[0].clip_automation_volume, None);
+        assert_eq!(mixdown_plan_hash(&no_overlap), mixdown_plan_hash(&no_config));
+        let (ducked, _) = fx_extract(&live_duck_project(
+            live_duck_music_clip(0.5, Some(live_duck_metadata())),
+            5.0,
+            4.0,
+        ));
+        // Same dialogue position without the live config: only
+        // the synthesized lane differs, and it flips the hash.
+        let (baseline_overlap, _) = fx_extract(&live_duck_project(
+            live_duck_music_clip(0.5, None),
+            5.0,
+            4.0,
+        ));
+        assert_ne!(
+            mixdown_plan_hash(&ducked),
+            mixdown_plan_hash(&baseline_overlap)
+        );
+
+        // Self-exclusion: a dialogue clip carrying a live config
+        // never triggers its own duck.
+        let mut self_clip = live_duck_music_clip(1.0, Some(live_duck_metadata()));
+        self_clip["audioType"] = serde_json::json!("dialogue");
+        let project = fx_project(vec![fx_track("t-music", vec![self_clip])], vec![], None);
+        let (clips, _) = fx_extract(&project);
+        assert_eq!(clips[0].clip_automation_volume, None);
     }
 
     #[test]

@@ -1419,10 +1419,21 @@ fn collab_op_origin(
 /// `model_changed`), `applied_ops` counts every op that advanced
 /// the confirmed sequence (own and foreign), and `stopped` is the
 /// contiguity decision that ended the run early, if any.
+/// `live_rebuilt` (T3061) is set when a foreign rebase returned
+/// a rebuilt live doc (`live: Some`) — the caller must treat
+/// that as a model change even when `applied_live_actions == 0`
+/// (the rebuild replays pending ops onto the new base, so the
+/// live doc can differ from the pre-op one with zero foreign
+/// actions accepted). `inapplicable_noticed` is set when this
+/// run newly status-noticed a pending op's inapplicable actions
+/// (reported-once latch), so callers do not overwrite that
+/// notice with their generic applied-op status line.
 struct CollabClassifiedOutcome {
     applied_live_actions: usize,
     applied_ops: usize,
     stopped: Option<crate::collab_ops::SeqDecision>,
+    live_rebuilt: bool,
+    inapplicable_noticed: bool,
 }
 
 /// Pure outbound gate for one tick (T2868): emit only when
@@ -2128,19 +2139,6 @@ fn split_edit_cut_kind_for_chord(
 /// cut poll's.
 fn extend_edit_for_chord(key: egui::Key, modifiers: egui::Modifiers) -> bool {
     key == egui::Key::E && modifiers.is_none()
-}
-
-/// Clamp a J/L-cut frame count to the web store's `1..=300` range
-/// (T3031 D4; `editor-workspace-store.ts:167-169`). The count itself
-/// is session-only app state (see
-/// `NativeEditorApp::split_edit_frames`): default
-/// [`crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES`], clamped here
-/// at apply time, never persisted in this slice.
-fn clamp_split_edit_frames(frames: u32) -> u32 {
-    frames.clamp(
-        crate::timeline_ops::MIN_SPLIT_EDIT_FRAMES,
-        crate::timeline_ops::MAX_SPLIT_EDIT_FRAMES,
-    )
 }
 
 /// Playhead key action (T2902, T2888 audit ranked slices 1-2): the
@@ -9718,15 +9716,6 @@ pub struct NativeEditorApp {
     /// width the header Fit button uses. Cleared on consume and by
     /// the Cmd/Ctrl+N welcome switch. Not persisted.
     pending_timeline_fit: bool,
-    /// J/L-cut length in frames (T3031 D4): session-only state,
-    /// defaulting to
-    /// [`crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES`] (12) every
-    /// session — mirroring web's plain (non-persisted) zustand store
-    /// — and clamped to `1..=300` at apply time by
-    /// [`clamp_split_edit_frames`]. Deliberately **not** persisted in
-    /// this slice (no `settings.rs` field); a persisted setting is a
-    /// separable follow-up.
-    split_edit_frames: u32,
     pub media_pool: media_pool::MediaPool,
     /// Whether the docked media-pool `SidePanel` (`media_pool_panel`)
     /// is showing (T2295 rail): toggled by the rail's Pool button;
@@ -10617,6 +10606,27 @@ pub struct NativeEditorApp {
     /// cleared when a tick sees no shared ids (so the next burst
     /// notices once again), on snapshot apply, and on disconnect.
     collab_shared_id_noticed: bool,
+    /// Seq up to which `collab_base` has been advanced (T3061):
+    /// the app-side twin of the session confirmed seq. It
+    /// exists because `pump` already advances the SESSION seq
+    /// for an own echo before the app sees `OwnAck` — deciding
+    /// duplicate-vs-apply from the session seq at that point
+    /// would misread every first ack as a duplicate. Set on
+    /// snapshot apply and on every base advance (foreign
+    /// rebase, classified own op, `OwnAck` `Apply`), cleared on
+    /// disconnect, preserved across the internal rebuild in
+    /// `rebuild_after_remote_apply`. `None` = no base applied
+    /// yet on this connection.
+    collab_base_seq: Option<u64>,
+    /// Pending op ids already status-noticed as inapplicable
+    /// during a foreign rebase replay (T3061; web `reported`
+    /// latch, cf. `collab_shared_id_noticed`): a pending op
+    /// whose actions stop applying after a foreign op notices
+    /// exactly once — later rebases dropping the same actions
+    /// stay silent. Cleared on snapshot apply and on
+    /// disconnect, preserved across remote-apply rebuilds.
+    /// Op ids are monotonic per run, so stale entries are inert.
+    collab_inapplicable_noticed: HashSet<String>,
     /// Latest smoothed remote-playhead snapshot (T2378, gap 3.12.1
     /// remainder): `(name, current_sec)` pairs refreshed by
     /// `poll_collab` every frame from
@@ -11969,9 +11979,6 @@ impl NativeEditorApp {
             timeline_view: transport::TimelineViewState::default(),
             // T2939: no fit request latched at construction.
             pending_timeline_fit: false,
-            // T3031 D4: session-only split-edit frames start at the
-            // web default (12); clamped 1..=300 at apply time.
-            split_edit_frames: crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES,
             media_pool: media_pool::MediaPool::new(),
             // T2295: docked pool/inspector start visible (prior
             // always-on behaviour); the rail toggles them.
@@ -12186,6 +12193,8 @@ impl NativeEditorApp {
             collab_last_outbound_at: None,
             collab_outbound_resync_needed: false,
             collab_shared_id_noticed: false,
+            collab_base_seq: None,
+            collab_inapplicable_noticed: HashSet::new(),
             peer_playheads: Vec::new(),
             collab_follow_peer: None,
             share_state: crate::share::ShareState::default(),
@@ -16941,6 +16950,61 @@ impl NativeEditorApp {
             .map(|f| f.project.timeline.tracks.as_slice())
             .unwrap_or(&[]);
         self.timeline.feed_automation_lanes_from_model(tracks);
+    }
+
+    /// Feed the timeline widget this frame's clip-marker ticks
+    /// (T3086): wholesale-refresh every mirror clip's
+    /// `clip_markers` from the typed model, beside the peer/beat/
+    /// automation feeds in `editor_ui` (mirroring
+    /// `feed_timeline_automation_lanes`). Each model clip is
+    /// resolved with `crate::markers::resolve_clip_markers`
+    /// (its own markers plus its media item's master markers —
+    /// masters paint on every instance) and converted to
+    /// clip-local ticks; the mirror index is resolved through
+    /// `clip_media`'s `model_clip_id` (the peer-selection bridge,
+    /// safe against split/duplicate reshuffles a positional zip
+    /// would desync on). Wholesale replace prunes: clips with no
+    /// model counterpart (text clips, mirror-only pieces) and —
+    /// with no typed project at all — every clip ends the feed
+    /// tick-free, so a marker removed from the model never paints
+    /// stale. Read-only on the model: never dirties.
+    fn feed_timeline_clip_markers(&mut self) {
+        // Phase 1: compute the owned assignments while borrowing
+        // `project_file`/`clip_media` immutably.
+        let mut assignments: Vec<(usize, Vec<timeline::TimelineClipMarkerTick>)> = Vec::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for track in &file.project.timeline.tracks {
+                for clip in &track.clips {
+                    let Some(mirror_index) = self.clip_media.iter().position(|m| {
+                        m.model_clip_id.as_deref() == Some(clip.id.as_str())
+                    }) else {
+                        continue;
+                    };
+                    let media_markers = file
+                        .project
+                        .media_library
+                        .items
+                        .iter()
+                        .find(|m| m.id == clip.media_id)
+                        .and_then(|m| m.markers.as_deref());
+                    let resolved = crate::markers::resolve_clip_markers(clip, media_markers);
+                    assignments.push((
+                        mirror_index,
+                        timeline::clip_marker_ticks_from_resolved(&resolved, clip.start_time),
+                    ));
+                }
+            }
+        }
+        // Phase 2: wholesale replace — clear first so stale ticks
+        // prune even where phase 1 found no assignment, then assign.
+        for mirror in &mut self.timeline_clips {
+            mirror.clip_markers.clear();
+        }
+        for (index, ticks) in assignments {
+            if let Some(mirror) = self.timeline_clips.get_mut(index) {
+                mirror.clip_markers = ticks;
+            }
+        }
     }
 
     /// Sync the shared automation undo mirror from the typed model
@@ -22291,6 +22355,8 @@ impl NativeEditorApp {
         self.collab_last_outbound_at = None;
         self.collab_outbound_resync_needed = true;
         self.collab_shared_id_noticed = false;
+        self.collab_base_seq = None;
+        self.collab_inapplicable_noticed.clear();
         if announce {
             self.status_line = "Collaboration disconnected".to_string();
         }
@@ -22593,15 +22659,19 @@ impl NativeEditorApp {
     /// resend exists in slice 1 — the transport trait is
     /// unchanged, spec §4).
     ///
-    /// Outbound split (T2868, §3b/C1/C2): an applied snapshot
-    /// becomes the confirmed `collab_base` and clears the
-    /// baseline-resync latch; sequenced ops are then classified
-    /// PER OP ([`collab_op_origin`]) — own ops (welcome-tail
-    /// replay, or an `OwnAck` echo the session mapped in `pump`)
-    /// advance the base only with NO live rebuild, foreign ops
-    /// advance live + base together, and `OpRejected` latches
-    /// resync + notices once (the session already spliced the
-    /// pending entry without confirming).
+    /// Outbound split (T2868, §3b/C1/C2; STOP hook T3061): an
+    /// applied snapshot becomes the confirmed `collab_base`
+    /// (and its seq the `collab_base_seq` watermark) and clears
+    /// the baseline-resync latch; sequenced ops are then
+    /// classified PER OP ([`collab_op_origin`]) — own ops
+    /// (welcome-tail replay, or an `OwnAck` echo the session
+    /// mapped in `pump`) advance the base only with NO live
+    /// rebuild, foreign ops advance the base and rebuild live
+    /// as base + pending replay (see
+    /// [`Self::apply_collab_ops_classified`]), and `OpRejected`
+    /// latches resync, notices, and rebuilds live as base +
+    /// remaining-pending replay (the session already spliced
+    /// the pending entry without confirming).
     fn apply_collab_remote_events(&mut self, events: &[crate::collab::CollabEvent]) {
         let mut model_changed = false;
         for event in events {
@@ -22656,6 +22726,8 @@ impl NativeEditorApp {
                                 self.collab_outbound_resync_needed = false;
                                 self.collab_shared_id_noticed = false;
                                 self.collab_last_outbound_at = None;
+                                self.collab_base_seq = Some(snap.seq);
+                                self.collab_inapplicable_noticed.clear();
                                 // Pathless on purpose: the room
                                 // project did not come from this
                                 // file, so autosave must never
@@ -22701,12 +22773,13 @@ impl NativeEditorApp {
                         // foreign ops apply live + base as before.
                         let outcome =
                             self.apply_collab_ops_classified(ops, "welcome ops");
-                        if outcome.applied_live_actions > 0 {
+                        if outcome.applied_live_actions > 0 || outcome.live_rebuilt {
                             model_changed = true;
                         }
                         if snapshot_seq.is_some()
                             && outcome.stopped.is_none()
                             && outcome.applied_ops > 0
+                            && !outcome.inapplicable_noticed
                         {
                             self.status_line = format!(
                                 "Collaboration snapshot applied (seq {}), {} welcome op(s) applied",
@@ -22724,9 +22797,9 @@ impl NativeEditorApp {
                     // clientId) honest: own → base only, no rebuild.
                     let outcome = self
                         .apply_collab_ops_classified(std::slice::from_ref(op), "remote op");
-                    if outcome.applied_live_actions > 0 {
+                    if outcome.applied_live_actions > 0 || outcome.live_rebuilt {
                         model_changed = true;
-                        if outcome.stopped.is_none() {
+                        if outcome.stopped.is_none() && !outcome.inapplicable_noticed {
                             self.status_line = format!(
                                 "Collaboration: remote op applied (seq {})",
                                 op.seq
@@ -22735,24 +22808,70 @@ impl NativeEditorApp {
                     }
                 }
                 crate::collab::CollabEvent::OwnAck { op, .. } => {
-                    // T2868/T2865 C1: the session already spliced
-                    // the pending entry and advanced the confirmed
-                    // seq (contiguous case) when it mapped this echo
-                    // during `pump`; here we advance the CONFIRMED
-                    // BASE only. The live doc already carries this
-                    // edit optimistically — re-applying it live
-                    // would double-apply (move re-append, add dup) —
+                    // T2868/T2865 C1 + T3061 decision-aware base
+                    // advance: the session already spliced the
+                    // pending entry and advanced the SESSION
+                    // confirmed seq (contiguous case) when it
+                    // mapped this echo during `pump`; here we
+                    // advance the CONFIRMED BASE only. The live
+                    // doc already carries this edit optimistically
+                    // — re-applying it live would double-apply —
                     // and `model_changed` stays false for this op,
-                    // so no mirror rebuild fires. `advance_baseline`
-                    // applies unconditionally: a duplicate ack's
-                    // re-apply is applier-idempotent (dup add
-                    // rejected, move to same placement, remove of
-                    // an absent clip).
-                    if let Some(base) = self.collab_base.as_mut() {
-                        let _ = crate::collab_ops::advance_baseline(
+                    // so no mirror rebuild fires.
+                    //
+                    // The decision comes verbatim from T3059's
+                    // `apply_sequenced_op_with_pending(.., is_own
+                    // = true)`: `Apply` assigns its baseline +
+                    // confirmed seq; `Duplicate` SKIPS the base
+                    // advance entirely (the pre-T3061 unconditional
+                    // `advance_baseline` re-applied a duplicate
+                    // ack — merely applier-idempotent for slice-1
+                    // actions, and a double-apply waiting to
+                    // happen); `Gap`/`NoBase` advance nothing and
+                    // latch the outbound resync. The confirmed
+                    // input is the app-side `collab_base_seq`
+                    // watermark (seq the BASE has reached), NOT
+                    // the session seq `pump` already advanced past
+                    // this op — from the session seq a first ack
+                    // reads as `Duplicate`. The session-seq
+                    // fallback only covers bases seeded without a
+                    // snapshot apply (direct-drive setups), where
+                    // the session seq still IS the pre-ack seq.
+                    // `remaining_pending` is advisory only: the
+                    // session owns the pending queue and already
+                    // spliced its entry during `pump`.
+                    let pending_wire_ops: Vec<crate::collab_ops::WireOp> = self
+                        .collab_session
+                        .pending_ops()
+                        .iter()
+                        .map(|pending| pending.op.clone())
+                        .collect();
+                    let confirmed_before = self
+                        .collab_base_seq
+                        .or_else(|| self.collab_session.remote_confirmed_seq());
+                    let outcome = self.collab_base.as_ref().map(|base| {
+                        crate::collab_ops::apply_sequenced_op_with_pending(
                             base,
-                            std::slice::from_ref(&op.op),
-                        );
+                            confirmed_before,
+                            &pending_wire_ops,
+                            op,
+                            true,
+                        )
+                    });
+                    if let Some(outcome) = outcome {
+                        match outcome.decision {
+                            crate::collab_ops::SeqDecision::Apply => {
+                                self.collab_base = Some(outcome.baseline);
+                                self.collab_base_seq = outcome.confirmed_seq;
+                                self.collab_session
+                                    .set_remote_confirmed_seq(outcome.confirmed_seq);
+                            }
+                            crate::collab_ops::SeqDecision::Duplicate => {}
+                            crate::collab_ops::SeqDecision::Gap
+                            | crate::collab_ops::SeqDecision::NoBase => {
+                                self.collab_outbound_resync_needed = true;
+                            }
+                        }
                     }
                 }
                 crate::collab::CollabEvent::OpRejected {
@@ -22761,15 +22880,38 @@ impl NativeEditorApp {
                     detail,
                     ..
                 } => {
-                    // T2868 item 4 (C2): the session already spliced
-                    // the pending entry WITHOUT advancing the
-                    // confirmed seq. Latch the baseline resync so
-                    // the outbound tick stays silent (the rejected
-                    // edit is still in the live mirror and would
-                    // otherwise be re-offered forever) until the
-                    // next applied snapshot re-bases us; surface
-                    // the honest notice once, here.
+                    // T2868 item 4 (C2) + T3061 reject rebuild:
+                    // the session already spliced the pending
+                    // entry WITHOUT advancing the confirmed seq.
+                    // Latch the baseline resync so the outbound
+                    // tick stays silent until the next applied
+                    // snapshot re-bases us, surface the honest
+                    // notice once, here — and rebuild the live
+                    // doc as confirmed base + REMAINING pending
+                    // replay (`replay_pending_ops`), so the
+                    // rejected op's optimistic effect leaves the
+                    // live model (and, via `model_changed` below,
+                    // the mirrors) while later pending ops stay.
+                    // Pre-T3061 this arm only latched, leaving the
+                    // rejected edit live until a snapshot.
                     self.collab_outbound_resync_needed = true;
+                    self.collab_inapplicable_noticed.remove(op_id);
+                    let remaining_wire_ops: Vec<crate::collab_ops::WireOp> = self
+                        .collab_session
+                        .pending_ops()
+                        .iter()
+                        .map(|pending| pending.op.clone())
+                        .collect();
+                    let rebuilt_live = self.collab_base.as_ref().map(|base| {
+                        crate::collab_ops::replay_pending_ops(base, &remaining_wire_ops)
+                            .live
+                    });
+                    if let (Some(live), Some(file)) =
+                        (rebuilt_live, self.project_file.as_mut())
+                    {
+                        file.project = live;
+                        model_changed = true;
+                    }
                     let reason = if reason.is_empty() {
                         "unknown"
                     } else {
@@ -22805,11 +22947,18 @@ impl NativeEditorApp {
     ///   `collab_base` ONLY. It never counts as a live action, so
     ///   the caller's `model_changed` stays false for it and no
     ///   mirror rebuild fires.
-    /// * `Foreign`: applied to the live `project_file.project`
-    ///   exactly as slice 1 did, and ALSO advanced onto
-    ///   `collab_base` (when one exists) so the confirmed base
-    ///   tracks the room — otherwise the outbound tick would
-    ///   re-emit the foreign change as our own op.
+    /// * `Foreign` (T3061 STOP hook): rebased through
+    ///   `crate::collab_ops::apply_sequenced_op_with_pending`
+    ///   (`is_own = false`) over the session's pending wire ops
+    ///   — the op advances the CONFIRMED `collab_base` only
+    ///   (never the live doc in place, whose pending effects
+    ///   would change the foreign action's gates vs. peers),
+    ///   and the returned `live` (`Some` on `Apply`) replaces
+    ///   `project_file.project` wholesale. Pending ops stay
+    ///   verbatim in the session for the server verdict;
+    ///   actions the replay now rejects are dropped from the
+    ///   live view and status-noticed once per pending op id
+    ///   (`collab_inapplicable_noticed`).
     ///
     /// Contiguity is global across the slice (own ops still hold
     /// sequence positions): duplicates skip silently, the first
@@ -22826,6 +22975,8 @@ impl NativeEditorApp {
             applied_live_actions: 0,
             applied_ops: 0,
             stopped: None,
+            live_rebuilt: false,
+            inapplicable_noticed: false,
         };
         let mut confirmed = self.collab_session.remote_confirmed_seq();
         for op in ops {
@@ -22865,31 +23016,111 @@ impl NativeEditorApp {
                                     base, op, confirmed,
                                 );
                             }
+                            if self.collab_base.is_some() {
+                                self.collab_base_seq = Some(op.seq);
+                            }
                         }
                         CollabOpOrigin::Foreign => {
-                            let mut applied_actions = 0usize;
-                            let mut no_project = false;
-                            if let Some(file) = self.project_file.as_mut() {
-                                applied_actions =
-                                    crate::collab_ops::apply_sequenced_op(
-                                        &mut file.project, op, confirmed,
-                                    )
-                                    .applied_actions;
-                            } else {
-                                no_project = true;
-                            }
-                            if no_project {
+                            if self.project_file.is_none() {
                                 self.set_status_error(
                                     "Collaboration: remote op ignored — no project loaded"
                                         .to_string(),
                                 );
                                 return outcome;
                             }
-                            outcome.applied_live_actions += applied_actions;
-                            if let Some(base) = self.collab_base.as_mut() {
-                                let _ = crate::collab_ops::apply_sequenced_op(
-                                    base, op, confirmed,
-                                );
+                            // T3061 STOP hook: ONE rebase through
+                            // T3059's pure fn replaces the pre-T3061
+                            // dual live+base apply. The foreign op
+                            // advances the confirmed base only, so
+                            // its gates read confirmed state (every
+                            // peer's view), and live is rebuilt as
+                            // new base + verbatim pending replay.
+                            // Pending wire ops come from the
+                            // session queue (`pending_ops()` ->
+                            // `PendingOp.op`, the same source the
+                            // outbound tick replays).
+                            let pending_wire_ops: Vec<crate::collab_ops::WireOp> = self
+                                .collab_session
+                                .pending_ops()
+                                .iter()
+                                .map(|pending| pending.op.clone())
+                                .collect();
+                            let had_base = self.collab_base.is_some();
+                            // `collab_base` is the confirmed
+                            // baseline whenever a snapshot has
+                            // applied — the invariant the outer
+                            // `Apply` decision requires (production
+                            // never reaches the no-base arm: snapshot
+                            // sets base + session seq together, and
+                            // disconnect clears both). With no stored
+                            // base (direct-drive setups) the live
+                            // project stands in as a transient
+                            // baseline — and, since it already carries
+                            // the pending effects optimistically, the
+                            // pending slice passed is EMPTY (replaying
+                            // pending onto it would double-apply): the
+                            // op applies to live exactly as slice 1
+                            // did, and no base is fabricated
+                            // (`had_base` gates the assignments).
+                            let rebased = match &self.collab_base {
+                                Some(base) => {
+                                    crate::collab_ops::apply_sequenced_op_with_pending(
+                                        base, confirmed, &pending_wire_ops, op, false,
+                                    )
+                                }
+                                None => {
+                                    let live_baseline = self
+                                        .project_file
+                                        .as_ref()
+                                        .expect("checked above")
+                                        .project
+                                        .clone();
+                                    crate::collab_ops::apply_sequenced_op_with_pending(
+                                        &live_baseline,
+                                        confirmed,
+                                        &[],
+                                        op,
+                                        false,
+                                    )
+                                }
+                            };
+                            if had_base {
+                                self.collab_base = Some(rebased.baseline.clone());
+                                self.collab_base_seq = rebased.confirmed_seq;
+                            }
+                            confirmed = rebased.confirmed_seq;
+                            self.collab_session.set_remote_confirmed_seq(confirmed);
+                            if let Some(live) = rebased.live {
+                                if let Some(file) = self.project_file.as_mut() {
+                                    file.project = live;
+                                }
+                                // Even with `applied_actions == 0`
+                                // the rebuilt live doc (base +
+                                // pending replay) is authoritative:
+                                // flag it so the caller treats the
+                                // op as a model change and
+                                // re-derives the mirrors.
+                                outcome.live_rebuilt = true;
+                            }
+                            outcome.applied_live_actions += rebased.applied_actions;
+                            // Inapplicable pending actions (dropped
+                            // from the rebuilt live view only; the
+                            // ops stay pending for the server
+                            // verdict): status-notice ONCE per
+                            // pending op id, reported-once latch
+                            // cf. `collab_shared_id_noticed`.
+                            for inapplicable in &rebased.inapplicable {
+                                if self
+                                    .collab_inapplicable_noticed
+                                    .insert(inapplicable.op_id.clone())
+                                {
+                                    outcome.inapplicable_noticed = true;
+                                    self.status_line = format!(
+                                        "Collaboration: pending op {} has {} action(s) that no longer apply after remote changes — held from the live view pending the server verdict",
+                                        inapplicable.op_id,
+                                        inapplicable.actions.len()
+                                    );
+                                }
                             }
                         }
                     }
@@ -22942,6 +23173,11 @@ impl NativeEditorApp {
         let saved_outbound_resync = self.collab_outbound_resync_needed;
         let saved_last_outbound_at = self.collab_last_outbound_at;
         let saved_shared_noticed = self.collab_shared_id_noticed;
+        // T3061: same treatment for the base-seq watermark and
+        // the inapplicable-notice latch (`collab_disconnect`
+        // inside the rebuild clears both).
+        let saved_collab_base_seq = self.collab_base_seq;
+        let saved_inapplicable_noticed = self.collab_inapplicable_noticed.clone();
         self.rebuild_from_project();
         self.undo_stack = saved_undo;
         self.collab_session.transport = saved_transport;
@@ -22953,6 +23189,8 @@ impl NativeEditorApp {
         self.collab_outbound_resync_needed = saved_outbound_resync;
         self.collab_last_outbound_at = saved_last_outbound_at;
         self.collab_shared_id_noticed = saved_shared_noticed;
+        self.collab_base_seq = saved_collab_base_seq;
+        self.collab_inapplicable_noticed = saved_inapplicable_noticed;
         self.mark_dirty();
     }
 
@@ -24448,6 +24686,13 @@ impl NativeEditorApp {
         // a render frame, so without this the picker would show
         // stale (or, first open, no) names.
         self.export_dialog.refresh_presets();
+        // T3072 (T3084 wiring): snapshot the captions panel's
+        // sanitized track filter as the dialog's caption-track
+        // label on every open, beside the source-dimension hints
+        // and preset refresh above; `None` = all tracks.
+        self.export_dialog.set_caption_track_label(
+            self.captions_panel.sanitized_track_filter().as_deref(),
+        );
         // T2255 (T2208 (d)): seed the frame total the dialog renders
         // its range/estimate rows (and Export enablement) from,
         // instead of leaving the stale `0` until a start path assigns
@@ -25404,6 +25649,14 @@ impl NativeEditorApp {
             return;
         }
         let mut plan = crate::export_queue::NativeExportPlan::from(tuple);
+        // T3075 (T3084 wiring): freeze the panel's sanitized track
+        // filter onto the plan unconditionally (`None` = the
+        // all-tracks pick), so a `Some` pick is copied onto the
+        // claimed job at claim time in the queue runner; the
+        // recorded-`None` half is frozen on the job at enqueue
+        // below. The gates/cues below still pre-pick to this same
+        // live filter for the immediate run.
+        plan = plan.with_caption_track_id(self.captions_panel.sanitized_track_filter());
         // Stage 'sei' schedule (T2382 follow-up to T2330): when the
         // dialog settings ask for CEA-608 SEI embed, build the
         // per-frame schedule from the typed project's subtitles --
@@ -25548,6 +25801,22 @@ impl NativeEditorApp {
         self.export_dialog.settings.burn_in_captions =
             self.export_dialog.burn_in_captions;
         let job_id = self.export_dialog.enqueue_to_queue(&self.export_queue);
+        // T3075 (T3084 wiring): freeze the panel's sanitized track
+        // filter on the job at enqueue, before the persist below --
+        // including a recorded `None` (the all-tracks pick), which
+        // the plan-carried `Some`-only claim copy cannot express.
+        // A later queued drain then prefers this snapshot over the
+        // panel's then-live filter (snapshot-wins tri-state).
+        {
+            let mut queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = queue.set_caption_track_id(
+                job_id,
+                self.captions_panel.sanitized_track_filter(),
+            );
+        }
         // T1765 save-on-change: persist right after the enqueue, so
         // the snapshot holds the job as `Queued` before the claim
         // below (a `Running` snapshot would restore as `Queued`
@@ -26022,20 +26291,40 @@ impl NativeEditorApp {
     /// drains jobs queued via the queue API in-session and jobs
     /// restored from the snapshot once a later in-session job ends.
     fn drain_next_queued_export(&mut self) {
-        let (next_id, next_settings, job_target_lufs, job_true_peak) = {
+        let (
+            next_id,
+            next_settings,
+            job_target_lufs,
+            job_true_peak,
+            job_caption_track_pick,
+        ) = {
             let queue = self
                 .export_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match queue.next_queued() {
-                Some(job) => (
-                    job.id,
-                    job.settings.clone(),
-                    job.loudness_target_lufs,
-                    job.loudness_true_peak,
-                ),
+                Some(job) => {
+                    let pick = queue.job_caption_track_pick(job.id);
+                    (
+                        job.id,
+                        job.settings.clone(),
+                        job.loudness_target_lufs,
+                        job.loudness_true_peak,
+                        pick,
+                    )
+                }
                 None => return,
             }
+        };
+        // T3075 (T3084 wiring): snapshot-wins tri-state for the
+        // caption-track pick -- a recorded pick (`Some(snapshot)`,
+        // inner `None` = frozen all-tracks) beats the panel's live
+        // filter; only an unrecorded legacy job (outer `None`)
+        // falls back to the live sanitized filter, exactly as
+        // before T3075.
+        let effective_caption_track_filter = match job_caption_track_pick {
+            Some(snapshot) => snapshot,
+            None => self.captions_panel.sanitized_track_filter(),
         };
         if self.project_file.is_none() {
             self.status_line = format!(
@@ -26112,15 +26401,16 @@ impl NativeEditorApp {
         // plan. A builder error or an empty schedule leaves the job
         // `Queued` (never claimed) under the needs-re-export status
         // line, exactly like the settings/extractor no-starts above.
-        // T3018: the pick re-derives from the panel's CURRENT
-        // `track_filter` (sanitized on read; `None` = legacy
-        // all-cues, byte-identical) -- the documented drain
-        // divergence, consistent with the drain's live cues/style
-        // re-derivation: the filter is not persisted in job
-        // settings, so a queued job enqueued under one filter can
-        // drain under another.
+        // T3018/T3075: the pick is the snapshot-wins effective
+        // filter computed from the peek above (recorded snapshot
+        // if the job carries one, else the panel's CURRENT
+        // sanitized `track_filter`; `None` = legacy all-cues,
+        // byte-identical) -- the recorded case closes the former
+        // drain divergence (a job enqueued under one filter
+        // draining under another); unrecorded legacy jobs still
+        // re-derive live.
         if next_settings.sei_embed {
-            let track_filter = self.captions_panel.sanitized_track_filter();
+            let track_filter = effective_caption_track_filter.clone();
             let cues = export_caption_cues_for_track(
                 self.project_file.as_ref(),
                 track_filter.as_deref(),
@@ -26150,17 +26440,17 @@ impl NativeEditorApp {
         // T2569: queued re-export re-attaches burn-in from the
         // persisted settings flag (mirrors the sei drain gate:
         // empty cues leave the job Queued, never claimed).
-        // T3018: cues re-derive from the panel's CURRENT
-        // `track_filter` (sanitized on read; `None` = legacy
-        // all-cues, byte-identical) and freeze verbatim into
-        // `BurnInPlan` -- the documented drain divergence (live
-        // panel state, like the cues/style re-derived here and in
-        // the start twin; the filter is not persisted in job
-        // settings). The gate below runs on the FILTERED cues:
+        // T3018/T3075: cues derive from the same snapshot-wins
+        // effective filter as the SEI site above (recorded
+        // snapshot if present, else the panel's CURRENT sanitized
+        // `track_filter`; `None` = legacy all-cues, byte-identical)
+        // and freeze verbatim into `BurnInPlan` -- the cues/style
+        // themselves still re-derive live at drain, as in the
+        // start twin. The gate below runs on the FILTERED cues:
         // a pick with no visible cue leaves the job `Queued`
         // under the same named refusal.
         if next_settings.burn_in_captions {
-            let track_filter = self.captions_panel.sanitized_track_filter();
+            let track_filter = effective_caption_track_filter.clone();
             let cues = export_caption_cues_for_track(
                 self.project_file.as_ref(),
                 track_filter.as_deref(),
@@ -26194,6 +26484,10 @@ impl NativeEditorApp {
         // loudnorm target (job intent wins per leg; runner
         // defaults -16/-1.5 apply only when both legs are None).
         plan = plan.with_loudness_target(job_target_lufs, job_true_peak);
+        // T3075 (T3084 wiring): queued re-export likewise carries
+        // the effective (snapshot-wins) caption-track pick on the
+        // rebuilt plan, beside the loudness restore above.
+        plan = plan.with_caption_track_id(effective_caption_track_filter.clone());
         let clip_scope = if plan.audio_clips.is_empty() {
             format!("{} clips", plan.video_clips.len())
         } else {
@@ -27535,7 +27829,19 @@ impl NativeEditorApp {
                     )
                     // T2708: seed mirror gain from the model clip
                     // volume (web dB scale clamped in the builder).
-                    .with_volume(clip.volume as f32);
+                    .with_volume(clip.volume as f32)
+                    // T3086: seed resolved clip-marker ticks (own +
+                    // media-master markers, clip-local offsets) so
+                    // the first paint after a rebuild already shows
+                    // them; the per-frame feed beside the beat feeds
+                    // re-resolves wholesale from here on.
+                    .with_clip_markers(timeline::clip_marker_ticks_from_resolved(
+                        &crate::markers::resolve_clip_markers(
+                            clip,
+                            media.and_then(|m| m.markers.as_deref()),
+                        ),
+                        clip.start_time,
+                    ));
                     // Cached peaks (3B-1 item 6, T1496 pattern):
                     // cache-only lookup at the pool bucket count, no
                     // decode spawn in rebuild (the waveform worker
@@ -35631,8 +35937,9 @@ impl NativeEditorApp {
     /// Alt+J / Alt+L fixed-frame split-edit cuts (T3031 Hybrid-A;
     /// web `editing.jCut`/`editing.lCut` over
     /// `timeline_ops::split_edit_cut_offset`): exact-Alt `J` makes
-    /// the audio cut lead the reference cut by the session frame
-    /// count, `L` makes it trail — measured from the reference edge,
+    /// the audio cut lead the reference cut by the settings-backed
+    /// effective frame count, `L` makes it trail — measured from
+    /// the reference edge,
     /// never from the playhead. Mirrors the
     /// [`Self::poll_multicam_angle_key`] poll pattern: editor screen
     /// only, text-edit focus gates the keys (the letters stay
@@ -36724,12 +37031,14 @@ impl NativeEditorApp {
     /// already-that-far wording (`split-edit-commands.ts:141-143`).
     /// D1: the linked-selection toggle is not consulted (web parity —
     /// group membership alone defines the pair); D4: `frames` is the
-    /// session-only [`Self::split_edit_frames`] clamped `1..=300`.
+    /// settings-backed effective split-edit length
+    /// (`settings::split_edit_frames_effective`, clamped `1..=300`,
+    /// default 12 when unset; T3073/T3084 wiring).
     fn apply_split_edit_cut(&mut self, kind: crate::timeline_ops::SplitEditCutKind) {
         let playhead = self.transport.playhead_sec as f32;
         let locked_tracks = self.locked_track_indices();
         let audio_tracks = self.split_edit_audio_tracks();
-        let frames = clamp_split_edit_frames(self.split_edit_frames);
+        let frames = u32::from(settings::split_edit_frames_effective(&self.settings));
         let frame_rate = self.split_edit_frame_rate();
         let before = self.timeline_clips.clone();
         let mut working = before.clone();
@@ -37999,6 +38308,12 @@ impl NativeEditorApp {
                 // carrier (empty slice with no typed project), beside
                 // the peer/beat feeds above.
                 self.feed_timeline_automation_lanes();
+                // T3086: clip-marker ticks refresh wholesale from
+                // the typed model beside the feeds above (own +
+                // media-master markers per clip instance, resolved
+                // through `clip_media`; no typed project clears
+                // every tick — see `feed_timeline_clip_markers`).
+                self.feed_timeline_clip_markers();
                 // T2329 (MIGRATION 3.6.4): pass the seeded track's
                 // transition zones into the widget so they paint on
                 // the timeline instead of being invisible between
@@ -49517,6 +49832,30 @@ mod tests {
                 .any(|name| name == "t2153-stale-preset-sentinel"),
             "open must replace stale preset names with the on-disk list: {:?}",
             app.export_dialog.preset_names
+        );
+    }
+
+    #[test]
+    fn open_export_dialog_seeds_caption_track_label_from_panel_filter() {
+        // T3072/T3084 wiring: opening the dialog snapshots the
+        // captions panel's sanitized track filter as the dialog's
+        // caption-track label (stale label replaced; clearing the
+        // panel filter clears the label to the all-tracks `None`).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.export_dialog.set_caption_track_label(Some("stale"));
+        app.captions_panel.set_track_filter(Some("es"));
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert_eq!(
+            app.export_dialog.caption_track_label.as_deref(),
+            Some("es"),
+            "open snapshots the panel's sanitized track filter as the label"
+        );
+        app.captions_panel.clear_track_filter();
+        app.open_export_dialog();
+        assert_eq!(
+            app.export_dialog.caption_track_label, None,
+            "re-open with no panel filter clears the label (all tracks)"
         );
     }
 
@@ -63182,6 +63521,15 @@ mod tests {
             assert_eq!(queue.len(), 1, "single enqueue on the sei path");
             let job = queue.get(job_id).expect("sei job in queue");
             assert!(job.settings.sei_embed, "queued job carries the sei intent");
+            // T3075/T3084: with no panel filter the start freezes a
+            // recorded all-tracks pick on the job at enqueue (the
+            // plan's `None` alone cannot record it at claim time).
+            assert!(job.caption_track_recorded, "start records the caption pick");
+            assert_eq!(
+                queue.job_caption_track_pick(job_id),
+                Some(None),
+                "recorded pick is the frozen all-tracks `None`"
+            );
         }
         let handle = app.export_handle.take().expect("native worker handle");
         assert_eq!(handle.join().expect("native worker joins"), job_id);
@@ -63524,7 +63872,19 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(queue.len(), 1, "single enqueue on the burn-in path");
-            assert!(queue.get(job_id).is_some(), "claimed job in queue");
+            let job = queue.get(job_id).expect("claimed job in queue");
+            // T3075/T3084: the start freezes the sanitized panel
+            // filter (`"  es  "` -> `"es"`) both on the plan
+            // (copied onto the claimed job at claim time) and on
+            // the job at enqueue -- observable as the recorded
+            // single-track pick on the claimed job.
+            assert!(job.caption_track_recorded, "start records the caption pick");
+            assert_eq!(job.caption_track_id.as_deref(), Some("es"));
+            assert_eq!(
+                queue.job_caption_track_pick(job_id),
+                Some(Some("es".to_string())),
+                "recorded pick is the sanitized frozen `es` track"
+            );
         }
         let handle = app.export_handle.take().expect("native worker handle");
         assert_eq!(handle.join().expect("native worker joins"), job_id);
@@ -63965,14 +64325,15 @@ mod tests {
 
     #[test]
     fn poll_export_job_drain_burn_in_track_filter_without_visible_cues_leaves_job_queued() {
-        // T3018 drain gate + documented divergence: the queued
+        // T3018/T3075 drain gate, unrecorded-leg fallback: this
+        // job carries NO recorded caption pick, so the queued
         // re-export re-derives burn-in cues from the panel's
-        // CURRENT `track_filter`, not from any filter frozen at
-        // enqueue time (the filter is not persisted in job
-        // settings). With `es` selected and only a visible
-        // untagged cue present, the filtered pick has no visible
-        // cue, so the job stays `Queued` under the same named
-        // refusal the start gate uses. The typed project is
+        // CURRENT `track_filter` (the snapshot-wins tri-state's
+        // outer-`None` fallback to live). With `es` selected and
+        // only a visible untagged cue present, the filtered pick
+        // has no visible cue, so the job stays `Queued` under the
+        // same named refusal the start gate uses. The recorded
+        // leg is covered by the next test. The typed project is
         // eligible (one bogus-source clip, as in the drain SEI
         // gate above) so extraction succeeds and the burn-in
         // gate is the failure that fires.
@@ -64038,6 +64399,114 @@ mod tests {
             "burn-in-gated queued job left queued, never orphan-claimed"
         );
         drop(queue);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn poll_export_job_drain_recorded_all_tracks_pick_wins_over_live_filter() {
+        // T3075/T3084 recorded leg (snapshot-wins tri-state): the
+        // queued job carries a RECORDED all-tracks pick (`None`
+        // frozen via `set_caption_track_id`), so the drain ignores
+        // the panel's live `es` filter -- the visible untagged cue
+        // burns in under the all-tracks snapshot and the job
+        // drains (claimed+spawned) instead of staying `Queued`
+        // under the burn-in gate the unrecorded-leg test above
+        // pins. The typed project is eligible (one bogus-source
+        // clip, as in that test) so extraction succeeds.
+        let (mut app, queue_dir, _first_id, second_id) =
+            drain_test_app("burnin-recorded-none-drain", true);
+        {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let second = queue
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == second_id)
+                .expect("second job enqueued");
+            second.settings.burn_in_captions = true;
+        }
+        {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                queue.set_caption_track_id(second_id, None),
+                "record the frozen all-tracks pick on the queued job"
+            );
+            assert_eq!(
+                queue.job_caption_track_pick(second_id),
+                Some(None),
+                "recorded all-tracks pick is frozen before the drain"
+            );
+        }
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let pool_item =
+                media_pool::MediaItem::new("openreel-t3075-no-such-source.mp4");
+            let mut media_item =
+                model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+            media_item.metadata.has_audio = Some(false);
+            file.project.media_library.items.push(media_item);
+            file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+                "clip-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "clip one".to_string(),
+                0.0,
+                4.0,
+            ));
+            file.project.timeline.subtitles.push(
+                crate::captions::CaptionCueView::new(1.0, 3.0, "hello", None).to_model(),
+            );
+        }
+        app.captions_panel.set_track_filter(Some("es"));
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.export_job_id == Some(second_id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.export_job_id,
+            Some(second_id),
+            "recorded all-tracks job drained past the burn-in gate: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("Exporting second.mp4")
+                && !app.status_line.contains("needs re-export"),
+            "drain start status per start_native_export shape: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let second = queue.get(second_id).expect("second job in queue");
+            assert!(
+                matches!(
+                    second.state,
+                    crate::export_queue::JobState::Running { .. }
+                        | crate::export_queue::JobState::Failed { .. }
+                ),
+                "recorded job was claimed+started, not left queued: {:?}",
+                second.state
+            );
+            assert!(second.caption_track_recorded, "pick stays recorded on the job");
+            assert_eq!(
+                queue.job_caption_track_pick(second_id),
+                Some(None),
+                "recorded all-tracks snapshot survives the drain claim"
+            );
+        }
+        let handle = app.export_handle.take().expect("drained worker handle");
+        assert_eq!(handle.join().expect("drained worker joins"), second_id);
         let _ = std::fs::remove_dir_all(&queue_dir);
     }
 
@@ -65458,11 +65927,25 @@ mod tests {
         assert!(!extend_edit_for_chord(egui::Key::J, Modifiers::NONE));
         assert!(!extend_edit_for_chord(egui::Key::F, Modifiers::NONE));
 
-        // T3031 D4: session frames clamp to the web 1..=300 range.
-        assert_eq!(clamp_split_edit_frames(0), 1);
-        assert_eq!(clamp_split_edit_frames(12), 12);
-        assert_eq!(clamp_split_edit_frames(300), 300);
-        assert_eq!(clamp_split_edit_frames(999), 300);
+        // T3031 D4/T3073: the settings-backed effective frames
+        // clamp to the web 1..=300 range (unset -> default 12).
+        // Direct field assignment bypasses the setter so the
+        // effective fn's re-clamp is what is pinned here.
+        let mut seeded = settings::Settings::default();
+        for (raw, expected) in [
+            (Some(0u16), 1u32),
+            (Some(12), 12),
+            (Some(300), 300),
+            (Some(999), 300),
+            (None, 12),
+        ] {
+            seeded.split_edit_frames = raw;
+            assert_eq!(
+                u32::from(settings::split_edit_frames_effective(&seeded)),
+                expected,
+                "effective split-edit frames for stored {raw:?}"
+            );
+        }
     }
 
     #[test]
@@ -65585,7 +66068,7 @@ mod tests {
         // T3031 apply-level cases (report §7): J/L cuts from a
         // video-side and an audio-side selection both move only the
         // audio; the typed project's frame rate drives the offset;
-        // the session frame count clamps 1..=300 at apply time; and
+        // the settings-backed frame count clamps 1..=300 at apply time; and
         // a repeat press is the per-kind NoOp wording with no second
         // undo entry (idempotency at app level).
         fn linked_app(selected: usize) -> NativeEditorApp {
@@ -65660,9 +66143,11 @@ mod tests {
         );
         assert_eq!(app.status_line, "L-cut: audio trails 12f");
 
-        // D4 clamp at apply time: a session count of 0 reads as 1f.
+        // D4 clamp at apply time: a stored settings count of 0
+        // (assigned directly, bypassing the setter) reads as 1f
+        // via `split_edit_frames_effective`'s re-clamp.
         let mut app = linked_app(0);
-        app.split_edit_frames = 0;
+        app.settings.split_edit_frames = Some(0);
         app.apply_split_edit_cut(crate::timeline_ops::SplitEditCutKind::L);
         assert_eq!(app.status_line, "L-cut: audio trails 1f");
         assert!((app.timeline_clips[1].duration_sec - (4.0 + 1.0 / 30.0)).abs() < 1e-4);
@@ -70917,6 +71402,141 @@ mod tests {
         assert!(!app.dirty, "feed + seed never dirty the project");
     }
 
+    fn t3086_model_marker(
+        id: &str,
+        time: f64,
+        duration: Option<f64>,
+        color: &str,
+    ) -> model::Marker {
+        model::Marker {
+            id: id.to_owned(),
+            time,
+            label: id.to_owned(),
+            color: color.to_owned(),
+            duration,
+            comment: None,
+            kind: None,
+            author: None,
+            status: None,
+            replies: None,
+            created_at: None,
+            extra: Default::default(),
+        }
+    }
+
+    /// T3086 fixture: two instances (starts 10s / 20s, in 0, duration
+    /// 4s) of one media item carrying a master marker at source 1s;
+    /// the first instance also carries its own marker at source 3s.
+    fn app_with_clip_marker_ticks() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let master: model::MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "media-ticks",
+            "name": "Ticks.mov",
+            "type": "video",
+            "metadata": { "duration": 30.0, "frameRate": 30.0 },
+            "nativeSource": {
+                "path": "ticks.mov", "codec": "", "width": 1920, "height": 1080,
+                "frameRate": 30.0, "rotation": null
+            },
+            "markers": [
+                { "id": "master-1", "time": 1.0, "label": "Master", "color": "#ef4444" }
+            ]
+        }))
+        .expect("typed media item fixture");
+        file.project.media_library.items.push(master);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut first = model_clip_for_pool(
+            "clip-ticks-1".to_string(),
+            "media-ticks".to_string(),
+            track_id.clone(),
+            "Ticks 1".to_string(),
+            10.0,
+            4.0,
+        );
+        first.markers = Some(vec![t3086_model_marker("own-1", 3.0, None, "#00ff00")]);
+        let second = model_clip_for_pool(
+            "clip-ticks-2".to_string(),
+            "media-ticks".to_string(),
+            track_id,
+            "Ticks 2".to_string(),
+            20.0,
+            4.0,
+        );
+        file.project.timeline.tracks[0].clips.push(first);
+        file.project.timeline.tracks[0].clips.push(second);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    #[test]
+    fn clip_marker_feed_seeds_rebuild_and_replaces_wholesale() {
+        // T3086: rebuild seeds ticks (master first, then own; the
+        // master repeats on every instance of the media), and the
+        // per-frame feed wholesale-replaces from the current model
+        // — removals prune, edits re-resolve, no typed project
+        // clears — never dirtying.
+        let mut app = app_with_clip_marker_ticks();
+        assert_eq!(app.timeline_clips.len(), 2);
+        let first = &app.timeline_clips[0].clip_markers;
+        assert_eq!(first.len(), 2, "master + own on the first instance");
+        assert_eq!(first[0].offset_sec, 1.0, "master source 1s -> offset 1s");
+        assert_eq!(first[0].duration_sec, 0.0);
+        assert_eq!(first[0].color, egui::Color32::from_rgb(239, 68, 68));
+        assert!(first[0].is_master);
+        assert_eq!(first[1].offset_sec, 3.0, "own source 3s -> offset 3s");
+        assert_eq!(first[1].color, egui::Color32::from_rgb(0, 255, 0));
+        assert!(!first[1].is_master);
+        let second = &app.timeline_clips[1].clip_markers;
+        assert_eq!(second.len(), 1, "master repeats on the second instance");
+        assert!(second[0].is_master);
+        assert_eq!(second[0].offset_sec, 1.0);
+
+        // The per-frame feed (the exact call `editor_ui` makes beside
+        // the beat feeds) is an idempotent wholesale replace.
+        app.feed_timeline_clip_markers();
+        assert_eq!(app.timeline_clips[0].clip_markers.len(), 2);
+        assert_eq!(app.timeline_clips[1].clip_markers.len(), 1);
+        assert!(!app.dirty, "feed never dirties the project");
+
+        // Markers removed from the model prune on the next feed —
+        // including the master, on every instance.
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.timeline.tracks[0].clips[0].markers = None;
+            file.project.media_library.items[0].markers = None;
+        }
+        app.feed_timeline_clip_markers();
+        assert!(app.timeline_clips[0].clip_markers.is_empty());
+        assert!(
+            app.timeline_clips[1].clip_markers.is_empty(),
+            "master removed from the media item prunes every instance"
+        );
+
+        // Re-resolution reads the current model, not the rebuild
+        // snapshot: a new own marker at source 2s with an
+        // unparseable colour lands at offset 2 with the fallback.
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.timeline.tracks[0].clips[0].markers =
+                Some(vec![t3086_model_marker("own-2", 2.0, None, "")]);
+        }
+        app.feed_timeline_clip_markers();
+        let first = &app.timeline_clips[0].clip_markers;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].offset_sec, 2.0);
+        assert_eq!(first[0].color, timeline::DEFAULT_MARKER_PAINT_COLOR);
+        assert!(!first[0].is_master);
+        assert!(app.timeline_clips[1].clip_markers.is_empty());
+
+        // No typed project: every tick clears wholesale.
+        app.project_file = None;
+        app.feed_timeline_clip_markers();
+        assert!(app.timeline_clips[0].clip_markers.is_empty());
+    }
+
     #[test]
     fn timeline_automation_apply_writes_add_move_delete_and_undoes() {
         // T2640: final intents write sorted model points (move
@@ -71638,6 +72258,46 @@ mod tests {
         })
     }
 
+    // -- T3061 STOP-hook fixtures -------------------------------------
+    // Pending injection reuses the production seam: a real
+    // `submit_op` queues the op in the session pending queue
+    // (loopback/flush is fire-and-forget), exactly like the
+    // outbound tick does — no test-only back door.
+
+    fn collab_snapshot_welcome(seq: u64) -> crate::collab::CollabEvent {
+        crate::collab::CollabEvent::RemoteWelcome {
+            seq,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }
+    }
+
+    fn pending_wire_op(op_id: &str, base_seq: u64, action: Value) -> crate::collab_ops::WireOp {
+        serde_json::from_value(serde_json::json!({
+            "opId": op_id,
+            "baseSeq": base_seq,
+            "actions": [action],
+            "touches": ["track-r"],
+            "locks": [],
+        }))
+        .expect("pending op parses")
+    }
+
+    fn session_pending_wire_ops(
+        app: &NativeEditorApp,
+    ) -> Vec<crate::collab_ops::WireOp> {
+        app.collab_session
+            .pending_ops()
+            .iter()
+            .map(|pending| pending.op.clone())
+            .collect()
+    }
+
     #[test]
     fn collab_remote_snapshot_and_ops_apply_to_model_and_mirrors() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
@@ -72058,6 +72718,334 @@ mod tests {
         }
         assert_eq!(app.collab_session.remote_confirmed_seq(), Some(22));
         assert_eq!(app.timeline_clips[0].start_sec, 6.0);
+        app.collab_disconnect(false);
+    }
+
+    // -- T3061 STOP hook: pending-aware foreign rebase, reject
+    // rebuild, decision-aware OwnAck -------------------------------
+
+    #[test]
+    fn collab_foreign_op_rebases_live_over_pending_ops() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t3061-foreign-pending");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[collab_snapshot_welcome(10)]);
+        app.dirty = false;
+
+        // Pending (unacked) local trim, queued through the real
+        // session seam; the typed live doc carries it
+        // optimistically, like a local edit already synced typed.
+        let pending_id = format!("{}:0", app.collab_client_id);
+        app.collab_session
+            .submit_op(pending_wire_op(
+                &pending_id,
+                10,
+                remote_wire_action(
+                    "clip/trim",
+                    "act-p1",
+                    serde_json::json!({"clipId": "clip-r", "inPoint": 0.0, "outPoint": 1.0}),
+                ),
+            ))
+            .expect("pending op queues");
+        {
+            let file = app.project_file.as_mut().expect("live");
+            let clip = &mut file.project.timeline.tracks[0].clips[0];
+            clip.out_point = 1.0;
+            clip.duration = 1.0;
+        }
+
+        // Foreign move: must land on the CONFIRMED base only,
+        // with live rebuilt as new base + pending replay.
+        let mut foreign = remote_sequenced_op(
+            11,
+            remote_wire_action(
+                "clip/move",
+                "act-f1",
+                serde_json::json!({"clipId": "clip-r", "startTime": 3.0, "trackId": "track-r"}),
+            ),
+        );
+        foreign.client_id = "c-web".to_string();
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteOp(foreign)]);
+
+        {
+            let base_clip = &app.collab_base.as_ref().expect("base").timeline.tracks[0].clips[0];
+            assert_eq!(base_clip.start_time, 3.0, "foreign move in base");
+            assert_eq!(base_clip.duration, 2.0, "pending trim NOT in base");
+            assert_eq!(base_clip.out_point, 2.0);
+        }
+        {
+            let live_clip =
+                &app.project_file.as_ref().expect("live").project.timeline.tracks[0].clips[0];
+            assert_eq!(live_clip.start_time, 3.0, "foreign move survived the rebase");
+            assert_eq!(live_clip.duration, 1.0, "pending trim replayed onto the new base");
+            assert_eq!(live_clip.out_point, 1.0);
+        }
+        // Live is EXACTLY the pure replay of the session pending
+        // queue onto the confirmed base.
+        let expected_live = crate::collab_ops::replay_pending_ops(
+            app.collab_base.as_ref().expect("base"),
+            &session_pending_wire_ops(&app),
+        )
+        .live;
+        assert_eq!(
+            app.project_file.as_ref().expect("live").project,
+            expected_live,
+            "live == replay(base, pending)"
+        );
+        assert_eq!(app.collab_session.pending_op_count(), 1, "pending kept verbatim");
+        assert!(app.collab_session.has_pending_op(&pending_id));
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(11));
+        assert_eq!(app.collab_base_seq, Some(11));
+        assert_eq!(app.timeline_clips[0].start_sec, 3.0, "mirror rebuilt from rebased live");
+        assert_eq!(app.timeline_clips[0].duration_sec, 1.0);
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn collab_foreign_inapplicable_pending_notice_once() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t3061-foreign-inapplicable");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[collab_snapshot_welcome(10)]);
+        app.dirty = false;
+
+        let pending_id = format!("{}:0", app.collab_client_id);
+        app.collab_session
+            .submit_op(pending_wire_op(
+                &pending_id,
+                10,
+                remote_wire_action(
+                    "clip/trim",
+                    "act-p1",
+                    serde_json::json!({"clipId": "clip-r", "inPoint": 0.0, "outPoint": 1.0}),
+                ),
+            ))
+            .expect("pending op queues");
+
+        // Foreign remove: the pending trim can no longer apply.
+        // It is dropped from the rebuilt live view and noticed
+        // once — but the op STAYS pending for the server verdict.
+        let mut remove = remote_sequenced_op(
+            11,
+            remote_wire_action(
+                "clip/remove",
+                "act-f1",
+                serde_json::json!({"clipId": "clip-r"}),
+            ),
+        );
+        remove.client_id = "c-web".to_string();
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteOp(remove)]);
+        assert!(
+            app.status_line.contains("no longer apply") && app.status_line.contains(&pending_id),
+            "inapplicable notice: {}",
+            app.status_line
+        );
+        assert!(app.collab_inapplicable_noticed.contains(&pending_id));
+        assert_eq!(
+            app.project_file.as_ref().expect("live").project.timeline.tracks[0].clips.len(),
+            0,
+            "removed clip stays removed live"
+        );
+        assert_eq!(
+            app.collab_base.as_ref().expect("base").timeline.tracks[0].clips.len(),
+            0
+        );
+        assert!(app.timeline_clips.is_empty(), "mirrors rebuilt");
+        assert_eq!(app.collab_session.pending_op_count(), 1, "inapplicable != spliced");
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(11));
+
+        // Second foreign op (move of the now-absent clip: zero
+        // foreign actions accepted, but `live: Some` still forces
+        // the rebuild path): the same pending trim is dropped
+        // again, yet the notice must NOT repeat (reported-once).
+        let mut move_op = remote_sequenced_op(
+            12,
+            remote_wire_action(
+                "clip/move",
+                "act-f2",
+                serde_json::json!({"clipId": "clip-r", "startTime": 3.0, "trackId": "track-r"}),
+            ),
+        );
+        move_op.client_id = "c-web".to_string();
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteOp(move_op)]);
+        assert!(
+            !app.status_line.contains("no longer apply"),
+            "notice deduped by op_id, got: {}",
+            app.status_line
+        );
+        assert!(app.status_line.contains("(seq 12)"), "{}", app.status_line);
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(12));
+        assert_eq!(app.collab_session.pending_op_count(), 1);
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn collab_reject_rebuilds_live_without_rejected_op() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t3061-reject-rebuild");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[collab_snapshot_welcome(10)]);
+        app.dirty = false;
+
+        // Two pending ops: P1 trims, P2 moves. The typed live doc
+        // carries both optimistically.
+        let rejected_id = format!("{}:0", app.collab_client_id);
+        let kept_id = format!("{}:1", app.collab_client_id);
+        app.collab_session
+            .submit_op(pending_wire_op(
+                &rejected_id,
+                10,
+                remote_wire_action(
+                    "clip/trim",
+                    "act-p1",
+                    serde_json::json!({"clipId": "clip-r", "inPoint": 0.0, "outPoint": 1.0}),
+                ),
+            ))
+            .expect("P1 queues");
+        app.collab_session
+            .submit_op(pending_wire_op(
+                &kept_id,
+                10,
+                remote_wire_action(
+                    "clip/move",
+                    "act-p2",
+                    serde_json::json!({"clipId": "clip-r", "startTime": 5.0, "trackId": "track-r"}),
+                ),
+            ))
+            .expect("P2 queues");
+        {
+            let file = app.project_file.as_mut().expect("live");
+            let clip = &mut file.project.timeline.tracks[0].clips[0];
+            clip.start_time = 5.0;
+            clip.out_point = 1.0;
+            clip.duration = 1.0;
+        }
+
+        // Server rejects P1: the session splices it (simulated
+        // here as `pump` would), then the app arm rebuilds live.
+        let reject = crate::collab::CollabEvent::OpRejected {
+            op_id: rejected_id.clone(),
+            reason: "conflict".to_string(),
+            detail: "track-r moved".to_string(),
+            conflict_seq: Some(11),
+            locked_by: None,
+        };
+        app.collab_session.apply_event(&reject);
+        assert!(!app.collab_session.has_pending_op(&rejected_id), "session spliced P1");
+        app.apply_collab_remote_events(&[reject]);
+
+        {
+            let live_clip =
+                &app.project_file.as_ref().expect("live").project.timeline.tracks[0].clips[0];
+            assert_eq!(live_clip.start_time, 5.0, "kept pending move replayed");
+            assert_eq!(live_clip.duration, 2.0, "rejected trim gone from live");
+            assert_eq!(live_clip.out_point, 2.0);
+        }
+        {
+            let base_clip = &app.collab_base.as_ref().expect("base").timeline.tracks[0].clips[0];
+            assert_eq!(base_clip.start_time, 9.0, "reject never advances the base");
+            assert_eq!(base_clip.duration, 2.0);
+        }
+        let expected_live = crate::collab_ops::replay_pending_ops(
+            app.collab_base.as_ref().expect("base"),
+            &session_pending_wire_ops(&app),
+        )
+        .live;
+        assert_eq!(
+            app.project_file.as_ref().expect("live").project,
+            expected_live,
+            "live == replay(base, remaining)"
+        );
+        assert_eq!(app.timeline_clips[0].start_sec, 5.0, "mirrors rebuilt after reject");
+        assert_eq!(app.timeline_clips[0].duration_sec, 2.0);
+        assert_eq!(app.collab_session.pending_op_count(), 1, "P2 still pending");
+        assert!(app.collab_session.has_pending_op(&kept_id));
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(10), "reject does not confirm");
+        assert!(app.collab_outbound_resync_needed, "reject still latches resync");
+        assert!(
+            app.status_line.contains("rejected") && app.status_line.contains(&rejected_id),
+            "{}",
+            app.status_line
+        );
+        app.collab_disconnect(false);
+    }
+
+    #[test]
+    fn collab_duplicate_own_echo_does_not_advance_base() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t3061-duplicate-own-echo");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[collab_snapshot_welcome(10)]);
+        app.dirty = false;
+        let me = app.collab_client_id.clone();
+
+        let move_action = remote_wire_action(
+            "clip/move",
+            "act-own",
+            serde_json::json!({"clipId": "clip-r", "startTime": 3.0, "trackId": "track-r"}),
+        );
+        let own_id = format!("{me}:0");
+        app.collab_session
+            .submit_op(pending_wire_op(&own_id, 10, move_action.clone()))
+            .expect("own op queues");
+        // Wire the session's own-echo id exactly as `collab_connect`
+        // does in prod (session `client_id` unset => `is_own_op` is
+        // false => `apply_event` never splices/confirms the ack).
+        app.collab_session.set_client_id(&me);
+        let mut sequenced = remote_sequenced_op(11, move_action);
+        sequenced.client_id = me;
+        sequenced.op.op_id = own_id.clone();
+        let ack = crate::collab::CollabEvent::OwnAck {
+            op_id: own_id,
+            seq: 11,
+            op: sequenced,
+        };
+
+        // First ack, driven the way `pump` delivers it: the
+        // session bookkeeping (splice + confirm) runs first,
+        // then the app arm. The base must advance exactly once
+        // (the `collab_base_seq` watermark still reads the
+        // pre-ack seq 10, so this is `Apply`, not the duplicate
+        // the already-advanced session seq would suggest).
+        app.collab_session.apply_event(&ack);
+        app.apply_collab_remote_events(&[ack.clone()]);
+        assert_eq!(
+            app.collab_base.as_ref().expect("base").timeline.tracks[0].clips[0].start_time,
+            3.0,
+            "first ack advances base"
+        );
+        assert_eq!(
+            app.project_file.as_ref().expect("live").project.timeline.tracks[0].clips[0].start_time,
+            9.0,
+            "own ack never re-applies live"
+        );
+        assert_eq!(app.timeline_clips[0].start_sec, 9.0, "no mirror rebuild on own ack");
+        assert_eq!(app.collab_base_seq, Some(11));
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(11));
+        assert_eq!(app.collab_session.pending_op_count(), 0, "ack spliced pending");
+
+        // Marker: move the base clip behind the ack's back. A
+        // duplicate ack re-applied through `advance_baseline`
+        // would snap it back to 3.0 (slice-1 actions are
+        // idempotent on an unmarked base, so equality alone
+        // could not distinguish skip from re-apply).
+        app.collab_base.as_mut().expect("base").timeline.tracks[0].clips[0].start_time = 7.0;
+
+        // Duplicate echo (idempotent re-ack): decision-aware
+        // skip — base, watermark and seq all unchanged.
+        app.collab_session.apply_event(&ack);
+        app.apply_collab_remote_events(&[ack]);
+        assert_eq!(
+            app.collab_base.as_ref().expect("base").timeline.tracks[0].clips[0].start_time,
+            7.0,
+            "duplicate own echo must not re-advance the base"
+        );
+        assert_eq!(app.collab_base_seq, Some(11));
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(11));
         app.collab_disconnect(false);
     }
 

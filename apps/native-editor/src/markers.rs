@@ -6172,6 +6172,13 @@ mod tests {
         );
     }
 
+    fn assert_cm_close_msg(actual: f64, expected: f64, msg: &str) {
+        assert!(
+            (actual - expected).abs() <= 1e-9,
+            "{msg}: expected {expected}, got {actual}"
+        );
+    }
+
     #[test]
     fn clip_marker_mapping_goldens_forward_speed_reverse() {
         // Web `clip-markers.test.ts:36-64` + `speedOf`/`isReversed` (:24-29).
@@ -6332,8 +6339,8 @@ mod tests {
         let out = resolve_clip_markers(&fast, Some(&media));
         assert_eq!(out.len(), 1);
         assert_cm_close(out[0].timeline_time, 10.0);
-        assert_cm_close(out[0].timeline_duration, 2.0, "visible 20..24 at 2x");
-        assert_cm_close(out[0].source_time, 20.0, "clipped visible start");
+        assert_cm_close_msg(out[0].timeline_duration, 2.0, "visible 20..24 at 2x");
+        assert_cm_close_msg(out[0].source_time, 20.0, "clipped visible start");
         assert_eq!(out[0].marker.time, 18.0, "clone keeps unclipped time");
         assert_eq!(out[0].marker.duration, Some(6.0), "clone keeps unclipped duration");
 
@@ -6345,7 +6352,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_cm_close(out[0].timeline_time, 12.0);
         assert_cm_close(out[0].timeline_duration, 2.0);
-        assert_cm_close(
+        assert_cm_close_msg(
             out[0].source_time,
             23.0,
             "reversed anchor is the clipped source end",
@@ -6357,7 +6364,7 @@ mod tests {
         let out = resolve_clip_markers(&tail_clip, None);
         assert_eq!(out.len(), 1);
         assert_cm_close(out[0].timeline_time, 14.0);
-        assert_cm_close(out[0].timeline_duration, 1.0, "visible 24..25 at 1x");
+        assert_cm_close_msg(out[0].timeline_duration, 1.0, "visible 24..25 at 1x");
 
         // Source endpoints are inclusive per web (:64): markers exactly
         // at in/out resolve to the timeline start/end, and markers
@@ -6377,8 +6384,8 @@ mod tests {
         assert_eq!(ids, vec!["at-in", "eps-before-in", "at-out", "eps-after-out"]);
         assert_cm_close(out[0].timeline_time, 10.0);
         assert_cm_close(out[0].source_time, 20.0);
-        assert_cm_close(out[1].timeline_time, 10.0, "EPS-before-in clips to the edge");
-        assert_cm_close(out[2].timeline_time, 15.0, "out point maps to timeline end");
+        assert_cm_close_msg(out[1].timeline_time, 10.0, "EPS-before-in clips to the edge");
+        assert_cm_close_msg(out[2].timeline_time, 15.0, "out point maps to timeline end");
         assert_cm_close(out[3].timeline_time, 15.0 + 5e-7);
         assert_cm_close(out[3].source_time, 25.0 + 5e-7);
     }

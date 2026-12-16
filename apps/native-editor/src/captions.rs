@@ -31,6 +31,13 @@
 //! [`apply_captions_to_model`] write-back (which truncates a filtered
 //! slice — see its docs) all keep addressing the same cues. The
 //! filtered list must never be substituted for `cues` itself.
+//! T3079: the panel's Copy SRT/VTT/ASS actions are the derivation that
+//! follows the filter — they use [`CaptionsPanelState::sanitized_track_filter`]
+//! via the `*_for_caption_track` builders when a non-empty filter is
+//! active (see [`CaptionsPanelState::copy_srt_text`]), else the legacy
+//! whole-list builders byte-identically. Find/replace and the QC
+//! section remain whole-list regardless of the filter (T3015 scope
+//! exclusions, unchanged by T3079).
 //! [`CaptionCueView::to_model`] mints a fresh subtitle with a placeholder
 //! empty id — at the persistence boundary prefer `to_model_with_id` or
 //! `apply_to_model` so ids are not lost. The view carries no
@@ -6405,7 +6412,9 @@ pub struct CaptionsPanelState {
     /// (`CaptionEditorPanel.tsx:62`).
     pub replacement: String,
     /// ASS export style used by the panel's "Copy ASS" button (via
-    /// [`build_ass_with_style`]; it sanitizes internally). The default
+    /// [`CaptionsPanelState::copy_ass_text`], i.e. [`build_ass_with_style`]
+    /// or its per-track variant under an active filter; it sanitizes
+    /// internally). The default
     /// is the former fixed T722 style (`AssStyle::default()`): an
     /// untouched panel defers to each cue's carried style there (T2988),
     /// so unstyled cues copy byte-identical output to the old
@@ -6439,7 +6448,9 @@ pub struct CaptionsPanelState {
     /// the filter never sets [`Self::changed`] (panel-only field, like
     /// `ass_style`) and never clears the selection/batch: a selected
     /// cue on another track simply has no editor until the filter
-    /// changes back (see [`render_captions_panel`]).
+    /// changes back (see [`render_captions_panel`]). T3079 exception:
+    /// the Copy SRT/VTT/ASS derivations follow this filter
+    /// ([`Self::copy_srt_text`] et al.); find/replace and QC do not.
     pub track_filter: Option<String>,
     /// Whether `cues` was actually mutated through this panel's
     /// methods or render edits since seeding ([`Self::from_model`] /
@@ -6616,6 +6627,51 @@ impl CaptionsPanelState {
             .into_iter()
             .map(|index| &self.cues[index])
             .collect()
+    }
+
+    /// SRT text for the panel's "Copy SRT" action (T3079): the exact
+    /// string the handler passes to `ui.ctx().copy_text`. With a
+    /// non-empty [`Self::sanitized_track_filter`], [`build_srt_for_caption_track`]
+    /// over the full [`Self::cues`] (numbering restarts over the picked
+    /// track); with no filter, the legacy [`build_srt`] over the whole
+    /// list, byte-identical to before. Hidden cues are *not* filtered
+    /// (the SRT builder never filtered them). Pure: copies no
+    /// clipboard text itself and never sets [`Self::changed`].
+    pub fn copy_srt_text(&self) -> String {
+        match self.sanitized_track_filter() {
+            Some(track_id) => build_srt_for_caption_track(&self.cues, Some(&track_id)),
+            None => build_srt(&self.cues),
+        }
+    }
+
+    /// WebVTT text for the panel's "Copy VTT" action (T3079): see
+    /// [`Self::copy_srt_text`] — [`build_vtt_for_caption_track`] under
+    /// an active sanitized filter, else legacy [`build_vtt`] over the
+    /// whole list byte-identically. Hidden cues are not filtered (the
+    /// VTT builder never filtered them). Pure.
+    pub fn copy_vtt_text(&self) -> String {
+        match self.sanitized_track_filter() {
+            Some(track_id) => build_vtt_for_caption_track(&self.cues, Some(&track_id)),
+            None => build_vtt(&self.cues),
+        }
+    }
+
+    /// ASS text for the panel's "Copy ASS" action (T3079): see
+    /// [`Self::copy_srt_text`] — [`build_ass_with_style_for_caption_track`]
+    /// with [`Self::ass_style`] under an active sanitized filter, else
+    /// legacy [`build_ass_with_style`] with that style over the whole
+    /// list byte-identically (style precedence unchanged). Unlike
+    /// SRT/VTT, hidden cues *are* skipped (inside the ASS builder,
+    /// after track picking). Pure.
+    pub fn copy_ass_text(&self) -> String {
+        match self.sanitized_track_filter() {
+            Some(track_id) => build_ass_with_style_for_caption_track(
+                &self.cues,
+                &self.ass_style,
+                Some(&track_id),
+            ),
+            None => build_ass_with_style(&self.cues, &self.ass_style),
+        }
     }
 
     /// Whether the cue at full-list `index` is shown under the current
@@ -7146,12 +7202,16 @@ const ASS_FONT_SIZE_HINT: &str = "Font size is the only panel style control; \
 /// a batch-selection checkbox bound to
 /// [`CaptionsPanelState::toggle_batch_select`], and clicking a style card
 /// queues that card for the batch when one is ticked, else the selected
-/// cue). A final
-/// export row copies the current cue
-/// list as SRT, WebVTT, or ASS ("Copy SRT" / "Copy VTT" / "Copy ASS")
-/// to the clipboard via `ui.ctx().copy_text`; the row also carries an
-/// ASS font-size drag value over [`CaptionsPanelState::ass_style`], and
-/// "Copy ASS" exports via [`build_ass_with_style`] with that style. A
+/// cue). A final export row copies cues as SRT, WebVTT, or ASS
+/// ("Copy SRT" / "Copy VTT" / "Copy ASS") to the clipboard via
+/// `ui.ctx().copy_text`, deriving each text from
+/// [`CaptionsPanelState::copy_srt_text`] / `copy_vtt_text` /
+/// `copy_ass_text`: under an active sanitized track filter (T3079)
+/// only that track copies, with no filter the legacy whole-list
+/// output is byte-identical. Find/replace above and the QC section
+/// below remain whole-list regardless of the filter. The row also
+/// carries an ASS font-size drag value over
+/// [`CaptionsPanelState::ass_style`]. A
 /// small weak `ASS_FONT_SIZE_HINT` line under the row spells out that
 /// font size is the panel's only style control and that any value off
 /// 48 overrides per-cue styles (untouched defers to them). A
@@ -7249,10 +7309,11 @@ pub fn render_captions_panel(
     // Find & replace row (web `CaptionEditorPanel.tsx:242-259`): find
     // field + match-case/whole-word toggles + count label + replacement
     // field + Replace All. T3015 scope note: the track filter scopes
-    // only the cue-list display + selected-cue editor below;
-    // find/replace (and the QC/copy rows) remain whole-list as before,
-    // so "Replace all" still edits cues on hidden tracks. The
-    // replacement is applied verbatim via `replace_all_matches`.
+    // only the cue-list display + selected-cue editor below (and, by
+    // T3079, the copy row); find/replace remains whole-list as before,
+    // so "Replace all" still edits cues on filtered-out tracks. The
+    // QC section below likewise remains whole-list. The replacement
+    // is applied verbatim via `replace_all_matches`.
     ui.horizontal(|ui| {
         ui.label("Find:");
         ui.add(
@@ -7430,12 +7491,14 @@ pub fn render_captions_panel(
         }
     }
 
-    // Copy-to-clipboard export row (SRT/VTT/ASS): each button copies the
-    // corresponding pure builder's output for the current cue list via
-    // the egui context. T3015 scope note: like find/replace and QC,
-    // this row copies the whole flattened list regardless of the
-    // display track filter (per-track copy/burn-in derivation is the
-    // app follow-up in the T3015 report). Saving to a file remains the caller's job. The
+    // Copy-to-clipboard export row (SRT/VTT/ASS): each button copies
+    // via the egui context the corresponding `copy_*_text` derivation
+    // (clipboard write unchanged; only the source derivation changed).
+    // T3079: under an active sanitized track filter the derivation
+    // uses the `*_for_caption_track` builders, so only that track
+    // copies; with no filter it is the legacy whole-list output
+    // byte-identically. Find/replace and QC remain whole-list (out of
+    // scope). Saving to a file remains the caller's job. The
     // font-size drag value edits `ass_style.font_size` in place (clamped
     // to the sanitized range, as `build_ass_with_style` also sanitizes),
     // and "Copy ASS" exports with the panel's style. Font-size-only UI
@@ -7448,17 +7511,16 @@ pub fn render_captions_panel(
     ui.horizontal(|ui| {
         ui.label("Export:");
         if ui.button("Copy SRT").clicked() {
-            ui.ctx().copy_text(build_srt(&state.cues));
+            ui.ctx().copy_text(state.copy_srt_text());
         }
         if ui.button("Copy VTT").clicked() {
-            ui.ctx().copy_text(build_vtt(&state.cues));
+            ui.ctx().copy_text(state.copy_vtt_text());
         }
         ui.label("Font size:");
         ui.add(egui::DragValue::new(&mut state.ass_style.font_size).speed(1.0));
         state.ass_style.font_size = state.ass_style.font_size.clamp(12, 200);
         if ui.button("Copy ASS").clicked() {
-            ui.ctx()
-                .copy_text(build_ass_with_style(&state.cues, &state.ass_style));
+            ui.ctx().copy_text(state.copy_ass_text());
         }
     });
     // User-visible font-size-only note (T2994): sits under the export
@@ -7466,7 +7528,9 @@ pub fn render_captions_panel(
     ui.label(egui::RichText::new(ASS_FONT_SIZE_HINT).small().weak());
 
     // Caption QC section (stateless: recomputed from the current cues
-    // every frame, lists the first 20 issues).
+    // every frame, lists the first 20 issues). Whole flattened list
+    // regardless of the track filter — T3079 out of scope, like
+    // find/replace (only the copy row above follows the filter).
     render_caption_qc_section(ui, &state.cues);
 
     seek_target
@@ -8728,7 +8792,9 @@ mod tests {
     // canonical flattened `cues`. `CaptionCueView` has no cue id and
     // `apply_captions_to_model` pairs positionally (truncating a
     // filtered slice), so rows/edits keep addressing cues by their
-    // full-list index — never by display position.
+    // full-list index — never by display position. (T3079 exception:
+    // the non-mutating Copy derivations do follow the filter — see
+    // `copy_source_derivation_table_none_filtered_and_hidden_rules`.)
 
     #[test]
     fn track_filter_setter_sanitizes_and_round_trips_selector_state() {
@@ -8984,6 +9050,121 @@ mod tests {
         });
         assert_eq!(state.cues, before);
         assert_eq!(state.selected, Some(1));
+    }
+
+    #[test]
+    fn copy_source_derivation_table_none_filtered_and_hidden_rules() {
+        // T3079: `copy_*_text` is the exact source the Copy SRT/VTT/ASS
+        // handlers pass to `ui.ctx().copy_text`. Table: no filter ->
+        // legacy whole-list byte-identical; sanitized `Some(es)` ->
+        // only that track; hidden cues follow each builder's own rule
+        // (SRT/VTT keep them, ASS skips them).
+        let cues = vec![
+            tracked_cue(0.0, 1.0, "Hello EN", Some("en")),
+            cue(1.0, 2.0, "Hello default"),
+            tracked_cue(2.0, 3.0, "Hola", Some("es")),
+            CaptionCueView {
+                hidden: true,
+                ..tracked_cue(3.0, 4.0, "Hola oculto", Some("es"))
+            },
+            CaptionCueView {
+                hidden: true,
+                ..tracked_cue(4.0, 5.0, "Secret EN", Some("en"))
+            },
+        ];
+        let mut state = CaptionsPanelState {
+            cues: cues.clone(),
+            ..CaptionsPanelState::default()
+        };
+
+        // None -> all tracks, byte-identical to the legacy builders.
+        assert_eq!(state.copy_srt_text(), build_srt(&cues));
+        assert_eq!(state.copy_vtt_text(), build_vtt(&cues));
+        assert_eq!(
+            state.copy_ass_text(),
+            build_ass_with_style(&cues, &state.ass_style)
+        );
+        // Hidden rules unfiltered: SRT/VTT keep hidden cues, ASS drops
+        // both (3 visible Dialogues remain).
+        assert!(state.copy_srt_text().contains("Hola oculto"));
+        assert!(state.copy_srt_text().contains("Secret EN"));
+        assert!(state.copy_vtt_text().contains("Hola oculto"));
+        let ass_all = state.copy_ass_text();
+        assert!(!ass_all.contains("Hola oculto"), "{ass_all:?}");
+        assert!(!ass_all.contains("Secret EN"), "{ass_all:?}");
+        assert_eq!(ass_all.matches("Dialogue:").count(), 3, "{ass_all:?}");
+
+        // Empty/whitespace directly assigned -> sanitized to None ->
+        // still the legacy whole-list output.
+        state.track_filter = Some("   ".to_string());
+        assert_eq!(state.copy_srt_text(), build_srt(&cues));
+        assert_eq!(state.copy_vtt_text(), build_vtt(&cues));
+
+        // Padded direct assignment re-sanitizes on read to "es", so
+        // derivation follows the sanitized filter, not the raw field.
+        state.track_filter = Some("  es  ".to_string());
+        assert_eq!(
+            state.copy_srt_text(),
+            build_srt_for_caption_track(&cues, Some("es"))
+        );
+
+        // Some(es) via the setter -> filtered to the es track only.
+        state.set_track_filter(Some("es"));
+        let srt_es = state.copy_srt_text();
+        assert_eq!(srt_es, build_srt_for_caption_track(&cues, Some("es")));
+        // Numbering restarts over the picked subset; the hidden es
+        // cue is kept by SRT (and excluded en/default cues are gone).
+        assert!(
+            srt_es.contains("1\n00:00:02,000 --> 00:00:03,000\nHola"),
+            "{srt_es:?}"
+        );
+        assert!(srt_es.contains("Hola oculto"), "{srt_es:?}");
+        assert!(!srt_es.contains("Hello EN"), "{srt_es:?}");
+        assert!(!srt_es.contains("Hello default"), "{srt_es:?}");
+        assert!(!srt_es.contains("Secret EN"), "{srt_es:?}");
+        let vtt_es = state.copy_vtt_text();
+        assert_eq!(vtt_es, build_vtt_for_caption_track(&cues, Some("es")));
+        assert!(vtt_es.contains("Hola oculto"), "{vtt_es:?}");
+        assert!(!vtt_es.contains("Hello EN"), "{vtt_es:?}");
+        // ASS: filtered AND hidden-skipped — only visible "Hola".
+        let ass_es = state.copy_ass_text();
+        assert_eq!(
+            ass_es,
+            build_ass_with_style_for_caption_track(&cues, &state.ass_style, Some("es"))
+        );
+        assert!(ass_es.contains(
+            "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Hola"
+        ), "{ass_es:?}");
+        assert!(!ass_es.contains("Hola oculto"), "{ass_es:?}");
+        assert_eq!(ass_es.matches("Dialogue:").count(), 1, "{ass_es:?}");
+
+        // Panel ASS style still applies under a filter, and the
+        // unfiltered ASS derivation stays byte-identical with it.
+        let mut style = AssStyle::default();
+        style.font_size = 60;
+        state.ass_style = style.clone();
+        assert_eq!(
+            state.copy_ass_text(),
+            build_ass_with_style_for_caption_track(&cues, &style, Some("es"))
+        );
+        state.clear_track_filter();
+        assert_eq!(
+            state.copy_ass_text(),
+            build_ass_with_style(&cues, &style)
+        );
+
+        // Active filter matching no track -> each builder's empty doc.
+        state.set_track_filter(Some("fr"));
+        assert_eq!(state.copy_srt_text(), "");
+        assert_eq!(state.copy_vtt_text(), "WEBVTT\n\n");
+        let ass_fr = state.copy_ass_text();
+        assert_eq!(ass_fr.matches("Dialogue:").count(), 0, "{ass_fr:?}");
+        assert!(ass_fr.contains("[Events]"), "{ass_fr:?}");
+
+        // Derivation is pure source selection: cues and the changed
+        // flag are untouched by every row above.
+        assert_eq!(state.cues, cues);
+        assert!(!state.has_changed());
     }
 
     #[test]

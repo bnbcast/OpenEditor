@@ -10,7 +10,11 @@
 //! copies nothing into [`AiSettings`], refreshes the flag from the
 //! store, and clears the buffer in the same call — on failure too,
 //! so the raw key is retained nowhere beyond the attempt. Nothing
-//! here persists the raw key to disk, logs it, or displays it.
+//! here persists the raw key to disk, logs it, or displays it — and
+//! [`AiSettingsPanelState`]'s manual `Debug` redacts the buffer
+//! (`"•••"` when non-empty), so a stray `{:?}` while typing cannot
+//! leak it either ([`AiSettings`]'s derived `Debug` is already
+//! safe: it has no raw-key field to print).
 //!
 //! Defaults mirror the web AI connection store
 //! (`apps/web/src/stores/ai-connection-store.ts` and
@@ -34,7 +38,11 @@
 //! light red, warnings in amber — whenever they are non-empty, and
 //! [`validation_summary`] joins them into one plain-text string
 //! (errors first, then warnings, one per line; `""` when neither
-//! list has anything).
+//! list has anything). The warnings include the transport-shape
+//! ones the std-only `crate::ai_http` transport would refuse anyway
+//! — any `https://` base URL (no TLS backend yet) and plain
+//! `http://` to a non-loopback host (cleartext guard) — see
+//! [`settings_warnings`].
 //!
 //! `remember` is only recorded here. This module writes nothing to
 //! disk: the only persistence of the key itself is the OS keychain
@@ -110,6 +118,7 @@
 //! );
 //! ```
 
+use std::fmt;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Context, RichText, Ui};
@@ -118,7 +127,7 @@ use crate::ai_chat::{AiBackend, AiChunk, ChatMsg};
 use crate::ai_http::{
     build_anthropic_request, build_openai_request, parse_anthropic_response,
     parse_openai_response, AiProviderKind, HttpAiBackend, ERROR_MESSAGE_MAX_CHARS,
-    MAX_TOKENS,
+    HTTPS_REQUIRES_TLS_MESSAGE, MAX_TOKENS, NON_LOOPBACK_HTTP_MESSAGE,
 };
 use crate::ai_keychain::{KeychainStore, OsAiKeychain};
 
@@ -579,6 +588,25 @@ pub const MODEL_REQUIRED_WARNING: &str = "Model is not set";
 pub const API_KEY_REQUIRED_WARNING: &str =
     "API key is not set, but this provider requires one";
 
+/// `settings_warnings` warning (valid `https://` base URL) — stable
+/// text, exactly the transport's honest-failure message
+/// (`crate::ai_http::HTTPS_REQUIRES_TLS_MESSAGE`): the std-only
+/// transport has no TLS backend, so it refuses every `https://`
+/// base URL before building/sending anything, loopback or not
+/// (see `crate::ai_http::HttpAiBackend::stream_reply`). This is a
+/// *capability* failure, not a cleartext/security one — `https`
+/// itself is not the problem.
+pub const HTTPS_REQUIRES_TLS_WARNING: &str = HTTPS_REQUIRES_TLS_MESSAGE;
+
+/// `settings_warnings` warning (valid plain-`http://` base URL to a
+/// non-loopback host) — stable text, exactly the transport's
+/// pre-dial refusal message
+/// (`crate::ai_http::NON_LOOPBACK_HTTP_MESSAGE`): plain `http://`
+/// is dialed only to canonical loopback hosts, because the API key
+/// would otherwise travel in cleartext. The loopback guard applies
+/// to `http://` only; `https://` keeps the TLS warning above.
+pub const NON_LOOPBACK_HTTP_WARNING: &str = NON_LOOPBACK_HTTP_MESSAGE;
+
 /// Resolve the preset that describes `settings` for warning purposes.
 ///
 /// Normally this is [`preset_by_id`] on the raw `provider` string
@@ -637,14 +665,81 @@ pub fn validate_settings(settings: &AiSettings) -> Vec<String> {
     errors
 }
 
+/// Whether `host` names a loopback host, mirroring the transport's
+/// canonical-form check in `crate::ai_http` (its private
+/// `is_loopback_host`): `localhost` (ASCII-case-insensitive,
+/// optional trailing dot, `*.localhost` subdomains included) or an
+/// IP literal for which [`std::net::IpAddr::is_loopback`] holds
+/// (`127.0.0.0/8`, `::1`, compressed or expanded). Purely textual —
+/// no DNS — so a hostname that merely resolves to loopback, and
+/// non-canonical IP spellings (`127.1`, decimal/hex forms), fail
+/// closed exactly as the dial path treats them.
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Transport-capability warning for a *valid* base URL, mirroring
+/// the pre-dial gates in `crate::ai_http`'s transport:
+///
+/// - any `https://` URL (loopback or not) → [`HTTPS_REQUIRES_TLS_WARNING`]:
+///   `stream_reply` refuses `https://` up front with that message,
+///   before building/sending anything, because std has no TLS. The
+///   loopback guard does **not** apply to `https://`, and `https` on
+///   loopback is equally unservable — so "https only on non-loopback"
+///   would be a dishonest half-warning.
+/// - plain `http://` to a non-loopback host (see [`is_loopback_host`])
+///   → [`NON_LOOPBACK_HTTP_WARNING`]: `parse_http_url` refuses it
+///   before dialing, because the API key would travel in cleartext.
+///   This refusal is unconditional on whether a key is set (the
+///   parser runs before any dial either way), so the warning is too.
+/// - plain `http://` to a loopback host → `None` (the one shape the
+///   transport can actually serve), and an invalid base URL → `None`
+///   (that is an error's job — see [`validate_settings`]; a warning
+///   must never echo the offending input back).
+///
+/// Pure: fixed `&'static str` messages only, never derived from the
+/// input beyond the scheme/host classification above.
+fn transport_warning_for_base_url(base_url: &str) -> Option<&'static str> {
+    let normalized = validate_base_url(base_url).ok()?;
+    let (scheme, rest) = normalized.split_once("://")?;
+    let authority = rest
+        .split(|c: char| c == '/' || c == '?' || c == '#')
+        .next()?;
+    // `validate_base_url` tolerates `user@host`; the host that
+    // matters for classification is the part after the last `@`.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    if host.is_empty() {
+        return None;
+    }
+    match scheme {
+        // `validate_base_url` lowercases the scheme, so this is
+        // exact-case-insensitive in effect.
+        "https" => Some(HTTPS_REQUIRES_TLS_WARNING),
+        "http" if !is_loopback_host(host) => Some(NON_LOOPBACK_HTTP_WARNING),
+        _ => None,
+    }
+}
+
 /// Non-blocking warnings for `settings`, as stable message strings,
-/// in a fixed order — model first, then API key. Warnings are
-/// computed independently of [`validate_settings`]: errors never
-/// suppress them (a bad base URL still yields its model/API-key
-/// warnings), and warnings never block readiness (see
+/// in a fixed order — model first, then API key, then transport.
+/// Warnings are computed independently of [`validate_settings`]:
+/// errors never suppress them (a bad base URL still yields its
+/// model/API-key warnings), and warnings never block readiness (see
 /// [`is_ready_to_connect`]).
 ///
-/// Two checks:
+/// Three checks:
 ///
 /// - blank `model` (after trimming) → [`MODEL_REQUIRED_WARNING`],
 ///   for *every* provider. In particular the presets whose web
@@ -659,6 +754,15 @@ pub fn validate_settings(settings: &AiSettings) -> Vec<String> {
 ///   `custom`) and unknown providers never warn here — for an
 ///   unknown provider nothing in the preset table says whether a
 ///   key is needed.
+/// - a valid base URL the std-only transport cannot serve (see
+///   `transport_warning_for_base_url`) → [`HTTPS_REQUIRES_TLS_WARNING`]
+///   for any `https://` URL, or [`NON_LOOPBACK_HTTP_WARNING`] for
+///   plain `http://` to a non-loopback host. Both are transport
+///   failures-in-waiting (the panel's Test/Send would fail with
+///   exactly those messages), whatever `api_key_set` says; an invalid
+///   base URL yields no transport warning (the blocking error covers
+///   it). Loopback `http://` — the shape that actually works — never
+///   warns here.
 ///
 /// `remember` is a no-op: it is only recorded (the module persists
 /// nothing), so neither value of the flag ever warns or errors.
@@ -674,13 +778,18 @@ pub fn settings_warnings(settings: &AiSettings) -> Vec<String> {
             }
         }
     }
+    if let Some(warning) = transport_warning_for_base_url(&settings.base_url) {
+        warnings.push(warning.to_string());
+    }
     warnings
 }
 
 /// Whether `settings` is ready to attempt a connection: exactly
 /// when [`validate_settings`] reports no errors. Warnings from
-/// [`settings_warnings`] (blank model, or a missing API key the
-/// resolved preset requires) never block readiness on their own.
+/// [`settings_warnings`] (blank model, a missing API key the
+/// resolved preset requires, or a base URL the transport cannot
+/// serve — `https://`, or non-loopback `http://`) never block
+/// readiness on their own.
 pub fn is_ready_to_connect(settings: &AiSettings) -> bool {
     validate_settings(settings).is_empty()
 }
@@ -1038,7 +1147,10 @@ where
 /// takes and clears it on every outcome, [`Self::clear_api_key`]
 /// clears it too, and it is never copied into [`AiSettings`]. It
 /// must never be serialized or logged; the integrator should
-/// drop/reset it when the panel closes.
+/// drop/reset it when the panel closes. The manual `Debug` impl
+/// therefore redacts it (see `api_key_buffer_for_debug` below), so
+/// even a stray `{:?}` while the user is typing cannot leak it —
+/// unlike a derived `Debug`, which would print it verbatim.
 ///
 /// `keychain_error` is the last keychain store/delete failure to
 /// display (rendered in light red, the T1076 validation pattern).
@@ -1057,8 +1169,10 @@ where
 /// mpsc `Receiver` is neither `Clone` nor `PartialEq`, those impls
 /// are manual (the `share.rs` T1130 pattern): a clone starts idle
 /// (`test_rx: None`, so it can never steal the original's pending
-/// result) and equality compares only the logical fields.
-#[derive(Debug, Default)]
+/// result) and equality compares only the logical fields. `Debug`
+/// is manual for the same family of reasons plus secrecy: it
+/// redacts `api_key_buffer` and shows `test_rx` only as presence.
+#[derive(Default)]
 pub struct AiSettingsPanelState {
     /// Transient password-field contents; cleared on submit/forget,
     /// whatever the keychain outcome.
@@ -1082,6 +1196,54 @@ pub struct AiSettingsPanelState {
     /// [`build_test_connection_request`] /
     /// [`interpret_test_response`]. Forgetting the key clears it too.
     pub test_connection_requested: bool,
+}
+
+/// Placeholder shown by [`AiSettingsPanelState`]'s manual `Debug`
+/// for a non-empty `api_key_buffer` (see
+/// `api_key_buffer_for_debug`).
+const DEBUG_REDACTED_API_KEY_VALUE: &str = "•••";
+
+/// Log-safe view of the transient key buffer for `Debug`: a
+/// non-empty buffer is replaced with exactly `"•••"` (independent
+/// of content *and* length, so a debug line reveals neither), while
+/// an empty buffer stays `""` (no material to hide). Mirrors
+/// `headers_for_debug` in `crate::ai_http` (non-empty sensitive
+/// values → `"•••"`, empty stays `""`) — note "non-empty" is
+/// literal, so a whitespace-only buffer is redacted too.
+fn api_key_buffer_for_debug(buffer: &str) -> &str {
+    if buffer.is_empty() {
+        ""
+    } else {
+        DEBUG_REDACTED_API_KEY_VALUE
+    }
+}
+
+impl fmt::Debug for AiSettingsPanelState {
+    /// Manual `Debug` (the `crate::ai_http::HttpRequestParts`
+    /// pattern): the logical fields stay visible — including the
+    /// value-free `keychain_error`/`test_result` strings — but
+    /// `api_key_buffer` shows only `"•••"` when non-empty (never
+    /// key material or its length; see
+    /// `api_key_buffer_for_debug`), and `test_rx` shows only
+    /// presence (`Some("<pending>")` / `None`), never the receiver
+    /// or anything queued in it. [`AiSettings`] needs no such impl:
+    /// it has no raw-key field at all (only the `api_key_set` flag),
+    /// so its derived `Debug` cannot expose a key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiSettingsPanelState")
+            .field(
+                "api_key_buffer",
+                &api_key_buffer_for_debug(&self.api_key_buffer),
+            )
+            .field("keychain_error", &self.keychain_error)
+            .field("test_result", &self.test_result)
+            .field(
+                "test_rx",
+                &self.test_rx.as_ref().map(|_| "<pending>"),
+            )
+            .field("test_connection_requested", &self.test_connection_requested)
+            .finish()
+    }
 }
 
 impl Clone for AiSettingsPanelState {
@@ -1645,6 +1807,87 @@ mod tests {
             !settings.api_key_display().contains(SECRET),
             "display must be fixed bullets, not derived from a key"
         );
+    }
+
+    #[test]
+    fn panel_state_debug_redacts_typed_api_key_golden() {
+        // While the user is still typing (buffer not yet submitted
+        // or cleared), `{:?}` must show exactly `"•••"` — never the
+        // key, never its length — mirroring `ai_http`'s
+        // `headers_for_debug`. An empty buffer stays `""`.
+        let mut state = AiSettingsPanelState::new();
+        state.api_key_buffer = SECRET.to_string();
+        state.keychain_error = Some(FAKE_FAILURE.to_string());
+        state.test_result = Some("Connected: pong".to_string());
+        state.test_connection_requested = true;
+
+        let debug = format!("{state:?}");
+        assert_eq!(
+            debug,
+            "AiSettingsPanelState { api_key_buffer: \"•••\", \
+             keychain_error: Some(\"system keychain unavailable: simulated test failure\"), \
+             test_result: Some(\"Connected: pong\"), \
+             test_rx: None, test_connection_requested: true }"
+        );
+        assert!(!debug.contains(SECRET), "debug must never leak the key: {debug}");
+        assert!(debug.contains("\"•••\""), "debug: {debug}");
+
+        // Length independence: a one-char and a long buffer redact
+        // to the identical placeholder.
+        for buffer in ["x", "   ", SECRET] {
+            let mut other = AiSettingsPanelState::new();
+            other.api_key_buffer = buffer.to_string();
+            let other_debug = format!("{other:?}");
+            assert!(
+                other_debug.contains("api_key_buffer: \"•••\""),
+                "buffer {buffer:?} must redact exactly: {other_debug}"
+            );
+            // The quoted buffer value must not appear (a bare
+            // one-char buffer like `"x"` would trivially match
+            // field names such as `test_rx`, so check the quoted
+            // `Debug` form of the value instead).
+            assert!(
+                !other_debug.contains(&format!("\"{buffer}\"")),
+                "debug: {other_debug}"
+            );
+        }
+
+        // Empty buffer: nothing to hide, shown as `""`.
+        let empty = AiSettingsPanelState::new();
+        assert_eq!(
+            format!("{empty:?}"),
+            "AiSettingsPanelState { api_key_buffer: \"\", \
+             keychain_error: None, test_result: None, \
+             test_rx: None, test_connection_requested: false }"
+        );
+
+        // An in-flight receiver shows only presence, never contents.
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let mut pending = AiSettingsPanelState::new();
+        pending.api_key_buffer = SECRET.to_string();
+        pending.test_rx = Some(rx);
+        let pending_debug = format!("{pending:?}");
+        assert!(
+            pending_debug.contains("test_rx: Some(\"<pending>\")"),
+            "debug: {pending_debug}"
+        );
+        assert!(!pending_debug.contains(SECRET), "debug: {pending_debug}");
+
+        // `AiSettings` keeps its derived `Debug`: it has no raw-key
+        // field (only the `api_key_set` flag), so there is nothing
+        // secret for it to expose — pinned golden here so adding a
+        // key field later would fail loudly.
+        let settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format!("{settings:?}"),
+            "AiSettings { provider: \"openai\", model: \"gpt-4o\", \
+             base_url: \"https://api.openai.com/v1\", \
+             api_key_set: true, remember: false }"
+        );
+        assert!(!format!("{settings:?}").contains(SECRET));
     }
 
     // -- key submit / clear (transient buffer hygiene) ----------------------
@@ -2802,9 +3045,15 @@ mod tests {
         let settings = AiSettings::default();
         assert_eq!(validate_settings(&settings), Vec::<String>::new());
         assert!(is_ready_to_connect(&settings), "warnings must not block");
+        // The default base URL is `https://` non-loopback: the API-key
+        // warning is joined by the transport warning (no TLS backend
+        // yet — see `settings_warnings_transport_table`).
         assert_eq!(
             settings_warnings(&settings),
-            vec![API_KEY_REQUIRED_WARNING.to_string()]
+            vec![
+                API_KEY_REQUIRED_WARNING.to_string(),
+                HTTPS_REQUIRES_TLS_WARNING.to_string(),
+            ]
         );
         assert_eq!(API_KEY_REQUIRED_WARNING, "API key is not set, but this provider requires one");
         assert_eq!(MODEL_REQUIRED_WARNING, "Model is not set");
@@ -2813,11 +3062,15 @@ mod tests {
         assert_eq!(settings.settings_warnings(), settings_warnings(&settings));
         assert_eq!(settings.is_ready_to_connect(), is_ready_to_connect(&settings));
 
-        // With a key set the default connection is warning-free too.
+        // With a key set the API-key warning goes, but the `https://`
+        // transport warning remains (it is not key-dependent).
         let mut with_key = settings.clone();
         with_key.api_key_set = true;
         assert!(validate_settings(&with_key).is_empty());
-        assert!(settings_warnings(&with_key).is_empty());
+        assert_eq!(
+            settings_warnings(&with_key),
+            vec![HTTPS_REQUIRES_TLS_WARNING.to_string()]
+        );
         assert!(is_ready_to_connect(&with_key));
     }
 
@@ -2837,8 +3090,13 @@ mod tests {
             assert_eq!(PROVIDER_REQUIRED_ERROR, "Provider is required");
             assert!(!is_ready_to_connect(&settings));
             // No preset resolves for a blank provider and the model
-            // is set, so there are no warnings either.
-            assert!(settings_warnings(&settings).is_empty(), "provider {blank:?}");
+            // is set, so the only warning is the transport one for
+            // the default (valid, `https://`) base URL.
+            assert_eq!(
+                settings_warnings(&settings),
+                vec![HTTPS_REQUIRES_TLS_WARNING.to_string()],
+                "provider {blank:?}"
+            );
         }
     }
 
@@ -2933,6 +3191,8 @@ mod tests {
 
         // Every provider: blank model warns, never errors (key set
         // to isolate the model check from the API-key warning).
+        // The hosted `https://` presets additionally carry the
+        // transport warning; the loopback-`http://` presets do not.
         for preset in AI_PROVIDER_PRESETS {
             let settings = AiSettings {
                 provider: preset.id.to_string(),
@@ -2942,9 +3202,13 @@ mod tests {
                 ..Default::default()
             };
             assert!(validate_settings(&settings).is_empty(), "preset {}", preset.id);
+            let mut expected = vec![MODEL_REQUIRED_WARNING.to_string()];
+            if preset.default_base_url.starts_with("https://") {
+                expected.push(HTTPS_REQUIRES_TLS_WARNING.to_string());
+            }
             assert_eq!(
                 settings_warnings(&settings),
-                vec![MODEL_REQUIRED_WARNING.to_string()],
+                expected,
                 "preset {}",
                 preset.id
             );
@@ -2963,27 +3227,39 @@ mod tests {
                 api_key_set: false,
                 ..Default::default()
             };
+            // Expected warnings: the API-key warning (iff the preset
+            // requires a key and none is set), then the transport
+            // warning for the preset's `https://` base URL (the
+            // loopback-`http://` presets — ollama/custom — have none).
+            let mut expected: Vec<String> = Vec::new();
             if preset.requires_api_key {
-                assert_eq!(
-                    settings_warnings(&settings),
-                    vec![API_KEY_REQUIRED_WARNING.to_string()],
-                    "preset {}",
-                    preset.id
-                );
-            } else {
-                assert!(
-                    settings_warnings(&settings).is_empty(),
-                    "preset {} must not warn: {:?}",
-                    preset.id,
-                    settings_warnings(&settings)
-                );
+                expected.push(API_KEY_REQUIRED_WARNING.to_string());
             }
+            if preset.default_base_url.starts_with("https://") {
+                expected.push(HTTPS_REQUIRES_TLS_WARNING.to_string());
+            }
+            assert_eq!(
+                settings_warnings(&settings),
+                expected,
+                "preset {}",
+                preset.id
+            );
             assert!(validate_settings(&settings).is_empty(), "preset {}", preset.id);
             assert!(is_ready_to_connect(&settings), "preset {}", preset.id);
 
-            // With a key set, no preset ever warns about the key.
+            // With a key set, no preset ever warns about the key
+            // (the `https://` transport warning still applies).
             settings.api_key_set = true;
-            assert!(settings_warnings(&settings).is_empty(), "preset {}", preset.id);
+            let mut expected_with_key: Vec<String> = Vec::new();
+            if preset.default_base_url.starts_with("https://") {
+                expected_with_key.push(HTTPS_REQUIRES_TLS_WARNING.to_string());
+            }
+            assert_eq!(
+                settings_warnings(&settings),
+                expected_with_key,
+                "preset {}",
+                preset.id
+            );
 
             // Applied form: `provider` may have been mapped to
             // "compatible"; the preset is recovered from the base
@@ -2995,21 +3271,21 @@ mod tests {
             apply_preset_by_id(&mut applied, preset.id);
             applied.model = "some-model".to_string();
             applied.api_key_set = false;
+            // Same expectation as the direct form (transport warning
+            // included), now against the applied base URL.
+            let mut expected_applied: Vec<String> = Vec::new();
             if preset.requires_api_key {
-                assert_eq!(
-                    settings_warnings(&applied),
-                    vec![API_KEY_REQUIRED_WARNING.to_string()],
-                    "applied preset {}",
-                    preset.id
-                );
-            } else {
-                assert!(
-                    settings_warnings(&applied).is_empty(),
-                    "applied preset {} must not warn: {:?}",
-                    preset.id,
-                    settings_warnings(&applied)
-                );
+                expected_applied.push(API_KEY_REQUIRED_WARNING.to_string());
             }
+            if preset.default_base_url.starts_with("https://") {
+                expected_applied.push(HTTPS_REQUIRES_TLS_WARNING.to_string());
+            }
+            assert_eq!(
+                settings_warnings(&applied),
+                expected_applied,
+                "applied preset {}",
+                preset.id
+            );
         }
 
         // The headline case from the spec: Ollama needs no key.
@@ -3027,7 +3303,8 @@ mod tests {
     fn api_key_warning_absent_for_unknown_provider_and_custom_compatible() {
         // Unknown provider: nothing in the preset table says a key
         // is required, and an unknown-but-non-blank provider is not
-        // an error either.
+        // an error either. (The base URL is still the default
+        // `https://` one, so the transport warning applies.)
         let settings = AiSettings {
             provider: "my-local-endpoint".to_string(),
             model: "m".to_string(),
@@ -3035,7 +3312,10 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_settings(&settings).is_empty());
-        assert!(settings_warnings(&settings).is_empty());
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![HTTPS_REQUIRES_TLS_WARNING.to_string()]
+        );
         assert!(is_ready_to_connect(&settings));
 
         // Literal "compatible" at the custom preset's URL resolves
@@ -3048,6 +3328,146 @@ mod tests {
             ..Default::default()
         };
         assert!(settings_warnings(&settings).is_empty());
+    }
+
+    #[test]
+    fn settings_warnings_transport_table() {
+        // Warning texts are exactly the transport's refusal
+        // messages (pinned via the `ai_http` constants), so the
+        // panel warns with the error the send would produce.
+        assert_eq!(
+            HTTPS_REQUIRES_TLS_WARNING,
+            crate::ai_http::HTTPS_REQUIRES_TLS_MESSAGE
+        );
+        assert_eq!(
+            NON_LOOPBACK_HTTP_WARNING,
+            crate::ai_http::NON_LOOPBACK_HTTP_MESSAGE
+        );
+        assert!(HTTPS_REQUIRES_TLS_WARNING.contains("TLS"));
+        // The `https://` warning is a capability failure, never a
+        // cleartext/insecurity claim about `https` itself.
+        assert!(!HTTPS_REQUIRES_TLS_WARNING.contains("cleartext"));
+        assert!(NON_LOOPBACK_HTTP_WARNING.contains("loopback"));
+        assert!(NON_LOOPBACK_HTTP_WARNING.contains("cleartext"));
+
+        // Provider `compatible` + a set model isolate the transport
+        // warning: `compatible` off-preset-URL resolves to the
+        // keyless custom preset (no API-key warning), and a model is
+        // always set here. `api_key_set` is varied to pin that the
+        // transport warnings are key-independent (both transport
+        // gates fire before/regardless of any key being sent).
+        let https = HTTPS_REQUIRES_TLS_WARNING.to_string();
+        let non_loopback = NON_LOOPBACK_HTTP_WARNING.to_string();
+        let cases: [(&str, Option<String>); 22] = [
+            // https: any host (loopback included) — TLS backend absent.
+            ("https://api.openai.com/v1", Some(https.clone())),
+            ("https://example.com/v1", Some(https.clone())),
+            ("https://127.0.0.1:1234/v1", Some(https.clone())),
+            ("https://localhost:1234/v1", Some(https.clone())),
+            ("https://[::1]:1234/v1", Some(https.clone())),
+            ("HTTPS://EXAMPLE.COM/v1", Some(https.clone())),
+            // http to a non-loopback host: cleartext guard refuses.
+            ("http://example.com/v1", Some(non_loopback.clone())),
+            ("http://api.example.com/v1", Some(non_loopback.clone())),
+            ("http://192.168.1.10:1234/v1", Some(non_loopback.clone())),
+            ("http://10.0.0.1/v1", Some(non_loopback.clone())),
+            ("http://8.8.8.8/v1", Some(non_loopback.clone())),
+            ("http://localhost.evil.com/v1", Some(non_loopback.clone())),
+            ("http://[2606:4700:4700::1111]/v1", Some(non_loopback.clone())),
+            ("http://127.1/v1", Some(non_loopback.clone())),
+            // http to a canonical loopback host: servable, no warning.
+            ("http://127.0.0.1:11434/v1", None),
+            ("http://127.0.0.2:11434/v1", None),
+            ("http://localhost:11434/v1", None),
+            ("http://LOCALHOST.:1234/v1", None),
+            ("http://api.localhost:9999/v1", None),
+            ("http://[::1]:11434/v1", None),
+            ("http://[0:0:0:0:0:0:0:1]/v1", None),
+            // Invalid base URLs: no transport warning (the blocking
+            // `validate_settings` error covers them; nothing echoes).
+            ("ftp://example.com/v1", None),
+            // (the invalid-with-space case is pinned separately below)
+        ];
+        for (base_url, expected) in &cases {
+            for api_key_set in [false, true] {
+                let settings = AiSettings {
+                    provider: "compatible".to_string(),
+                    model: "some-model".to_string(),
+                    base_url: base_url.to_string(),
+                    api_key_set,
+                    ..Default::default()
+                };
+                let expected_warnings: Vec<String> = match expected {
+                    Some(warning) => vec![warning.clone()],
+                    None => Vec::new(),
+                };
+                assert_eq!(
+                    settings_warnings(&settings),
+                    expected_warnings,
+                    "base_url {base_url:?} api_key_set {api_key_set}"
+                );
+                // Warnings never block readiness on their own: a
+                // warning-only case is still ready; an invalid-URL
+                // case is not (its error blocks).
+                if validate_base_url(base_url).is_ok() {
+                    assert!(
+                        is_ready_to_connect(&settings),
+                        "base_url {base_url:?} must stay ready (warnings only)"
+                    );
+                } else {
+                    assert!(
+                        !is_ready_to_connect(&settings),
+                        "base_url {base_url:?} must be blocked by its error"
+                    );
+                }
+            }
+        }
+
+        // Hostile/invalid input: no transport warning, no echo.
+        let settings = AiSettings {
+            provider: "compatible".to_string(),
+            model: "some-model".to_string(),
+            base_url: "https://exa mple.com/v1".to_string(),
+            api_key_set: true,
+            ..Default::default()
+        };
+        assert!(settings_warnings(&settings).is_empty());
+        assert!(
+            !settings_warnings(&settings).join("\n").contains("exa mple"),
+            "warnings must be fixed strings"
+        );
+
+        // Ordering: model, then API key, then transport.
+        let settings = AiSettings {
+            provider: "openai".to_string(),
+            model: "  ".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key_set: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![
+                MODEL_REQUIRED_WARNING.to_string(),
+                API_KEY_REQUIRED_WARNING.to_string(),
+                HTTPS_REQUIRES_TLS_WARNING.to_string(),
+            ]
+        );
+        let settings = AiSettings {
+            provider: "openai".to_string(),
+            model: "".to_string(),
+            base_url: "http://example.com/v1".to_string(),
+            api_key_set: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            settings_warnings(&settings),
+            vec![
+                MODEL_REQUIRED_WARNING.to_string(),
+                API_KEY_REQUIRED_WARNING.to_string(),
+                NON_LOOPBACK_HTTP_WARNING.to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -3103,8 +3523,15 @@ mod tests {
 
     #[test]
     fn validation_summary_is_empty_when_there_are_no_errors_or_warnings() {
-        // Default connection with a key set: no errors, no warnings.
+        // A fully-specified loopback-`http://` connection with a key
+        // set: no errors, no warnings. (The default `https://`
+        // connection now always carries the transport warning — see
+        // `validate_settings_valid_default_openai_…` — so it can no
+        // longer serve as the empty-summary case.)
         let settings = AiSettings {
+            provider: "compatible".to_string(),
+            model: "local-model".to_string(),
+            base_url: "http://localhost:1234/v1".to_string(),
             api_key_set: true,
             ..Default::default()
         };
@@ -3120,9 +3547,16 @@ mod tests {
 
     #[test]
     fn validation_summary_joins_errors_then_warnings_one_per_line() {
-        // Warnings only: the default (keyless OpenAI) connection.
+        // Warnings only: the default (keyless OpenAI) connection —
+        // API-key warning, then the `https://` transport warning.
         let settings = AiSettings::default();
-        assert_eq!(validation_summary(&settings), API_KEY_REQUIRED_WARNING);
+        assert_eq!(
+            validation_summary(&settings),
+            format!(
+                "{}\n{}",
+                API_KEY_REQUIRED_WARNING, HTTPS_REQUIRES_TLS_WARNING
+            )
+        );
         assert_eq!(settings.validation_summary(), validation_summary(&settings));
 
         // Errors and warnings together: errors first (provider, then

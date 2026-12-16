@@ -55,9 +55,14 @@
 //!   base-lane anchor at local `0` also keeps a stored point at
 //!   `0` (the extractor's anchor rule, `audio_mixdown.rs:1800-1815`)
 //!   where web forces `(0, clipVolume)` (`live-ducking.ts:144`).
-//! * No `enabled` field: web's `enabled !== false`
-//!   (`live-ducking.ts:32,40-45`) maps to the caller simply not
-//!   generating a lane — baking is an explicit action here.
+//! * Live resolution (T3085 L1/L2; audit
+//!   `ci-logs/T3078-ducking-live-audit.md`): [`live_ducking_settings`]
+//!   parses web's persisted `metadata.liveDucking` read-time (web
+//!   `enabled !== false` rule, per-field defaults/clamps,
+//!   `live-ducking.ts:29-45`) and the mixdown extractor synthesizes
+//!   stored-lane × envelope at render time. Baked writers here stay
+//!   explicit actions and never write `liveDucking` (authoring is
+//!   the deferred L4).
 //!
 //! Lane domain: clip-local timeline-domain seconds, `0` = the
 //! clip's first timeline second, post-speed (the caller passes the
@@ -66,6 +71,7 @@
 //! (`audio_mixdown.rs:173-206,1893-1953`).
 
 use crate::model;
+use serde_json::Value;
 
 /// Default duck amount in dB, signed negative gain: `-12` dB is a
 /// 12 dB reduction. Web default magnitude 12 (`live-ducking.ts:19`).
@@ -250,6 +256,42 @@ impl DuckingSettings {
     }
 }
 
+/// Tolerant read of a clip's persisted web live-ducking config
+/// (`clip.metadata.liveDucking`, T3085 L1; audit §2.3(1)/§4) —
+/// the `getLiveDucking` + `normalizeLiveDucking` mirror
+/// (`live-ducking.ts:29-45`): `None` when metadata is absent or
+/// not a JSON object, when `liveDucking` is missing or not a JSON
+/// object (null/string/number/array), or when `enabled` is the
+/// JSON boolean `false` (web `enabled !== false`: a missing or
+/// non-boolean `enabled` — e.g. the string `"false"` — is
+/// *enabled*). Each numeric field falls back to its web default
+/// when missing or not a JSON number, then clamps in stored
+/// units (amount `1..=40` dB default 12, attack/release
+/// `10..=3000` ms default 300, hold `0..=3000` ms default 200)
+/// before converting to [`DuckingSettings`] seconds/signed dB.
+/// Never fails: any malformed blob reads as the legacy no-live-duck
+/// (`None`) path for the caller, never a duck.
+pub fn live_ducking_settings(metadata: Option<&Value>) -> Option<DuckingSettings> {
+    let metadata = metadata?.as_object()?;
+    let live = metadata.get("liveDucking")?.as_object()?;
+    if matches!(live.get("enabled"), Some(Value::Bool(false))) {
+        return None;
+    }
+    let field = |key: &str| live.get(key).and_then(Value::as_f64);
+    let amount_db = clamp_with_fallback(field("amountDb").unwrap_or(12.0), 1.0, 40.0, 12.0);
+    let attack_ms =
+        clamp_with_fallback(field("attackMs").unwrap_or(300.0), 10.0, 3000.0, 300.0);
+    let release_ms =
+        clamp_with_fallback(field("releaseMs").unwrap_or(300.0), 10.0, 3000.0, 300.0);
+    let hold_ms = clamp_with_fallback(field("holdMs").unwrap_or(200.0), 0.0, 3000.0, 200.0);
+    Some(DuckingSettings::new(
+        -amount_db,
+        attack_ms / 1000.0,
+        release_ms / 1000.0,
+        hold_ms / 1000.0,
+    ))
+}
+
 /// Drop spans with a non-finite bound or `end <= start` (web
 /// sources require `duration > 0`, `live-ducking.ts:62`), sort
 /// ascending by `(start, end)`.
@@ -379,6 +421,15 @@ fn sanitized_clip_window(clip_start: f64, clip_duration: f64) -> (f64, f64) {
     (start, duration)
 }
 
+/// Whether one extent's *plateau* overlaps the clip window
+/// `[clip_start, clip_start + clip_duration)`: strict at both
+/// edges, so a plateau merely touching a clip edge
+/// (`end == clip_start` or `start == clip_end`) does not overlap
+/// (web's filter, `live-ducking.ts:137-139`).
+fn plateau_overlaps_window(start: f64, end: f64, clip_start: f64, clip_end: f64) -> bool {
+    end > clip_start && start < clip_end
+}
+
 /// Extents whose *plateau* overlaps `[clip_start, clip_start +
 /// clip_duration]` — web's filter in `applyLiveDuckingToLane`
 /// (`live-ducking.ts:137-139`). A degenerate (zero) duration
@@ -395,8 +446,30 @@ fn overlapping_extents(
     clean
         .iter()
         .copied()
-        .filter(|(start, end, _)| *end > clip_start && *start < clip_end)
+        .filter(|(start, end, _)| plateau_overlaps_window(*start, *end, clip_start, clip_end))
         .collect()
+}
+
+/// Whether any extent's *plateau* overlaps the clip window
+/// `[clip_start, clip_start + clip_duration)` (T3085 L1 gate;
+/// audit §2.3(3)/§4) — the read-time synthesis gate: no plateau
+/// overlap (including ramp-only reach, or a plateau touching a
+/// clip edge exactly) means the stored lane is returned
+/// untouched, byte-identical to the no-live-ducking path. Input
+/// extents are sanitized (invalid extents dropped); a
+/// non-finite/non-positive window overlaps nothing.
+pub fn has_plateau_overlap(
+    extents: &[DuckingExtent],
+    clip_start: f64,
+    clip_duration: f64,
+) -> bool {
+    if !clip_start.is_finite() || !clip_duration.is_finite() || clip_duration <= 0.0 {
+        return false;
+    }
+    let clip_end = clip_start + clip_duration;
+    sanitize_extents(extents)
+        .iter()
+        .any(|(start, end, _)| plateau_overlaps_window(*start, *end, clip_start, clip_end))
 }
 
 /// Envelope breakpoint times (timeline domain) for extents:
@@ -653,19 +726,19 @@ fn clip_resolves_to_dialogue(clip: &model::Clip, track: &model::Track) -> bool {
     track.role.as_deref() == Some("dialogue")
 }
 
-/// Timeline-domain dialogue trigger spans over whole tracks —
-/// web `findDialogueSources` (`live-ducking.ts:56-68`): tracks
-/// that are muted, hidden, or neither audio nor video are
-/// skipped, as are clips with `volume <= 0` (or non-positive/
-/// non-finite duration/start) and the clip whose id is
-/// `exclude_clip_id` (the duck target never triggers itself).
+/// Timeline-domain dialogue trigger spans over whole tracks,
+/// each with its source clip id — web `findDialogueSources`
+/// (`live-ducking.ts:56-68`) with the source identity kept
+/// (T3085 L1; audit §4): tracks that are muted, hidden, or
+/// neither audio nor video are skipped, as are clips with
+/// `volume <= 0` (or non-positive/non-finite duration/start).
 /// Resolved type is the clip tag else track role (see
-/// `clip_resolves_to_dialogue`). Sorted by start. Read-only.
-pub fn dialogue_spans_from_tracks(
-    tracks: &[model::Track],
-    exclude_clip_id: Option<&str>,
-) -> Vec<(f64, f64)> {
-    let mut spans: Vec<(f64, f64)> = Vec::new();
+/// `clip_resolves_to_dialogue`). Sorted by `(start, end, id)`.
+/// Read-only. Callers computing spans once per extraction filter
+/// out their own target by source id (a live-ducked clip never
+/// triggers itself; web excludes `other.id === clip.id`).
+pub fn dialogue_span_sources(tracks: &[model::Track]) -> Vec<(f64, f64, String)> {
+    let mut spans: Vec<(f64, f64, String)> = Vec::new();
     for track in tracks {
         if track.muted
             || track.hidden
@@ -674,9 +747,6 @@ pub fn dialogue_spans_from_tracks(
             continue;
         }
         for clip in &track.clips {
-            if exclude_clip_id == Some(clip.id.as_str()) {
-                continue;
-            }
             if clip.volume.is_nan() || clip.volume <= 0.0
                 || !clip.duration.is_finite()
                 || clip.duration <= 0.0
@@ -689,18 +759,44 @@ pub fn dialogue_spans_from_tracks(
             }
             let end = clip.start_time + clip.duration;
             if end.is_finite() && end > clip.start_time {
-                spans.push((nz(clip.start_time), nz(end)));
+                spans.push((nz(clip.start_time), nz(end), clip.id.clone()));
             }
         }
     }
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    spans.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     spans
+}
+
+/// Timeline-domain dialogue trigger spans over whole tracks —
+/// web `findDialogueSources` (`live-ducking.ts:56-68`): tracks
+/// that are muted, hidden, or neither audio nor video are
+/// skipped, as are clips with `volume <= 0` (or non-positive/
+/// non-finite duration/start) and the clip whose id is
+/// `exclude_clip_id` (the duck target never triggers itself).
+/// Resolved type is the clip tag else track role (see
+/// `clip_resolves_to_dialogue`). Sorted by start. Read-only.
+/// Reimplemented on [`dialogue_span_sources`] (T3085 L1) so
+/// once-per-extraction callers can filter by source id instead.
+pub fn dialogue_spans_from_tracks(
+    tracks: &[model::Track],
+    exclude_clip_id: Option<&str>,
+) -> Vec<(f64, f64)> {
+    dialogue_span_sources(tracks)
+        .into_iter()
+        .filter(|(_, _, id)| exclude_clip_id != Some(id.as_str()))
+        .map(|(start, end, _)| (start, end))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model;
+    use serde_json::Value;
     use std::collections::BTreeMap;
 
     /// 12 dB ducked gain: `10^(-12/20)` (web test constant,
@@ -1193,6 +1289,199 @@ mod tests {
                 (12.0, 0.5 * g),
                 (12.2, 0.5),
                 (20.0, 0.5),
+            ],
+        );
+    }
+
+    #[test]
+    fn live_ducking_settings_parser_table() {
+        // Absent/non-object metadata and missing/non-object
+        // `liveDucking` are disabled (None) — never a duck and
+        // never an error (audit §2.3(1)).
+        assert_eq!(live_ducking_settings(None), None);
+        let defaults = DuckingSettings::new(-12.0, 0.3, 0.3, 0.2);
+        let cases: Vec<(Value, Option<DuckingSettings>)> = vec![
+            (serde_json::json!("plain"), None),
+            (serde_json::json!(42), None),
+            (serde_json::json!([]), None),
+            (serde_json::json!(null), None),
+            (serde_json::json!({}), None),
+            (serde_json::json!({"liveDucking": null}), None),
+            (serde_json::json!({"liveDucking": "x"}), None),
+            (serde_json::json!({"liveDucking": 42}), None),
+            (serde_json::json!({"liveDucking": []}), None),
+            (
+                serde_json::json!({"liveDucking": {"enabled": false}}),
+                None,
+            ),
+            // Web `enabled !== false`: missing or non-boolean
+            // `enabled` (even the string "false") is enabled.
+            (
+                serde_json::json!({"liveDucking": {}}),
+                Some(defaults),
+            ),
+            (
+                serde_json::json!({"liveDucking": {"enabled": "false"}}),
+                Some(defaults),
+            ),
+            (
+                serde_json::json!({"liveDucking": {"enabled": 0}}),
+                Some(defaults),
+            ),
+            // Per-field missing/non-number falls back to the web
+            // default for that field only.
+            (
+                serde_json::json!({"liveDucking": {"amountDb": 6}}),
+                Some(DuckingSettings::new(-6.0, 0.3, 0.3, 0.2)),
+            ),
+            (
+                serde_json::json!({"liveDucking": {
+                    "amountDb": "20", "attackMs": null,
+                    "releaseMs": true, "holdMs": "200"
+                }}),
+                Some(defaults),
+            ),
+            // Full config: ms convert to seconds, extra keys ignored.
+            (
+                serde_json::json!({"liveDucking": {
+                    "enabled": true, "amountDb": 20, "attackMs": 100,
+                    "releaseMs": 500, "holdMs": 0, "extra": 123
+                }}),
+                Some(DuckingSettings::new(-20.0, 0.1, 0.5, 0.0)),
+            ),
+        ];
+        for (metadata, expected) in &cases {
+            assert_eq!(
+                live_ducking_settings(Some(metadata)),
+                *expected,
+                "metadata {metadata}"
+            );
+        }
+        // Stored-unit clamps (web normalizeLiveDucking): amount
+        // 0 clamps up to a 1 dB duck, 999 clamps to 40 dB, and a
+        // negative magnitude clamps to the 1 dB floor — it is not
+        // abs-read. Attack/release floor at 10 ms, ceiling 3000 ms;
+        // hold floors at 0 ms.
+        let parse = |value: Value| live_ducking_settings(Some(&value));
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {"amountDb": 0}})),
+            Some(DuckingSettings::new(-1.0, 0.3, 0.3, 0.2))
+        );
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {"amountDb": 999}})),
+            Some(DuckingSettings::new(-40.0, 0.3, 0.3, 0.2))
+        );
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {"amountDb": -12}})),
+            Some(DuckingSettings::new(-1.0, 0.3, 0.3, 0.2))
+        );
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {"attackMs": 1, "releaseMs": 0}})),
+            Some(DuckingSettings::new(-12.0, 0.01, 0.01, 0.2))
+        );
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {
+                "attackMs": 99999, "releaseMs": 99999, "holdMs": 99999
+            }})),
+            Some(DuckingSettings::new(-12.0, 3.0, 3.0, 3.0))
+        );
+        assert_eq!(
+            parse(serde_json::json!({"liveDucking": {"holdMs": -5}})),
+            Some(DuckingSettings::new(-12.0, 0.3, 0.3, 0.0))
+        );
+    }
+
+    #[test]
+    fn has_plateau_overlap_gate_edges_and_ramps() {
+        let extents = [(5.0, 9.0, db12())];
+        assert!(has_plateau_overlap(&extents, 0.0, 20.0));
+        // Clip starting mid-plateau overlaps.
+        assert!(has_plateau_overlap(&extents, 8.0, 20.0));
+        // Plateau touching a clip edge exactly does not overlap.
+        assert!(!has_plateau_overlap(&extents, 9.0, 10.0));
+        assert!(!has_plateau_overlap(&extents, 0.0, 5.0));
+        // Ramp-only reach (release tail into the clip) is not a
+        // plateau overlap.
+        assert!(!has_plateau_overlap(&[(2.0, 4.0, db12())], 5.0, 10.0));
+        // Degenerate/non-finite windows and empty extents never gate on.
+        assert!(!has_plateau_overlap(&extents, 0.0, 0.0));
+        assert!(!has_plateau_overlap(&[], 0.0, 20.0));
+        assert!(!has_plateau_overlap(&extents, f64::NAN, 20.0));
+    }
+
+    #[test]
+    fn dialogue_span_sources_carry_ids_and_exclude_self() {
+        let tracks = vec![
+            test_track(
+                "dlg-role",
+                model::TrackType::Audio,
+                Some("dialogue"),
+                vec![
+                    test_clip("d-role", 2.0, 3.0, None, 1.0),
+                    // Tag wins over role: music-tagged does not trigger.
+                    test_clip("d-music-tag", 30.0, 2.0, Some("music"), 1.0),
+                    // Volume-0 clip does not trigger (web gate).
+                    test_clip("d-silent", 40.0, 2.0, None, 0.0),
+                ],
+            ),
+            test_track(
+                "general",
+                model::TrackType::Video,
+                Some("general"),
+                vec![test_clip("d-tag", 8.0, 2.0, Some("dialogue"), 1.0)],
+            ),
+        ];
+        assert_eq!(
+            dialogue_span_sources(&tracks),
+            vec![
+                (2.0, 5.0, "d-role".to_string()),
+                (8.0, 10.0, "d-tag".to_string()),
+            ]
+        );
+        // Filtering sources by target id (the once-per-extraction
+        // path) reproduces dialogue_spans_from_tracks exactly,
+        // including self-exclusion.
+        for excluded in [None, Some("d-role"), Some("d-tag"), Some("absent")] {
+            let filtered: Vec<(f64, f64)> = dialogue_span_sources(&tracks)
+                .into_iter()
+                .filter(|(_, _, id)| excluded != Some(id.as_str()))
+                .map(|(start, end, _)| (start, end))
+                .collect();
+            assert_eq!(filtered, dialogue_spans_from_tracks(&tracks, excluded));
+        }
+    }
+
+    #[test]
+    fn live_ducking_parser_drives_multiply_golden() {
+        // Parser -> extents -> gate -> stored-lane multiply, the
+        // T2836 fixture shape (stored lane (0,1)->(20,2)) under
+        // the canonical defaults dialogue span 5..9.
+        let metadata = serde_json::json!({"liveDucking": {
+            "enabled": true, "amountDb": 12, "attackMs": 300,
+            "releaseMs": 300, "holdMs": 200
+        }});
+        let settings =
+            live_ducking_settings(Some(&metadata)).expect("live config parses");
+        let g = db12();
+        let extents = compute_ducking_extents(&[(5.0, 9.0)], &settings);
+        assert!(has_plateau_overlap(&extents, 0.0, 20.0));
+        let lane = apply_ducking_to_lane(
+            &[(0.0, 1.0), (20.0, 2.0)],
+            1.0,
+            &extents,
+            0.0,
+            20.0,
+            &settings,
+        );
+        assert_lane_eq(
+            &lane,
+            &[
+                (0.0, 1.0),
+                (4.7, 1.235),
+                (5.0, 1.25 * g),
+                (9.0, 1.45 * g),
+                (9.3, 1.465),
+                (20.0, 2.0),
             ],
         );
     }

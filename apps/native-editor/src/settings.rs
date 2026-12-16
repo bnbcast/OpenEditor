@@ -40,7 +40,9 @@
 //! `"Default audio channels"`, `"System default"`, `"Use file"`),
 //! plus the T3007 loudness keys (`"Loudness"`, `"Loudness target"`,
 //! `"Custom loudness target"`; `"System default"` is reused from
-//! T1755), plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`), the
+//! T1755), plus the T3073 split-edit keys (`"Editing"`,
+//! `"Split edit frames"`), plus the T1843 MCP keys (`"MCP"`,
+//! `"MCP allowed roots"`), the
 //! T2322 `"Require confirmation for mutating MCP tools"` key, and
 //! the T2323 font keys (`"Fonts"`, `"Install font…"`,
 //! `"User fonts folder"`).
@@ -250,6 +252,28 @@ pub const MAX_LOUDNESS_TARGET_LUFS: f64 = -5.0;
 /// [`effective_loudness_target_lufs`] — not a stored value: the
 /// field itself defaults to `None`.
 pub const DEFAULT_LOUDNESS_TARGET_LUFS: f64 = -14.0;
+
+/// Minimum persisted split-edit (J/L-cut) length in frames (T3073,
+/// persisting the T3031 D4 session-only value). Mirrors
+/// `timeline_ops::MIN_SPLIT_EDIT_FRAMES` (`1`, the web store clamp
+/// `1..=300`); duplicated here so this module stays independent of
+/// the timeline-ops module (as with [`MIN_LOUDNESS_TARGET_LUFS`]),
+/// with a test pinning the equality so the copy cannot drift.
+pub const MIN_SPLIT_EDIT_FRAMES: u16 = 1;
+
+/// Maximum persisted split-edit (J/L-cut) length in frames (T3073).
+/// Mirrors `timeline_ops::MAX_SPLIT_EDIT_FRAMES` (`300`; see
+/// [`MIN_SPLIT_EDIT_FRAMES`]).
+pub const MAX_SPLIT_EDIT_FRAMES: u16 = 300;
+
+/// Default split-edit (J/L-cut) length in frames (T3073): mirrors
+/// `timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES` (`12`, the web
+/// `DEFAULT_SPLIT_EDIT_FRAMES`; see [`MIN_SPLIT_EDIT_FRAMES`]). This
+/// is the *downstream* default for an unset
+/// [`Settings::split_edit_frames`] (`None`) — see
+/// [`split_edit_frames_effective`] — not a stored value: the field
+/// itself defaults to `None`.
+pub const DEFAULT_SPLIT_EDIT_FRAMES: u16 = 12;
 
 /// One loudness-target preset offered by the settings window's
 /// loudness combo (T3007): mirrors
@@ -743,6 +767,38 @@ pub struct Settings {
     /// `None` (unset, hence the `-14` downstream default).
     #[serde(default)]
     pub loudness_target_lufs: Option<f64>,
+    /// Persisted split-edit (J/L-cut) length in frames (T3073,
+    /// persisting the T3031 D4 session-only
+    /// `NativeEditorApp::split_edit_frames`): `Some(v)` is the
+    /// frame count the app reads at its `apply_split_edit_cut`
+    /// site (app.rs integrator — STOP-reported hunk; see
+    /// [`split_edit_frames_effective`]), and the settings window's
+    /// General-tab Editing row edits it the same way (a drag
+    /// stores `Some(..)`; see `show_settings_window`).
+    /// `None` (the default, and the missing-field value for older
+    /// settings JSON -> `#[serde(default)]`, like sibling
+    /// `Option` fields and the T2928 `loudness_target_lufs`
+    /// precedent) means no preference saved yet: downstream uses
+    /// [`DEFAULT_SPLIT_EDIT_FRAMES`] (`12`, the pre-existing
+    /// session-only default), so old settings files behave
+    /// unchanged. Like sibling `Option` fields there is no
+    /// `skip_serializing_if`, so the key serializes present —
+    /// `null` when `None`, a number when set. Sanitized by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_split_edit_frames`] via
+    /// [`clamp_split_edit_frames`]: values clamp to
+    /// [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]
+    /// (`1..=300`, mirroring `timeline_ops`' bounds). Parsed via
+    /// `f64` on load so an out-of-range JSON number (e.g. `0`,
+    /// `-5`, `999`, `1e30`) clamps instead of failing the whole
+    /// file as corrupt (a plain `u16` field would overflow on
+    /// `999`-plus-casts and reject negatives outright); see
+    /// [`deserialize_split_edit_frames`].
+    #[serde(
+        default,
+        deserialize_with = "deserialize_split_edit_frames"
+    )]
+    pub split_edit_frames: Option<u16>,
 }
 
 impl Default for Settings {
@@ -783,6 +839,7 @@ impl Default for Settings {
             mcp_require_confirmation: false,
             snap_to_beats: false,
             loudness_target_lufs: None,
+            split_edit_frames: None,
         }
     }
 }
@@ -976,7 +1033,12 @@ impl Settings {
     /// [`MIN_LOUDNESS_TARGET_LUFS`]..=[`MAX_LOUDNESS_TARGET_LUFS`]
     /// with non-finite -> `None` ([`clamp_loudness_target_lufs`];
     /// `None` itself stays `None` — the `-14` downstream default,
-    /// see [`effective_loudness_target_lufs`]).
+    /// see [`effective_loudness_target_lufs`]), and clamp
+    /// `split_edit_frames` (T3073) to
+    /// [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]
+    /// (`1..=300`; [`clamp_split_edit_frames`]; `None` itself stays
+    /// `None` — the `12` downstream default, see
+    /// [`split_edit_frames_effective`]).
     /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
     /// `window_maximized`, `render_cache_enabled`,
     /// `mcp_require_confirmation` (T2322), and
@@ -1032,6 +1094,7 @@ impl Settings {
             clamp_render_cache_max_bytes(self.render_cache_max_bytes);
         self.mcp_allowed_roots = mcp_allowed_roots;
         self.loudness_target_lufs = clamp_loudness_target_lufs(self.loudness_target_lufs);
+        self.split_edit_frames = clamp_split_edit_frames(self.split_edit_frames);
     }
 
     /// Set whether the theme follows the OS/system preference
@@ -1229,6 +1292,21 @@ impl Settings {
     /// `Some(target)` and clear the preference with `None`.
     pub fn set_loudness_target_lufs(&mut self, target_lufs: Option<f64>) {
         self.loudness_target_lufs = clamp_loudness_target_lufs(target_lufs);
+    }
+
+    /// Set the persisted split-edit (J/L-cut) length in frames
+    /// (T3073), sanitized like [`Settings::sanitize_all`]: `None`
+    /// stays `None` (unset — downstream default
+    /// [`DEFAULT_SPLIT_EDIT_FRAMES`] (`12`), see
+    /// [`split_edit_frames_effective`]), `Some` clamps to
+    /// [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]
+    /// (`1..=300`, mirroring `timeline_ops`' bounds; see
+    /// [`clamp_split_edit_frames`]). Takes `Option<u16>` like the
+    /// field (the T2928 `set_loudness_target_lufs` precedent), so
+    /// the settings window's DragValue hands its draft over as
+    /// `Some(..)` and `None` clears the preference back to unset.
+    pub fn set_split_edit_frames(&mut self, frames: Option<u16>) {
+        self.split_edit_frames = clamp_split_edit_frames(frames);
     }
 
     /// Append one MCP allowed root (trimmed) and return whether
@@ -1630,6 +1708,56 @@ pub fn effective_loudness_target_lufs(settings: &Settings) -> f64 {
     }
 }
 
+/// Clamp a persisted split-edit (J/L-cut) length (T3073): `None`
+/// stays `None` (unset — the downstream default, see
+/// [`split_edit_frames_effective`]); `Some(v)` clamps to
+/// [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]
+/// (`1..=300`, mirroring `timeline_ops::MIN_SPLIT_EDIT_FRAMES` /
+/// `MAX_SPLIT_EDIT_FRAMES` and the web store clamp). Integers have
+/// no non-finite case; the non-finite handling for JSON numbers
+/// lives in [`clamp_split_edit_frames_f64`] (the load path).
+pub fn clamp_split_edit_frames(value: Option<u16>) -> Option<u16> {
+    value.map(|v| v.clamp(MIN_SPLIT_EDIT_FRAMES, MAX_SPLIT_EDIT_FRAMES))
+}
+
+/// `Option<f64>` twin of [`clamp_split_edit_frames`] for
+/// deserialization (the [`clamp_autosave_interval_sec_f64`]
+/// pattern): clamping in the wider type first means an
+/// out-of-range JSON number (e.g. `0`, `-5`, `999`, `1e30`)
+/// clamps to the bounds instead of failing the whole file as
+/// corrupt or overflowing a `u16` cast. Fractional JSON values
+/// truncate via the `as u16` cast. A non-finite value (reachable
+/// only programmatically — strict JSON has no NaN/Infinity
+/// literals) -> `None` (unset, hence the
+/// [`DEFAULT_SPLIT_EDIT_FRAMES`] downstream default), mirroring
+/// [`clamp_loudness_target_lufs`]' non-finite -> `None` choice.
+fn clamp_split_edit_frames_f64(value: Option<f64>) -> Option<u16> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| {
+            v.clamp(
+                f64::from(MIN_SPLIT_EDIT_FRAMES),
+                f64::from(MAX_SPLIT_EDIT_FRAMES),
+            ) as u16
+        })
+}
+
+/// Effective split-edit (J/L-cut) length in frames (T3073): the
+/// stored [`Settings::split_edit_frames`] when set, re-clamped to
+/// [`MIN_SPLIT_EDIT_FRAMES`]..=[`MAX_SPLIT_EDIT_FRAMES`]
+/// (`1..=300`), otherwise [`DEFAULT_SPLIT_EDIT_FRAMES`] (`12`) —
+/// for `None` (unset) alike. Pure: the input is not mutated, and
+/// re-clamping covers values assigned directly, bypassing the
+/// setter / [`Settings::sanitize_all`] (the
+/// [`effective_loudness_target_lufs`] re-clamp pattern).
+/// Integrator read (STOP-reported app.rs hunk):
+/// `u32::from(split_edit_frames_effective(&settings))` at the
+/// `apply_split_edit_cut` site, instead of the session-only
+/// app field.
+pub fn split_edit_frames_effective(settings: &Settings) -> u16 {
+    clamp_split_edit_frames(settings.split_edit_frames).unwrap_or(DEFAULT_SPLIT_EDIT_FRAMES)
+}
+
 /// Label of the settings window loudness combo's System-default
 /// entry (T3007): `"System default"` (the T1755 translated key)
 /// plus the downstream default built from
@@ -1982,6 +2110,22 @@ where
     Ok(clamp_autosave_interval_sec_f64(raw))
 }
 
+/// Serde `deserialize_with` for `split_edit_frames` (T3073): parse
+/// as `Option<f64>` and clamp in that wider type, so JSON `null`
+/// -> `None` (unset) and an out-of-range number (`0`, `-5`,
+/// `999`, `1e30`) clamps to `1..=300` instead of failing the
+/// whole file as corrupt (a plain `Option<u16>` field would
+/// reject negatives outright and overflow-check larger values);
+/// see [`clamp_split_edit_frames_f64`]. Missing field is handled
+/// by the `default` attribute, not here.
+fn deserialize_split_edit_frames<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<f64>::deserialize(deserializer)?;
+    Ok(clamp_split_edit_frames_f64(raw))
+}
+
 /// Normalize a user/system locale string to a supported code:
 /// case-insensitive, `_` treated as `-`, a bare/prefixed `zh` maps to
 /// `"zh-CN"`, any other known base language (`fr-FR` -> `fr`) is used
@@ -2247,7 +2391,8 @@ pub fn apply_theme(ctx: &egui::Context, theme_dark: bool) {
 /// `show_settings_window`'s render code:
 ///
 /// - the unnamed top block (Language combo, Theme Auto/Dark,
-///   Automatically save projects + autosave interval) -> `"General"`
+///   Automatically save projects + autosave interval) and the
+///   T3073 `"Editing"` heading (split-edit frames) -> `"General"`
 /// - `"Voiceover"` and `"Loudness"` -> `"Audio"` (voiceover
 ///   device, audio output device + enumerated summary, default
 ///   audio channels, voiceover countdown, mute-while-recording,
@@ -2293,6 +2438,10 @@ pub fn tab_for_group_title(title: &str) -> usize {
         "Export" => 2,
         "AI" | "Whisper" => 3,
         "System" | "MCP" | "Render cache" | "Window" | "Fonts" => 4,
+        // T3073: the Editing heading renders in the General tab
+        // block below (the `_ => 0` default would land it there
+        // too; spelled out so the grouping stays greppable).
+        "Editing" | "General" => 0,
         _ => 0,
     }
 }
@@ -2542,7 +2691,7 @@ fn show_settings_window(
     let _response = window.show(ctx, |ui| {
         // Settings tabs: index copied to a local before the
         // groups render, so the guards below read only that
-        // copy. Mapping: General 0 unnamed top block, Audio 1
+        // copy. Mapping: General 0 unnamed top block + Editing, Audio 1
         // Voiceover, Export 2, AI 3 Whisper, System 4 MCP plus
         // Render cache plus Window.
         ui.horizontal(|ui| {
@@ -2620,6 +2769,35 @@ fn show_settings_window(
                         .range(MIN_AUTOSAVE_INTERVAL_SEC..=MAX_AUTOSAVE_INTERVAL_SEC)
                         .suffix(" s"),
                 );
+            });
+
+            // --- Editing (T3073, persisting the T3031 D4
+            // session-only split-edit length) ---
+            ui.separator();
+            ui.label(translate("Editing"));
+
+            // Split-edit DragValue, T3007 loudness custom-row
+            // pattern: seeded from `split_edit_frames_effective`
+            // (so untouched `None` *displays* the `12` it resolves
+            // to) but pushed back as `Some(..)` through
+            // `set_split_edit_frames` only when
+            // `response.changed()` — a no-input frame never
+            // rewrites untouched `None` (or an unsanitized raw
+            // value) into `Some(12)`, and the clone-compare
+            // `changed` below (`*settings != before`) makes the
+            // app.rs wrapper persist an actual edit via `save()`.
+            // The widget range is the setter clamp
+            // (`MIN..=MAX_SPLIT_EDIT_FRAMES`, `1..=300`).
+            let mut split_edit_draft = split_edit_frames_effective(settings);
+            ui.horizontal(|ui| {
+                ui.label(translate("Split edit frames"));
+                let response = ui.add(
+                    egui::DragValue::new(&mut split_edit_draft)
+                        .range(MIN_SPLIT_EDIT_FRAMES..=MAX_SPLIT_EDIT_FRAMES),
+                );
+                if response.changed() {
+                    settings.set_split_edit_frames(Some(split_edit_draft));
+                }
             });
         }
 
@@ -3296,6 +3474,9 @@ mod tests {
         // Loudness-target default (T2928): `None` = unset, so the
         // inspector keeps its `-14` default downstream.
         assert_eq!(settings.loudness_target_lufs, None);
+        // Split-edit default (T3073): `None` = unset, so the
+        // effective length keeps its `12` downstream default.
+        assert_eq!(settings.split_edit_frames, None);
     }
 
     #[test]
@@ -3330,6 +3511,7 @@ mod tests {
             mcp_require_confirmation: true,
             snap_to_beats: true,
             loudness_target_lufs: Some(-16.0),
+            split_edit_frames: Some(24),
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -3401,6 +3583,10 @@ mod tests {
         assert!(text.contains("\"snap_to_beats\": true"), "json: {text}");
         assert!(
             text.contains("\"loudness_target_lufs\": -16.0"),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"split_edit_frames\": 24"),
             "json: {text}"
         );
 
@@ -4751,6 +4937,165 @@ mod tests {
     }
 
     #[test]
+    fn split_edit_frames_setter_clamp_roundtrip_and_legacy_default_none() {
+        // T3073: bounds/default are replicated literals (module
+        // independence, like the T2928 loudness mirrors), so pin
+        // them against the `timeline_ops` consts — the authority
+        // for the T3031 D4 session-only clamp (`1..=300`, default
+        // 12; `u32` there, `u16` here).
+        assert_eq!(
+            MIN_SPLIT_EDIT_FRAMES,
+            crate::timeline_ops::MIN_SPLIT_EDIT_FRAMES as u16
+        );
+        assert_eq!(MIN_SPLIT_EDIT_FRAMES, 1);
+        assert_eq!(
+            MAX_SPLIT_EDIT_FRAMES,
+            crate::timeline_ops::MAX_SPLIT_EDIT_FRAMES as u16
+        );
+        assert_eq!(MAX_SPLIT_EDIT_FRAMES, 300);
+        assert_eq!(
+            DEFAULT_SPLIT_EDIT_FRAMES,
+            crate::timeline_ops::DEFAULT_SPLIT_EDIT_FRAMES as u16
+        );
+        assert_eq!(DEFAULT_SPLIT_EDIT_FRAMES, 12);
+
+        // Clamp helper table: `None` stays unset, `Some` clamps
+        // into `1..=300` (both bounds, in-range values verbatim).
+        for (raw, expected) in [
+            (None, None),
+            (Some(0), Some(1)),
+            (Some(1), Some(1)),
+            (Some(12), Some(12)),
+            (Some(24), Some(24)),
+            (Some(300), Some(300)),
+            (Some(301), Some(300)),
+            (Some(999), Some(300)),
+            (Some(u16::MAX), Some(300)),
+        ] {
+            assert_eq!(
+                clamp_split_edit_frames(raw),
+                expected,
+                "clamp_split_edit_frames({raw:?})"
+            );
+        }
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.split_edit_frames, None);
+        assert_eq!(
+            split_edit_frames_effective(&settings),
+            DEFAULT_SPLIT_EDIT_FRAMES
+        );
+        assert_eq!(split_edit_frames_effective(&settings), 12);
+        settings.set_split_edit_frames(Some(24));
+        assert_eq!(settings.split_edit_frames, Some(24));
+        assert_eq!(split_edit_frames_effective(&settings), 24);
+        settings.set_split_edit_frames(Some(0));
+        assert_eq!(settings.split_edit_frames, Some(MIN_SPLIT_EDIT_FRAMES));
+        settings.set_split_edit_frames(Some(999));
+        assert_eq!(settings.split_edit_frames, Some(MAX_SPLIT_EDIT_FRAMES));
+        settings.set_split_edit_frames(None);
+        assert_eq!(settings.split_edit_frames, None);
+        assert_eq!(split_edit_frames_effective(&settings), 12);
+        // Direct assignment bypasses the setter; `sanitize_all`
+        // fixes it, and the effective helper re-clamps regardless.
+        settings.split_edit_frames = Some(0);
+        assert_eq!(
+            split_edit_frames_effective(&settings),
+            MIN_SPLIT_EDIT_FRAMES
+        );
+        settings.sanitize_all();
+        assert_eq!(settings.split_edit_frames, Some(MIN_SPLIT_EDIT_FRAMES));
+        settings.split_edit_frames = Some(999);
+        assert_eq!(
+            split_edit_frames_effective(&settings),
+            MAX_SPLIT_EDIT_FRAMES
+        );
+        settings.sanitize_all();
+        assert_eq!(settings.split_edit_frames, Some(MAX_SPLIT_EDIT_FRAMES));
+
+        // Round-trip when set: present as a number; unset stays
+        // present as `null` (sibling `Option` pattern, no
+        // `skip_serializing_if`).
+        settings.set_split_edit_frames(Some(24));
+        let text = serde_json::to_string_pretty(&settings)
+            .expect("split-edit settings serialize");
+        assert!(
+            text.contains("\"split_edit_frames\": 24"),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("split-edit settings JSON parses back");
+        assert_eq!(parsed, settings);
+        let lenient =
+            settings_from_json_lenient(&text).expect("lenient split-edit import parses");
+        assert_eq!(lenient, settings);
+
+        settings.set_split_edit_frames(None);
+        let text = serde_json::to_string_pretty(&settings)
+            .expect("split-edit unset settings serialize");
+        assert!(
+            text.contains("\"split_edit_frames\": null"),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("split-edit unset JSON parses back");
+        assert_eq!(parsed, settings);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // `None`, by raw parse and by file load alike, so old
+        // settings files keep the `12` downstream default.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy split-edit-less JSON parses");
+            assert_eq!(legacy.split_edit_frames, None, "json: {json}");
+        }
+
+        let dir = temp_dir("split-edit-frames");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(&path, r#"{"language": "fr", "theme_dark": false}"#)
+            .expect("write legacy split-edit-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert_eq!(loaded.split_edit_frames, None);
+
+        std::fs::write(&path, r#"{"split_edit_frames": 42}"#)
+            .expect("write split-edit file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.split_edit_frames, Some(42));
+
+        std::fs::write(&path, r#"{"split_edit_frames": null}"#)
+            .expect("write split-edit null file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.split_edit_frames, None);
+
+        // Out-of-range JSON clamps in the `f64` widening
+        // deserializer itself (raw parse, no sanitize pass), so
+        // `0`/`-5`/`999`/`1e30` never fail the whole file; a
+        // fractional value truncates after clamping.
+        for (json, expected) in [
+            (r#"{"split_edit_frames": 0}"#, Some(1u16)),
+            (r#"{"split_edit_frames": -5}"#, Some(1u16)),
+            (r#"{"split_edit_frames": 999}"#, Some(300u16)),
+            (r#"{"split_edit_frames": 1e30}"#, Some(300u16)),
+            (r#"{"split_edit_frames": 12.9}"#, Some(12u16)),
+        ] {
+            let parsed: Settings =
+                serde_json::from_str(json).expect("out-of-range split-edit JSON parses");
+            assert_eq!(parsed.split_edit_frames, expected, "json: {json}");
+        }
+
+        // The settings-window "Editing" heading belongs to the
+        // General tab (tab 0), whose block does no device
+        // enumeration.
+        assert_eq!(tab_for_group_title("Editing"), 0);
+        assert_eq!(SETTINGS_TABS[tab_for_group_title("Editing")], "General");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn loudness_target_settings_window_presets_and_combo_labels() {
         // T3007: the settings-window preset list is a deliberate
         // copy of the inspector's (module independence, like the
@@ -5546,6 +5891,47 @@ mod tests {
             assert_eq!(settings, before);
             assert_eq!(settings.loudness_target_lufs, stored);
             assert_eq!(settings_current_tab(&ctx), 1);
+        }
+    }
+
+    #[test]
+    fn settings_window_smoke_general_tab_split_edit_row_preserves_stored_frames() {
+        // T3073: the Editing row lives on the General tab, which
+        // never renders the Audio block's
+        // `enumerate_output_devices()` call, so — like the Export
+        // smoke below — this smoke is deliberately NOT ignored
+        // (no cpal device enumeration is reached). A no-input
+        // frame must leave the stored value untouched in all
+        // representations: untouched `None` (the DragValue only
+        // *displays* the effective `12`, it must not write
+        // `Some(12)`), the `Some(12)` pin, and a custom
+        // `Some(42)` — so `changed == false` and the app does
+        // not save.
+        for stored in [None, Some(12), Some(42)] {
+            let ctx = egui::Context::default();
+            set_settings_current_tab(&ctx, 0);
+            assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "General");
+            let mut settings = Settings {
+                split_edit_frames: stored,
+                ..Settings::default()
+            };
+            let before = settings.clone();
+            let mut open = true;
+            let mut changed = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                changed = render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                    key.to_owned()
+                });
+            });
+            assert!(open, "rendering without a close click keeps window open");
+            assert!(!changed, "no input events must not change settings");
+            assert_eq!(settings, before);
+            assert_eq!(settings.split_edit_frames, stored);
+            assert_eq!(
+                split_edit_frames_effective(&settings),
+                stored.unwrap_or(DEFAULT_SPLIT_EDIT_FRAMES)
+            );
+            assert_eq!(settings_current_tab(&ctx), 0);
         }
     }
 

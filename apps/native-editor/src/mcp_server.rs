@@ -333,6 +333,12 @@ const PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Per-write counter making endpoint temp-file names unique within a
+/// process: pid alone collides when a start and a token rotation (or
+/// two starts) write near-simultaneously, letting one rename steal or
+/// strand the other's temp file.
+static ENDPOINT_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Lock recovering from poisoning: app state must stay usable even if a
 /// connection thread panicked while holding it (desktop-tauri `lock()`).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1562,9 +1568,16 @@ fn generate_token() -> String {
 // ---------------------------------------------------------------------------
 
 fn endpoint_file_path() -> PathBuf {
+    // Env override mirrors the settings `config_dir` precedent
+    // (`crate::settings::config_dir`): the trimmed value verbatim when
+    // non-blank, otherwise fall through. The default location stays
+    // the cross-app `~/.openreel/mcp-endpoint.json` contract shared
+    // with the Electron/desktop-tauri shims — deliberately NOT the
+    // settings config dir, which those shims do not read.
     if let Ok(override_path) = env::var("OPENREEL_MCP_ENDPOINT_FILE") {
-        if !override_path.trim().is_empty() {
-            return PathBuf::from(override_path);
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
     let home = env::var_os("HOME")
@@ -1590,19 +1603,37 @@ fn write_endpoint_file(port: u16, token: &str) {
     write_endpoint_file_to(&endpoint_file_path(), port, token);
 }
 
+/// Temp sibling for the atomic endpoint write: `<file>.<pid>.<n>.tmp`
+/// in the same directory as `file` (rename must stay on one
+/// filesystem), unique per call via [`ENDPOINT_WRITE_COUNTER`].
+/// Built on the OsStr verbatim so non-UTF-8 endpoint paths are not
+/// lossy-converted the way `Path::display` would.
+fn endpoint_tmp_path(file: &Path) -> PathBuf {
+    let counter = ENDPOINT_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = file.as_os_str().to_os_string();
+    tmp.push(format!(".{}.{counter}.tmp", process::id()));
+    PathBuf::from(tmp)
+}
+
 /// [`write_endpoint_file`] to an explicit path: factored out so
 /// [`rotate_mcp_token`] can rewrite exactly the file
 /// [`start_native_mcp`] published (recorded in
 /// [`NativeMcpState::endpoint_path`]) without re-deriving it from
 /// the environment.
 fn write_endpoint_file_to(file: &Path, port: u16, token: &str) {
+    // Create the parent dir (`~/.openreel` normally). A bare filename
+    // override (`OPENREEL_MCP_ENDPOINT_FILE=mcp-endpoint.json`) has an
+    // empty parent that must be skipped: creating "" errors and would
+    // silently drop the write.
     if let Some(parent) = file.parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
-            eprintln!("mcp: cannot create {}: {error}", parent.display());
-            return;
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                eprintln!("mcp: cannot create {}: {error}", parent.display());
+                return;
+            }
         }
     }
-    let tmp = PathBuf::from(format!("{}.{}.tmp", file.display(), process::id()));
+    let tmp = endpoint_tmp_path(file);
     let payload = json!({
         "url": endpoint_url(port),
         "port": port,
@@ -1749,8 +1780,7 @@ fn parse_loopback_endpoint_url(raw: &str) -> Option<(String, u16)> {
 /// file is missing/unreadable or its contents are malformed (see
 /// [`parse_mcp_endpoint`]). Never logs the token.
 pub fn discover_mcp_endpoint_at(path: &Path) -> Option<McpEndpoint> {
-    let contents = fs::read_to_string(path).ok()?;
-    parse_mcp_endpoint(&contents)
+    discover_mcp_endpoint_at_with_state(path).0
 }
 
 /// Discover the GUI listener's endpoint at `endpoint_file_path`
@@ -1761,6 +1791,25 @@ pub fn discover_mcp_endpoint_at(path: &Path) -> Option<McpEndpoint> {
 /// retrying (see [`McpTransportMode`]).
 pub fn discover_mcp_endpoint() -> Option<McpEndpoint> {
     discover_mcp_endpoint_at(&endpoint_file_path())
+}
+
+/// [`discover_mcp_endpoint_at`] plus the endpoint file's on-disk
+/// state, so `get_mcp_endpoint_status` can distinguish "no GUI ever
+/// ran" from "previous run died leaving garbage" instead of one
+/// undifferentiated not-found: `"valid"` (parsed), `"missing"` (no
+/// file), `"malformed"` (readable but unparseable — e.g. a truncated
+/// or hand-edited descriptor), `"unreadable"` (exists/unknown but the
+/// read itself failed). Same parse as [`discover_mcp_endpoint_at`];
+/// never logs or returns the token beyond the parsed endpoint.
+fn discover_mcp_endpoint_at_with_state(path: &Path) -> (Option<McpEndpoint>, &'static str) {
+    match fs::read_to_string(path) {
+        Ok(contents) => match parse_mcp_endpoint(&contents) {
+            Some(endpoint) => (Some(endpoint), "valid"),
+            None => (None, "malformed"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, "missing"),
+        Err(_) => (None, "unreadable"),
+    }
 }
 
 /// Explicit dispatch transport threading (proxy slice 1, T2954):
@@ -1929,6 +1978,54 @@ pub fn mcp_endpoint_status_value(endpoint: Option<&McpEndpoint>, endpoint_path: 
             redacted (token presence only, never the token value) but \
             requests are not forwarded to it in this mode.",
     })
+}
+
+/// `get_mcp_endpoint_status` result in LOCAL mode as served by
+/// `call_tool`: the [`mcp_endpoint_status_value`] discovery fields
+/// for the live endpoint file, plus honest host-self fields the
+/// discovery-only value cannot express:
+/// - `endpointFileState`: `file_state` from
+///   [`discover_mcp_endpoint_at_with_state`]
+///   (`valid`/`missing`/`malformed`/`unreadable`) — a stale-but-valid
+///   file from a dead previous run is `valid` yet does not describe
+///   this host, which `endpointDescribesThisHost` below says.
+/// - `hostRunning` / `hostPort`: this host's own listener state,
+///   gated exactly like [`mcp_server_status`] (`running` plus the
+///   shutdown flag clear; port `null` when not running).
+/// - `endpointDescribesThisHost`: `true` only when this host is
+///   running AND the discovered port equals this host's port AND
+///   the discovered token equals this host's current token. The
+///   comparison is internal: only the boolean is reported, never
+///   either token value. A missing/unreadable file, a file left by
+///   a crashed previous run (stale port or pre-rotation token), or
+///   another live instance's file therefore report `false` while
+///   `hostRunning` still truthfully reports this listener — the
+///   file claiming otherwise is visible as a mismatch, not hidden.
+fn local_mcp_endpoint_status_value(
+    state: &NativeMcpState,
+    endpoint: Option<&McpEndpoint>,
+    file_state: &str,
+    endpoint_path: &Path,
+) -> Value {
+    let mut value = mcp_endpoint_status_value(endpoint, endpoint_path);
+    let host_running = state.running && !state.shutdown.load(Ordering::Relaxed);
+    let host_port = if host_running { state.port } else { None };
+    let endpoint_describes_this_host = host_running
+        && endpoint.is_some_and(|endpoint| {
+            state.port == Some(endpoint.port)
+                && !state.token.is_empty()
+                && endpoint.token.as_ref() == Some(&state.token)
+        });
+    if let Some(object) = value.as_object_mut() {
+        object.insert("endpointFileState".to_string(), json!(file_state));
+        object.insert("hostRunning".to_string(), json!(host_running));
+        object.insert("hostPort".to_string(), json!(host_port));
+        object.insert(
+            "endpointDescribesThisHost".to_string(),
+            json!(endpoint_describes_this_host),
+        );
+    }
+    value
 }
 
 /// `get_mcp_endpoint_status` result object for the stdio-proxy
@@ -4065,10 +4162,14 @@ fn pre_dispatch_tool_denial(
 /// `get_mcp_endpoint_status` is likewise read-only and enqueues
 /// nothing, but its inputs are not snapshot fields: it re-reads the
 /// endpoint file at call time (see [`discover_mcp_endpoint`]) and
-/// reports the outcome redacted via [`mcp_endpoint_status_value`]
-/// (token presence only; `proxyingEnabled` false here in Local mode,
-/// true via `proxy_endpoint_status_value` in guard-checked
-/// `StdioProxy` mode — the status tool is never forwarded).
+/// reports the outcome redacted via
+/// [`local_mcp_endpoint_status_value`] in Local mode (token presence
+/// only; plus `endpointFileState`, `hostRunning`/`hostPort` and
+/// `endpointDescribesThisHost` so a stale-but-valid file from a dead
+/// previous run is not mistaken for this host; `proxyingEnabled`
+/// false here, true via `proxy_endpoint_status_value` in
+/// guard-checked `StdioProxy` mode — the status tool is never
+/// forwarded).
 /// `seek` validates and clamps its `time_sec` argument (`positionSec`
 /// alias accepted) and `select_clip` validates its non-empty trimmed
 /// `label` argument; both, when `pending_sink` is wired (the
@@ -4227,10 +4328,25 @@ fn call_tool_local(
                 make_tool_ok(proxy_endpoint_status_value(endpoint, endpoint_path))
             }
             None => {
-                let endpoint_path = endpoint_file_path();
-                let discovered = discover_mcp_endpoint_at(&endpoint_path);
-                make_tool_ok(mcp_endpoint_status_value(
+                // Prefer the path `start_native_mcp` recorded in the
+                // state (exactly the file the writer published, as
+                // in `rotate_mcp_token` / `mcp_server_status`); fall
+                // back to the env-derived path for a hand-built state
+                // that never started. The with-state discovery keeps
+                // missing/malformed distinct, and the local value
+                // reports this host's own running/port alongside, so
+                // a stale file from a dead previous run is visible
+                // as a mismatch rather than as this host's endpoint.
+                let endpoint_path = state
+                    .endpoint_path
+                    .clone()
+                    .unwrap_or_else(endpoint_file_path);
+                let (discovered, file_state) =
+                    discover_mcp_endpoint_at_with_state(&endpoint_path);
+                make_tool_ok(local_mcp_endpoint_status_value(
+                    state,
                     discovered.as_ref(),
+                    file_state,
                     &endpoint_path,
                 ))
             }
@@ -7401,6 +7517,269 @@ mod tests {
         // Malformed on-disk contents -> None, never a partial success.
         fs::write(&endpoint, "not json").expect("write malformed endpoint");
         assert_eq!(discover_mcp_endpoint_at(&endpoint), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_writer_creates_nested_parent_and_roundtrips_with_state() {
+        let unique = format!(
+            "openreel-mcp-writer-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        // Neither `nested` nor `deep` exists: the writer must create
+        // the parent chain (the bare/empty-parent case is covered by
+        // `endpoint_tmp_path` on a bare filename below, without
+        // touching the process working directory).
+        let endpoint = dir.join("nested").join("deep").join("mcp-endpoint.json");
+        assert_eq!(
+            discover_mcp_endpoint_at_with_state(&endpoint),
+            (None, "missing")
+        );
+
+        // Temp names are unique per write and share the endpoint's
+        // directory (same-filesystem rename), even for a bare name.
+        let tmp1 = endpoint_tmp_path(&endpoint);
+        let tmp2 = endpoint_tmp_path(&endpoint);
+        assert_ne!(tmp1, tmp2);
+        assert_eq!(tmp1.parent(), endpoint.parent());
+        assert!(
+            tmp1.file_name()
+                .expect("tmp file name")
+                .to_string_lossy()
+                .starts_with("mcp-endpoint.json."),
+                "{tmp1:?}"
+        );
+        let bare_tmp = endpoint_tmp_path(Path::new("mcp-endpoint.json"));
+        assert_eq!(bare_tmp.parent(), Some(Path::new("")));
+
+        let token = "c".repeat(64);
+        write_endpoint_file_to(&endpoint, 43123, &token);
+        let expected = McpEndpoint {
+            base_url: endpoint_url(43123),
+            port: 43123,
+            token: Some(token),
+        };
+        assert_eq!(
+            discover_mcp_endpoint_at(&endpoint),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            discover_mcp_endpoint_at_with_state(&endpoint),
+            (Some(expected), "valid")
+        );
+        // The atomic rename leaves no temp file stranded.
+        let names: Vec<String> = fs::read_dir(endpoint.parent().expect("parent"))
+            .expect("read endpoint dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["mcp-endpoint.json".to_string()]);
+
+        // A second write replaces the first (rotation / restart).
+        let fresh_token = "d".repeat(64);
+        write_endpoint_file_to(&endpoint, 43124, &fresh_token);
+        assert_eq!(
+            discover_mcp_endpoint_at(&endpoint),
+            Some(McpEndpoint {
+                base_url: endpoint_url(43124),
+                port: 43124,
+                token: Some(fresh_token),
+            })
+        );
+
+        // Stale on-disk states stay distinct for the status tool.
+        fs::write(&endpoint, "not json").expect("write malformed endpoint");
+        assert_eq!(
+            discover_mcp_endpoint_at_with_state(&endpoint),
+            (None, "malformed")
+        );
+        fs::remove_file(&endpoint).expect("remove endpoint");
+        assert_eq!(
+            discover_mcp_endpoint_at_with_state(&endpoint),
+            (None, "missing")
+        );
+        // A directory where the file should be: read fails (not
+        // NotFound), reported distinctly instead of as missing.
+        assert_eq!(
+            discover_mcp_endpoint_at_with_state(&dir),
+            (None, "unreadable")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_mcp_endpoint_status_value_distinguishes_stale_from_this_host() {
+        let unique = format!(
+            "openreel-mcp-local-status-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = dir.join("mcp-endpoint.json");
+        let host_token = "e".repeat(64);
+        let stale_token = "0".repeat(64);
+        let mut state = NativeMcpState::default();
+        state.running = true;
+        state.port = Some(43123);
+        state.token = host_token.clone();
+        state.endpoint_path = Some(endpoint.clone());
+
+        // File this host just wrote: valid and describes this host.
+        write_endpoint_file_to(&endpoint, 43123, &host_token);
+        let (found, file_state) = discover_mcp_endpoint_at_with_state(&endpoint);
+        let current =
+            local_mcp_endpoint_status_value(&state, found.as_ref(), file_state, &endpoint);
+        assert_eq!(current["endpointFileState"], json!("valid"));
+        assert_eq!(current["hostRunning"], json!(true));
+        assert_eq!(current["hostPort"], json!(43123));
+        assert_eq!(current["endpointDescribesThisHost"], json!(true));
+        assert_eq!(current["discoveredEndpointFound"], json!(true));
+        assert_eq!(current["discoveredEndpointPort"], json!(43123));
+        assert_eq!(current["discoveredTokenPresent"], json!(true));
+        assert!(!current.to_string().contains(host_token.as_str()), "token leaked: {current}");
+        assert!(current.get("token").is_none(), "token field leaked: {current}");
+
+        // Stale-but-valid file (dead previous run / another instance):
+        // still parsed, but honestly NOT this host, while this host's
+        // own running/port fields stay truthful.
+        write_endpoint_file_to(&endpoint, 43124, &stale_token);
+        let (found, file_state) = discover_mcp_endpoint_at_with_state(&endpoint);
+        let stale = local_mcp_endpoint_status_value(&state, found.as_ref(), file_state, &endpoint);
+        assert_eq!(stale["endpointFileState"], json!("valid"));
+        assert_eq!(stale["hostRunning"], json!(true));
+        assert_eq!(stale["hostPort"], json!(43123));
+        assert_eq!(stale["endpointDescribesThisHost"], json!(false));
+        assert_eq!(stale["discoveredEndpointPort"], json!(43124));
+        assert!(!stale.to_string().contains(stale_token.as_str()), "token leaked: {stale}");
+        assert!(!stale.to_string().contains(host_token.as_str()), "token leaked: {stale}");
+
+        // Malformed and missing files are distinct, never "this host".
+        fs::write(&endpoint, "{truncated").expect("write malformed endpoint");
+        let (found, file_state) = discover_mcp_endpoint_at_with_state(&endpoint);
+        let malformed =
+            local_mcp_endpoint_status_value(&state, found.as_ref(), file_state, &endpoint);
+        assert_eq!(malformed["endpointFileState"], json!("malformed"));
+        assert_eq!(malformed["discoveredEndpointFound"], json!(false));
+        assert_eq!(malformed["endpointDescribesThisHost"], json!(false));
+        assert_eq!(malformed["hostRunning"], json!(true));
+
+        fs::remove_file(&endpoint).expect("remove endpoint");
+        let (found, file_state) = discover_mcp_endpoint_at_with_state(&endpoint);
+        let missing =
+            local_mcp_endpoint_status_value(&state, found.as_ref(), file_state, &endpoint);
+        assert_eq!(missing["endpointFileState"], json!("missing"));
+        assert_eq!(missing["endpointDescribesThisHost"], json!(false));
+
+        // Shutdown gate (mirrors `mcp_server_status`): even a matching
+        // file does not describe a host that is shutting down.
+        write_endpoint_file_to(&endpoint, 43123, &host_token);
+        state.shutdown.store(true, Ordering::Relaxed);
+        let (found, file_state) = discover_mcp_endpoint_at_with_state(&endpoint);
+        let stopped =
+            local_mcp_endpoint_status_value(&state, found.as_ref(), file_state, &endpoint);
+        assert_eq!(stopped["endpointFileState"], json!("valid"));
+        assert_eq!(stopped["hostRunning"], json!(false));
+        assert_eq!(stopped["hostPort"], Value::Null);
+        assert_eq!(stopped["endpointDescribesThisHost"], json!(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_mcp_endpoint_status_tool_reports_recorded_path_and_stale_mismatch() {
+        // End-to-end through `call_tool` (Local): the recorded
+        // `state.endpoint_path` (the file `start_native_mcp` wrote)
+        // is authoritative — the process env is never consulted for
+        // a started host, so this temp path must be the one reported.
+        let unique = format!(
+            "openreel-mcp-tool-status-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = dir.join("mcp-endpoint.json");
+        let host_token = "a".repeat(64);
+        let stale_token = "1".repeat(64);
+        let mut state = NativeMcpState::default();
+        state.running = true;
+        state.port = Some(43123);
+        state.token = host_token.clone();
+        state.endpoint_path = Some(endpoint.clone());
+
+        write_endpoint_file_to(&endpoint, 43123, &host_token);
+        let result = call_tool(
+            &state,
+            "get_mcp_endpoint_status",
+            &json!({}),
+            None,
+            &McpTransportMode::Local,
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let structured = &result["structuredContent"];
+        assert_eq!(
+            structured["endpointFilePath"],
+            json!(endpoint.display().to_string())
+        );
+        assert_eq!(structured["endpointFileState"], json!("valid"));
+        assert_eq!(structured["hostRunning"], json!(true));
+        assert_eq!(structured["hostPort"], json!(43123));
+        assert_eq!(structured["endpointDescribesThisHost"], json!(true));
+        assert_eq!(structured["proxyingEnabled"], json!(false));
+        assert!(!structured.to_string().contains(host_token.as_str()), "token leaked: {structured}");
+        assert!(state.pending.is_empty());
+
+        // Stale file from a dead previous run: valid, but reported
+        // as a mismatch with this (still running) host.
+        write_endpoint_file_to(&endpoint, 43999, &stale_token);
+        let result = call_tool(
+            &state,
+            "get_mcp_endpoint_status",
+            &json!({}),
+            None,
+            &McpTransportMode::Local,
+        );
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["endpointFileState"], json!("valid"));
+        assert_eq!(structured["endpointDescribesThisHost"], json!(false));
+        assert_eq!(structured["discoveredEndpointPort"], json!(43999));
+        assert_eq!(structured["hostPort"], json!(43123));
+        assert_eq!(structured["hostRunning"], json!(true));
+
+        // Garbage left by a crashed run: malformed, never overwritten
+        // or hidden by the status read.
+        fs::write(&endpoint, "garbage").expect("write malformed endpoint");
+        let result = call_tool(
+            &state,
+            "get_mcp_endpoint_status",
+            &json!({}),
+            None,
+            &McpTransportMode::Local,
+        );
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["endpointFileState"], json!("malformed"));
+        assert_eq!(structured["discoveredEndpointFound"], json!(false));
+        assert_eq!(structured["endpointDescribesThisHost"], json!(false));
+        assert!(state.pending.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

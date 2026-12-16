@@ -107,6 +107,25 @@
 //! (`TextWrapMode::Wrap` at the captured width). Card size and
 //! every click path are unchanged.
 //!
+//! T3077 (DX12 screenshots at 1454/1550 px windows): the page
+//! title, subtitle and section headings sat right of centre
+//! while the T3002 preset row centred correctly. Same defect
+//! class as T3002, one placer up: those lines were plain widgets
+//! in the page scroll area's `vertical_centered` column, so
+//! egui centred them in the placer-derived available width
+//! inside the scroll area (the scroll-content width at the
+//! cursor), not in the pre-scroll `page_width` the preset row
+//! and hint wraps already centre on. Fix: the title, subtitle,
+//! recovery-banner line, preset heading and the empty-result
+//! mirror "Templates" heading render through
+//! `add_page_centered_label` — a horizontal row anchored at the
+//! scroll-content left edge (the anchor the preset row uses)
+//! led by [`centered_line_leading_space`] on the captured
+//! `page_width` and the measured text width. Sizes, styles and
+//! every click path are unchanged; the templates gallery's own
+//! heading (`templates.rs`, the non-empty path) is outside this
+//! file and unchanged.
+//!
 //! Required-slot validation on the welcome template path (T2935,
 //! T2916 follow-up): a template Use never emits
 //! [`WelcomeAction::UseTemplate`] unconditionally — it is gated
@@ -643,6 +662,29 @@ pub fn preset_cards_per_row(
     per_row
 }
 
+/// Leading space that centres a single line of text
+/// `text_width` wide in `available_width` (T3077): half the
+/// slack, clamped at 0 — the one-line twin of
+/// [`preset_cards_leading_space`]. Pure arithmetic (no layout
+/// reads), so the centring is unit-testable without a render;
+/// callers feed it the pre-scroll `page_width` captured before
+/// the page scroll area (see the module docs), never a
+/// cursor-derived width from inside the nested placers. Any
+/// degenerate input (zero/negative/non-finite `available_width`
+/// or `text_width`, e.g. the headless zero-size smokes) yields
+/// 0.0: the line starts at the row's left edge instead of being
+/// pushed off-screen by a huge or negative space.
+pub fn centered_line_leading_space(available_width: f32, text_width: f32) -> f32 {
+    if !available_width.is_finite()
+        || available_width <= 0.0
+        || !text_width.is_finite()
+        || text_width <= 0.0
+    {
+        return 0.0;
+    }
+    ((available_width - text_width) / 2.0).max(0.0)
+}
+
 /// Render a weak hint line that wraps at `max_width` (T3002): a
 /// [`egui::Label`] with `TextWrapMode::Wrap` inside a
 /// `max_width`-wide centred allocation, so wrapped lines centre
@@ -665,6 +707,45 @@ fn add_wrapped_hint_label(ui: &mut egui::Ui, text: &str, max_width: f32) {
     } else {
         ui.label(egui::RichText::new(text).weak());
     }
+}
+
+/// Render one centred welcome line (title / subtitle / section
+/// heading) on the captured pre-scroll `page_width` (T3077):
+/// measure `text` at `fallback_style` (the same resolution the
+/// paint call below uses — `Heading` for `ui.heading` lines,
+/// `Body` for plain labels), then lead a horizontal row with
+/// [`centered_line_leading_space`]. The row is a child `Ui`, so
+/// it starts at the scroll-content left edge regardless of the
+/// enclosing `vertical_centered` placer — the same anchor the
+/// T3002 preset row relies on — which is what makes the line's
+/// centre land on the page centre instead of the placer-derived
+/// available width inside the scroll area. The widget call
+/// itself (`heading` vs plain label, and the `RichText` passed
+/// in) is exactly the one the call site used before, so sizes
+/// and styles are unchanged; only the leading offset is new. A
+/// degenerate `page_width` (zero-size headless smokes) leads 0:
+/// the line left-packs at the row start, as a centred widget in
+/// a zero-width placer did.
+fn add_page_centered_label(
+    ui: &mut egui::Ui,
+    text: egui::RichText,
+    fallback_style: egui::TextStyle,
+    page_width: f32,
+    heading: bool,
+) {
+    let text_width = egui::WidgetText::from(text.clone())
+        .into_galley(ui, None, f32::INFINITY, fallback_style)
+        .size()
+        .x;
+    let leading_space = centered_line_leading_space(page_width, text_width);
+    ui.horizontal(|ui| {
+        ui.add_space(leading_space);
+        if heading {
+            ui.heading(text);
+        } else {
+            ui.label(text);
+        }
+    });
 }
 
 /// Minimum height of the templates-gallery scroll viewport on the
@@ -4330,8 +4411,9 @@ pub fn show_welcome_with_thumb_loader(
     // the cap site, preserving the pre-T2401 cap semantics.
     let page_height = ui.available_height();
     // T3002: capture the page *width* at the same pre-scroll site
-    // for the same reason — the preset-card row fit and the hint
-    // wrap widths below are computed from this viewport width,
+    // for the same reason — the preset-card row fit, the hint
+    // wrap widths and (T3077) the title/subtitle/heading centring
+    // below are computed from this viewport width,
     // not from `ui.available_width()` read inside the scroll
     // area's `vertical_centered`/`horizontal` placers, whose
     // cursor-derived width is what pushed the card row off the
@@ -4362,12 +4444,29 @@ pub fn show_welcome_with_thumb_loader(
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
-                ui.heading(
-                    egui::RichText::new("OpenEditor")
-                        .size(36.0)
-                        .strong(),
+                // T3077: centre the title/subtitle on the captured
+                // pre-scroll `page_width` (leading-space row, the
+                // T3002 preset-row pattern) instead of the
+                // `vertical_centered` placer's cursor-derived
+                // available width inside this scroll area — the
+                // DX12 screenshots put both lines right of centre.
+                // Same RichText/heading calls as before.
+                add_page_centered_label(
+                    ui,
+                    egui::RichText::new("OpenEditor").size(36.0).strong(),
+                    egui::TextStyle::Heading,
+                    page_width,
+                    true,
                 );
-                ui.label("Create a new project, start from a template, or open a recent one.");
+                add_page_centered_label(
+                    ui,
+                    egui::RichText::new(
+                        "Create a new project, start from a template, or open a recent one.",
+                    ),
+                    egui::TextStyle::Body,
+                    page_width,
+                    false,
+                );
 
                 // Crash-recovery offer banner (T842), at the top of the
                 // panel. Deferred like the other state changes: the buttons
@@ -4383,7 +4482,15 @@ pub fn show_welcome_with_thumb_loader(
                     // T2886: heading carries the autosave mtime
                     // when the offer has one (zero/unrepresentable
                     // mtimes fall back to the static heading).
-                    ui.label(egui::RichText::new(recovery_banner_text(*autosave_mtime)).strong());
+                    // T3077: centred on `page_width` like the
+                    // title above, not the placer's available width.
+                    add_page_centered_label(
+                        ui,
+                        egui::RichText::new(recovery_banner_text(*autosave_mtime)).strong(),
+                        egui::TextStyle::Body,
+                        page_width,
+                        false,
+                    );
                     ui.label(autosave_path.display().to_string());
                     ui.horizontal(|ui| {
                         if ui.button(RECOVERY_RECOVER_TEXT).clicked() {
@@ -4404,10 +4511,19 @@ pub fn show_welcome_with_thumb_loader(
                 // so the old heading made them read as one action
                 // twice. These cards are the web-parity preset flow
                 // (see `NEW_PROJECT_PRESETS_HEADING_TEXT`).
-                ui.label(
+                // T3077: same page-width centring as the title —
+                // this heading shared the placer's available width
+                // with it (and must stay centred over the T3002
+                // preset row below, which already centres on
+                // `page_width`).
+                add_page_centered_label(
+                    ui,
                     egui::RichText::new(NEW_PROJECT_PRESETS_HEADING_TEXT)
                         .size(18.0)
                         .strong(),
+                    egui::TextStyle::Body,
+                    page_width,
+                    false,
                 );
                 // T2883 (T2730 R1): name the hierarchy the heading
                 // rename only implied — these cards create right away
@@ -4685,7 +4801,21 @@ pub fn show_welcome_with_thumb_loader(
                             // copied `templates_state` directly,
                             // written back after the closure like
                             // the gallery's own deferred pill change).
-                            ui.heading("Templates");
+                            // T3077: the mirror gallery heading
+                            // centres on `page_width` like the
+                            // other welcome headings (this closure
+                            // inherits the same placer-derived
+                            // available width the title had). The
+                            // gallery's own heading on the
+                            // non-empty path lives in
+                            // `templates.rs` and is unchanged.
+                            add_page_centered_label(
+                                ui,
+                                egui::RichText::new("Templates"),
+                                egui::TextStyle::Heading,
+                                page_width,
+                                true,
+                            );
                             ui.separator();
                             ui.horizontal(|ui| {
                                 for category in templates::TemplateCategory::ALL_PILLS {
@@ -6643,6 +6773,32 @@ mod tests {
                 "width {width}: leading {leading} + row {row_width} must fit"
             );
         }
+    }
+
+    #[test]
+    fn centered_line_leading_space_centres_on_page_width() {
+        // T3077: pin the pure one-line centring math behind
+        // `add_page_centered_label` (the title/subtitle/heading
+        // lines): half the slack between the captured pre-scroll
+        // `page_width` and the measured text width, clamped at 0.
+        // Widths mirror the 1454/1550 px DX12 captures.
+        assert_eq!(centered_line_leading_space(1454.0, 228.0), 613.0);
+        assert_eq!(centered_line_leading_space(1454.0, 466.0), 494.0);
+        assert_eq!(centered_line_leading_space(1550.0, 230.0), 660.0);
+        assert_eq!(centered_line_leading_space(900.0, 100.0), 400.0);
+        assert_eq!(centered_line_leading_space(600.0, 600.0), 0.0);
+        // Text wider than the page never leads negative.
+        assert_eq!(centered_line_leading_space(600.0, 700.0), 0.0);
+        // Degenerate inputs (incl. the headless zero-size smokes'
+        // 0 page width) lead 0: left-packed, never off-screen.
+        assert_eq!(centered_line_leading_space(0.0, 100.0), 0.0);
+        assert_eq!(centered_line_leading_space(-100.0, 100.0), 0.0);
+        assert_eq!(centered_line_leading_space(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(centered_line_leading_space(f32::NAN, 100.0), 0.0);
+        assert_eq!(centered_line_leading_space(1454.0, 0.0), 0.0);
+        assert_eq!(centered_line_leading_space(1454.0, -10.0), 0.0);
+        assert_eq!(centered_line_leading_space(1454.0, f32::INFINITY), 0.0);
+        assert_eq!(centered_line_leading_space(1454.0, f32::NAN), 0.0);
     }
 
     #[test]

@@ -24,7 +24,9 @@
 //! | `AudioRackEffect.effect_type` (wire `"type"`) | [`AudioRackEffectView::kind`] (raw string, open union) |
 //! | `AudioRackEffect.bypassed` | [`AudioRackEffectView::enabled`] = `!bypassed` |
 //! | `AudioRackEffect.params` | [`AudioRackEffectView::params`] (cloned, untouched) |
+//! | `AudioRackEffect.automation` / `extra` | [`AudioRackEffectView::automation`] / [`AudioRackEffectView::extra`] (cloned, untouched; T3074) |
 //! | `AudioRack.effects` / `volume` / `pan` | [`AudioRackView`] fields, same names |
+//! | `AudioRack.extra` | [`AudioRackView::extra`] (cloned, untouched; T3074) |
 //!
 //! `AudioRackEffect` has no name or enabled field in the model: the
 //! display name is the kind's core label (see
@@ -34,10 +36,15 @@
 //! disagree. Unknown kinds (the model type is an open `String` union)
 //! are preserved verbatim: their name falls back to the raw kind
 //! string and [`AudioRackEffectView::known_kind`] returns `None`.
-//! `automation` / `extra` are not edited here and survive a round
-//! trip through [`AudioRackEffectView::apply_to_model`] (same pattern
-//! as `captions.rs`); [`AudioRackEffectView::to_model`] mints a fresh
-//! effect with empty `automation`/`extra`.
+//! `automation` / `extra` are not edited here but are carried
+//! verbatim on the view (T3074, presets format v2): they survive a
+//! round trip through [`AudioRackEffectView::apply_to_model`] (the
+//! same pattern as `captions.rs`) and through
+//! [`AudioRackEffectView::to_model`], which now emits the view's own
+//! carriers instead of minting empty ones. A view built by
+//! [`AudioRackEffectView::new`] carries `automation: None` /
+//! `extra: {}`, and `apply_to_model` then preserves the base
+//! effect's carriers exactly as before.
 //!
 //! Known kinds: the 22 strings of `AudioRackEffectType` in
 //! `packages/core/src/types/timeline.ts`, in
@@ -121,18 +128,31 @@
 //! editor has no chain presets — its only rack presets are the
 //! factory per-effect ones above): a preset file entry is a plain
 //! [`AudioRackView`] (`kind`/`enabled`), not the web/model
-//! `AudioRack` shape (`type`/`bypassed`, optional `automation`), so
-//! files do not round-trip between apps. A saved preset includes
-//! the rack's `volume`/`pan`, and loading one writes them onto the
-//! target rack (kept deliberately; documented here and in the
-//! section's hover text). Saving a preset does **not** preserve
-//! per-slot `automation`/`extra` or rack-level `extra` — the view
-//! shape has no such fields (a future format-v2 envelope is
-//! deferred until native rack-automation editing exists; do not
-//! assume preset round-trips carry automation). Unknown kinds are
-//! preserved verbatim natively, but a web-side open drops them.
-//! Loads are hardened by [`sanitize_loaded_rack_preset`] (cap,
-//! dedup, spec-aware clamp — see [`load_rack_preset`]).
+//! `AudioRack` shape (`type`/`bypassed`), so files do not
+//! round-trip between apps. A saved preset includes the rack's
+//! `volume`/`pan`, and loading one writes them onto the target
+//! rack (kept deliberately; documented here and in the section's
+//! hover text).
+//!
+//! Preset file format v2 (T3074, implementing the T3041 audit's
+//! P3): saves write a versioned envelope
+//! `{version: 2, presets: [{name, effects, volume, pan, extra?},
+//! ...]}` ([`RACK_PRESETS_FILE_VERSION`]), where each effect entry
+//! carries its `automation` lanes and `extra` verbatim alongside
+//! `kind`/`enabled`/`params` (omitted when empty/`None`, so a rack
+//! without them serializes exactly as in v1). Loads accept v2 and
+//! the v1 shapes — the bare `name -> rack` object map the current
+//! writer produced before v2, and a bare list of preset entries —
+//! and refuse an envelope whose numeric `version` exceeds 2 with a
+//! named error (see [`load_rack_preset`]). Because the view now
+//! carries `automation`/`extra` (copied by `from_model`), saving a
+//! preset preserves them end to end and applying a preset restores
+//! them onto the target rack through `apply_to_model` (a preset
+//! slot with no automation/`extra` keeps the target slot's, matched
+//! by id, as before). Unknown kinds are preserved verbatim
+//! natively, but a web-side open drops them. Loads are hardened by
+//! [`sanitize_loaded_rack_preset`] (cap, dedup, spec-aware clamp,
+//! automation finiteness filter — see [`load_rack_preset`]).
 //!
 //! Multi-clip mode: write-back is skipped by the app host for a
 //! multi-selection, so chain-preset load/save there would be inert
@@ -379,6 +399,19 @@ pub struct AudioRackEffectView {
     pub enabled: bool,
     /// Effect parameters, carried verbatim (`model::AudioRackEffect.params`).
     pub params: BTreeMap<String, Value>,
+    /// Per-param automation lanes (`model::AudioRackEffect.automation`),
+    /// carried verbatim and not edited here (T3074). `None` when the
+    /// model carries no automation; omitted on serialize when
+    /// `None`, so a lane-less effect serializes exactly as in the
+    /// pre-v2 preset format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<BTreeMap<String, Vec<model::AutomationPoint>>>,
+    /// Unknown effect keys (`model::AudioRackEffect.extra`, flattened
+    /// in the model), carried verbatim under the `extra` key here
+    /// and not edited here (T3074). Omitted on serialize when empty,
+    /// so an extra-less effect serializes exactly as in v1.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl AudioRackEffectView {
@@ -395,45 +428,59 @@ impl AudioRackEffectView {
             kind: kind.into(),
             enabled,
             params,
+            automation: None,
+            extra: BTreeMap::new(),
         }
     }
 
-    /// View from a persistence-model effect (copies id/kind/params;
-    /// `enabled = !bypassed`).
+    /// View from a persistence-model effect (copies
+    /// id/kind/params/automation/extra; `enabled = !bypassed`).
     pub fn from_model(effect: &model::AudioRackEffect) -> Self {
         Self {
             id: effect.id.clone(),
             kind: effect.effect_type.clone(),
             enabled: !effect.bypassed,
             params: effect.params.clone(),
+            automation: effect.automation.clone(),
+            extra: effect.extra.clone(),
         }
     }
 
-    /// Fresh persistence-model effect for this slot: `bypassed =
-    /// !enabled`, `automation: None`, `extra` empty. Prefer
-    /// [`Self::apply_to_model`] when editing an existing slot so its
-    /// automation/extra survive.
+    /// Persistence-model effect for this slot: `bypassed = !enabled`,
+    /// with this view's `automation`/`extra` carried over (T3074; a
+    /// view built by [`Self::new`] therefore still mints
+    /// `automation: None`, `extra` empty). Prefer
+    /// [`Self::apply_to_model`] when editing an existing slot.
     pub fn to_model(&self) -> model::AudioRackEffect {
         model::AudioRackEffect {
             id: self.id.clone(),
             effect_type: self.kind.clone(),
             params: self.params.clone(),
             bypassed: !self.enabled,
-            automation: None,
-            extra: BTreeMap::new(),
+            automation: self.automation.clone(),
+            extra: self.extra.clone(),
         }
     }
 
     /// Clone `base` with id/kind/params/enabled overwritten from this
-    /// view (`bypassed = !enabled`); `automation` and `extra` are
-    /// preserved, so `view.apply_to_model(original) == original`
-    /// whenever the view came from `original` and was not edited.
+    /// view (`bypassed = !enabled`). The view's `automation` wins
+    /// when it is `Some(..)` and its `extra` wins when non-empty
+    /// (T3074: a preset slot's lanes restore onto the target);
+    /// otherwise the base slot's `automation`/`extra` are preserved,
+    /// so `view.apply_to_model(original) == original` whenever the
+    /// view came from `original` and was not edited.
     pub fn apply_to_model(&self, base: &model::AudioRackEffect) -> model::AudioRackEffect {
         let mut effect = base.clone();
         effect.id = self.id.clone();
         effect.effect_type = self.kind.clone();
         effect.params = self.params.clone();
         effect.bypassed = !self.enabled;
+        if self.automation.is_some() {
+            effect.automation = self.automation.clone();
+        }
+        if !self.extra.is_empty() {
+            effect.extra = self.extra.clone();
+        }
         effect
     }
 
@@ -1574,6 +1621,8 @@ pub fn make_effect_view(
         kind: kind.as_str().to_string(),
         enabled: true,
         params: default_rack_effect_params(kind),
+        automation: None,
+        extra: BTreeMap::new(),
     }
 }
 
@@ -1589,35 +1638,48 @@ pub struct AudioRackView {
     pub volume: Option<f64>,
     /// Track pan -1..1, when the model carries one.
     pub pan: Option<f64>,
+    /// Unknown rack keys (`model::AudioRack.extra`, flattened in the
+    /// model), carried verbatim under the `extra` key here and not
+    /// edited here (T3074). Omitted on serialize when empty, so an
+    /// extra-less rack serializes exactly as in preset format v1.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl AudioRackView {
-    /// View from a persistence-model rack (effects converted in order).
+    /// View from a persistence-model rack (effects converted in
+    /// order; `extra` cloned).
     pub fn from_model(rack: &model::AudioRack) -> Self {
         Self {
             effects: effect_views_from_model(&rack.effects),
             volume: rack.volume,
             pan: rack.pan,
+            extra: rack.extra.clone(),
         }
     }
 
-    /// Fresh persistence-model rack: effects via
-    /// [`AudioRackEffectView::to_model`], `extra` empty. Prefer
+    /// Persistence-model rack: effects via
+    /// [`AudioRackEffectView::to_model`], with this view's `extra`
+    /// carried over (T3074; a view with empty `extra` therefore
+    /// still mints an empty model `extra`). Prefer
     /// [`Self::apply_to_model`] when editing an existing rack.
     pub fn to_model(&self) -> model::AudioRack {
         model::AudioRack {
             effects: self.effects.iter().map(AudioRackEffectView::to_model).collect(),
             volume: self.volume,
             pan: self.pan,
-            extra: BTreeMap::new(),
+            extra: self.extra.clone(),
         }
     }
 
-    /// Model rack with this view's effects/volume/pan, preserving
-    /// `base.extra` and — per slot, matched by id — each base
-    /// effect's `automation`/`extra` (see
+    /// Model rack with this view's effects/volume/pan. This view's
+    /// `extra` wins when non-empty (T3074: a preset's rack-level
+    /// extra restores onto the target); otherwise `base.extra` is
+    /// preserved. Per slot, matched by id, the same rule applies to
+    /// `automation`/`extra` (see
     /// [`AudioRackEffectView::apply_to_model`]). Slots the base does
-    /// not have are minted fresh; base slots absent from the view are
+    /// not have are minted via `to_model` (carrying the view slot's
+    /// own automation/extra); base slots absent from the view are
     /// dropped. Unedited round trip: `apply_to_model(from_model(x), x) == x`.
     pub fn apply_to_model(&self, base: &model::AudioRack) -> model::AudioRack {
         let effects = self
@@ -1632,7 +1694,11 @@ impl AudioRackView {
             effects,
             volume: self.volume,
             pan: self.pan,
-            extra: base.extra.clone(),
+            extra: if self.extra.is_empty() {
+                base.extra.clone()
+            } else {
+                self.extra.clone()
+            },
         }
     }
 
@@ -1891,7 +1957,14 @@ pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
 /// - the two string params survive spec-aware — compressor
 ///   `keySource` when web-valid (`track:<id>`/`bus:<id>`, ≤160
 ///   chars) and `noiseReduction.focus` when one of
-///   [`NOISE_REDUCTION_FOCUS_OPTIONS`] — and are dropped otherwise.
+///   [`NOISE_REDUCTION_FOCUS_OPTIONS`] — and are dropped otherwise;
+/// - `automation`/`extra` (T3074, preset format v2) survive
+///   verbatim except for the automation finiteness filter in
+///   [`sanitize_loaded_automation`]: points with a non-finite or
+///   negative `time` or a non-finite `value` drop, `-0.0`
+///   normalizes to `0.0`, lanes sort ascending by time, and lanes
+///   left empty (or an `automation` map left empty) drop to absent.
+///   `extra` values are never inspected.
 ///
 /// Deliberately **not** [`sanitize_rack_params`]: that cleanup drops
 /// every string entry except a valid `focus`, `keySource` included
@@ -1900,6 +1973,50 @@ pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
 /// (native preserve policy; the web editor drops such slots on its
 /// side) — only the cap/dedup/volume/pan rules above apply.
 pub fn sanitize_loaded_rack_preset(rack: &mut AudioRackView) {
+    sanitize_loaded_rack_preset_impl(rack);
+}
+
+/// Finiteness filter for one loaded effect's automation lanes
+/// (T3074): points with a non-finite or negative `time` or a
+/// non-finite `value` drop, `-0.0` times/values normalize to `0.0`,
+/// the rest sort ascending by time, and lanes left empty — or an
+/// `automation` map left empty — become absent (`None`). This
+/// mirrors the drop/sort half of the house lane sanitizers
+/// (`audio_mixdown`'s `sanitize_automation_lane`, which is private
+/// and volume/pan-ranged, so no value clamp is applied here: the
+/// valid value range is param-specific and any clamp belongs to a
+/// future lane-aware pass, not spec-naive guessing). `extra` is
+/// deliberately untouched (carried verbatim).
+fn sanitize_loaded_automation(effect: &mut AudioRackEffectView) {
+    let Some(lanes) = effect.automation.take() else {
+        return;
+    };
+    let mut kept: BTreeMap<String, Vec<model::AutomationPoint>> = BTreeMap::new();
+    for (param, points) in lanes {
+        let mut lane: Vec<model::AutomationPoint> = points
+            .into_iter()
+            .filter(|point| {
+                point.time.is_finite() && point.time >= 0.0 && point.value.is_finite()
+            })
+            .map(|mut point| {
+                if point.time == 0.0 {
+                    point.time = 0.0;
+                }
+                if point.value == 0.0 {
+                    point.value = 0.0;
+                }
+                point
+            })
+            .collect();
+        lane.sort_by(|left, right| left.time.total_cmp(&right.time));
+        if !lane.is_empty() {
+            kept.insert(param, lane);
+        }
+    }
+    effect.automation = (!kept.is_empty()).then_some(kept);
+}
+
+fn sanitize_loaded_rack_preset_impl(rack: &mut AudioRackView) {
     rack.effects.truncate(MAX_RACK_EFFECTS);
     rack.volume = rack
         .volume
@@ -1929,6 +2046,10 @@ pub fn sanitize_loaded_rack_preset(rack: &mut AudioRackView) {
             effect.id = candidate;
         }
         seen.push(effect.id.clone());
+
+        // Automation finiteness filter applies to every slot,
+        // known kind or not (T3074); `extra` is carried verbatim.
+        sanitize_loaded_automation(effect);
 
         let Some(kind) = effect.known_kind() else {
             continue;
@@ -2636,14 +2757,22 @@ pub fn rack_presets_path() -> PathBuf {
     crate::settings::config_dir().join(RACK_PRESETS_FILE_NAME)
 }
 
+/// Current rack-presets file format version (T3074): saves write
+/// the `{version: 2, presets: [...]}` envelope. Version 1 was the
+/// bare `name -> rack` object map with no envelope (and, in the
+/// reader, a bare list of preset entries is taken as v1 too).
+/// Loads refuse a versioned envelope above this version.
+pub const RACK_PRESETS_FILE_VERSION: u64 = 2;
+
 /// One named, persisted audio rack preset: a name plus the rack view
 /// to restore (see [`save_rack_preset`]).
 ///
 /// Persistence is state-only, like the rest of this module: storing a
 /// preset writes [`Self::rack`] (effects, in order, with their params
-/// and enabled toggles, plus bus volume/pan) to a JSON file; it runs
-/// no DSP. Both view types already derive `Serialize`/`Deserialize`,
-/// so the file format below is their plain serde shape.
+/// and enabled toggles, per-slot `automation`/`extra`, rack-level
+/// `extra`, plus bus volume/pan) to a JSON file; it runs no DSP.
+/// Both view types already derive `Serialize`/`Deserialize`, so the
+/// rack portion of the file format is their plain serde shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioRackPreset {
     /// Preset name, as stored (trimmed on save; see [`save_rack_preset`]).
@@ -2652,15 +2781,111 @@ pub struct AudioRackPreset {
     pub rack: AudioRackView,
 }
 
+/// One preset entry from a list-shaped presets file (v1 bare list
+/// or the v2 envelope's `presets` array), as a
+/// `(trimmed name, rack JSON)` pair. Two entry spellings are
+/// accepted: flat (`{name, effects, volume, pan, extra?, ...}` —
+/// what the v2 writer emits; the rack is the entry minus `name`)
+/// and nested (`{name, rack: {...}}`). The rack value itself is
+/// *not* validated here (a bad rack still lists its name; loading
+/// it is what reports the bad entry, as in v1). A non-object entry
+/// or a missing/blank/non-string `name` is an `Err` naming `path`
+/// (a list entry without a name cannot be keyed at all).
+fn rack_preset_entry_name_rack(entry: &Value, path: &Path) -> Result<(String, Value), String> {
+    let invalid = |detail: &str| {
+        format!("invalid audio rack presets in {}: {detail}", path.display())
+    };
+    let Some(object) = entry.as_object() else {
+        return Err(invalid("preset entry must be a JSON object with a \"name\""));
+    };
+    let Some(name) = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(invalid(
+            "preset entry must carry a non-blank string \"name\"",
+        ));
+    };
+    let rack = match object.get("rack") {
+        Some(rack) => rack.clone(),
+        None => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| key.as_str() != "name")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+    };
+    Ok((name.to_string(), rack))
+}
+
+/// A list of preset entries (see [`rack_preset_entry_name_rack`])
+/// as a `name -> rack JSON` map; a repeated name keeps the last
+/// entry, matching the save-overwrite rule.
+fn rack_presets_map_from_entries(
+    entries: &[Value],
+    path: &Path,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let (name, rack) = rack_preset_entry_name_rack(entry, path)?;
+        map.insert(name, rack);
+    }
+    Ok(map)
+}
+
+/// The `presets` payload of a versioned envelope as a map: either
+/// the v2 writer's list of entries
+/// ([`rack_presets_map_from_entries`]) or a `name -> rack` object
+/// (the shape described by the T3041 audit's P3 sketch). Anything
+/// else is an `Err` naming `path`.
+fn rack_presets_map_from_payload(
+    payload: &Value,
+    path: &Path,
+) -> Result<BTreeMap<String, Value>, String> {
+    match payload {
+        Value::Array(entries) => rack_presets_map_from_entries(entries, path),
+        Value::Object(map) => Ok(map
+            .iter()
+            .map(|(name, rack)| (name.clone(), rack.clone()))
+            .collect()),
+        _ => Err(format!(
+            "invalid audio rack presets in {}: \"presets\" must be an array of \
+             preset entries or an object mapping preset names to audio racks",
+            path.display()
+        )),
+    }
+}
+
 /// Read the rack-presets file at `path` as a `name -> rack JSON` map:
 /// a missing file (including a missing parent directory) yields an
 /// empty map — the first-run state, not an error — while any other
-/// read failure, invalid JSON, or a non-object top level is an `Err`
-/// naming `path` (the corrupt file is left in place for the caller to
-/// inspect or overwrite). Entry values are *not* validated here:
-/// [`load_rack_preset`] validates the one entry it returns, and
-/// [`save_rack_preset`] preserves untouched entries verbatim (the
-/// `effects.rs` T1742 / named-export-presets file-map shape).
+/// read failure or invalid JSON is an `Err` naming `path` (the
+/// corrupt file is left in place for the caller to inspect or
+/// overwrite). Accepted shapes (T3074):
+///
+/// - **v2 envelope** `{version: 2, presets: [...]}` (what saves
+///   write; a `presets` object map is also read). A numeric
+///   `version` of 1 is read the same way.
+/// - **v1 bare map** `{name: rack, ...}` — the pre-v2 writer's
+///   shape, detected by the absence of a numeric `version` key (a
+///   v1 preset literally named `"version"` whose rack value is an
+///   object is unaffected).
+/// - **v1 bare list** `[{name, ...}, ...]` of preset entries (see
+///   [`rack_preset_entry_name_rack`]); an empty list is an empty
+///   map.
+///
+/// A versioned envelope whose numeric `version` exceeds
+/// [`RACK_PRESETS_FILE_VERSION`] (or is otherwise unsupported) is an
+/// `Err` naming the version and `path` — refusing to guess at a
+/// newer format, through the same error path as every other load
+/// failure here. Rack entry *values* are not validated beyond the
+/// shape extraction above: [`load_rack_preset`] validates the one
+/// entry it returns, and [`save_rack_preset`] preserves untouched
+/// entries' rack JSON verbatim (the `effects.rs` T1742 /
+/// named-export-presets file-map posture).
 fn load_rack_presets_map(path: &Path) -> Result<BTreeMap<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -2680,23 +2905,87 @@ fn load_rack_presets_map(path: &Path) -> Result<BTreeMap<String, Value>, String>
             path.display()
         )
     })?;
-    let Some(map) = value.as_object() else {
-        return Err(format!(
+    match &value {
+        Value::Array(entries) => rack_presets_map_from_entries(entries, path),
+        Value::Object(object) => {
+            // Envelope detection: a scalar (number, or a string that
+            // parses as one) under "version". A non-scalar value
+            // there is a v1 preset named "version", not an envelope.
+            // `Some(u64::MAX)` marks a scalar version that is no
+            // plain unsigned integer (fractional/negative/huge
+            // number, unparseable string): it always fails the
+            // `> RACK_PRESETS_FILE_VERSION` guard below and is
+            // shown verbatim in the refusal.
+            let version: Option<u64> = match object.get("version") {
+                Some(Value::Number(number)) => {
+                    Some(number.as_u64().unwrap_or(u64::MAX))
+                }
+                Some(Value::String(text)) => {
+                    Some(text.trim().parse::<u64>().unwrap_or(u64::MAX))
+                }
+                _ => None,
+            };
+            match version {
+                Some(found) if found > RACK_PRESETS_FILE_VERSION => {
+                    let shown = match object.get("version") {
+                        Some(Value::Number(number)) => number.to_string(),
+                        Some(Value::String(text)) => text.clone(),
+                        _ => found.to_string(),
+                    };
+                    Err(format!(
+                        "unsupported audio rack presets file version {shown} in {} \
+                         (current version {RACK_PRESETS_FILE_VERSION})",
+                        path.display()
+                    ))
+                }
+                Some(1) | Some(2) => {
+                    let Some(payload) = object.get("presets") else {
+                        return Err(format!(
+                            "invalid audio rack presets in {}: versioned envelope \
+                             must carry a \"presets\" payload",
+                            path.display()
+                        ));
+                    };
+                    rack_presets_map_from_payload(payload, path)
+                }
+                // A scalar "version" that is no supported envelope
+                // version (0, fractional, unparseable) refuses the
+                // load rather than being read as a v1 preset name.
+                Some(_) => Err(format!(
+                    "unsupported audio rack presets file version {} in {} \
+                     (current version {RACK_PRESETS_FILE_VERSION})",
+                    object
+                        .get("version")
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    path.display()
+                )),
+                None => Ok(object
+                    .iter()
+                    .map(|(name, rack)| (name.clone(), rack.clone()))
+                    .collect()),
+            }
+        }
+        _ => Err(format!(
             "invalid audio rack presets in {}: top level must be a JSON object \
-             mapping preset names to audio racks",
+             mapping preset names to audio racks, a versioned presets envelope, \
+             or a list of preset entries",
             path.display()
-        ));
-    };
-    Ok(map
-        .iter()
-        .map(|(name, rack)| (name.clone(), rack.clone()))
-        .collect())
+        )),
+    }
 }
 
-/// Write `map` to `path` as pretty JSON, atomically, mirroring
-/// `effects::save_user_presets` (T1742): parent directories are
-/// created when missing, the write goes to a sibling `.json.tmp`
-/// file (`path.with_extension("json.tmp")`) that is then renamed over
+/// Write `map` to `path` in preset format v2 (T3074) — the
+/// `{version: 2, presets: [...]}` envelope, entries sorted by name
+/// (the map's order), each entry flat (`{name, ...rack}`: effects
+/// with kind/enabled/params/automation/extra, volume, pan, rack
+/// extra). A preserved rack value that is not a JSON object (a
+/// hand-edited bad entry no operation touched) keeps the nested
+/// `{name, rack}` spelling so its bytes survive verbatim. Pretty
+/// JSON, atomically, mirroring `effects::save_user_presets`
+/// (T1742): parent directories are created when missing, the write
+/// goes to a sibling `.json.tmp` file
+/// (`path.with_extension("json.tmp")`) that is then renamed over
 /// the destination — with the settings-pattern Windows retry (on a
 /// failed rename the destination is removed best-effort and the
 /// rename retried once, and if that also fails the temp file is
@@ -2717,10 +3006,28 @@ fn write_rack_presets_map_atomically(
             })?;
         }
     }
-    let mut object = serde_json::Map::new();
+    let mut presets: Vec<Value> = Vec::with_capacity(map.len());
     for (name, rack) in map {
-        object.insert(name.clone(), rack.clone());
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".to_string(), Value::String(name.clone()));
+        match rack {
+            Value::Object(rack_object) => {
+                for (key, value) in rack_object {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+            other => {
+                entry.insert("rack".to_string(), other.clone());
+            }
+        }
+        presets.push(Value::Object(entry));
     }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "version".to_string(),
+        Value::Number(RACK_PRESETS_FILE_VERSION.into()),
+    );
+    object.insert("presets".to_string(), Value::Array(presets));
     let mut json = serde_json::to_string_pretty(&Value::Object(object)).map_err(|err| {
         format!(
             "failed to serialize audio rack presets for {}: {err}",
@@ -2772,8 +3079,14 @@ fn sanitize_rack_preset_name(path: &Path, name: &str) -> Result<String, String> 
 /// inserting (or overwriting) that one entry and atomically rewriting
 /// the whole file (temp sibling + rename, see
 /// `write_rack_presets_map_atomically`; missing parent dirs are
-/// created). The file is a JSON object mapping preset names to racks
-/// (each rack in its plain [`AudioRackView`] serde shape).
+/// created). The file is written in preset format v2
+/// ([`RACK_PRESETS_FILE_VERSION`]): a `{version: 2, presets: [...]}`
+/// envelope whose entries carry each rack in its plain
+/// [`AudioRackView`] serde shape — effects (kind/enabled/params,
+/// plus `automation`/`extra` when present), volume/pan, rack
+/// `extra` when present — alongside the preset `name`. An existing
+/// v1 file is read (see `load_rack_presets_map`) and rewritten as
+/// v2, its untouched entries' rack JSON preserved verbatim.
 ///
 /// `name` is trimmed: a blank name is an `Err` and nothing is written,
 /// and the trimmed name is the stored key. A missing presets file
@@ -2798,16 +3111,22 @@ pub fn save_rack_preset(path: &Path, name: &str, rack: &AudioRackView) -> Result
 /// `path`, as an [`AudioRackPreset`]. A missing file or a missing
 /// name yields `Ok(None)` — no preset by that name yet is a normal
 /// first-run state. A blank `name` is an `Err` (see
-/// `sanitize_rack_preset_name`). Invalid JSON, a non-object top
-/// level, or an entry that is not a valid [`AudioRackView`] is an
-/// `Err` naming `path` (and the preset name, for a bad entry).
+/// `sanitize_rack_preset_name`). Invalid JSON, an unsupported
+/// top-level shape or file `version` (see `load_rack_presets_map`:
+/// v1 bare map/list and v2 envelopes load; a numeric version above
+/// [`RACK_PRESETS_FILE_VERSION`] refuses with a named error), or an
+/// entry that is not a valid [`AudioRackView`] is an `Err` naming
+/// `path` (and the preset name, for a bad entry).
 ///
 /// A successfully deserialized entry is hardened by
 /// [`sanitize_loaded_rack_preset`] before it is returned (12-slot
 /// cap, id dedup, spec-aware param clamp with unknown keys dropped
-/// for known kinds, volume/pan clamp; unknown kinds keep their
-/// params verbatim), so a hand-edited or future-version presets
-/// file cannot smuggle dirty values into the panel or the project.
+/// for known kinds, volume/pan clamp, automation finiteness
+/// filter — `extra` verbatim; unknown kinds keep their params
+/// verbatim), so a hand-edited presets file cannot smuggle dirty
+/// values into the panel or the project. The returned rack carries
+/// the preset's `automation`/`extra` (T3074), which
+/// [`AudioRackView::apply_to_model`] then restores onto the target.
 pub fn load_rack_preset(path: &Path, name: &str) -> Result<Option<AudioRackPreset>, String> {
     let name = sanitize_rack_preset_name(path, name)?;
     let map = load_rack_presets_map(path)?;
@@ -3350,8 +3669,9 @@ pub fn render_rack_param_control(
 /// is set (host-marked multi-selection, where write-back is
 /// skipped), the whole section is replaced by
 /// [`MULTI_CLIP_PRESETS_REASON`]; a preset also carries the rack's
-/// `volume`/`pan` on load, and saving does not preserve per-slot
-/// automation/`extra` (see the module docs).
+/// `volume`/`pan` and (format v2, T3074) per-slot
+/// automation/`extra` plus rack-level `extra` on load (see the
+/// module docs).
 ///
 /// No heading is rendered here: the host supplies one (the
 /// inspector's "Audio effects" collapsing section is the only
@@ -3458,7 +3778,7 @@ pub fn render_audio_rack_panel(ui: &mut Ui, state: &mut AudioRackPanelState) {
             draft_response.on_hover_text(
                 "Name under which the current chain is saved \
                  (overwrites a preset with the same name; volume/pan \
-                 included, per-slot automation/extra are not preserved)",
+                 and per-slot automation/extra included)",
             );
             if ui
                 .button("Save preset")
@@ -3677,7 +3997,8 @@ mod tests {
         assert_eq!(restored.effect_type, "futureFx", "open union preserved");
         assert!(restored.bypassed);
         assert_eq!(restored.params, model.params);
-        // Fresh-effect semantics: no automation/extra minted.
+        // Fresh-effect semantics: the view carries no
+        // automation/extra, so none are minted (T3074).
         assert_eq!(restored.automation, None);
         assert!(restored.extra.is_empty());
         assert_eq!(model::AudioRackEffect::from(&view), restored);
@@ -3764,9 +4085,11 @@ mod tests {
         assert_eq!(AudioRackView::from(&model), view);
         assert_eq!(AudioRackView::from(model.clone()), view);
 
-        // Fresh to_model drops rack/per-slot extras but keeps data.
+        // Fresh to_model carries the view's own extras (T3074:
+        // from_model captured them, so they are no longer dropped)
+        // but keeps the converted data.
         let fresh = view.to_model();
-        assert!(fresh.extra.is_empty());
+        assert_eq!(fresh.extra, model.extra);
         assert_eq!(fresh.effects.len(), 2);
         assert_eq!(fresh.effects[1].effect_type, "compressor");
         assert!(fresh.effects[1].bypassed);
@@ -3850,6 +4173,7 @@ mod tests {
             effects: Vec::new(),
             volume,
             pan: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -3984,6 +4308,7 @@ mod tests {
             ],
             volume: Some(1.25),
             pan: Some(-0.5),
+            extra: BTreeMap::new(),
         };
         assert_eq!(rack_effect_index_by_kind(&dup, "eq"), Some(0), "first match wins");
         let first_eq = rack_effect_by_kind(&dup, "eq").expect("eq present");
@@ -4009,6 +4334,7 @@ mod tests {
             ],
             volume: None,
             pan: None,
+            extra: BTreeMap::new(),
         };
         for blank in ["", "   ", "\t\n"] {
             assert_eq!(
@@ -4081,6 +4407,7 @@ mod tests {
             ],
             volume: Some(1.25),
             pan: Some(-0.5),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -4395,6 +4722,7 @@ mod tests {
             ],
             volume: None,
             pan: None,
+            extra: BTreeMap::new(),
         };
         sanitize_rack_params(&mut rack);
         assert_eq!(
@@ -4520,9 +4848,10 @@ mod tests {
         assert_eq!(applied.volume, model.volume);
         assert_eq!(applied.pan, model.pan);
 
-        // to_model delegates to the rack view's fresh conversion.
+        // to_model delegates to the rack view's conversion, which
+        // now carries the view's captured rack extra (T3074).
         let fresh = state.to_model();
-        assert!(fresh.extra.is_empty());
+        assert_eq!(fresh.extra, model.extra);
         assert!(!fresh.effects[1].bypassed);
     }
 
@@ -4547,6 +4876,7 @@ mod tests {
             effects,
             volume: None,
             pan: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -4849,6 +5179,7 @@ mod tests {
             ],
             volume: Some(1.25),
             pan: Some(-0.5),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -4944,7 +5275,10 @@ mod tests {
         let path = dir.join("audio-rack-presets.json");
         let path_text = path.display().to_string();
 
-        for contents in ["{ not json !!!", "[]", "42"] {
+        // ("[]" is no longer malformed: a bare list is a v1
+        // presets shape since T3074, and "[]" is its empty form —
+        // covered by the v1/v2/version tests below.)
+        for contents in ["{ not json !!!", "42", "\"presets\""] {
             std::fs::write(&path, contents).expect("write malformed presets");
             let err = load_rack_preset(&path, "x").expect_err("malformed load must fail");
             assert!(err.contains(&path_text), "{contents:?} -> {err}");
@@ -5383,6 +5717,7 @@ mod tests {
             effects: vec![compressor.clone()],
             volume: None,
             pan: None,
+            extra: BTreeMap::new(),
         };
         assert!(
             audio_fx_filter_chain(&draft_rack).is_some_and(|chain| chain.contains("acompressor")),
@@ -5394,6 +5729,7 @@ mod tests {
             effects: vec![compressor.clone()],
             volume: None,
             pan: None,
+            extra: BTreeMap::new(),
         };
         assert_eq!(
             audio_fx_filter_chain(&keyed_rack),
@@ -5661,6 +5997,7 @@ mod tests {
             ],
             volume: Some(99.0),
             pan: Some(-99.0),
+            extra: BTreeMap::new(),
         };
         for i in 0..8 {
             rack.effects.push(AudioRackEffectView::new(
@@ -5734,6 +6071,7 @@ mod tests {
             effects: Vec::new(),
             volume: Some(f64::NAN),
             pan: Some(f64::INFINITY),
+            extra: BTreeMap::new(),
         };
         sanitize_loaded_rack_preset(&mut non_finite);
         assert_eq!(non_finite.volume, None);
@@ -5790,6 +6128,283 @@ mod tests {
             Some(&serde_json::json!("bus:music")),
             "keySource survives load (not sanitize_rack_params)"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- preset format v2 (T3074, T3041 audit P3) ---------------------------
+
+    fn automation_point(time: f64, value: f64) -> model::AutomationPoint {
+        model::AutomationPoint {
+            time,
+            value,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn rack_preset_with_automation_and_extra() -> AudioRackView {
+        let mut rack = two_effect_preset_rack();
+        rack.effects[0].automation = Some(BTreeMap::from([(
+            "lowGain".to_string(),
+            vec![automation_point(0.5, -3.0), automation_point(2.0, 6.0)],
+        )]));
+        rack.effects[0].extra =
+            BTreeMap::from([("note".to_string(), json!("preset note"))]);
+        rack.extra = BTreeMap::from([("vendor".to_string(), json!("keep"))]);
+        rack
+    }
+
+    #[test]
+    fn rack_preset_v1_bare_map_and_bare_list_load_unchanged() {
+        // Golden v1 (pre-T3074 writer shape): a bare name -> rack
+        // object map, no envelope, no automation/extra keys. It
+        // must load byte-compatibly: the new fields default to
+        // None/empty and nothing is invented.
+        let dir = rack_preset_temp_dir("v1-golden");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("audio-rack-presets.json");
+        let golden = r#"{
+  "Golden": {
+    "effects": [
+      {"id": "fx-eq", "kind": "eq", "enabled": true, "params": {"lowGain": 3}},
+      {"id": "fx-comp", "kind": "compressor", "enabled": false, "params": {"threshold": -20}}
+    ],
+    "volume": 1.25,
+    "pan": -0.5
+  }
+}"#;
+        std::fs::write(&path, golden).expect("write v1 golden presets");
+        assert_eq!(list_rack_presets(&path), Ok(vec!["Golden".to_string()]));
+        let loaded = load_rack_preset(&path, "Golden")
+            .expect("load v1 golden")
+            .expect("golden preset present");
+        assert_eq!(loaded.name, "Golden");
+        assert_eq!(loaded.rack.effects.len(), 2);
+        assert_eq!(loaded.rack.effects[0].kind, "eq");
+        assert_eq!(loaded.rack.effects[0].automation, None);
+        assert!(loaded.rack.effects[0].extra.is_empty());
+        assert!(loaded.rack.extra.is_empty());
+        assert_eq!(loaded.rack.volume, Some(1.25));
+        assert_eq!(loaded.rack.pan, Some(-0.5));
+        assert_eq!(
+            loaded.rack.effects[0].params.get("lowGain"),
+            Some(&json!(3))
+        );
+
+        // v1 bare list: flat and nested entry spellings both read.
+        let bare_list = r#"[
+  {"name": "Flat", "effects": [{"id": "fx-g", "kind": "gain", "enabled": true, "params": {"gainDb": 3}}], "volume": 1.0, "pan": null},
+  {"name": "Nested", "rack": {"effects": [], "volume": null, "pan": null}}
+]"#;
+        std::fs::write(&path, bare_list).expect("write v1 bare-list presets");
+        assert_eq!(
+            list_rack_presets(&path),
+            Ok(vec!["Flat".to_string(), "Nested".to_string()])
+        );
+        let flat = load_rack_preset(&path, "Flat")
+            .expect("load bare-list flat")
+            .expect("flat preset present");
+        assert_eq!(flat.rack.effects[0].kind, "gain");
+        assert_eq!(flat.rack.volume, Some(1.0));
+        let nested = load_rack_preset(&path, "Nested")
+            .expect("load bare-list nested")
+            .expect("nested preset present");
+        assert!(nested.rack.is_empty());
+
+        // The empty bare list is the empty map, not an error.
+        std::fs::write(&path, "[]").expect("write empty list presets");
+        assert_eq!(load_rack_preset(&path, "Flat"), Ok(None));
+        assert_eq!(list_rack_presets(&path), Ok(Vec::<String>::new()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_v2_roundtrip_carries_automation_and_extra() {
+        let dir = rack_preset_temp_dir("v2-roundtrip");
+        let path = dir.join("audio-rack-presets.json");
+        let rack = rack_preset_with_automation_and_extra();
+
+        save_rack_preset(&path, "Auto", &rack).expect("save v2 preset");
+
+        // Written shape: the versioned envelope, flat entries.
+        let text = std::fs::read_to_string(&path).expect("preset file written");
+        let parsed: Value = serde_json::from_str(&text).expect("written file parses");
+        assert_eq!(parsed["version"], json!(RACK_PRESETS_FILE_VERSION));
+        assert_eq!(RACK_PRESETS_FILE_VERSION, 2);
+        let presets = parsed["presets"].as_array().expect("presets is a list");
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0]["name"], json!("Auto"));
+        assert_eq!(presets[0]["effects"][0]["kind"], json!("eq"));
+        assert_eq!(
+            presets[0]["effects"][0]["automation"]["lowGain"][0]["time"],
+            json!(0.5)
+        );
+        assert_eq!(
+            presets[0]["effects"][0]["extra"]["note"],
+            json!("preset note")
+        );
+        assert_eq!(presets[0]["extra"]["vendor"], json!("keep"));
+
+        // Round trip: automation lanes + extras verbatim, alongside
+        // kind/enabled/params/volume/pan (sanitize keeps all of it).
+        let loaded = load_rack_preset(&path, "Auto")
+            .expect("load v2 preset")
+            .expect("v2 preset present");
+        assert_eq!(loaded.rack, rack);
+
+        // Capture path: a panel seeded from a model rack now keeps
+        // the model's automation/extra into the saved preset
+        // (from_model copies the carriers, T3074).
+        let mut model = model_effect("fx-g", "gain", false);
+        model.automation = Some(BTreeMap::from([(
+            "gainDb".to_string(),
+            vec![automation_point(1.0, 6.0)],
+        )]));
+        model.extra = BTreeMap::from([("note".to_string(), json!("model note"))]);
+        let model_rack = model::AudioRack {
+            effects: vec![model],
+            volume: Some(1.0),
+            pan: None,
+            extra: BTreeMap::from([("vendor".to_string(), json!("model vendor"))]),
+        };
+        let mut state = AudioRackPanelState::from_model(&model_rack);
+        assert!(state.save_current_preset_to(&path, "From Model"));
+        let captured = load_rack_preset(&path, "From Model")
+            .expect("load captured preset")
+            .expect("captured preset present");
+        assert_eq!(
+            captured.rack.effects[0].automation,
+            model_rack.effects[0].automation
+        );
+        assert_eq!(
+            captured.rack.effects[0].extra,
+            model_rack.effects[0].extra
+        );
+        assert_eq!(captured.rack.extra, model_rack.extra);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_newer_version_envelope_is_refused() {
+        let dir = rack_preset_temp_dir("v3-refuse");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("audio-rack-presets.json");
+        let path_text = path.display().to_string();
+        let contents = r#"{"version": 3, "presets": []}"#;
+        std::fs::write(&path, contents).expect("write v3 presets");
+
+        // Every operation refuses through the named load error —
+        // and nothing rewrites/clobbers the future-version file.
+        for err in [
+            load_rack_preset(&path, "Auto").expect_err("v3 load must refuse"),
+            list_rack_presets(&path).expect_err("v3 list must refuse"),
+            save_rack_preset(&path, "Auto", &AudioRackView::default())
+                .expect_err("v3 save must refuse"),
+            delete_rack_preset(&path, "Auto").expect_err("v3 delete must refuse"),
+        ] {
+            assert!(err.contains("version 3"), "{err}");
+            assert!(err.contains("unsupported"), "{err}");
+            assert!(err.contains(&path_text), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+
+        // A supported version with no payload is malformed, not v1.
+        std::fs::write(&path, r#"{"version": 2}"#).expect("write payload-less v2");
+        let err = load_rack_preset(&path, "Auto").expect_err("payload-less v2 must fail");
+        assert!(err.contains("presets"), "{err}");
+        assert!(err.contains(&path_text), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_apply_restores_automation_and_extra() {
+        let dir = rack_preset_temp_dir("v2-apply");
+        let path = dir.join("audio-rack-presets.json");
+        let rack = rack_preset_with_automation_and_extra();
+        save_rack_preset(&path, "Auto", &rack).expect("save v2 preset");
+
+        // Panel apply lands the carriers on the panel rack...
+        let mut state = AudioRackPanelState::new(AudioRackView::default());
+        assert!(state.apply_rack_preset_from(&path, "Auto"));
+        assert_eq!(state.rack, rack);
+
+        // ...and apply_to_model restores them onto a target rack
+        // whose same-id slot and rack level carry different values.
+        let base = model::AudioRack {
+            effects: vec![model::AudioRackEffect {
+                id: "fx-eq".to_string(),
+                effect_type: "eq".to_string(),
+                params: BTreeMap::new(),
+                bypassed: false,
+                automation: None,
+                extra: BTreeMap::new(),
+            }],
+            volume: Some(1.0),
+            pan: None,
+            extra: BTreeMap::from([("vendor".to_string(), json!("target"))]),
+        };
+        let applied = state.apply_to_model(&base);
+        assert_eq!(applied.effects[0].automation, rack.effects[0].automation);
+        assert_eq!(applied.effects[0].extra, rack.effects[0].extra);
+        assert_eq!(applied.extra, rack.extra);
+
+        // A slot carrying no automation/extra (the v1 posture)
+        // still preserves the target's, matched by id.
+        let mut bare = state.clone();
+        bare.rack.effects[0].automation = None;
+        bare.rack.effects[0].extra.clear();
+        bare.rack.extra.clear();
+        let mut target = base.clone();
+        target.effects[0].automation = Some(BTreeMap::from([(
+            "lowGain".to_string(),
+            vec![automation_point(3.0, 9.0)],
+        )]));
+        target.effects[0].extra =
+            BTreeMap::from([("note".to_string(), json!("target note"))]);
+        let preserved = bare.apply_to_model(&target);
+        assert_eq!(
+            preserved.effects[0].automation,
+            target.effects[0].automation
+        );
+        assert_eq!(preserved.effects[0].extra, target.effects[0].extra);
+        assert_eq!(preserved.extra, target.extra);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_load_filters_dirty_automation_lanes() {
+        // T3074 hardening on the v2 path: negative-time points
+        // drop, lanes sort by time, empty lanes drop; `extra`
+        // values pass through verbatim.
+        let dir = rack_preset_temp_dir("v2-dirty-auto");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("audio-rack-presets.json");
+        let contents = r#"{"version": 2, "presets": [{"name": "Dirty", "effects": [
+          {"id": "fx-g", "kind": "gain", "enabled": true, "params": {"gainDb": 3},
+           "automation": {"gainDb": [{"time": 2.0, "value": 6.0}, {"time": -1.0, "value": 9.0}, {"time": 0.5, "value": -3.0}], "emptyLane": []},
+           "extra": {"note": "keep", "count": 2}}]}]}"#;
+        std::fs::write(&path, contents).expect("write dirty-automation presets");
+        let loaded = load_rack_preset(&path, "Dirty")
+            .expect("load dirty automation")
+            .expect("dirty preset present");
+        let lanes = loaded.rack.effects[0]
+            .automation
+            .clone()
+            .expect("lanes survive");
+        assert_eq!(lanes.len(), 1, "empty lane dropped: {lanes:?}");
+        assert_eq!(
+            lanes["gainDb"],
+            vec![automation_point(0.5, -3.0), automation_point(2.0, 6.0)]
+        );
+        assert_eq!(
+            loaded.rack.effects[0].extra.get("note"),
+            Some(&json!("keep"))
+        );
+        assert_eq!(loaded.rack.effects[0].extra.get("count"), Some(&json!(2)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

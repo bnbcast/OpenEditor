@@ -105,7 +105,9 @@
 //! Queue persistence (MIGRATION 3.10.5: [`queue_to_json`] /
 //! [`queue_from_json`] / [`save_queue_to_path`] / [`load_queue_from_path`])
 //! stores queue STATE only -- each job's id, label, settings, state,
-//! retry count (`attempts`, T1294) and warning (`warning`, T1451),
+//! retry count (`attempts`, T1294), warning (`warning`, T1451),
+//! loudness target (T2723), and frozen caption-track pick
+//! (`caption_track_id` / `caption_track_recorded`, T3075),
 //! plus the `next_id` counter -- never
 //! runners, threads, or cancel flags.
 //! A job saved mid-encode ([`JobState::Running`]) is restored as
@@ -220,6 +222,8 @@ pub const MAX_JOB_ATTEMPTS: u32 = 3;
 /// ([`ExportJob::new`], the snapshot conversions, `retry_job`), so
 /// it breaks no in-workspace literal construction either. The
 /// T2723 loudness target fields follow the same precedent.
+/// The T3075 frozen caption-track pick fields
+/// (`caption_track_id` / `caption_track_recorded`) follow it too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     /// Queue-allocated identity (see [`ExportJobId`]).
@@ -268,6 +272,35 @@ pub struct ExportJob {
     /// `-1.5` dBTP default. Same storage/persistence rules as
     /// [`Self::loudness_target_lufs`].
     pub loudness_true_peak: Option<f64>,
+    /// Frozen caption-track pick for this job (T3075, T3018
+    /// drain-divergence follow-up): the caption track chosen at
+    /// export start (the panel's sanitized `track_filter`, see
+    /// [`NativeExportPlan::caption_track_id`]), sanitized on the
+    /// way in (trim/cap at
+    /// `crate::captions::MAX_CAPTION_TRACK_FILTER_LEN` chars,
+    /// empty/blank -> `None`, the all-tracks pick). Read together
+    /// with [`Self::caption_track_recorded`]: `Some(id)` is a
+    /// frozen single-track pick; `None` is a frozen all-tracks
+    /// pick when recorded, and the legacy unrecorded pick when
+    /// not. Set via [`ExportQueue::set_caption_track_id`] (or
+    /// copied from [`NativeExportPlan`] at claim time in
+    /// [`run_next_in_background_native`]); preserved by
+    /// [`retry_job`]. Persisted in [`ExportJobSnapshot`];
+    /// snapshots written before this field existed restore as
+    /// `None` (and `None` is omitted from the JSON entirely).
+    pub caption_track_id: Option<String>,
+    /// Whether [`Self::caption_track_id`] carries a frozen pick
+    /// (T3075): `true` once a pick was recorded at enqueue/start
+    /// via [`ExportQueue::set_caption_track_id`] (or the claim-time
+    /// plan copy) -- including a recorded `None`, the frozen
+    /// all-tracks intent; `false` (the [`ExportJob::new`] default)
+    /// means no pick was ever recorded (a legacy/pre-T3075 job),
+    /// so a queued drain falls back to the captions panel's live
+    /// filter exactly as before T3075. There is deliberately no
+    /// un-record API: setting a pick always records it (a `None`
+    /// value freezes all-tracks). Same storage/persistence rules
+    /// as [`Self::caption_track_id`].
+    pub caption_track_recorded: bool,
 }
 
 impl ExportJob {
@@ -287,6 +320,8 @@ impl ExportJob {
             warning: None,
             loudness_target_lufs: None,
             loudness_true_peak: None,
+            caption_track_id: None,
+            caption_track_recorded: false,
         }
     }
 }
@@ -296,6 +331,14 @@ impl ExportJob {
 /// [`ExportJob::loudness_target_lufs`]); the outer `None` of
 /// [`job_loudness_target`] itself means an unknown job.
 pub type JobLoudnessTarget = (Option<f64>, Option<f64>);
+
+/// One job's frozen caption-track pick (T3075): `Some(Some(id))`
+/// is a recorded single-track pick, `Some(None)` is a recorded
+/// all-tracks pick (see [`ExportJob::caption_track_recorded`]),
+/// and the outer `None` of [`job_caption_track_pick`] itself
+/// means the job carries no recorded pick (unknown id, or a
+/// legacy job no pick was ever recorded on).
+pub type JobCaptionTrackPick = Option<Option<String>>;
 
 /// An ordered queue of export jobs (front = next to run).
 ///
@@ -454,6 +497,27 @@ impl ExportQueue {
         id: ExportJobId,
     ) -> Option<JobLoudnessTarget> {
         crate::export_queue::job_loudness_target(self, id)
+    }
+
+    /// Record a job's frozen caption-track pick (T3075),
+    /// sanitizing it first; method form of the free
+    /// [`set_caption_track_id`] function (see there).
+    pub fn set_caption_track_id(
+        &mut self,
+        id: ExportJobId,
+        caption_track_id: Option<String>,
+    ) -> bool {
+        crate::export_queue::set_caption_track_id(self, id, caption_track_id)
+    }
+
+    /// A job's recorded caption-track pick, if any (T3075);
+    /// method form of the free [`job_caption_track_pick`] function
+    /// (see there).
+    pub fn job_caption_track_pick(
+        &self,
+        id: ExportJobId,
+    ) -> JobCaptionTrackPick {
+        crate::export_queue::job_caption_track_pick(self, id)
     }
 
     /// Remove every terminal job (`Done` / `Failed` / `Cancelled`),
@@ -971,6 +1035,58 @@ pub fn job_loudness_target(
         .map(|job| (job.loudness_target_lufs, job.loudness_true_peak))
 }
 
+/// Record (or replace) one job's frozen caption-track pick
+/// (T3075): sanitizes `caption_track_id` first (trim/cap at
+/// `crate::captions::MAX_CAPTION_TRACK_FILTER_LEN` chars,
+/// empty/blank -> `None`, the panel-filter rule shared with
+/// [`NativeExportPlan::with_caption_track_id`]), then stores it
+/// on the job and marks the pick recorded
+/// ([`ExportJob::caption_track_recorded`]) -- so recording an
+/// all-tracks (`None`) pick freezes that intent distinctly from
+/// a legacy job no pick was ever recorded on. Returns `false` --
+/// changing nothing -- only for an unknown id. Setting a pick
+/// never changes the job's state, settings, label, `attempts` or
+/// `warning`, and a successful [`retry_job`] preserves it (like
+/// the loudness target, the pick is re-export intent, not a run
+/// outcome). Persisted via [`ExportJobSnapshot`]. There is no
+/// un-record form: a later call replaces the frozen pick
+/// (including with the all-tracks `None`).
+///
+/// Method form: [`ExportQueue::set_caption_track_id`].
+pub fn set_caption_track_id(
+    queue: &mut ExportQueue,
+    id: ExportJobId,
+    caption_track_id: Option<String>,
+) -> bool {
+    let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else {
+        return false;
+    };
+    job.caption_track_id =
+        sanitize_caption_track_id(caption_track_id.as_deref());
+    job.caption_track_recorded = true;
+    true
+}
+
+/// One job's frozen caption-track pick (T3075):
+/// `Some(Some(id))` when a single-track pick was recorded,
+/// `Some(None)` when an all-tracks pick was recorded, and the
+/// outer `None` when the job carries no recorded pick (unknown
+/// id, or a legacy job no pick was ever recorded on -- a queued
+/// drain falls back to the panel's live filter for those).
+///
+/// Method form: [`ExportQueue::job_caption_track_pick`].
+pub fn job_caption_track_pick(
+    queue: &ExportQueue,
+    id: ExportJobId,
+) -> JobCaptionTrackPick {
+    queue
+        .get(id)
+        .and_then(|job| {
+            job.caption_track_recorded
+                .then_some(job.caption_track_id.clone())
+        })
+}
+
 /// Whether any job in `queue` is [`JobState::Running`].
 ///
 /// Free-function form of [`ExportQueue::has_running_job`] for callers
@@ -1347,7 +1463,11 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// `burn_in_captions` field is the same kind of compatible extension.
 /// The T2723 loudness target fields on [`ExportJobSnapshot`] are the
 /// same kind of compatible extension (`#[serde(default)]` restores
-/// `None`, and `None` is omitted from written JSON).
+/// `None`, and `None` is omitted from written JSON). The T3075
+/// frozen caption-track pick fields on [`ExportJobSnapshot`] are
+/// the same kind of compatible extension (`#[serde(default)]`
+/// restores `None`/`false`, and both keys are omitted for a job
+/// with no recorded pick).
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -1502,8 +1622,17 @@ impl JobStateSnapshot {
     }
 }
 
+/// `serde` skip predicate for [`ExportJobSnapshot::caption_track_recorded`]
+/// (T3075; the `crate::export` `bool_is_false` precedent): an
+/// unrecorded job's snapshot carries no key for the flag, and a
+/// missing key restores as the `false` (legacy) pick state.
+fn bool_is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Persisted shadow of one [`ExportJob`]: id, label, settings snapshot,
-/// state snapshot, retry count, and warning. Mapped both ways by
+/// state snapshot, retry count, warning, and the T3075 frozen
+/// caption-track pick. Mapped both ways by
 /// [`ExportJobSnapshot::from_job`] / [`ExportJobSnapshot::to_job`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportJobSnapshot {
@@ -1539,6 +1668,21 @@ pub struct ExportJobSnapshot {
     /// [`Self::loudness_target_lufs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness_true_peak: Option<f64>,
+    /// Frozen caption-track pick ([`ExportJob::caption_track_id`],
+    /// T3075). `None` in snapshots written before T3075 (which carry
+    /// no caption-track keys); `#[serde(default)]` keeps those
+    /// loading, and `skip_serializing_if` keeps `None` out of
+    /// written JSON entirely (the pre-T3075 bytes -- an all-tracks
+    /// recorded pick is carried by the recorded flag alone, below).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_track_id: Option<String>,
+    /// Whether a pick was recorded ([`ExportJob::caption_track_recorded`],
+    /// T3075); same back-compat/omission rules as
+    /// [`Self::caption_track_id`] (`false` restores the legacy
+    /// live-panel fallback on drain, `true` pins the recorded
+    /// pick -- including a recorded all-tracks `None`).
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub caption_track_recorded: bool,
 }
 
 impl ExportJobSnapshot {
@@ -1553,6 +1697,8 @@ impl ExportJobSnapshot {
             warning: job.warning.clone(),
             loudness_target_lufs: job.loudness_target_lufs,
             loudness_true_peak: job.loudness_true_peak,
+            caption_track_id: job.caption_track_id.clone(),
+            caption_track_recorded: job.caption_track_recorded,
         }
     }
 
@@ -1569,6 +1715,14 @@ impl ExportJobSnapshot {
             warning: self.warning.clone(),
             loudness_target_lufs: self.loudness_target_lufs,
             loudness_true_peak: self.loudness_true_peak,
+            // Restore-side sanitize backstop (the panel's
+            // re-sanitize-on-read rule): a hand-edited snapshot's
+            // pick is trimmed/capped/empty-to-`None` like any
+            // setter-recorded pick; the recorded flag is verbatim.
+            caption_track_id: sanitize_caption_track_id(
+                self.caption_track_id.as_deref(),
+            ),
+            caption_track_recorded: self.caption_track_recorded,
         })
     }
 }
@@ -4835,10 +4989,10 @@ impl LutPlan {
 /// the [`ExportSettings`] (output path/format/audio bitrate) at
 /// claim time, exactly like the legacy runners. The T2330
 /// `sei_schedule` carrier, the T2534 `burn_in` carrier, the
-/// T2548 `lut` carrier, and the T2723 loudness target fields ride
-/// the same struct (populated app-side after the `From` tuple
-/// conversion, which yields `None` for all of them -- see the
-/// field docs).
+/// T2548 `lut` carrier, the T2723 loudness target fields, and
+/// the T3075 `caption_track_id` carrier ride the same struct
+/// (populated app-side after the `From` tuple conversion, which
+/// yields `None` for all of them -- see the field docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeExportPlan {
     /// Video clips for stage `'video'`, in concat (slice) order.
@@ -4977,6 +5131,65 @@ pub struct NativeExportPlan {
     /// `-1.0` dBTP normalize ceiling (`app.rs`
     /// `LOUDNESS_NORMALIZE_TP_CEILING_DBTP`).
     pub loudness_true_peak: Option<f64>,
+    /// Frozen caption-track pick for this export (T3075, T3018
+    /// drain-divergence follow-up): `Some(id)` is the caption
+    /// track chosen at export start -- the captions panel's
+    /// already-sanitized `track_filter` (`None` there = all
+    /// tracks, the legacy pick) -- frozen onto the plan so a
+    /// later queued drain can prefer this snapshot over the
+    /// panel's then-current filter instead of re-deriving the
+    /// pick from live panel state (the documented divergence:
+    /// a job queued under one filter could drain under
+    /// another). `None` (the [`Self::new`] / `From`-tuple
+    /// default, and the sanitized result of an empty/blank
+    /// pick via [`Self::with_caption_track_id`]) is the
+    /// all-tracks pick. This carrier is metadata only on the
+    /// queue path: it adds no stage ([`Self::stages_run`] and
+    /// the spec §6 weights are unchanged, the burn-in/LUT
+    /// precedent), triggers no probe, and re-picks no cues --
+    /// [`BurnInPlan`] is unchanged (its cues, like the `'sei'`
+    /// schedule's, are pre-picked app-side to the same frozen
+    /// filter at start). Assigning this `pub` field directly
+    /// expects an already-sanitized value (trimmed/capped,
+    /// empty-as-`None`, the
+    /// `CaptionsPanelState::sanitized_track_filter` rule);
+    /// [`Self::with_caption_track_id`] applies that sanitize
+    /// itself. Persistence (T3075): this plan is built at export
+    /// start and never serialized (no serde derives -- the
+    /// [`BurnInPlan`] / [`LutPlan`] precedent), but a `Some`
+    /// value is copied onto the claimed job at claim time in
+    /// [`run_next_in_background_native`] and persisted through
+    /// [`ExportJobSnapshot`] (see
+    /// [`ExportJob::caption_track_recorded`] for the recorded-
+    /// `None` all-tracks intent, recorded at enqueue via
+    /// [`ExportQueue::set_caption_track_id`]); unrecorded jobs
+    /// write the pre-T3075 snapshot bytes byte-identically.
+    pub caption_track_id: Option<String>,
+}
+
+/// Sanitize a caption-track pick for [`NativeExportPlan`] (T3075):
+/// the same rule as the captions panel's track filter
+/// (`CaptionsPanelState::set_track_filter` /
+/// `sanitized_track_filter`, mirrored here because that helper is
+/// panel-private): `None` stays `None`; `Some(raw)` is trimmed
+/// (Unicode whitespace) and capped at
+/// [`crate::captions::MAX_CAPTION_TRACK_FILTER_LEN`] chars; an
+/// empty/whitespace-only result becomes `None` (all tracks).
+/// Interior characters are preserved verbatim (matching stays
+/// exact). Pure.
+fn sanitize_caption_track_id(caption_track_id: Option<&str>) -> Option<String> {
+    let raw = caption_track_id?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(
+            trimmed
+                .chars()
+                .take(crate::captions::MAX_CAPTION_TRACK_FILTER_LEN)
+                .collect(),
+        )
+    }
 }
 
 impl NativeExportPlan {
@@ -4998,6 +5211,7 @@ impl NativeExportPlan {
             lut: None,
             loudness_target_lufs: None,
             loudness_true_peak: None,
+            caption_track_id: None,
         }
     }
 
@@ -5098,6 +5312,39 @@ impl NativeExportPlan {
         self
     }
 
+    /// Attach the frozen caption-track pick (T3075), builder form
+    /// of assigning [`Self::caption_track_id`] directly (the
+    /// `with_loudness_target` precedent), sanitizing the value
+    /// first (see [`sanitize_caption_track_id`]: trim/cap at
+    /// [`crate::captions::MAX_CAPTION_TRACK_FILTER_LEN`] chars,
+    /// empty/blank/`None` -> `None`, the all-tracks pick -- so
+    /// the panel's already-sanitized
+    /// `sanitized_track_filter()` value passes through
+    /// idempotently). Persistence half (T3075, the T2723
+    /// loudness-target precedent): a `Some` value is copied onto
+    /// the claimed job at claim time in
+    /// [`run_next_in_background_native`] and maps through
+    /// [`ExportJobSnapshot`]; the frozen all-tracks (`None`)
+    /// intent is recorded at enqueue via
+    /// [`ExportQueue::set_caption_track_id`] (whose recorded flag
+    /// distinguishes it from a legacy unrecorded job). App wiring
+    /// follow-up (STOP-report in the T3075 report): the start
+    /// sites freeze the panel's sanitized filter -- here at
+    /// plan build and via the queue setter at enqueue; the
+    /// queued-drain site prefers the job's recorded pick over
+    /// the panel's live filter (snapshot-wins; legacy unrecorded
+    /// jobs -- which carry no recorded pick -- are the only
+    /// fallback-to-live case). Adds no stage (see
+    /// [`Self::caption_track_id`]).
+    pub fn with_caption_track_id(
+        mut self,
+        caption_track_id: Option<String>,
+    ) -> Self {
+        self.caption_track_id =
+            sanitize_caption_track_id(caption_track_id.as_deref());
+        self
+    }
+
     /// The stages this plan runs, in order, for a loudnorm toggle:
     /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
@@ -5112,7 +5359,9 @@ impl NativeExportPlan {
     /// `subtitles` segment), so this list and every §6 weight row
     /// are identical with a LUT carrier on or off. The T2723
     /// loudness target likewise adds no stage: it only retargets
-    /// the `'loudness'` stage when that stage already runs.
+    /// the `'loudness'` stage when that stage already runs. The
+    /// T3075 `caption_track_id` likewise adds no stage: it is a
+    /// frozen-pick carrier only (the burn-in/LUT precedent).
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
         let mut stages = Vec::with_capacity(6);
         if self
@@ -5222,6 +5471,20 @@ pub fn run_next_in_background_native(
     if plan.loudness_target_lufs.is_some() || plan.loudness_true_peak.is_some() {
         let mut queue = lock_queue(&queue);
         queue.set_loudness_target(id, plan.loudness_target_lufs, plan.loudness_true_peak);
+    }
+
+    // T3075: a plan-carried single-track caption pick is likewise
+    // recorded on the claimed job before the worker spawns (the
+    // loudness precedent above), so it persists in the next queue
+    // snapshot / queued re-export instead of living only on this
+    // transient plan. A track-less plan (`None`, the all-tracks
+    // pick) leaves any job-recorded pick untouched -- the frozen
+    // all-tracks intent for a new job is recorded at enqueue via
+    // [`ExportQueue::set_caption_track_id`], whose recorded flag
+    // a `None` plan value must not clobber.
+    if plan.caption_track_id.is_some() {
+        let mut queue = lock_queue(&queue);
+        queue.set_caption_track_id(id, plan.caption_track_id.clone());
     }
 
     let worker_queue = Arc::clone(&queue);
@@ -5998,6 +6261,147 @@ mod tests {
         );
         assert!(queue.set_loudness_target(targeted, None, None));
         assert_eq!(job_loudness_target(&queue, targeted), Some((None, None)));
+    }
+
+    #[test]
+    fn caption_track_pick_survives_snapshot_roundtrip_and_unrecorded_is_omitted_and_defaults() {
+        // T3075 roundtrip (the T2723 loudness precedent): a recorded
+        // single-track pick and a recorded all-tracks pick both
+        // carry through the DTO and the queue envelope (the
+        // recorded flag is what distinguishes the frozen
+        // all-tracks job from a legacy unrecorded one); an
+        // unrecorded job's keys are omitted from the JSON
+        // entirely; pre-T3075 snapshots (no keys) load unrecorded.
+        let mut queue = ExportQueue::new();
+        let tracked = queue.enqueue(settings("a.mp4"), "a");
+        let all_tracks = queue.enqueue(settings("b.mp4"), "b");
+        let plain = queue.enqueue(settings("c.mp4"), "c");
+        for id in [tracked, all_tracks, plain] {
+            assert_eq!(queue.get(id).unwrap().caption_track_id, None);
+            assert!(!queue.get(id).unwrap().caption_track_recorded);
+            assert_eq!(
+                queue.job_caption_track_pick(id),
+                None,
+                "no recorded pick reads as the outer None"
+            );
+        }
+        assert_eq!(queue.job_caption_track_pick(ExportJobId(999)), None);
+
+        // Setter sanitize: trim; a blank pick records all-tracks.
+        assert!(queue.set_caption_track_id(tracked, Some("  es  ".to_string())));
+        assert!(set_caption_track_id(
+            &mut queue,
+            all_tracks,
+            Some("   ".to_string())
+        ));
+        assert!(!queue.set_caption_track_id(
+            ExportJobId(999),
+            Some("es".to_string())
+        ));
+        assert_eq!(
+            job_caption_track_pick(&queue, tracked),
+            Some(Some("es".to_string()))
+        );
+        assert_eq!(
+            job_caption_track_pick(&queue, all_tracks),
+            Some(None),
+            "recorded blank pick is the frozen all-tracks intent"
+        );
+        assert_eq!(job_caption_track_pick(&queue, plain), None);
+
+        let snapshot = ExportJobSnapshot::from_job(queue.get(tracked).unwrap());
+        assert_eq!(snapshot.caption_track_id, Some("es".to_string()));
+        assert!(snapshot.caption_track_recorded);
+        let back = snapshot.to_job().expect("snapshot converts back");
+        assert_eq!(back.caption_track_id, Some("es".to_string()));
+        assert!(back.caption_track_recorded);
+        // Restore-side sanitize backstop: a hand-edited snapshot's
+        // pick is trimmed on load (the recorded flag verbatim).
+        let mut edited = snapshot.clone();
+        edited.caption_track_id = Some("  fr ".to_string());
+        assert_eq!(
+            edited.to_job().expect("edited snapshot loads").caption_track_id,
+            Some("fr".to_string())
+        );
+
+        let json = queue_to_json(&queue);
+        assert_eq!(
+            json.matches("caption_track_id").count(),
+            1,
+            "only the single-track job carries the id key:\n{json}"
+        );
+        assert_eq!(
+            json.matches("caption_track_recorded").count(),
+            2,
+            "both recorded jobs carry the flag (incl. all-tracks):\n{json}"
+        );
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(
+            job_caption_track_pick(&restored, tracked),
+            Some(Some("es".to_string()))
+        );
+        assert_eq!(
+            job_caption_track_pick(&restored, all_tracks),
+            Some(None),
+            "recorded all-tracks survives the roundtrip distinctly"
+        );
+        assert_eq!(
+            job_caption_track_pick(&restored, plain),
+            None,
+            "unrecorded job restores unrecorded (legacy live fallback)"
+        );
+
+        // Pre-T3075 shape: strip the keys, still loads (snapshot
+        // stays v1), both jobs unrecorded.
+        let mut old_value: serde_json::Value =
+            serde_json::from_str(&json).expect("queue_to_json emits valid JSON");
+        for job in old_value["jobs"].as_array_mut().expect("jobs array") {
+            let object = job.as_object_mut().expect("job object");
+            object.remove("caption_track_id");
+            object.remove("caption_track_recorded");
+        }
+        let old_json = old_value.to_string();
+        assert!(!old_json.contains("caption_track_id"), "{old_json}");
+        let restored = queue_from_json(&old_json).expect("old snapshot loads");
+        assert_eq!(
+            job_caption_track_pick(&restored, tracked),
+            None,
+            "missing caption keys load unrecorded"
+        );
+        assert!(!restored.get(tracked).unwrap().caption_track_recorded);
+        // And re-serializing the restored (all-unrecorded) queue
+        // omits the keys again -- the pre-T3075 bytes.
+        let rewritten = queue_to_json(&restored);
+        assert!(!rewritten.contains("caption_track_id"), "{rewritten}");
+        assert!(!rewritten.contains("caption_track_recorded"), "{rewritten}");
+
+        // A retry preserves a recorded pick (it is re-export
+        // intent, cf. the loudness semantics in `retry_job`).
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        assert!(queue.retry_job(tracked));
+        assert_eq!(
+            job_caption_track_pick(&queue, tracked),
+            Some(Some("es".to_string())),
+            "retry preserves the pick"
+        );
+
+        // Replacing with None re-records as all-tracks (there is
+        // no un-record form), and the setter caps hit the shared
+        // sanitize core.
+        assert!(queue.set_caption_track_id(tracked, None));
+        assert_eq!(job_caption_track_pick(&queue, tracked), Some(None));
+        assert!(set_caption_track_id(
+            &mut queue,
+            plain,
+            Some("é".repeat(100))
+        ));
+        let capped = queue.get(plain).unwrap().caption_track_id.clone().expect("capped id");
+        assert_eq!(
+            capped.chars().count(),
+            crate::captions::MAX_CAPTION_TRACK_FILTER_LEN
+        );
     }
 
     #[test]
@@ -9380,6 +9784,92 @@ mod tests {
     }
 
     #[test]
+    fn native_plan_carries_caption_track_id_sanitized_and_stage_selection_unchanged() {
+        // T3075: `new`/both `From` forms carry no frozen caption
+        // track (`None`, the legacy all-tracks pick);
+        // `with_caption_track_id` sanitizes (trim / cap at
+        // `MAX_CAPTION_TRACK_FILTER_LEN` chars / empty-blank ->
+        // `None`, the panel-filter rule); and `stages_run` is
+        // unchanged -- the carrier is frozen-pick metadata only
+        // (burn-in precedent), re-picking no cues (`BurnInPlan`
+        // unchanged, cues pre-picked app-side).
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+
+        assert_eq!(native_plan(true).caption_track_id, None);
+        assert_eq!(native_plan(false).caption_track_id, None);
+        let from_tuple3: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0).into();
+        let from_tuple4: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0, Vec::new()).into();
+        assert_eq!(from_tuple3.caption_track_id, None);
+        assert_eq!(from_tuple4.caption_track_id, None);
+
+        // Setter sanitize: trim, interior preserved verbatim.
+        let with = native_plan(true)
+            .with_caption_track_id(Some("  es  ".to_string()));
+        assert_eq!(with.caption_track_id, Some("es".to_string()));
+        assert_eq!(
+            native_plan(true)
+                .with_caption_track_id(Some("es-2".to_string()))
+                .caption_track_id,
+            Some("es-2".to_string())
+        );
+        assert_eq!(
+            native_plan(true)
+                .with_caption_track_id(Some("a b".to_string()))
+                .caption_track_id,
+            Some("a b".to_string()),
+            "interior whitespace is preserved (exact matching)"
+        );
+        // Empty/blank/`None` all collapse to the all-tracks pick;
+        // `None` also clears a previously frozen pick.
+        for blank in [None, Some(String::new()), Some("   ".to_string())] {
+            assert_eq!(
+                native_plan(true).with_caption_track_id(blank.clone()).caption_track_id,
+                None,
+                "{blank:?} sanitizes to None"
+            );
+            assert_eq!(
+                with.clone().with_caption_track_id(blank).caption_track_id,
+                None,
+                "blank pick clears a frozen track"
+            );
+        }
+        // Cap: counted in chars (not bytes), after trimming.
+        let long = format!("  {}  ", "é".repeat(100));
+        let capped = native_plan(true).with_caption_track_id(Some(long));
+        let capped_id = capped.caption_track_id.clone().expect("capped id stored");
+        assert_eq!(
+            capped_id.chars().count(),
+            crate::captions::MAX_CAPTION_TRACK_FILTER_LEN
+        );
+        assert_eq!(capped_id, "é".repeat(crate::captions::MAX_CAPTION_TRACK_FILTER_LEN));
+        // The free helper (the builder's sanitize core) agrees.
+        assert_eq!(sanitize_caption_track_id(Some("  fr ")), Some("fr".to_string()));
+        assert_eq!(sanitize_caption_track_id(Some("  ")), None);
+        assert_eq!(sanitize_caption_track_id(None), None);
+
+        // Stage selection identical on/off, both plan rows.
+        assert_eq!(with.stages_run(true), vec![Mixdown, Loudness, Video, Mux]);
+        assert_eq!(with.stages_run(true), native_plan(true).stages_run(true));
+        assert_eq!(
+            native_plan(false)
+                .with_caption_track_id(Some("es".to_string()))
+                .stages_run(false),
+            vec![Video, Mux]
+        );
+
+        // Coexists with the (unchanged) burn-in carrier: cues stay
+        // pre-picked verbatim alongside the frozen track id.
+        let cue = crate::captions::CaptionCueView::new(0.0, 1.0, "Hola", None);
+        let both = native_plan(true)
+            .with_caption_track_id(Some("es".to_string()))
+            .with_burn_in(Some(BurnInPlan::from_cues(vec![cue])));
+        assert_eq!(both.caption_track_id, Some("es".to_string()));
+        assert_eq!(both.burn_in.expect("burn-in carrier").cues.len(), 1);
+    }
+
+    #[test]
     fn native_plan_loudness_target_is_recorded_on_claimed_job() {
         // T2723: `run_next_in_background_native` copies a
         // plan-carried target onto the claimed job at claim time
@@ -9411,6 +9901,59 @@ mod tests {
             job_loudness_target(&lock(&queue), id),
             Some((Some(-14.0), Some(-1.0))),
             "recorded target survives the terminal write-back"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_plan_caption_track_id_is_recorded_on_claimed_job() {
+        // T3075: `run_next_in_background_native` copies a
+        // plan-carried single-track pick onto the claimed job at
+        // claim time (before the worker spawns, the T2723
+        // loudness precedent), so it persists for the next
+        // snapshot / queued re-export. A track-less plan leaves
+        // the job unrecorded (legacy live-panel fallback on
+        // drain; the frozen all-tracks intent is recorded via
+        // the queue setter at enqueue, never clobbered here).
+        // The missing-ffmpeg runs then fail at `'mixdown'` as
+        // usual; only the recording is asserted here.
+        let output = native_sentinel_output("caption-track-claim");
+        let mut queue = ExportQueue::new();
+        let plain_id = queue.enqueue(settings(&output.to_string_lossy()), "Plain");
+        let tracked_id = queue.enqueue(settings(&output.to_string_lossy()), "Tracked");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            native_plan(true),
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), plain_id);
+        assert_eq!(
+            job_caption_track_pick(&lock(&queue), plain_id),
+            None,
+            "track-less plan leaves the job unrecorded"
+        );
+
+        let plan = native_plan(true).with_caption_track_id(Some("  es  ".to_string()));
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("the second queued job was claimed");
+        assert_eq!(
+            job_caption_track_pick(&lock(&queue), tracked_id),
+            Some(Some("es".to_string())),
+            "plan pick recorded (sanitized) on the job at claim time"
+        );
+        assert_eq!(handle.join().expect("runner thread"), tracked_id);
+        assert_eq!(
+            job_caption_track_pick(&lock(&queue), tracked_id),
+            Some(Some("es".to_string())),
+            "recorded pick survives the terminal write-back"
         );
         let _ = std::fs::remove_file(&output);
     }

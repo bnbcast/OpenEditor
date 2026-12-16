@@ -60,6 +60,9 @@
 //!   one clip's `(start, duration)` pair (index-based apply fn, see
 //!   [`ApplyTrimFn`]); prefer it over a whole-list [`SnapshotCommand`]
 //!   when only one clip's trim should be undone.
+//! - Clip markers: [`ClipMarkersSnapshotCommand`] is the targeted
+//!   counterpart for one typed clip's whole `markers` list
+//!   (absent-on-clear), over a shared [`model::ProjectFile`] handle.
 //! - Single-clip mirror sync: [`sync_clip_from_timeline`] clones one
 //!   index from the live clip list into an undo mirror (O(1 clip),
 //!   OOB-guarded) for panel edits, instead of a whole-vector sync.
@@ -86,11 +89,13 @@
 //!   the app-field + UI follow-up) or a bare `Vec<HistoryVersion<_>>`
 //!   (see the storage/restore snippet in `restore_version`'s docs).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::model;
 
 /// A reversible mutation. `redo` must apply (or re-apply) the change and
 /// `undo` must restore the exact prior state; both should be idempotent
@@ -1654,6 +1659,191 @@ pub fn snapshot_command<T: Clone>(
     SnapshotCommand::with_replace(target, label, before, after)
 }
 
+/// Normalise a clip-marker list to the absent-on-clear form: an
+/// empty list becomes `None` (see [`ClipMarkersSnapshotCommand`]).
+fn normalize_clip_markers(markers: Option<Vec<model::Marker>>) -> Option<Vec<model::Marker>> {
+    markers.filter(|markers| !markers.is_empty())
+}
+
+/// The clip at flattened typed-timeline `clip_index` (track order,
+/// then clip order within the track), or `None` when out of range.
+fn typed_clip_at_mut<'a>(
+    project: &'a mut model::ProjectFile,
+    clip_index: usize,
+) -> Option<&'a mut model::Clip> {
+    project
+        .project
+        .timeline
+        .tracks
+        .iter_mut()
+        .flat_map(|track| track.clips.iter_mut())
+        .nth(clip_index)
+}
+
+/// Whole-list clip-marker snapshot for one typed timeline clip
+/// (T3081; T3054 §S2/D3): `redo` writes [`after`](Self::after) onto
+/// the addressed clip's `markers`, `undo` writes
+/// [`before`](Self::before), each as an absolute assignment
+/// mirroring the web `clipmarker/set` action (one undo step per
+/// add/edit/remove, always carrying the whole replacement list).
+/// This is the typed-model counterpart of [`SnapshotCommand`] at
+/// single-clip granularity — and of the app-side
+/// `SubtitleSnapshotCommand` in `app.rs` (a whole-list snapshot over
+/// a shared handle, copied back onto the typed model at the undo
+/// jump sites) — chosen over the targeted [`TrimClipCommand`] shape
+/// because the undo target here is the nested typed model
+/// (`ProjectFile -> Project -> Timeline -> tracks -> clips`), not a
+/// flat shared `Vec`. Like `SubtitleSnapshotCommand`, every apply
+/// raises a shared `touched` flag (see
+/// [`touched_handle`](Self::touched_handle)) so an app-side restore
+/// hook can copy the handle's markers back onto the typed model
+/// only when a clip-marker step actually ran, never on clip-only
+/// undo/redo steps.
+///
+/// # Index basis and staleness
+///
+/// `clip_index` is the clip's **flattened typed-timeline index**:
+/// 0-based across every clip in `project.timeline.tracks`, in track
+/// order, clips in track order within each track (the
+/// `tracks.iter().flat_map(|t| t.clips.iter())` enumeration the app
+/// already uses). It is a position, not a clip identity: if clips
+/// are inserted, removed, or reordered before `clip_index` between
+/// execute and a later undo/redo, the index may address a different
+/// clip or fall out of range (see the index-staleness caveat on
+/// [`TrimClipCommand`]; callers must invalidate/resync on structural
+/// edits). An out-of-range index is a silent no-op in both
+/// directions — never a panic.
+///
+/// # Absent-on-clear
+///
+/// `model::Clip.markers` serialises absent when `None` (its
+/// `skip_serializing_if`), matching web's absent-on-clear
+/// (`clipmarker/set` patches `undefined` when the list is empty).
+/// Both snapshots are therefore normalised on construction *and* on
+/// apply: an empty list is stored/applied as `None`, never
+/// `Some(vec![])` — including a `before` captured from a clip whose
+/// loaded markers were an explicit empty list, so undoing a clear
+/// restores the pre-existing list (or absence) exactly.
+pub struct ClipMarkersSnapshotCommand {
+    /// Flattened typed-timeline index of the addressed clip (see
+    /// the type docs).
+    pub clip_index: usize,
+    /// The clip's markers before the edit, captured from the
+    /// project at construction (`None` when the clip had no markers
+    /// or no clip sits at `clip_index`); applied by `undo`.
+    pub before: Option<Vec<model::Marker>>,
+    /// Whole replacement list; applied by `redo`. Normalised so an
+    /// empty list is `None` (absent-on-clear).
+    pub after: Option<Vec<model::Marker>>,
+    /// Label shown for this command (see [`Undoable::label`]).
+    pub label: String,
+    project: Rc<RefCell<model::ProjectFile>>,
+    touched: Rc<Cell<bool>>,
+}
+
+impl ClipMarkersSnapshotCommand {
+    /// Snapshot command for the clip at flattened typed-timeline
+    /// `clip_index` in `project`, capturing `before` as that clip's
+    /// current `markers` (normalised absent-on-clear) and applying
+    /// `after` on redo. The command owns a clone of `project`
+    /// behind the shared handle undo/redo mutate (the
+    /// `SubtitleSnapshotCommand` mirror pattern): read the result
+    /// back via [`project_handle`](Self::project_handle), or use
+    /// [`with_project`](Self::with_project) to supply a handle the
+    /// caller keeps. The default label is `"Edit clip markers"`;
+    /// override with [`with_label`](Self::with_label). Callers do
+    /// not pre-apply the edit: [`CommandStack::execute`] calls
+    /// `redo` once, applying `after`.
+    pub fn new(
+        project: &model::ProjectFile,
+        clip_index: usize,
+        after: Option<Vec<model::Marker>>,
+    ) -> Self {
+        Self::with_project(Rc::new(RefCell::new(project.clone())), clip_index, after)
+    }
+
+    /// Like [`new`](Self::new) but over a caller-supplied shared
+    /// project handle (capturing `before` from the handle's current
+    /// contents): the caller keeps its own clone to observe/apply
+    /// undo/redo results, exactly as with [`SnapshotCommand`]'s
+    /// target. The handle borrow here is a brief read at
+    /// construction; callers must not hold it across undo/redo.
+    pub fn with_project(
+        project: Rc<RefCell<model::ProjectFile>>,
+        clip_index: usize,
+        after: Option<Vec<model::Marker>>,
+    ) -> Self {
+        let before = {
+            let mut borrowed = project.borrow_mut();
+            match typed_clip_at_mut(&mut *borrowed, clip_index) {
+                Some(clip) => normalize_clip_markers(clip.markers.clone()),
+                None => None,
+            }
+        };
+        Self {
+            clip_index,
+            before,
+            after: normalize_clip_markers(after),
+            label: "Edit clip markers".to_string(),
+            project,
+            touched: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Override the label set by the constructors and return the
+    /// command for chaining (mirrors
+    /// [`MoveClipCommand::with_from_start_sec`]).
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// The shared project handle undo/redo mutate.
+    pub fn project_handle(&self) -> &Rc<RefCell<model::ProjectFile>> {
+        &self.project
+    }
+
+    /// Shared flag raised on every apply (the
+    /// `SubtitleSnapshotCommand` touched pattern): clone the `Rc`
+    /// before boxing the command into a [`CommandStack`] and read
+    /// `get()`/`take()` it after undo/redo/history jumps to gate
+    /// copying the handle's markers back onto the typed model.
+    pub fn touched_handle(&self) -> &Rc<Cell<bool>> {
+        &self.touched
+    }
+
+    fn apply_markers(&self, markers: &Option<Vec<model::Marker>>) {
+        // Normalise on apply too, so direct writes to the pub
+        // `before`/`after` fields cannot smuggle `Some(vec![])`
+        // onto the clip (absent-on-clear, see the type docs).
+        let markers = normalize_clip_markers(markers.clone());
+        let mut borrowed = self.project.borrow_mut();
+        if let Some(clip) = typed_clip_at_mut(&mut *borrowed, self.clip_index) {
+            clip.markers = markers;
+        }
+        // Stale/out-of-range index: silent no-op on the clip (see
+        // type docs), but the apply still happened from the stack's
+        // point of view, so raise `touched` exactly like
+        // `SubtitleSnapshotCommand` (the app-side copy-back then
+        // re-checks range/identity and no-ops).
+        self.touched.set(true);
+    }
+}
+
+impl Undoable for ClipMarkersSnapshotCommand {
+    fn undo(&mut self) {
+        self.apply_markers(&self.before);
+    }
+
+    fn redo(&mut self) {
+        self.apply_markers(&self.after);
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
 /// Failure reported by [`CompoundCommand::execute`] when a child signals
 /// an error via [`Undoable::redo_checked`]. The already-applied prefix
 /// has been rolled back (best effort) by the time this is returned.
@@ -2857,6 +3047,297 @@ mod tests {
         assert_eq!(*target.borrow(), [10, 20]);
         assert!(stack.redo());
         assert_eq!(*target.borrow(), [10, 20]);
+    }
+
+    // --- ClipMarkersSnapshotCommand tests (T3081) -------------------------
+
+    /// One marker on the web wire shape (`Marker.time` in
+    /// source-media seconds), built directly so the expected values
+    /// below are exact.
+    fn clip_marker(id: &str, time: f64, label: &str) -> model::Marker {
+        model::Marker {
+            id: id.to_string(),
+            time,
+            label: label.to_string(),
+            color: "#3b82f6".to_string(),
+            duration: None,
+            comment: None,
+            kind: None,
+            author: None,
+            status: None,
+            replies: None,
+            created_at: None,
+            extra: Default::default(),
+        }
+    }
+
+    /// Fixture project (inline JSON, the `model.rs` test idiom):
+    /// track 1 holds clip-a (one existing marker) and clip-b (no
+    /// `markers` key); track 2 holds clip-c. Flattened typed
+    /// indices: clip-a = 0, clip-b = 1, clip-c = 2.
+    fn clip_markers_fixture_project() -> model::ProjectFile {
+        serde_json::from_str(
+            r##"{
+              "version": "1.2.0",
+              "project": {
+                "id": "p-test", "name": "Test project",
+                "createdAt": 0, "modifiedAt": 0,
+                "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                             "sampleRate": 48000, "channels": 2},
+                "mediaLibrary": {"items": []},
+                "timeline": {
+                  "duration": 5, "markers": [], "subtitles": [],
+                  "masterAudioRack": {"effects": [], "volume": 1, "pan": 0},
+                  "tracks": [
+                    {
+                      "id": "trk-1", "name": "Video", "type": "video",
+                      "audioRack": {"effects": [], "volume": 0.9, "pan": -0.5},
+                      "clips": [
+                        {
+                          "id": "clip-a", "mediaId": "media-a",
+                          "trackId": "trk-1",
+                          "startTime": 0, "duration": 2, "inPoint": 0, "outPoint": 2,
+                          "effects": [], "audioEffects": [],
+                          "transform": {"position": {"x": 0.5, "y": 0.5},
+                                        "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                        "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                          "volume": 1, "keyframes": [],
+                          "markers": [{"id": "m-existing", "time": 1.25,
+                                       "label": "Intro", "color": "#3b82f6"}]
+                        },
+                        {
+                          "id": "clip-b", "mediaId": "media-b",
+                          "trackId": "trk-1",
+                          "startTime": 2, "duration": 2, "inPoint": 0, "outPoint": 2,
+                          "effects": [], "audioEffects": [],
+                          "transform": {"position": {"x": 0.5, "y": 0.5},
+                                        "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                        "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                          "volume": 1, "keyframes": []
+                        }
+                      ],
+                      "transitions": [], "locked": false, "hidden": false,
+                      "muted": false, "solo": false
+                    },
+                    {
+                      "id": "trk-2", "name": "Audio", "type": "audio",
+                      "audioRack": {"effects": [], "volume": 0.9, "pan": -0.5},
+                      "clips": [
+                        {
+                          "id": "clip-c", "mediaId": "media-c",
+                          "trackId": "trk-2",
+                          "startTime": 0, "duration": 3, "inPoint": 0, "outPoint": 3,
+                          "effects": [], "audioEffects": [],
+                          "transform": {"position": {"x": 0.5, "y": 0.5},
+                                        "scale": {"x": 1, "y": 1}, "rotation": 0,
+                                        "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+                          "volume": 1, "keyframes": []
+                        }
+                      ],
+                      "transitions": [], "locked": false, "hidden": false,
+                      "muted": false, "solo": false
+                    }
+                  ]
+                }
+              }
+            }"##,
+        )
+        .expect("clip-markers fixture project JSON must parse")
+    }
+
+    fn shared_clip_markers_fixture() -> Rc<RefCell<model::ProjectFile>> {
+        Rc::new(RefCell::new(clip_markers_fixture_project()))
+    }
+
+    /// Markers of the clip at flattened typed `clip_index` in the
+    /// shared fixture project (cloned out of the borrow).
+    fn fixture_clip_markers(
+        project: &Rc<RefCell<model::ProjectFile>>,
+        clip_index: usize,
+    ) -> Option<Vec<model::Marker>> {
+        project
+            .borrow()
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .nth(clip_index)
+            .expect("fixture clip index in range")
+            .markers
+            .clone()
+    }
+
+    #[test]
+    fn clip_markers_snapshot_execute_undo_redo_round_trip_on_fixture() {
+        let project = shared_clip_markers_fixture();
+        let existing = clip_marker("m-existing", 1.25, "Intro");
+        let added = clip_marker("m-added", 0.5, "Marker 2");
+        let cmd = ClipMarkersSnapshotCommand::with_project(
+            project.clone(),
+            0,
+            Some(vec![existing.clone(), added.clone()]),
+        )
+        .with_label("Add clip marker");
+        assert_eq!(cmd.clip_index, 0);
+        assert_eq!(
+            cmd.before,
+            Some(vec![existing.clone()]),
+            "`before` captured from fixture clip-a at construction"
+        );
+        assert_eq!(cmd.after, Some(vec![existing.clone(), added.clone()]));
+        assert_eq!(cmd.label(), "Add clip marker");
+
+        let mut stack = CommandStack::new();
+        // execute applies `after` onto clip-a only (web add shape).
+        stack.execute(Box::new(cmd));
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![existing.clone(), added.clone()])
+        );
+        assert_eq!(fixture_clip_markers(&project, 1), None, "clip-b untouched");
+        assert_eq!(fixture_clip_markers(&project, 2), None, "clip-c untouched");
+        assert_eq!(stack.peek_undo_label(), Some("Add clip marker"));
+
+        assert!(stack.undo());
+        assert_eq!(fixture_clip_markers(&project, 0), Some(vec![existing.clone()]));
+        assert_eq!(stack.peek_redo_label(), Some("Add clip marker"));
+
+        assert!(stack.redo());
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![existing, added])
+        );
+
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![clip_marker("m-existing", 1.25, "Intro")])
+        );
+        assert!(!stack.can_undo());
+    }
+
+    #[test]
+    fn clip_markers_snapshot_flattened_index_addresses_second_track() {
+        // Flattened index 2 is track 2's first clip (clip-c): the
+        // index basis crosses track boundaries in track order.
+        let project = shared_clip_markers_fixture();
+        let marker = clip_marker("m-c", 3.0, "Marker 1");
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(ClipMarkersSnapshotCommand::with_project(
+            project.clone(),
+            2,
+            Some(vec![marker.clone()]),
+        )));
+        assert_eq!(fixture_clip_markers(&project, 2), Some(vec![marker.clone()]));
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![clip_marker("m-existing", 1.25, "Intro")]),
+            "clip-a untouched"
+        );
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_clip_markers(&project, 2),
+            None,
+            "undo restores clip-c's absent markers"
+        );
+        assert!(stack.redo());
+        assert_eq!(fixture_clip_markers(&project, 2), Some(vec![marker]));
+    }
+
+    #[test]
+    fn clip_markers_snapshot_absent_on_clear() {
+        // Web `clipmarker/set` patches `undefined` when the list is
+        // empty: `Some(vec![])` must normalise to `None` (absent),
+        // never land on the clip as `Some(vec![])`.
+        let project = shared_clip_markers_fixture();
+        let cmd =
+            ClipMarkersSnapshotCommand::with_project(project.clone(), 0, Some(vec![]));
+        assert_eq!(cmd.after, None, "empty replacement stored as absent");
+        assert_eq!(
+            cmd.before,
+            Some(vec![clip_marker("m-existing", 1.25, "Intro")])
+        );
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(cmd));
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            None,
+            "cleared clip has absent markers, not Some([])"
+        );
+
+        assert!(stack.undo());
+        assert_eq!(
+            fixture_clip_markers(&project, 0),
+            Some(vec![clip_marker("m-existing", 1.25, "Intro")]),
+            "undo of the clear restores the prior list"
+        );
+
+        assert!(stack.redo());
+        assert_eq!(fixture_clip_markers(&project, 0), None);
+    }
+
+    #[test]
+    fn clip_markers_snapshot_new_captures_before_from_project_ref() {
+        // The `(&ProjectFile, clip_index, after)` constructor: the
+        // command owns a clone behind its handle, so the source
+        // fixture is untouched and results read back via
+        // `project_handle`.
+        let fixture = clip_markers_fixture_project();
+        let marker = clip_marker("m-c", 3.0, "Marker 1");
+        let mut cmd = ClipMarkersSnapshotCommand::new(
+            &fixture,
+            2,
+            Some(vec![marker.clone()]),
+        );
+        assert_eq!(cmd.before, None, "clip-c has no `markers` key in the fixture");
+        assert_eq!(cmd.label(), "Edit clip markers", "default label");
+        assert!(
+            !cmd.touched_handle().get(),
+            "`touched` stays clear until the first apply"
+        );
+
+        cmd.redo();
+        assert!(
+            cmd.touched_handle().get(),
+            "every apply raises `touched` (subtitle pattern)"
+        );
+        assert_eq!(
+            fixture_clip_markers(cmd.project_handle(), 2),
+            Some(vec![marker.clone()])
+        );
+        cmd.undo();
+        assert_eq!(fixture_clip_markers(cmd.project_handle(), 2), None);
+        assert_eq!(
+            fixture.project.timeline.tracks[1].clips[0].markers,
+            None,
+            "source fixture untouched (command owns its clone)"
+        );
+    }
+
+    #[test]
+    fn clip_markers_snapshot_stale_index_is_noop_not_panic() {
+        let project = shared_clip_markers_fixture();
+        let untouched = project.borrow().clone();
+
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(ClipMarkersSnapshotCommand::with_project(
+            project.clone(),
+            99,
+            Some(vec![clip_marker("m-x", 0.0, "Marker 1")]),
+        )));
+        assert_eq!(
+            *project.borrow(),
+            untouched,
+            "execute with a stale index touches nothing"
+        );
+        assert!(stack.can_undo(), "the no-op entry is still recorded");
+
+        assert!(stack.undo());
+        assert_eq!(*project.borrow(), untouched);
+        assert!(stack.redo());
+        assert_eq!(*project.borrow(), untouched);
     }
 
     // --- CompoundCommand test doubles -------------------------------------

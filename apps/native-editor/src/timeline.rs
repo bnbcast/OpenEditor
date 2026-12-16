@@ -71,6 +71,10 @@
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
 //! [`for_each_keyframe_diamond`],
+//! [`clip_marker_ticks_from_resolved`]/[`clip_marker_paint_color`]
+//! (T3086 clip-marker tick conversion),
+//! [`clip_marker_tick_rects`]/[`for_each_clip_marker_tick`] (T3086
+//! bottom-edge clip-marker ticks),
 //! [`TimelineClip::effective_end`]/[`TimelineClip::speed_badge`])
 //! that are unit-tested without a `Context`.
 //!
@@ -575,6 +579,13 @@
 //!   Times are clip-local seconds (`0.0` = clip start); non-finite or
 //!   out-of-range times paint nothing, and during a trim preview the
 //!   diamonds stretch with the painted rect like the peaks above.
+//! - A clip with a non-empty `clip_markers` (see
+//!   [`TimelineClip::clip_markers`]) also paints a small tick per
+//!   resolved clip/master marker along its bottom edge (T3086, see
+//!   [`clip_marker_tick_rects`]), over the fade wash and gain line
+//!   and under the selection outline. Ticks are fully
+//!   non-interactive (paint only): a click on a tick still
+//!   selects/trims/drags the clip.
 //! - A clip whose `speed_rate` is not `1.0` (see
 //!   [`TimelineClip::with_speed_rate`]) paints a `×2.0`-style badge
 //!   after its label ([`TimelineClip::display_label`]); the rate is
@@ -737,6 +748,46 @@ fn default_clip_gain() -> f32 {
     CLIP_GAIN_DEFAULT
 }
 
+/// One resolved clip/master marker as a bottom-edge tick on a
+/// [`TimelineClip`] (T3086): the mirror-side paint data derived from
+/// one [`crate::markers::ResolvedClipMarker`] by
+/// [`clip_marker_ticks_from_resolved`]. Like
+/// [`TimelineClip::keyframe_secs`], ticks are stored in
+/// **clip-local** seconds so they stretch with the drag/trim preview
+/// rect exactly like the keyframe diamonds (see
+/// [`for_each_clip_marker_tick`]).
+///
+/// Malformed values are *skipped, never clamped*: a negative or
+/// non-finite `offset_sec`, or an offset past the clip's painted
+/// span (`offset_sec > duration_sec` at paint time), paints nothing
+/// — a corrupt marker must not pile onto a clip edge (negative-
+/// endpoint safety). A non-finite or negative `duration_sec` paints
+/// as a point tick. The conversion feed is stricter and drops
+/// non-finite/negative offsets and durations outright (see
+/// [`clip_marker_ticks_from_resolved`]); the paint-side tolerance
+/// covers ticks built by direct field assignment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineClipMarkerTick {
+    /// Clip-local start offset in seconds:
+    /// `resolved.timeline_time - clip.start_time` (kept `f64`, the
+    /// model/resolution time base, until paint scales it across the
+    /// clip rect).
+    pub offset_sec: f64,
+    /// Timeline length of a range marker after clipping/speed
+    /// scaling (`resolved.timeline_duration`); `0.0` = point marker.
+    pub duration_sec: f64,
+    /// Paint colour parsed from the stored marker at feed time
+    /// ([`clip_marker_paint_color`]; unparseable colours fall back
+    /// to [`DEFAULT_MARKER_PAINT_COLOR`]).
+    pub color: Color32,
+    /// Scope flag: `true` for a media-item master marker (painted on
+    /// every instance of the media, stroked black — see
+    /// [`for_each_clip_marker_tick`]'s paint site), `false` for the
+    /// clip instance's own marker (stroked white). Mirrors
+    /// `crate::markers::ClipMarkerScope::is_master`.
+    pub is_master: bool,
+}
+
 /// One clip on the timeline: a coloured block on one track row.
 ///
 /// Times are `f32` seconds (see the module docs for the `f64` transport
@@ -747,6 +798,9 @@ fn default_clip_gain() -> f32 {
 /// [`TimelineClip::with_group_id`], a filmstrip thumbnail with
 /// [`TimelineClip::with_thumb`]); `keyframe_secs` starts empty
 /// (attach keyframe times with [`TimelineClip::with_keyframes`]);
+/// `clip_markers` starts empty (attach resolved marker ticks with
+/// [`TimelineClip::with_clip_markers`]; the app feed re-resolves
+/// them from the model every frame);
 /// `speed_rate` starts at `1.0`
 /// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]);
 /// `fade_in_sec`/`fade_out_sec` start at `0.0` (no fades — attach
@@ -775,6 +829,10 @@ fn default_clip_gain() -> f32 {
 ///   is `None`; a clip *with* a thumb deserializes with `thumb:
 ///   None` (the caller re-attaches a live handle's id when
 ///   painting).
+/// - `clip_markers` is likewise `#[serde(skip)]` (see the field):
+///   ticks are session-derived display state rebuilt from the model
+///   every frame, so a restored clip deserializes with no ticks
+///   until the next feed re-resolves them.
 ///
 /// Caveat: the `f32` fields serialize verbatim, and `serde_json`
 /// writes non-finite floats as `null`, which does not deserialize
@@ -857,6 +915,32 @@ pub struct TimelineClip {
     /// (unsorted, duplicates kept); non-finite or out-of-range
     /// times are stored as-is but paint nothing.
     pub keyframe_secs: Vec<f32>,
+    /// Resolved clip/master marker ticks for this clip (T3086), in
+    /// **clip-local** seconds (see [`TimelineClipMarkerTick`]):
+    /// `offset_sec = resolved.timeline_time - clip.start_time` for
+    /// every marker [`crate::markers::resolve_clip_markers`]
+    /// resolves against the backing model clip — the clip's own
+    /// markers plus the media item's master markers, which paint on
+    /// *every* instance of that media (web parity). Empty (the
+    /// [`TimelineClip::new`] default, attach ticks with
+    /// [`TimelineClip::with_clip_markers`]) paints no ticks; each
+    /// in-span tick paints one bottom-edge tick (plus a range bar
+    /// for range markers) via [`clip_marker_tick_rects`]. Ticks
+    /// built by `::new`-based split/duplicate/freeze pieces start
+    /// empty (offsets are meaningless for a fresh piece) until the
+    /// caller's per-frame feed re-resolves them from the model
+    /// clip; the retained original piece keeps its ticks, whose
+    /// now-out-of-span offsets the paint guard skips.
+    ///
+    /// Serde: `#[serde(skip)]` — omitted from any serialized form
+    /// and restored as the empty default. Unlike `keyframe_secs`
+    /// (plain persistent `f32`s), ticks carry a parsed paint colour
+    /// and are pure session-derived display state, exactly like
+    /// `thumb`: reconstructing them is the feed's job every frame,
+    /// so persisting them would be both pointless and (for the
+    /// colour) lossy in this build.
+    #[serde(skip)]
+    pub clip_markers: Vec<TimelineClipMarkerTick>,
     /// Link-group id for linked selection (T615): clips sharing the
     /// same non-empty `group_id` select together across tracks when
     /// [`TimelineState::linked_selection`] is on (see
@@ -944,6 +1028,7 @@ impl TimelineClip {
             peaks: None,
             thumb: None,
             keyframe_secs: Vec::new(),
+            clip_markers: Vec::new(),
             group_id: None,
             speed_rate: 1.0,
             fade_in_sec: 0.0,
@@ -997,6 +1082,22 @@ impl TimelineClip {
     /// `TimelineClip::new(..).with_keyframe_secs(vec![0.0, 1.5])`.
     pub fn with_keyframe_secs(self, keyframe_secs: Vec<f32>) -> Self {
         self.with_keyframes(keyframe_secs)
+    }
+
+    /// Attach resolved clip-marker ticks (see the `clip_markers`
+    /// field: clip-local offsets) and return the clip, for chaining
+    /// off [`Self::new`] — the seeding shape `app.rs` uses beside
+    /// `with_keyframes` when it mirrors a model clip:
+    /// `TimelineClip::new(..).with_clip_markers(
+    /// clip_marker_ticks_from_resolved(&resolved, clip.start_time))`.
+    /// The signature of [`Self::new`] is unchanged, so existing
+    /// callers keep compiling and simply get `clip_markers: vec![]`
+    /// (no ticks painted). Ticks are stored verbatim — painting
+    /// (see [`clip_marker_tick_rects`]) skips anything non-finite
+    /// or outside `0.0..=duration_sec`.
+    pub fn with_clip_markers(mut self, clip_markers: Vec<TimelineClipMarkerTick>) -> Self {
+        self.clip_markers = clip_markers;
+        self
     }
 
     /// Attach a link-group id (see the `group_id` field) and return the
@@ -7363,6 +7464,163 @@ pub fn keyframe_diamond_points(
     diamonds
 }
 
+/// Convert resolved clip markers into mirror ticks (T3086): one
+/// [`TimelineClipMarkerTick`] per resolved marker, with the
+/// clip-local `offset_sec = timeline_time - clip_start_time`
+/// (web's own `(timelineTime - startTime) * pixelsPerSecond`
+/// formula), the resolved `timeline_duration` kept verbatim, the
+/// paint colour parsed from the stored marker
+/// ([`clip_marker_paint_color`]) and the scope flag from
+/// `scope.is_master()`. Input order is preserved (resolution
+/// already sorts by timeline time, masters first on ties).
+/// Pure; the input is never mutated.
+///
+/// Malformed entries are **skipped, never clamped**: a non-finite
+/// offset or duration (including a non-finite `clip_start_time`),
+/// a negative offset, or a negative duration drops the tick.
+/// Negative-endpoint safety: a marker mapping before the clip
+/// start must vanish rather than pile onto the clip's left edge.
+/// Offsets past the clip's span are *kept* here (this fn knows no
+/// span — a malformed model `duration` can disagree with
+/// `(out - in) / speed`) and skipped at paint time instead (see
+/// [`TimelineClipMarkerTick`]).
+pub fn clip_marker_ticks_from_resolved(
+    resolved: &[crate::markers::ResolvedClipMarker],
+    clip_start_time: f64,
+) -> Vec<TimelineClipMarkerTick> {
+    resolved
+        .iter()
+        .filter_map(|resolved| {
+            let offset_sec = resolved.timeline_time - clip_start_time;
+            if !offset_sec.is_finite()
+                || offset_sec < 0.0
+                || !resolved.timeline_duration.is_finite()
+                || resolved.timeline_duration < 0.0
+            {
+                return None;
+            }
+            Some(TimelineClipMarkerTick {
+                offset_sec,
+                duration_sec: resolved.timeline_duration,
+                color: clip_marker_paint_color(&resolved.marker),
+                is_master: resolved.scope.is_master(),
+            })
+        })
+        .collect()
+}
+
+/// Height of the bottom-edge tick painted for a clip marker, in
+/// points (T3086; the web `ClipMarkerFlags` strip is `h-[10px]`).
+pub const CLIP_MARKER_TICK_H_PX: f32 = 10.0;
+/// Width of the bottom-edge tick painted for a clip marker, in
+/// points (T3086): centred on the marker's x.
+pub const CLIP_MARKER_TICK_W_PX: f32 = 2.0;
+/// Height of the range bar painted for a range clip marker, in
+/// points (T3086; the web range bar is `h-[3px]`), sitting on the
+/// clip rect's bottom edge.
+pub const CLIP_MARKER_RANGE_BAR_H_PX: f32 = 3.0;
+/// Minimum painted width, in points, for a range bar to emit
+/// (T3086): evaluated on the clamped (visible) bar width — the web
+/// `w > 4`px threshold (`ClipMarkerFlags.tsx:31-33`), so a range
+/// too narrow to read paints its tick only.
+pub const CLIP_MARKER_RANGE_BAR_MIN_W_PX: f32 = 4.0;
+
+/// Tick + optional range-bar rects for every tick in `ticks`
+/// painted along the bottom edge of `clip_rect` (T3086): one
+/// [`CLIP_MARKER_TICK_W_PX`]×[`CLIP_MARKER_TICK_H_PX`] tick centred
+/// at `clip_rect.min.x + (tick.offset_sec / duration_sec) *
+/// clip_rect.width()`, spanning `y ∈ [max.y - 10, max.y]` (painted
+/// over the rect's bottom edge, inside it). A range tick also gets
+/// a [`CLIP_MARKER_RANGE_BAR_H_PX`]-tall bar from its centre to
+/// `centre + (tick.duration_sec / duration_sec) * width`, clamped
+/// to `clip_rect.max.x`, emitted only when that clamped painted
+/// width exceeds [`CLIP_MARKER_RANGE_BAR_MIN_W_PX`]. Offsets are
+/// clip-local seconds (`0.0` = clip start, `duration_sec` = clip
+/// end, inclusive on both ends); the denominator is the stored
+/// clip duration (the same value the keyframe-diamond call passes),
+/// so ticks stretch with trim previews like peaks/diamonds. Pure.
+///
+/// Ticks with a non-finite offset or an offset outside
+/// `0.0..=duration_sec` are **skipped, never clamped** — corrupt
+/// clips lose the tick instead of painting at an edge (see
+/// [`TimelineClipMarkerTick`]). A non-finite or negative tick
+/// `duration_sec` reads as a point marker (no bar). A
+/// non-positive/non-finite `duration_sec` or a
+/// degenerate/non-finite `clip_rect` (zero/negative width or
+/// height, inverted, or any non-finite coordinate) invokes `paint`
+/// zero times. Input order is preserved. Zero-allocation core of
+/// [`clip_marker_tick_rects`]; paint calls this directly instead
+/// of materialising the whole vec per frame. Fully non-interactive
+/// by construction (the paint site issues painter calls only).
+pub fn for_each_clip_marker_tick(
+    clip_rect: Rect,
+    duration_sec: f32,
+    ticks: &[TimelineClipMarkerTick],
+    mut paint_tick: impl FnMut(Rect, Option<Rect>, &TimelineClipMarkerTick),
+) {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+    {
+        return;
+    }
+    let span_sec = f64::from(duration_sec);
+    for tick in ticks {
+        let offset_sec = tick.offset_sec;
+        if !offset_sec.is_finite() || offset_sec < 0.0 || offset_sec > span_sec {
+            continue;
+        }
+        let tick_duration_sec = if tick.duration_sec.is_finite() && tick.duration_sec >= 0.0 {
+            tick.duration_sec
+        } else {
+            0.0
+        };
+        let center_x =
+            clip_rect.min.x + ((offset_sec / span_sec) as f32) * clip_rect.width();
+        let tick_rect = Rect::from_min_max(
+            Pos2::new(
+                center_x - CLIP_MARKER_TICK_W_PX / 2.0,
+                clip_rect.max.y - CLIP_MARKER_TICK_H_PX,
+            ),
+            Pos2::new(center_x + CLIP_MARKER_TICK_W_PX / 2.0, clip_rect.max.y),
+        );
+        let range_bar = if tick_duration_sec > 0.0 {
+            let raw_w_px = ((tick_duration_sec / span_sec) as f32) * clip_rect.width();
+            let end_x = (center_x + raw_w_px).min(clip_rect.max.x);
+            if end_x - center_x > CLIP_MARKER_RANGE_BAR_MIN_W_PX {
+                Some(Rect::from_min_max(
+                    Pos2::new(center_x, clip_rect.max.y - CLIP_MARKER_RANGE_BAR_H_PX),
+                    Pos2::new(end_x, clip_rect.max.y),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        paint_tick(tick_rect, range_bar, tick);
+    }
+}
+
+/// Vec-collecting wrapper over [`for_each_clip_marker_tick`] (same
+/// inputs, guards and ordering; bad inputs yield an empty vec).
+pub fn clip_marker_tick_rects(
+    clip_rect: Rect,
+    duration_sec: f32,
+    ticks: &[TimelineClipMarkerTick],
+) -> Vec<(Rect, Option<Rect>)> {
+    let mut rects = Vec::new();
+    for_each_clip_marker_tick(clip_rect, duration_sec, ticks, |tick_rect, range_bar, _tick| {
+        rects.push((tick_rect, range_bar));
+    });
+    rects
+}
+
 /// Hover hit rect for a marker at screen `x` on the ruler: spans the
 /// full ruler height and [`MARKER_HIT_HALF_WIDTH_PX`] to either side
 /// of `x`, so hovering anywhere on the ruler column shows the
@@ -7382,6 +7640,19 @@ pub fn marker_hit_rect(x: f32, ruler_rect: Rect) -> Rect {
 /// [`DEFAULT_MARKER_PAINT_COLOR`] for empty/unparseable values.
 /// Pure.
 pub fn marker_paint_color(marker: &crate::markers::MarkerView) -> Color32 {
+    parse_marker_hex_color(&marker.color).unwrap_or(DEFAULT_MARKER_PAINT_COLOR)
+}
+
+/// Paint colour for a stored model clip/master marker (T3086):
+/// its [`crate::model::Marker::color`] parsed as `#rrggbb` /
+/// `rrggbb` hex exactly like [`marker_paint_color`], falling back
+/// to [`DEFAULT_MARKER_PAINT_COLOR`] (`#3b82f6`, the same hex as
+/// `crate::markers::DEFAULT_MARKER_COLOR`, which
+/// `crate::markers::make_clip_marker` stamps on new markers) for
+/// empty/unparseable values. Sibling of [`marker_paint_color`]
+/// for the `model::Marker` carrier the clip-marker resolution
+/// returns. Pure.
+pub fn clip_marker_paint_color(marker: &crate::model::Marker) -> Color32 {
     parse_marker_hex_color(&marker.color).unwrap_or(DEFAULT_MARKER_PAINT_COLOR)
 }
 
@@ -12863,6 +13134,52 @@ pub fn timeline_ui_readonly(
                         Stroke::new(1.6_f32, Color32::from_white_alpha(230)),
                     );
                 }
+                // Clip-marker ticks (T3086): one bottom-edge tick per
+                // resolved clip/master marker on this clip (see
+                // `clip_marker_tick_rects`), over the fade wash and
+                // gain line above and under the selection outline
+                // below, so the ticks read over the wash while the
+                // outline stays crisp on top. Fractions are against
+                // the clip's own duration like the keyframe diamonds,
+                // so ticks stretch with a trim preview. Range bars
+                // paint at 80% alpha (web `opacity-80`); the tick
+                // stroke mirrors the web flag stroke (white 0.85 for
+                // clip scope, black 0.55 for master). Fully
+                // non-interactive — painter calls only, no
+                // `Sense`/id/tooltip — so a click on a tick still
+                // selects/trims/drags the clip. No selected-clip
+                // emphasis in v1 (web flags carry none; the lightened
+                // selected fill above already marks the selection).
+                for_each_clip_marker_tick(
+                    rect,
+                    clip.duration_sec,
+                    &clip.clip_markers,
+                    |tick_rect, range_bar, tick| {
+                        if let Some(bar_rect) = range_bar {
+                            painter.rect_filled(
+                                bar_rect,
+                                Rounding::ZERO,
+                                Color32::from_rgba_unmultiplied(
+                                    tick.color.r(),
+                                    tick.color.g(),
+                                    tick.color.b(),
+                                    204,
+                                ),
+                            );
+                        }
+                        painter.rect_filled(tick_rect, Rounding::ZERO, tick.color);
+                        let stroke_color = if tick.is_master {
+                            Color32::from_black_alpha(140)
+                        } else {
+                            Color32::from_white_alpha(217)
+                        };
+                        painter.rect_stroke(
+                            tick_rect,
+                            Rounding::ZERO,
+                            Stroke::new(1.0_f32, stroke_color),
+                        );
+                    },
+                );
                 if is_outlined {
                     painter.rect_stroke(
                         rect,
@@ -19355,6 +19672,373 @@ mod tests {
                 keyframe_diamond_points(bad_rect, 4.0, &[1.0], 4.0)
             );
         }
+    }
+
+    // -- clip-marker ticks (T3086) -------------------------------------------
+
+    fn clip_marker_tick(offset_sec: f64, duration_sec: f64) -> TimelineClipMarkerTick {
+        TimelineClipMarkerTick {
+            offset_sec,
+            duration_sec,
+            color: DEFAULT_MARKER_PAINT_COLOR,
+            is_master: false,
+        }
+    }
+
+    fn t3086_model_marker(
+        id: &str,
+        time: f64,
+        duration: Option<f64>,
+        color: &str,
+    ) -> crate::model::Marker {
+        use std::collections::BTreeMap;
+        crate::model::Marker {
+            id: id.to_owned(),
+            time,
+            label: id.to_owned(),
+            color: color.to_owned(),
+            duration,
+            comment: None,
+            kind: None,
+            author: None,
+            status: None,
+            replies: None,
+            created_at: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn clip_marker_tick_rects_map_offsets_across_the_bottom_edge() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        let ticks = clip_marker_tick_rects(
+            rect,
+            4.0,
+            &[
+                clip_marker_tick(0.0, 0.0),
+                clip_marker_tick(1.0, 0.0),
+                clip_marker_tick(2.0, 0.0),
+                clip_marker_tick(4.0, 0.0),
+            ],
+        );
+        assert_eq!(ticks.len(), 4);
+        // Centres scale across the width by offset / duration:
+        // 0s -> x=100, 1s -> 150, 2s -> 200, 4s (inclusive end) -> 300.
+        // Ticks hug the bottom edge: y in [40 - 10, 40], 2px wide.
+        for ((tick_rect, range_bar), expected_x) in
+            ticks.iter().zip([100.0, 150.0, 200.0, 300.0])
+        {
+            assert_eq!(*range_bar, None, "point ticks paint no range bar");
+            approx(tick_rect.center().x, expected_x);
+            approx(tick_rect.min.y, 40.0 - CLIP_MARKER_TICK_H_PX);
+            approx(tick_rect.max.y, 40.0);
+            approx(tick_rect.width(), CLIP_MARKER_TICK_W_PX);
+            approx(tick_rect.height(), CLIP_MARKER_TICK_H_PX);
+        }
+        assert_eq!(CLIP_MARKER_TICK_H_PX, 10.0);
+        assert_eq!(CLIP_MARKER_TICK_W_PX, 2.0);
+        assert_eq!(CLIP_MARKER_RANGE_BAR_H_PX, 3.0);
+        // Input order (and duplicates) are preserved.
+        let unsorted = clip_marker_tick_rects(
+            rect,
+            4.0,
+            &[
+                clip_marker_tick(2.0, 0.0),
+                clip_marker_tick(0.0, 0.0),
+                clip_marker_tick(2.0, 0.0),
+            ],
+        );
+        assert_eq!(unsorted.len(), 3);
+        approx(unsorted[0].0.center().x, 200.0);
+        approx(unsorted[1].0.center().x, 100.0);
+        approx(unsorted[2].0.center().x, 200.0);
+    }
+
+    #[test]
+    fn clip_marker_tick_rects_range_bar_threshold_and_clamping() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        // Range 1s + 1s over a 4s / 200px clip: centre x=150, bar
+        // x in [150, 200], y in [37, 40] (3px on the bottom edge).
+        let range = clip_marker_tick_rects(rect, 4.0, &[clip_marker_tick(1.0, 1.0)]);
+        assert_eq!(range.len(), 1);
+        let bar = range[0].1.expect("wide range paints a bar");
+        approx(bar.min.x, 150.0);
+        approx(bar.max.x, 200.0);
+        approx(bar.min.y, 40.0 - CLIP_MARKER_RANGE_BAR_H_PX);
+        approx(bar.max.y, 40.0);
+        // Point ticks never paint a bar.
+        let point = clip_marker_tick_rects(rect, 4.0, &[clip_marker_tick(1.0, 0.0)]);
+        assert_eq!(point[0].1, None);
+        // The bar emits only when its painted width exceeds 4px:
+        // a 16px-wide rect gives exactly 4px (no bar), 20px gives 5px.
+        let exact = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(116.0, 40.0));
+        assert_eq!(
+            clip_marker_tick_rects(exact, 4.0, &[clip_marker_tick(1.0, 1.0)])[0].1,
+            None,
+            "clamped width == 4px does not exceed the threshold"
+        );
+        let wider = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(120.0, 40.0));
+        let wider_bar = clip_marker_tick_rects(wider, 4.0, &[clip_marker_tick(1.0, 1.0)])[0]
+            .1
+            .expect("5px painted width exceeds the threshold");
+        approx(wider_bar.min.x, 105.0);
+        approx(wider_bar.max.x, 110.0);
+        // A range starting at the inclusive end clamps to zero painted
+        // width: tick only, no degenerate bar.
+        let at_end = clip_marker_tick_rects(rect, 4.0, &[clip_marker_tick(4.0, 1.0)]);
+        assert_eq!(at_end.len(), 1);
+        approx(at_end[0].0.center().x, 300.0);
+        assert_eq!(at_end[0].1, None);
+        // Non-finite / negative tick durations read as point markers.
+        for bad_duration in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let bad = clip_marker_tick_rects(rect, 4.0, &[clip_marker_tick(1.0, bad_duration)]);
+            assert_eq!(bad.len(), 1, "duration {bad_duration} still paints its tick");
+            assert_eq!(bad[0].1, None, "duration {bad_duration} paints no bar");
+            approx(bad[0].0.center().x, 150.0);
+        }
+    }
+
+    #[test]
+    fn clip_marker_tick_rects_skip_outside_span_and_bad_inputs() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        // Only the in-span finite offset paints; offsets outside
+        // `0.0..=duration_sec` are skipped, never clamped to an edge.
+        let ticks = clip_marker_tick_rects(
+            rect,
+            4.0,
+            &[
+                clip_marker_tick(-1.0, 0.0),
+                clip_marker_tick(f64::NAN, 0.0),
+                clip_marker_tick(f64::INFINITY, 0.0),
+                clip_marker_tick(f64::NEG_INFINITY, 0.0),
+                clip_marker_tick(4.1, 0.0),
+                clip_marker_tick(1.0, 0.0),
+            ],
+        );
+        assert_eq!(ticks.len(), 1);
+        approx(ticks[0].0.center().x, 150.0);
+        // No ticks: nothing to paint (a plain `TimelineClip::new`
+        // clip's empty `clip_markers` paints nothing).
+        assert!(clip_marker_tick_rects(rect, 4.0, &[]).is_empty());
+        assert!(clip(0, 0.0, 4.0).clip_markers.is_empty());
+        // Bad clip durations paint nothing.
+        for bad_duration in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                clip_marker_tick_rects(rect, bad_duration, &[clip_marker_tick(1.0, 0.0)])
+                    .is_empty(),
+                "duration {bad_duration}"
+            );
+        }
+        // Degenerate / inverted / non-finite rects paint nothing.
+        let flat = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(200.0, 0.0));
+        let skinny = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(0.0, 30.0));
+        let inverted = Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(100.0, 10.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 10.0), Pos2::new(300.0, 40.0));
+        for bad_rect in [flat, skinny, inverted, nan_rect] {
+            assert!(
+                clip_marker_tick_rects(bad_rect, 4.0, &[clip_marker_tick(1.0, 0.0)]).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn for_each_clip_marker_tick_matches_clip_marker_tick_rects() {
+        let collect = |rect: Rect, duration: f32, ticks: &[TimelineClipMarkerTick]| {
+            let mut rects = Vec::new();
+            for_each_clip_marker_tick(rect, duration, ticks, |tick_rect, range_bar, _tick| {
+                rects.push((tick_rect, range_bar));
+            });
+            rects
+        };
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        // Normal (inclusive endpoints, points + a range) and
+        // unsorted-with-duplicates inputs.
+        let normal = [
+            clip_marker_tick(0.0, 0.0),
+            clip_marker_tick(1.0, 1.0),
+            clip_marker_tick(4.0, 0.0),
+        ];
+        assert_eq!(
+            collect(rect, 4.0, &normal),
+            clip_marker_tick_rects(rect, 4.0, &normal)
+        );
+        let unsorted = [
+            clip_marker_tick(2.0, 0.0),
+            clip_marker_tick(0.0, 0.0),
+            clip_marker_tick(2.0, 0.0),
+        ];
+        assert_eq!(
+            collect(rect, 4.0, &unsorted),
+            clip_marker_tick_rects(rect, 4.0, &unsorted)
+        );
+        // Out-of-span / non-finite offsets are skipped identically.
+        let mixed = [
+            clip_marker_tick(-1.0, 0.0),
+            clip_marker_tick(f64::NAN, 0.0),
+            clip_marker_tick(f64::INFINITY, 0.0),
+            clip_marker_tick(4.1, 0.0),
+            clip_marker_tick(1.0, f64::NAN),
+        ];
+        assert_eq!(
+            collect(rect, 4.0, &mixed),
+            clip_marker_tick_rects(rect, 4.0, &mixed)
+        );
+        assert_eq!(collect(rect, 4.0, &[]), clip_marker_tick_rects(rect, 4.0, &[]));
+        // Bad durations and degenerate rects: zero callbacks.
+        for bad_duration in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                collect(rect, bad_duration, &normal),
+                clip_marker_tick_rects(rect, bad_duration, &normal)
+            );
+            assert!(collect(rect, bad_duration, &normal).is_empty());
+        }
+        let flat = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(200.0, 0.0));
+        let skinny = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(0.0, 30.0));
+        let inverted = Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(100.0, 10.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 10.0), Pos2::new(300.0, 40.0));
+        for bad_rect in [flat, skinny, inverted, nan_rect] {
+            assert_eq!(
+                collect(bad_rect, 4.0, &normal),
+                clip_marker_tick_rects(bad_rect, 4.0, &normal)
+            );
+            assert!(collect(bad_rect, 4.0, &normal).is_empty());
+        }
+    }
+
+    #[test]
+    fn clip_marker_ticks_from_resolved_maps_goldens_and_skips_malformed() {
+        // Offset golden (markers.rs resolve goldens, start=10,
+        // in=20, out=25, speed=1): source 21 -> timeline 11 -> offset 1.
+        let mut c = model_clip("c", 10.0, 5.0, 20.0, 25.0);
+        c.markers = Some(vec![t3086_model_marker("own", 21.0, None, "#ef4444")]);
+        let resolved = crate::markers::resolve_clip_markers(&c, None);
+        let ticks = clip_marker_ticks_from_resolved(&resolved, c.start_time);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].offset_sec, 1.0);
+        assert_eq!(ticks[0].duration_sec, 0.0, "point marker");
+        assert_eq!(ticks[0].color, Color32::from_rgb(239, 68, 68));
+        assert!(!ticks[0].is_master, "clip-scope marker");
+
+        // Range + speed + master golden: speed=2, range 18+6 clipped
+        // to visible 20..24 -> offset 0, duration 2, master scope,
+        // unparseable colour falls back to the default blue.
+        let mut fast = model_clip("c", 10.0, 2.5, 20.0, 25.0);
+        fast.speed = Some(2.0);
+        let media = vec![t3086_model_marker("r", 18.0, Some(6.0), "")];
+        let resolved = crate::markers::resolve_clip_markers(&fast, Some(&media));
+        let ticks = clip_marker_ticks_from_resolved(&resolved, fast.start_time);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].offset_sec, 0.0);
+        assert_eq!(ticks[0].duration_sec, 2.0);
+        assert!(ticks[0].is_master, "master marker paints on every instance");
+        assert_eq!(ticks[0].color, DEFAULT_MARKER_PAINT_COLOR);
+
+        // Reversed-range golden: 21+2 reversed -> timeline 12 ->
+        // offset 2, duration 2, clip scope.
+        let mut rev = model_clip("c", 10.0, 5.0, 20.0, 25.0);
+        rev.reversed = Some(true);
+        rev.markers = Some(vec![t3086_model_marker("r", 21.0, Some(2.0), "#00ff00")]);
+        let resolved = crate::markers::resolve_clip_markers(&rev, None);
+        let ticks = clip_marker_ticks_from_resolved(&resolved, rev.start_time);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].offset_sec, 2.0);
+        assert_eq!(ticks[0].duration_sec, 2.0);
+        assert!(!ticks[0].is_master);
+        assert_eq!(ticks[0].color, Color32::from_rgb(0, 255, 0));
+
+        // Endpoint golden: a marker exactly at the out point resolves
+        // to the timeline end -> offset == clip span, inclusive at paint.
+        let mut edges = model_clip("c", 10.0, 5.0, 20.0, 25.0);
+        edges.markers = Some(vec![t3086_model_marker("at-out", 25.0, None, "#3b82f6")]);
+        let resolved = crate::markers::resolve_clip_markers(&edges, None);
+        let ticks = clip_marker_ticks_from_resolved(&resolved, edges.start_time);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].offset_sec, 5.0, "offset == span is kept");
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        let painted = clip_marker_tick_rects(rect, 5.0, &ticks);
+        assert_eq!(painted.len(), 1, "the inclusive endpoint paints");
+        approx(painted[0].0.center().x, 300.0);
+
+        // Malformed resolved entries are skipped, never clamped: a
+        // negative offset (before the clip start) must not pile onto
+        // the left edge, and non-finite/negative durations drop out.
+        let good = crate::markers::ResolvedClipMarker {
+            marker: t3086_model_marker("ok", 21.0, None, "#ef4444"),
+            scope: crate::markers::ClipMarkerScope::Clip,
+            timeline_time: 11.0,
+            timeline_duration: 0.0,
+            source_time: 21.0,
+        };
+        let bad = |timeline_time: f64, timeline_duration: f64| {
+            crate::markers::ResolvedClipMarker {
+                marker: t3086_model_marker("bad", 21.0, None, ""),
+                scope: crate::markers::ClipMarkerScope::Master,
+                timeline_time,
+                timeline_duration,
+                source_time: 21.0,
+            }
+        };
+        let resolved = vec![
+            bad(f64::NAN, 0.0),
+            bad(9.0, 0.0), // offset -1.0 at start 10
+            bad(12.0, -1.0),
+            bad(12.0, f64::NAN),
+            bad(12.0, f64::INFINITY),
+            good,
+        ];
+        let ticks = clip_marker_ticks_from_resolved(&resolved, 10.0);
+        assert_eq!(ticks.len(), 1, "only the well-formed marker converts");
+        assert_eq!(ticks[0].offset_sec, 1.0);
+        // A non-finite clip start poisons every offset: nothing converts.
+        assert!(clip_marker_ticks_from_resolved(&resolved, f64::NAN).is_empty());
+        assert!(clip_marker_ticks_from_resolved(&[], 10.0).is_empty());
+    }
+
+    #[test]
+    fn clip_marker_paint_color_parses_model_marker_hex_and_falls_back() {
+        assert_eq!(
+            clip_marker_paint_color(&t3086_model_marker("x", 0.0, None, "#ef4444")),
+            Color32::from_rgb(239, 68, 68)
+        );
+        assert_eq!(
+            clip_marker_paint_color(&t3086_model_marker("x", 0.0, None, "00ff00")),
+            Color32::from_rgb(0, 255, 0)
+        );
+        assert_eq!(
+            clip_marker_paint_color(&t3086_model_marker("x", 0.0, None, "  #FF8000  ")),
+            Color32::from_rgb(255, 128, 0)
+        );
+        // The fallback is the markers default (#3b82f6) from both
+        // constants: the paint const and `markers::DEFAULT_MARKER_COLOR`.
+        assert_eq!(DEFAULT_MARKER_PAINT_COLOR, Color32::from_rgb(0x3b, 0x82, 0xf6));
+        assert_eq!(crate::markers::DEFAULT_MARKER_COLOR, "#3b82f6");
+        for bad_color in ["", "red", "#fff", "#gggggg", "#12345", "#1234567", "€€"] {
+            assert_eq!(
+                clip_marker_paint_color(&t3086_model_marker("x", 0.0, None, bad_color)),
+                DEFAULT_MARKER_PAINT_COLOR,
+                "{bad_color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_clip_serde_skips_clip_markers_and_new_defaults_empty() {
+        // Mirrors the `thumb` skip pin: ticks are session-derived
+        // display state, so they never serialize; a restored clip
+        // comes back tick-free until the per-frame feed re-resolves.
+        let with_ticks = clip(0, 0.0, 4.0).with_clip_markers(vec![clip_marker_tick(1.0, 0.5)]);
+        assert_eq!(with_ticks.clip_markers.len(), 1);
+        let json = serde_json::to_string(&with_ticks).expect("serialize clip with ticks");
+        assert!(
+            !json.contains("clip_markers"),
+            "clip_markers must be skipped: {json}"
+        );
+        let restored: TimelineClip =
+            serde_json::from_str(&json).expect("deserialize clip with ticks");
+        assert!(restored.clip_markers.is_empty());
+        let mut expected = with_ticks.clone();
+        expected.clip_markers = Vec::new();
+        assert_eq!(restored, expected);
     }
 
     // -- linked selection (T615) ---------------------------------------------
