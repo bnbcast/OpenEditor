@@ -10068,6 +10068,17 @@ pub struct NativeEditorApp {
     /// stale translation can never land in a later project; cleared
     /// on project rebuild alongside the receiver.
     pending_caption_translation: Option<PendingCaptionTranslation>,
+    /// Whether the captions write-back must preserve hidden
+    /// translated-track cues sitting beyond the panel length
+    /// (T2986): set when a stash-append lands a track the panel does
+    /// not show (`apply_captions_to_model` would otherwise truncate
+    /// it away on the next panel edit); cleared whenever the panel
+    /// is reseeded from the model or replaced wholesale (rebuild,
+    /// subtitles-undo restore, caption-file import, re-transcription
+    /// replace), where truncation is the user's intent. Only cues
+    /// with both `hidden == Some(true)` and a `caption_track_id`
+    /// are preserved; visible source deletions still truncate.
+    preserve_hidden_caption_tail: bool,
     /// Shared-handle mirror of `project.timeline.subtitles` for the
     /// translate undo entry (T2986, the `undo_markers` pattern):
     /// a translate write-back executes one [`SubtitleSnapshotCommand`]
@@ -11538,6 +11549,25 @@ enum MixerMasterMeterSource {
     DecayHeld,
 }
 
+/// Required-slot gate for a template Use dispatch (T2993, T2940):
+/// `Ok(())` only when `crate::templates::validate_template_slots`
+/// accepts the canonical `filled` vector for `spec`, otherwise the
+/// validator's named error. Pure (no app/project state), so both
+/// `templates_window` dispatch branches share it and it is testable
+/// without a render: the previewed branch feeds
+/// `TemplatePreviewState::filled_vector(&customized)`, the gallery
+/// branch feeds `preview_template_filled_vector(spec, &empty, None)`
+/// (media honestly unfilled, so the slideshow blocks on both until
+/// a media form supplies real values). The direct
+/// `apply_template_by_id` / `apply_template_spec` fns are deliberately
+/// not gated — this is the dispatch-level decision only.
+fn template_use_gate(
+    spec: &crate::templates::TemplateSpec,
+    filled: &[bool],
+) -> Result<(), String> {
+    crate::templates::validate_template_slots(spec, filled)
+}
+
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
@@ -11763,6 +11793,7 @@ impl NativeEditorApp {
             captions_translate_rx: None,
             captions_translate_undo_label: None,
             pending_caption_translation: None,
+            preserve_hidden_caption_tail: false,
             undo_subtitles: Rc::new(RefCell::new(Vec::new())),
             undo_subtitles_touched: Rc::new(Cell::new(false)),
             pending_word_segments: None,
@@ -15482,6 +15513,9 @@ impl NativeEditorApp {
         self.captions_panel.cues = cues;
         self.captions_panel.selected = None;
         self.captions_panel.changed = true;
+        // T2986: an import replaces the panel wholesale — the next
+        // write-back truncates, dropping any earlier hidden track.
+        self.preserve_hidden_caption_tail = false;
         self.pending_word_segments = None;
         self.status_line = format!("Imported {count} captions from {}", path.display());
         Ok(())
@@ -23092,6 +23126,20 @@ impl NativeEditorApp {
     /// preview modal renders via `show_template_preview`; its
     /// Use-template click returns the customized spec, applied
     /// through the shared [`Self::apply_template_spec`] path.
+    ///
+    /// Required-slot gate (T2993, T2940): both dispatch branches
+    /// below run [`template_use_gate`] on the canonical filled
+    /// vector before applying — previewed via
+    /// `template_preview.filled_vector(&customized)`, gallery via
+    /// `preview_template_filled_vector(spec, &empty, None)` (media
+    /// honestly unfilled, so the slideshow blocks on both paths
+    /// until a media form exists). A previewed refusal sets
+    /// `Template apply failed: {error}` and reopens the preview
+    /// preserving edits (`open = true` + `prepare_for(&customized)`,
+    /// never `open_for`, which would reset them); a gallery refusal
+    /// sets only the status. An unknown gallery id falls through to
+    /// the unchanged [`Self::apply_template_by_id`] failure path.
+    /// The direct apply fns themselves stay ungated.
     fn templates_window(&mut self, ctx: &egui::Context) {
         if !self.templates_open {
             return;
@@ -23135,9 +23183,32 @@ impl NativeEditorApp {
             });
         self.templates_open = open;
         if let Some(customized) = previewed {
-            self.apply_template_spec(&customized);
+            let filled = self.template_preview.filled_vector(&customized);
+            match template_use_gate(&customized, &filled) {
+                Ok(()) => self.apply_template_spec(&customized),
+                Err(error) => {
+                    self.status_line = format!("Template apply failed: {error}");
+                    self.template_preview.open = true;
+                    self.template_preview.prepare_for(&customized);
+                }
+            }
         } else if let crate::templates::TemplatesAction::UseTemplate(id) = action {
-            self.apply_template_by_id(id);
+            match crate::templates::template_by_id(id) {
+                Some(spec) => {
+                    let filled = crate::templates::preview_template_filled_vector(
+                        spec,
+                        &std::collections::HashMap::new(),
+                        None,
+                    );
+                    match template_use_gate(spec, &filled) {
+                        Ok(()) => self.apply_template_spec(spec),
+                        Err(error) => {
+                            self.status_line = format!("Template apply failed: {error}");
+                        }
+                    }
+                }
+                None => self.apply_template_by_id(id),
+            }
         }
     }
 
@@ -52376,14 +52447,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_captions_translations_replaces_texts_and_writes_back_to_model() {
-        // T2328: the apply helper replaces cue texts positionally
-        // (times + speakers preserved, a blank translation keeps the
-        // original), latches `changed`, clears retained transcription
-        // words, and counts only actually-changed cues in the status
-        // line; the existing `captions_window` write-back then lands
-        // the translated cues in the typed model and dirties, exactly
-        // like the T2250 import path above.
+    fn apply_captions_translations_stages_new_hidden_track_and_writes_back() {
+        // T2328/T2986: the apply helper stages the translated texts
+        // (times + speakers preserved on the source side, a blank
+        // translation falls back to the source text) WITHOUT touching
+        // the panel cues, latches `changed`, keeps retained
+        // transcription words (they still pair with the untouched
+        // source cues), and counts only actually-changed cues in the
+        // status line; the existing `captions_window` write-back then
+        // lands the source cues unchanged AND appends the translated
+        // cues as a new hidden track in the typed model.
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         assert_eq!(
             app.captions_translate_target,
@@ -52412,29 +52485,46 @@ mod tests {
             "Tercero".to_string(),
         ]);
 
+        // Panel (source) cues are untouched.
         assert_eq!(app.captions_panel.cues.len(), 3);
-        assert_eq!(app.captions_panel.cues[0].text, "Hola");
+        assert_eq!(app.captions_panel.cues[0].text, "Hello");
         assert_eq!(app.captions_panel.cues[0].start_sec, 1.0);
         assert_eq!(app.captions_panel.cues[0].end_sec, 2.0);
         assert_eq!(app.captions_panel.cues[0].speaker, Some("Ada".to_string()));
-        assert_eq!(app.captions_panel.cues[1].text, "Second", "blank keeps original");
+        assert_eq!(app.captions_panel.cues[1].text, "Second");
         assert_eq!(app.captions_panel.cues[1].start_sec, 3.0);
         assert_eq!(app.captions_panel.cues[1].end_sec, 4.5);
         assert_eq!(app.captions_panel.cues[1].speaker, None);
-        assert_eq!(app.captions_panel.cues[2].text, "Tercero");
+        assert_eq!(app.captions_panel.cues[2].text, "Third");
         assert_eq!(app.captions_panel.cues[2].speaker, Some("Ben".to_string()));
         assert!(app.captions_panel.changed, "write-back signal latched");
         assert!(
-            app.pending_word_segments.is_none(),
-            "stale transcription words must not attach to translated cues"
+            app.pending_word_segments.is_some(),
+            "source cues are untouched, so retained words still pair with them"
         );
         assert_eq!(
             app.status_line,
-            "Translated 2/3 captions to Spanish (es)"
+            "Translated 2/3 captions to Spanish (es) as a new hidden track"
+        );
+        let pending = app
+            .pending_caption_translation
+            .as_ref()
+            .expect("translated track staged");
+        assert_eq!(pending.target_code, "es");
+        assert_eq!(
+            pending.texts,
+            vec![
+                "Hola".to_string(),
+                "Second".to_string(),
+                "Tercero".to_string()
+            ],
+            "blank translation falls back to the source text in the new track"
         );
 
-        // Existing window write-back applies the translated cues to
-        // the typed model (and consumes the latched signal).
+        // Existing window write-back applies the (unchanged) source
+        // cues to the typed model, attaches the retained words to
+        // them, appends the hidden translated track, and consumes
+        // the latched signals.
         app.captions_open = true;
         let ctx = egui::Context::default();
         let _ = ctx.run(
@@ -52453,21 +52543,50 @@ mod tests {
             "changed consumed by write-back"
         );
         assert!(app.pending_word_segments.is_none());
+        assert!(
+            app.pending_caption_translation.is_none(),
+            "staged translation consumed by write-back"
+        );
         let file = app.project_file.as_ref().expect("typed project");
         let subtitles = &file.project.timeline.subtitles;
-        assert_eq!(subtitles.len(), 3);
-        assert_eq!(subtitles[0].text, "Hola");
+        assert_eq!(subtitles.len(), 6, "3 source + 3 translated");
+        // Source track untouched, words attached by the write-back.
+        assert_eq!(subtitles[0].text, "Hello");
         assert_eq!(subtitles[0].start_time, 1.0);
         assert_eq!(subtitles[0].end_time, 2.0);
+        assert_eq!(subtitles[0].hidden, None);
+        assert_eq!(subtitles[0].language, None);
+        assert_eq!(subtitles[0].caption_track_id, None);
+        assert!(subtitles[0].words.is_some(), "words attach to source cues");
         assert_eq!(subtitles[1].text, "Second");
-        assert_eq!(subtitles[2].text, "Tercero");
+        assert_eq!(subtitles[2].text, "Third");
+        // New hidden translated track.
+        assert_eq!(subtitles[3].text, "Hola");
+        assert_eq!(subtitles[3].start_time, 1.0);
+        assert_eq!(subtitles[3].end_time, 2.0);
+        assert_eq!(subtitles[3].speaker, Some("Ada".to_string()));
+        assert_eq!(subtitles[3].hidden, Some(true));
+        assert_eq!(subtitles[3].language.as_deref(), Some("es"));
+        assert_eq!(subtitles[3].caption_track_id.as_deref(), Some("es"));
+        assert_eq!(subtitles[3].id, "tx-es-0");
+        assert_eq!(subtitles[3].words, None, "translated cues drop source words");
+        assert_eq!(subtitles[4].text, "Second", "blank falls back to source text");
+        assert_eq!(subtitles[4].hidden, Some(true));
+        assert_eq!(subtitles[4].language.as_deref(), Some("es"));
+        assert_eq!(subtitles[4].caption_track_id.as_deref(), Some("es"));
+        assert_eq!(subtitles[5].text, "Tercero");
+        assert_eq!(subtitles[5].speaker, Some("Ben".to_string()));
+        assert_eq!(subtitles[5].hidden, Some(true));
+        assert_eq!(subtitles[5].id, "tx-es-2");
     }
 
     #[test]
     fn apply_captions_translations_blank_keeps_original_and_counts_only_changed() {
-        // T2328: a blank translation keeps the cue's original text
-        // (via `translated_cues_with_fallback`) and does not count as
-        // changed in the status line.
+        // T2328/T2986: a blank translation keeps the cue's source
+        // text in the staged track (via
+        // `translated_cues_with_fallback`) and does not count as
+        // changed in the status line; the panel cues themselves are
+        // never touched by a translate apply.
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         app.captions_panel.cues = vec![
             crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
@@ -52475,11 +52594,23 @@ mod tests {
         ];
         app.apply_captions_translations(&[String::new(), "Dos".to_string()]);
         assert_eq!(app.captions_panel.cues[0].text, "Hello");
-        assert_eq!(app.captions_panel.cues[1].text, "Dos");
+        assert_eq!(
+            app.captions_panel.cues[1].text, "Second",
+            "panel source cues stay untouched"
+        );
         assert!(app.captions_panel.changed);
         assert_eq!(
             app.status_line,
-            "Translated 1/2 captions to Spanish (es)"
+            "Translated 1/2 captions to Spanish (es) as a new hidden track"
+        );
+        let pending = app
+            .pending_caption_translation
+            .as_ref()
+            .expect("translated track staged");
+        assert_eq!(
+            pending.texts,
+            vec!["Hello".to_string(), "Dos".to_string()],
+            "the blank entry carries the source text into the new track"
         );
     }
 
@@ -52611,10 +52742,12 @@ mod tests {
 
     #[test]
     fn apply_captions_translations_missing_and_blank_lines_keep_originals() {
-        // T2630: index pairing with honest fallback — a short
-        // translations slice keeps the originals past its end, and a
+        // T2630/T2986: index pairing with honest fallback — a short
+        // translations slice stages the source texts past its end in
+        // the new track (the panel keeps every original), and a
         // no-op apply (all blank, or no cues at all) latches no undo
-        // label, so the write-back records no fake snapshot step.
+        // label and stages no track, so the write-back records no
+        // fake snapshot step and appends nothing.
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         app.captions_panel.cues = vec![
             crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
@@ -52622,13 +52755,26 @@ mod tests {
             crate::captions::CaptionCueView::new(4.0, 5.0, "Third", None),
         ];
         app.apply_captions_translations(&["Uno".to_string()]);
-        assert_eq!(app.captions_panel.cues[0].text, "Uno");
+        assert_eq!(app.captions_panel.cues[0].text, "Hello", "source cues untouched");
         assert_eq!(app.captions_panel.cues[1].text, "Second", "missing line keeps original");
         assert_eq!(app.captions_panel.cues[2].text, "Third", "missing line keeps original");
-        assert_eq!(app.status_line, "Translated 1/3 captions to Spanish (es)");
+        assert_eq!(
+            app.status_line,
+            "Translated 1/3 captions to Spanish (es) as a new hidden track"
+        );
         assert_eq!(
             app.captions_translate_undo_label.as_deref(),
             Some("Translate captions to Spanish (es)")
+        );
+        let pending = app.pending_caption_translation.as_ref().expect("staged");
+        assert_eq!(
+            pending.texts,
+            vec![
+                "Uno".to_string(),
+                "Second".to_string(),
+                "Third".to_string()
+            ],
+            "missing lines carry the source text into the new track"
         );
 
         let mut app = NativeEditorApp::blank(settings::Settings::default());
@@ -52645,11 +52791,16 @@ mod tests {
             app.captions_translate_undo_label, None,
             "a no-op apply must not latch an undo step"
         );
+        assert_eq!(
+            app.pending_caption_translation, None,
+            "a no-op apply must not stage a duplicate track"
+        );
 
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         app.apply_captions_translations(&[]);
         assert_eq!(app.status_line, "Translated 0/0 captions to Spanish (es)");
         assert_eq!(app.captions_translate_undo_label, None);
+        assert_eq!(app.pending_caption_translation, None);
     }
 
     #[test]
@@ -52667,18 +52818,37 @@ mod tests {
         )];
         app.captions_translate_target = "fr".to_string();
         app.apply_captions_translations(&["Bonjour".to_string()]);
-        assert_eq!(app.status_line, "Translated 1/1 captions to French (fr)");
+        assert_eq!(
+            app.status_line,
+            "Translated 1/1 captions to French (fr) as a new hidden track"
+        );
         assert_eq!(
             app.captions_translate_undo_label.as_deref(),
             Some("Translate captions to French (fr)")
         );
+        assert_eq!(
+            app.pending_caption_translation.as_ref().map(|p| p.target_code.as_str()),
+            Some("fr")
+        );
+        assert_eq!(
+            app.captions_panel.cues[0].text, "Hello",
+            "the second apply still pairs against the untouched source cue"
+        );
 
         app.captions_translate_target = "xx".to_string();
         app.apply_captions_translations(&["Hola".to_string()]);
-        assert_eq!(app.status_line, "Translated 1/1 captions to xx (xx)");
+        assert_eq!(
+            app.status_line,
+            "Translated 1/1 captions to xx (xx) as a new hidden track"
+        );
         assert_eq!(
             app.captions_translate_undo_label.as_deref(),
             Some("Translate captions to xx (xx)")
+        );
+        assert_eq!(
+            app.pending_caption_translation.as_ref().map(|p| p.target_code.as_str()),
+            Some("xx"),
+            "a later apply restages the pending track (last one wins)"
         );
     }
 
@@ -60109,6 +60279,95 @@ mod tests {
         );
         // Mirrors rebuilt: 5 placeholders + 1 caption text mirror.
         assert_eq!(app.timeline_clips.len(), 6);
+    }
+
+    #[test]
+    fn template_use_gate_blocks_slideshow_on_gallery_filled_vector() {
+        // T2993 dispatch gate, gallery construction: empty map +
+        // no media (exactly the `templates_window` UseTemplate
+        // branch's inputs) blocks the slideshow on its first
+        // required photo, while an all-text builtin passes on its
+        // authored defaults. Direct `apply_template_by_id` /
+        // `apply_template_spec` stay ungated (their tests still
+        // apply the slideshow) — only dispatch is blocked, so an
+        // `Err` here is the branch that sets status-only and makes
+        // no project change.
+        let slideshow = crate::templates::template_by_id("builtin-slideshow")
+            .expect("built-in slideshow spec");
+        let filled = crate::templates::preview_template_filled_vector(
+            slideshow,
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert_eq!(
+            template_use_gate(slideshow, &filled),
+            Err(
+                "missing required placeholder 'image-1' (Photo 1) for template \
+                 'builtin-slideshow'"
+                    .to_string()
+            )
+        );
+
+        let lower = crate::templates::template_by_id("builtin-lower-third")
+            .expect("built-in lower-third spec");
+        let filled = crate::templates::preview_template_filled_vector(
+            lower,
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert_eq!(template_use_gate(lower, &filled), Ok(()));
+    }
+
+    #[test]
+    fn template_use_gate_blocks_slideshow_on_previewed_filled_vector() {
+        // T2993 dispatch gate, previewed construction: filled via
+        // `template_preview.filled_vector(&customized)` (exactly the
+        // previewed branch's inputs). The slideshow's edited caption
+        // does not supply its required photos, so it blocks even
+        // though the direct customized apply path succeeds; a valid
+        // customized all-text spec passes, and blanking its required
+        // slot blocks it by name.
+        let slideshow = crate::templates::template_by_id("builtin-slideshow")
+            .expect("built-in slideshow spec");
+        let mut preview = crate::templates::TemplatePreviewState::new();
+        preview.open_for(slideshow);
+        preview
+            .placeholder_values
+            .insert("caption".to_string(), "Custom Caption".to_string());
+        let customized = preview.customized_spec(slideshow);
+        let filled = preview.filled_vector(&customized);
+        assert_eq!(
+            template_use_gate(&customized, &filled),
+            Err(
+                "missing required placeholder 'image-1' (Photo 1) for template \
+                 'builtin-slideshow'"
+                    .to_string()
+            )
+        );
+
+        let lower = crate::templates::template_by_id("builtin-lower-third")
+            .expect("built-in lower-third spec");
+        preview.open_for(lower);
+        preview
+            .placeholder_values
+            .insert("name".to_string(), "Custom Name".to_string());
+        let customized = preview.customized_spec(lower);
+        let filled = preview.filled_vector(&customized);
+        assert_eq!(template_use_gate(&customized, &filled), Ok(()));
+
+        preview
+            .placeholder_values
+            .insert("name".to_string(), "  ".to_string());
+        let customized = preview.customized_spec(lower);
+        let filled = preview.filled_vector(&customized);
+        assert_eq!(
+            template_use_gate(&customized, &filled),
+            Err(
+                "missing required placeholder 'name' (Name) for template \
+                 'builtin-lower-third'"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

@@ -6515,6 +6515,15 @@ impl CaptionsPanelState {
 // Panel rendering
 // ---------------------------------------------------------------------------
 
+/// User-visible hint under the export row's ASS font-size drag (T2994,
+/// from the T2988 precedence note): font size is the panel's only ASS
+/// style control, so any value off the sanitized default ([`ASS_FONT_SIZE`],
+/// 48) makes the panel style explicit and overrides per-cue styles in
+/// [`build_ass_with_style`]; untouched defers to per-cue styles.
+const ASS_FONT_SIZE_HINT: &str = "Font size is the only panel style control; \
+    any value off 48 overrides per-cue styles. \
+    Untouched = per-cue styles burn in.";
+
 /// Render the captions panel: style-preset row, draft + "Add caption at
 /// playhead" row, the find & replace row (find field, match-case /
 /// whole-word checkboxes, `"{m} matches in {k} captions"` count label,
@@ -6535,6 +6544,9 @@ impl CaptionsPanelState {
 /// to the clipboard via `ui.ctx().copy_text`; the row also carries an
 /// ASS font-size drag value over [`CaptionsPanelState::ass_style`], and
 /// "Copy ASS" exports via [`build_ass_with_style`] with that style. A
+/// small weak `ASS_FONT_SIZE_HINT` line under the row spells out that
+/// font size is the panel's only style control and that any value off
+/// 48 overrides per-cue styles (untouched defers to them). A
 /// stateless caption-QC section ([`render_caption_qc_section`]) closes
 /// the panel.
 ///
@@ -6733,10 +6745,12 @@ pub fn render_captions_panel(
     // font-size drag value edits `ass_style.font_size` in place (clamped
     // to the sanitized range, as `build_ass_with_style` also sanitizes),
     // and "Copy ASS" exports with the panel's style. Font-size-only UI
-    // note (T2988): this drag is the panel's only ASS-style control, and
-    // any value off the sanitized default makes the panel style explicit
-    // — it then overrides per-cue styles in `build_ass_with_style`;
-    // untouched (48) defers to each cue's carried style.
+    // note (T2988, shown to the user since T2994 as the small weak
+    // `ASS_FONT_SIZE_HINT` line under this row): this drag is the
+    // panel's only ASS-style control, and any value off the sanitized
+    // default makes the panel style explicit — it then overrides
+    // per-cue styles in `build_ass_with_style`; untouched (48) defers
+    // to each cue's carried style.
     ui.horizontal(|ui| {
         ui.label("Export:");
         if ui.button("Copy SRT").clicked() {
@@ -6753,6 +6767,9 @@ pub fn render_captions_panel(
                 .copy_text(build_ass_with_style(&state.cues, &state.ass_style));
         }
     });
+    // User-visible font-size-only note (T2994): sits under the export
+    // row / font-size drag, in the same small weak style as cue meta.
+    ui.label(egui::RichText::new(ASS_FONT_SIZE_HINT).small().weak());
 
     // Caption QC section (stateless: recomputed from the current cues
     // every frame, lists the first 20 issues).
@@ -7650,6 +7667,13 @@ mod tests {
         // style row, batch checkboxes, selected-cue Split/Merge/Nudge
         // buttons — with no input events must not panic and must not
         // mutate the cues (buttons only fire on real clicks).
+        // Pin the user-visible hint rendered under the export row's
+        // font-size drag (T2994/T2988) so its wording cannot drift.
+        assert_eq!(
+            ASS_FONT_SIZE_HINT,
+            "Font size is the only panel style control; any value off 48 \
+             overrides per-cue styles. Untouched = per-cue styles burn in."
+        );
         let ctx = egui::Context::default();
         let mut state = CaptionsPanelState {
             cues: vec![cue(0.0, 2.0, "hello world"), cue(3.0, 5.0, "next cue")],
