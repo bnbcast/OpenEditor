@@ -9851,6 +9851,219 @@ mod tests {
         assert!(!session.request_resync());
     }
 
+    /// Linked-room fixture for the two-session convergence tests:
+    /// track-1 holds clip-1, track-2 is empty (both unlocked).
+    fn convergence_project() -> crate::model::Project {
+        serde_json::from_value(serde_json::json!({
+            "id": "p-convergence",
+            "name": "Convergence",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {
+                "width": 1920, "height": 1080, "frameRate": 30.0,
+                "sampleRate": 48000, "channels": 2,
+            },
+            "mediaLibrary": {"items": [
+                {"id": "media-1", "name": "a.mp4", "type": "video"},
+            ]},
+            "timeline": {"tracks": [
+                {"id": "track-1", "type": "video", "name": "V1", "clips": [
+                    {"id": "clip-1", "mediaId": "media-1", "trackId": "track-1",
+                     "startTime": 0.0, "duration": 4.0, "inPoint": 0.0, "outPoint": 4.0,
+                     "transform": {
+                         "position": {"x": 0.0, "y": 0.0},
+                         "scale": {"x": 1.0, "y": 1.0},
+                         "rotation": 0.0,
+                         "anchor": {"x": 0.5, "y": 0.5},
+                         "opacity": 1.0,
+                         "fitMode": "contain",
+                     }},
+                ]},
+                {"id": "track-2", "type": "video", "name": "V2", "clips": []},
+            ]},
+        }))
+        .expect("convergence project parses")
+    }
+
+    /// One `clip/move` op taking clip-1 to track-2 at 5.0s.
+    fn clip_move_op(op_id: &str, base_seq: u64) -> WireOp {
+        WireOp {
+            op_id: op_id.to_string(),
+            base_seq,
+            actions: vec![crate::collab_ops::WireAction::new(
+                "clip/move",
+                format!("{op_id}:0"),
+                1_700_000_000_000,
+                serde_json::json!({"clipId": "clip-1", "startTime": 5.0, "trackId": "track-2"}),
+            )],
+            touches: vec![
+                "clip:clip-1".to_string(),
+                "track:track-1".to_string(),
+                "track:track-2".to_string(),
+            ],
+            locks: Vec::new(),
+        }
+    }
+
+    /// `recording_session` for an explicit client id (T2871 two-session
+    /// tests): connected, confirmed base at seq 10.
+    fn recording_session_as(client_id: &str) -> (CollabSession, Arc<Mutex<RecordingState>>) {
+        let (transport, state) = RecordingTransport::new();
+        let mut session = CollabSession::from_transport(transport);
+        session.set_client_id(client_id);
+        session.set_remote_confirmed_seq(Some(10));
+        assert_eq!(session.connect("recording://room"), Ok(()));
+        (session, state)
+    }
+
+    #[test]
+    fn two_session_clip_move_converges_via_hub_relay_and_own_ack_echo() {
+        // T2871 #1: A submits a clip/move through `submit_op`; the
+        // test body acts as the sequencer/hub (the established
+        // `sequenced_fixture` pattern above -- `LoopbackTransport`
+        // drops ops and `RecordingTransport` only captures them),
+        // relays the sequenced op to B, and echoes it back to A.
+        let (mut session_a, state_a) = recording_session_as("c-a");
+        let (mut session_b, state_b) = recording_session_as("c-b");
+        let mut project_a = convergence_project();
+        let mut project_b = convergence_project();
+
+        // A's live doc already carries the move (optimistic local
+        // edit, as in the app); submit it against confirmed seq 10.
+        let op = clip_move_op("c-a:1:move", 10);
+        assert_eq!(crate::collab_ops::apply_wire_op(&mut project_a, &op), 1);
+        assert_eq!(session_a.submit_op(op.clone()), Ok(()));
+        assert_eq!(session_a.pending_op_count(), 1);
+        let sent_a = lock_unpoisoned(&state_a).sent_ops.clone();
+        assert_eq!(sent_a, vec![op.clone()], "submit handed the op to the transport");
+
+        // Hub sequences it (seq 11, stamped with A's client id) and
+        // delivers it to B; B's session passes it through as a
+        // foreign RemoteOp and the app-side applier applies it.
+        let sequenced = sequenced_fixture(&sent_a[0], 11, "c-a");
+        enqueue(&state_b, CollabEvent::RemoteOp(sequenced.clone()));
+        assert_eq!(session_b.pump(), vec![CollabEvent::RemoteOp(sequenced.clone())]);
+        assert_eq!(session_b.pending_op_count(), 0, "B submitted nothing");
+        let outcome = crate::collab_ops::apply_sequenced_op(&mut project_b, &sequenced, Some(10));
+        assert_eq!(outcome.decision, crate::collab_ops::SeqDecision::Apply);
+        assert_eq!(outcome.applied_actions, 1);
+        session_b.set_remote_confirmed_seq(outcome.confirmed_seq);
+
+        // Hub echoes the sequenced op back to A: pump maps it to
+        // OwnAck, splices the pending entry, advances confirmed.
+        enqueue(&state_a, CollabEvent::RemoteOp(sequenced.clone()));
+        assert_eq!(
+            session_a.pump(),
+            vec![CollabEvent::OwnAck {
+                op_id: "c-a:1:move".to_string(),
+                seq: 11,
+                op: sequenced,
+            }]
+        );
+        assert_eq!(session_a.pending_op_count(), 0, "echo spliced A's pending op");
+        assert_eq!(session_a.remote_confirmed_seq(), Some(11));
+        assert_eq!(session_b.remote_confirmed_seq(), Some(11));
+        assert!(!session_a.resync_needed() && !session_b.resync_needed());
+
+        // Convergence: both projections now name the moved clip.
+        let projection_a = crate::collab_ops::projection_from_project(&project_a);
+        let projection_b = crate::collab_ops::projection_from_project(&project_b);
+        assert_eq!(projection_a, projection_b);
+        let moved = projection_b.get("clip-1").expect("clip-1 present on B");
+        assert_eq!((moved.track_id.as_str(), moved.start_time), ("track-2", 5.0));
+    }
+
+    #[test]
+    fn session_reject_frame_splices_pending_without_advancing_confirmed() {
+        // T2871 #2: a server `reject` frame (parsed by
+        // `parse_wire_message`, mapped to `OpRejected` exactly as
+        // the websocket worker does) splices A's pending op without
+        // advancing the confirmed seq.
+        let (mut session, state) = recording_session();
+        let op = clip_move_op("c-me:1:reject", 10);
+        assert_eq!(session.submit_op(op), Ok(()));
+        assert_eq!(session.pending_op_count(), 1);
+
+        let frame = r##"{"type":"reject","opId":"c-me:1:reject","reason":"conflict","detail":"changed same item","conflictSeq":11}"##;
+        let reject_event = match parse_wire_message(frame) {
+            CollabWireEvent::Reject {
+                op_id,
+                reason,
+                detail,
+                conflict_seq,
+                locked_by,
+            } => CollabEvent::OpRejected {
+                op_id,
+                reason,
+                detail,
+                conflict_seq,
+                locked_by,
+            },
+            other => panic!("expected Reject wire event, got {other:?}"),
+        };
+        enqueue(&state, reject_event.clone());
+        assert_eq!(session.pump(), vec![reject_event]);
+        assert_eq!(session.pending_op_count(), 0, "reject spliced the pending entry");
+        assert_eq!(
+            session.remote_confirmed_seq(),
+            Some(10),
+            "reject must NOT advance the confirmed seq (conflictSeq 11 is not a confirm)"
+        );
+        assert!(session.resync_needed());
+    }
+
+    #[test]
+    fn session_disconnect_reconnect_welcome_resends_pending_once_after_rebase() {
+        // T2871 #3: a real `disconnect()` retains the pending op
+        // (unsent, confirmed dropped); after reconnect the welcome
+        // alone does not resend (no confirmed base yet) -- once the
+        // app re-bases (records seq 10) the same opId goes out once.
+        let (mut session, state) = recording_session_as("c-a");
+        let op = clip_move_op("c-a:1:reconnect", 10);
+        assert_eq!(session.submit_op(op.clone()), Ok(()));
+        assert_eq!(lock_unpoisoned(&state).sent_ops.len(), 1);
+
+        session.disconnect();
+        assert_eq!(session.pending_op_count(), 1, "pending survives disconnect");
+        assert!(session.pending_ops()[0].sent_at.is_none(), "disconnect marked it unsent");
+        assert_eq!(session.remote_confirmed_seq(), None, "disconnect drops the confirmed seq");
+
+        assert_eq!(session.connect("recording://room"), Ok(()));
+        assert_eq!(
+            lock_unpoisoned(&state).sent_ops.len(),
+            1,
+            "connect alone cannot flush: no confirmed base yet"
+        );
+        enqueue(
+            &state,
+            CollabEvent::RemoteWelcome {
+                seq: 10,
+                snapshot: None,
+                ops: Vec::new(),
+                role: "editor".to_string(),
+                needs_init: false,
+            },
+        );
+        let welcome_events = session.pump();
+        assert_eq!(welcome_events.len(), 1);
+        assert!(matches!(&welcome_events[0], CollabEvent::RemoteWelcome { .. }));
+        assert_eq!(
+            lock_unpoisoned(&state).sent_ops.len(),
+            1,
+            "welcome without a confirmed seq still does not resend"
+        );
+
+        // App re-bases from the welcome, then the next pump flushes
+        // exactly one resend with the same opId/baseSeq.
+        session.set_remote_confirmed_seq(Some(10));
+        let _ = session.pump();
+        let sent = lock_unpoisoned(&state).sent_ops.clone();
+        assert_eq!(sent.len(), 2, "exactly one resend: {sent:?}");
+        assert_eq!(sent[1], op, "resend is verbatim (same opId/baseSeq, server dedupes)");
+        assert!(session.pending_ops()[0].sent_at.is_some());
+        assert_eq!(session.pending_op_count(), 1, "still pending until acked");
+    }
+
     #[test]
     fn websocket_transport_op_queued_before_welcome_flushes_after_join_and_reject_forwards() {
         let (frames_tx, frames_rx) = std::sync::mpsc::channel::<String>();
