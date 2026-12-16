@@ -99,6 +99,28 @@
 //! timeline domain via [`beat_target_times`] (see the planner docs for
 //! the exact adapted math and deviations).
 //!
+//! Panel Clips scope (T3089, T3054 audit S4 panel-side only): the
+//! Sequence/Clips tabs ([`MarkersPanelScope`], held on
+//! [`MarkersPanelState::scope`]) switch [`render_markers_panel`]
+//! between the sequence list and the flattened clip+master list
+//! ([`render_clip_markers_panel`] / the panel-local rows snapshot in
+//! `MarkersPanelState::clip_rows`). Seek works through the panel's
+//! existing return channel in both scopes; clip-row selection is
+//! key-based ([`ClipMarkerRowKey`], because master rows repeat once
+//! per clip instance). Rename/delete in Clips scope mutate only the
+//! panel-local rows snapshot and record a pending
+//! [`ClipMarkersPanelOutcome`] (`pending_clip_rename` /
+//! `pending_clip_delete`, drained via
+//! [`MarkersPanelState::take_pending_clip_outcome`]) — mirroring the
+//! sequence panel, whose vec is mutated in place and detected by the
+//! app's snapshot-compare write-back. Applying that outcome to the
+//! typed model (`Clip.markers` / `MediaItem.markers`, with undo) is
+//! the app integrator's job and is *not* done here (STOP-report
+//! T3089: seed `clip_rows` per frame from [`flatten_clip_markers`]
+//! in `markers_window`, drain the pending outcome beside
+//! `write_back_markers_if_changed`, and route it through a
+//! `set_clip_markers`-style typed write).
+//!
 //! Clip markers (T3060 S1 pure core; T3054 audit §3.2): the
 //! source↔timeline mapping ([`source_to_timeline_time`] /
 //! [`timeline_to_source_time`] / [`source_time_for_timeline_marker`]),
@@ -2655,8 +2677,162 @@ pub fn detect_beats(samples: &[f32], sample_rate: u32) -> Option<BeatDetectionRe
 // Panel state
 // ---------------------------------------------------------------------------
 
+/// Which tab of the markers panel is showing (T3089; T3054 audit S4,
+/// web `markerScope: "sequence" | "clips"` in
+/// `editor-workspace-store.ts:71-73`). This is the *panel display*
+/// scope and is distinct from [`ClipMarkerScope`], which says where
+/// an individual resolved clip marker came from (the media item's
+/// master list vs the clip instance's own list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkersPanelScope {
+    /// The sequence (`project.timeline.markers`) list — the panel's
+    /// original and default view.
+    #[default]
+    Sequence,
+    /// The flattened clip+master marker list (see
+    /// [`flatten_clip_markers`]), seeded into
+    /// [`MarkersPanelState::clip_rows`] by the caller.
+    Clips,
+}
+
+impl MarkersPanelScope {
+    /// Both tabs, in tab-bar order.
+    pub const ALL: [Self; 2] = [Self::Sequence, Self::Clips];
+
+    /// Whether this is the Clips tab.
+    pub fn is_clips(self) -> bool {
+        self == Self::Clips
+    }
+
+    /// Whether this is the Sequence tab.
+    pub fn is_sequence(self) -> bool {
+        self == Self::Sequence
+    }
+
+    /// Tab-bar label (`"Sequence"` / `"Clips"`, web
+    /// `MarkersPanel.tsx:202-216`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "Sequence",
+            Self::Clips => "Clips",
+        }
+    }
+
+    /// Web store spelling (`"sequence"` / `"clips"`).
+    pub fn web_spelling(self) -> &'static str {
+        match self {
+            Self::Sequence => "sequence",
+            Self::Clips => "clips",
+        }
+    }
+
+    /// Parse a web store spelling; `None` for anything else (case
+    /// matters, matching the web union type).
+    pub fn from_web_spelling(spelling: &str) -> Option<Self> {
+        match spelling {
+            "sequence" => Some(Self::Sequence),
+            "clips" => Some(Self::Clips),
+            _ => None,
+        }
+    }
+}
+
+/// The list a clip marker must be written back to (T3054 audit S2/S4):
+/// a clip-scope row routes to its clip instance, a master-scope row
+/// to its media item (`targetOf` in web `ClipMarkersList.tsx:42-49`).
+/// The panel only ever *produces* these targets (in
+/// [`ClipMarkersPanelOutcome`]); resolving them against the typed
+/// project is the app's write-back job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipMarkerTarget {
+    /// `Clip.markers` of the clip instance with this id.
+    Clip(String),
+    /// `MediaItem.markers` of the media item with this id.
+    Media(String),
+}
+
+impl ClipMarkerTarget {
+    /// The clip or media id, whichever variant this is.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Clip(id) | Self::Media(id) => id.as_str(),
+        }
+    }
+
+    /// Whether this targets a media item's master list.
+    pub fn is_media(self) -> bool {
+        matches!(self, Self::Media(_))
+    }
+}
+
+/// Stable identity of one flattened clip-marker row (T3089): the clip
+/// instance, the scope list the marker came from, and the marker id.
+/// The clip id + scope are load-bearing because the *same* master
+/// marker repeats once per instance (and could in principle share an
+/// id with a clip-own marker on the same instance) — a bare marker id
+/// (or a row index into a per-frame re-derived list) does not
+/// identify a row across frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipMarkerRowKey {
+    /// Clip instance the row was resolved against (`clip.id`).
+    pub clip_id: String,
+    /// Which list the marker came from.
+    pub scope: ClipMarkerScope,
+    /// Stored marker id (`marker.id`).
+    pub marker_id: String,
+}
+
+/// A clip-marker rename requested from the panel (T3089): apply
+/// `label` to the marker `marker_id` in the list `target` points at.
+/// Produced by the Clips-scope label editor; the app applies it to
+/// the typed model (STOP-report T3089 — no model access exists in
+/// this module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipMarkerRename {
+    /// List to rename in (clip instance or media item).
+    pub target: ClipMarkerTarget,
+    /// Stored marker to rename.
+    pub marker_id: String,
+    /// New label (already trimmed by the panel; blank renames are
+    /// rejected panel-side and never produce this).
+    pub label: String,
+}
+
+/// A clip-marker deletion requested from the panel (T3089): remove
+/// the marker `marker_id` from the list `target` points at. For a
+/// master row the target is the media item, so every instance loses
+/// the marker on the next flatten — the panel-local row removal is
+/// only the immediate display mirror of that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipMarkerDelete {
+    /// List to delete from (clip instance or media item).
+    pub target: ClipMarkerTarget,
+    /// Stored marker to remove.
+    pub marker_id: String,
+}
+
+/// What one frame of the Clips-scope panel asked for (T3054 audit
+/// S4 §3.5): a seek the caller applies to the playhead, and at most
+/// one rename and one delete for the caller's typed-model write-back
+/// to apply. `render_clip_markers_panel` returns this directly;
+/// `render_markers_panel` (whose signature returns only the seek)
+/// stashes the rename/delete in the panel state's pending slots for
+/// [`MarkersPanelState::take_pending_clip_outcome`] to drain.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ClipMarkersPanelOutcome {
+    /// Timeline seconds a clicked clip row seeks to (clamped to the
+    /// timeline duration the panel was given).
+    pub seek_timeline_sec: Option<f64>,
+    /// Rename requested by the selected-row label editor, if any.
+    pub rename: Option<ClipMarkerRename>,
+    /// Deletion requested by a row/selected Delete button, if any.
+    pub delete: Option<ClipMarkerDelete>,
+}
+
 /// State for the markers panel prototype: the marker list, the selected
-/// marker index, and the draft label for the add-at-playhead row.
+/// marker index, and the draft label for the add-at-playhead row,
+/// plus (T3089) the Sequence/Clips display scope and the Clips-scope
+/// rows snapshot with its key-based selection.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MarkersPanelState {
     pub markers: Vec<MarkerView>,
@@ -2666,6 +2842,35 @@ pub struct MarkersPanelState {
     /// Draft label for the next added marker; blank falls back to
     /// [`default_label_for_count`]. Cleared after a successful add.
     pub draft_label: String,
+    /// Active panel tab (Sequence by default). Switching tabs keeps
+    /// both selections and both lists intact.
+    pub scope: MarkersPanelScope,
+    /// Panel-local snapshot of the flattened clip+master rows shown
+    /// in Clips scope, in [`flatten_clip_markers`] order (timeline
+    /// time ascending, master markers repeated per instance). This
+    /// is a *display cache*, not persistence: the caller re-derives
+    /// it from the typed model via [`flatten_clip_markers`] and
+    /// seeds it with [`Self::set_clip_rows`] (per frame in the app
+    /// host). Panel rename/delete mutate this snapshot immediately
+    /// as the display mirror of the pending outcome below; the next
+    /// re-seed reflects the typed model again, so edits only stick
+    /// once the app applies the outcome (STOP-report T3089).
+    pub clip_rows: Vec<FlattenedClipMarker>,
+    /// Key of the selected Clips-scope row, if any (see
+    /// [`ClipMarkerRowKey`] for why this is not an index).
+    pub selected_clip_row: Option<ClipMarkerRowKey>,
+    /// Label draft for the selected clip row's editor (seeded from
+    /// the row's label on click; cleared when the selection clears).
+    pub clip_label_draft: String,
+    /// Rename requested in Clips scope this frame, not yet drained
+    /// by the caller (see [`ClipMarkersPanelOutcome`]). Mirrors the
+    /// sequence panel's mutate-in-place mechanics: the sequence
+    /// list itself is the pending change the app snapshot-compares,
+    /// while clip rows are re-derived from the model, so the request
+    /// is recorded explicitly here for the app to apply.
+    pub pending_clip_rename: Option<ClipMarkerRename>,
+    /// Delete requested in Clips scope this frame, not yet drained.
+    pub pending_clip_delete: Option<ClipMarkerDelete>,
 }
 
 impl MarkersPanelState {
@@ -2678,6 +2883,15 @@ impl MarkersPanelState {
             markers: views,
             selected: None,
             draft_label: String::new(),
+            // A freshly seeded panel always opens on the Sequence
+            // tab with no clip rows (the app seeds those per frame
+            // via `set_clip_rows` when a typed project is present).
+            scope: MarkersPanelScope::Sequence,
+            clip_rows: Vec::new(),
+            selected_clip_row: None,
+            clip_label_draft: String::new(),
+            pending_clip_rename: None,
+            pending_clip_delete: None,
         }
     }
 
@@ -2881,6 +3095,167 @@ impl MarkersPanelState {
         };
     }
 
+    /// Switch the panel tab (T3089). Both scopes' selections, drafts
+    /// and lists are preserved across the switch, so tabbing away
+    /// and back is a display-only round trip.
+    pub fn set_scope(&mut self, scope: MarkersPanelScope) {
+        self.scope = scope;
+    }
+
+    /// Whether the Clips tab is showing.
+    pub fn is_clips_scope(&self) -> bool {
+        self.scope.is_clips()
+    }
+
+    /// Replace the Clips-scope rows snapshot (the caller derives it
+    /// per frame from the typed model via [`flatten_clip_markers`];
+    /// see the `clip_rows` field docs). The selected row is preserved
+    /// *by key* when an identical row (same clip instance, scope and
+    /// marker id) is still present, and its label draft is kept as-is
+    /// (an in-progress edit survives a re-seed); otherwise the
+    /// selection and draft are cleared. Pending rename/delete
+    /// requests are *not* cleared — drain them with
+    /// [`Self::take_pending_clip_outcome`] before re-seeding.
+    pub fn set_clip_rows(&mut self, rows: Vec<FlattenedClipMarker>) {
+        self.clip_rows = rows;
+        let still_present = self.selected_clip_row.as_ref().is_some_and(|key| {
+            self.clip_rows
+                .iter()
+                .any(|row| &row.row_key() == key)
+        });
+        if self.selected_clip_row.is_some() && !still_present {
+            self.selected_clip_row = None;
+            self.clip_label_draft.clear();
+        }
+    }
+
+    /// Index of the selected clip row within `clip_rows`, or `None`
+    /// when nothing is selected or the key no longer resolves
+    /// (stale after a re-seed that dropped the row).
+    pub fn selected_clip_row_index(&self) -> Option<usize> {
+        let key = self.selected_clip_row.as_ref()?;
+        self.clip_rows.iter().position(|row| &row.row_key() == key)
+    }
+
+    /// The selected flattened clip row, if the selection resolves.
+    pub fn selected_clip_marker(&self) -> Option<&FlattenedClipMarker> {
+        self.selected_clip_row_index()
+            .and_then(|idx| self.clip_rows.get(idx))
+    }
+
+    /// Click the clip row at `index`: select it by key, seed the
+    /// label draft from its marker, and return its seek target
+    /// clamped to `duration_sec` (see [`clamp_time_sec`]) — the
+    /// Clips-scope mirror of [`Self::click_marker_clamped`]. An
+    /// out-of-bounds `index` clears the clip selection and draft
+    /// and returns `None`, exactly as the sequence click does.
+    pub fn click_clip_row(&mut self, index: usize, duration_sec: f64) -> Option<f64> {
+        match self.clip_rows.get(index) {
+            Some(row) => {
+                let key = row.row_key();
+                let seek = row.seek_target_clamped(duration_sec);
+                self.clip_label_draft = row.resolved.marker.label.clone();
+                self.selected_clip_row = Some(key);
+                Some(seek)
+            }
+            None => {
+                self.selected_clip_row = None;
+                self.clip_label_draft.clear();
+                None
+            }
+        }
+    }
+
+    /// Rename the clip row at `index` to `label` (stored trimmed on
+    /// the panel-local row clone, mirroring [`rename_marker`]) and
+    /// record the pending [`ClipMarkerRename`] for the app to apply
+    /// to the typed model. A blank label or an out-of-bounds `index`
+    /// returns `false` with nothing recorded. The selection is not
+    /// moved (an index-based stale selection cannot occur here: the
+    /// selection is key-based).
+    pub fn rename_clip_row(&mut self, index: usize, label: &str) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(row) = self.clip_rows.get_mut(index) else {
+            return false;
+        };
+        let rename = ClipMarkerRename {
+            target: row.target(),
+            marker_id: row.resolved.marker.id.clone(),
+            label: trimmed.to_string(),
+        };
+        row.resolved.marker.label = trimmed.to_string();
+        self.pending_clip_rename = Some(rename);
+        true
+    }
+
+    /// Rename the selected clip row (see [`Self::rename_clip_row`]).
+    /// A selection whose key no longer resolves is cleared (with its
+    /// draft) and returns `false`, mirroring the sequence rename's
+    /// stale-selection handling.
+    pub fn rename_selected_clip_row(&mut self, label: &str) -> bool {
+        match self.selected_clip_row_index() {
+            Some(index) => self.rename_clip_row(index, label),
+            None => {
+                if self.selected_clip_row.is_some() {
+                    self.selected_clip_row = None;
+                    self.clip_label_draft.clear();
+                }
+                false
+            }
+        }
+    }
+
+    /// Remove the clip row at `index` from the panel-local snapshot
+    /// and record the pending [`ClipMarkerDelete`] (target + marker
+    /// id) for the app to apply to the typed model. Removing the
+    /// selected row clears the selection and draft; removing any
+    /// other row keeps the (key-based) selection on its row. Only
+    /// this instance's *row* is removed locally — for a master row
+    /// the other instances' rows stay until the app applies the
+    /// delete to the media item and the next flatten re-derives
+    /// them away. Out-of-bounds returns `None`, state unchanged.
+    pub fn delete_clip_row(&mut self, index: usize) -> Option<FlattenedClipMarker> {
+        if index >= self.clip_rows.len() {
+            return None;
+        }
+        let removed = self.clip_rows.remove(index);
+        self.pending_clip_delete = Some(ClipMarkerDelete {
+            target: removed.target(),
+            marker_id: removed.resolved.marker.id.clone(),
+        });
+        if self.selected_clip_row.as_ref() == Some(&removed.row_key()) {
+            self.selected_clip_row = None;
+            self.clip_label_draft.clear();
+        }
+        Some(removed)
+    }
+
+    /// Delete the selected clip row (see [`Self::delete_clip_row`]);
+    /// `None` when nothing valid is selected.
+    pub fn delete_selected_clip_row(&mut self) -> Option<FlattenedClipMarker> {
+        let index = self.selected_clip_row_index()?;
+        self.delete_clip_row(index)
+    }
+
+    /// Drain the pending Clips-scope rename/delete recorded since
+    /// the last drain, as a [`ClipMarkersPanelOutcome`] (seek is
+    /// never pending — seeks are returned directly from the render).
+    /// This is the panel-side mirror of the sequence write-back's
+    /// snapshot consumption: the app calls it each frame after
+    /// rendering and applies a present rename/delete to the typed
+    /// model (STOP-report T3089). Draining an empty state returns
+    /// the default outcome.
+    pub fn take_pending_clip_outcome(&mut self) -> ClipMarkersPanelOutcome {
+        ClipMarkersPanelOutcome {
+            seek_timeline_sec: None,
+            rename: self.pending_clip_rename.take(),
+            delete: self.pending_clip_delete.take(),
+        }
+    }
+
     /// Render the panel into `ui`; see [`render_markers_panel`].
     pub fn ui(&mut self, ui: &mut Ui, playhead_sec: f64, duration_sec: f64) -> Option<f64> {
         render_markers_panel(ui, self, playhead_sec, duration_sec)
@@ -2891,17 +3266,41 @@ impl MarkersPanelState {
 // Panel rendering
 // ---------------------------------------------------------------------------
 
-/// Render the markers panel: draft + "Add marker at playhead" row, the
-/// sorted marker list (timecode + label + color; clicking a row selects
-/// it and seeks, each row also has a "Delete" button removing that
-/// marker), and — for the selected marker — a label edit field plus
-/// "Delete marker".
+/// Render the Sequence/Clips tab bar (T3089; T3054 audit S4): two
+/// `selectable_value` tabs in [`MarkersPanelScope::ALL`] order.
+/// Factored out so the app host can render the tabs itself
+/// (audit §3.5 puts them in `markers_window`, above the panel body)
+/// while [`render_markers_panel`] renders them too — a host that
+/// draws its own tabs should keep a single source of truth in
+/// `state.scope` and not render this helper twice.
+pub fn render_markers_panel_scope_tabs(ui: &mut Ui, scope: &mut MarkersPanelScope) {
+    ui.horizontal(|ui| {
+        for tab in MarkersPanelScope::ALL {
+            ui.selectable_value(scope, tab, tab.label());
+        }
+    });
+}
+
+/// Render the markers panel: the Sequence/Clips tabs, then, in
+/// Sequence scope, the draft + "Add marker at playhead" row, the
+/// sorted marker list (timecode + label + color; clicking a row
+/// selects it and seeks, each row also has a "Delete" button
+/// removing that marker), and — for the selected marker — a label
+/// edit field plus "Delete marker". In Clips scope the panel
+/// instead renders the flattened clip+master rows from
+/// `state.clip_rows` (see [`render_clip_markers_panel`]); the
+/// sequence add row, list and editor are hidden, as in web.
 ///
 /// `playhead_sec`/`duration_sec` are the current transport playhead and
 /// timeline duration, used by the add button (clamped via
 /// [`clamp_time_sec`]) and to clamp the seek target returned on a row
 /// click. Returns `Some(time_sec)` when a marker row was clicked this
-/// frame: the seek target the caller should apply to the playhead.
+/// frame (either scope): the seek target the caller should apply to
+/// the playhead. Clips-scope rename/delete cannot ride this return
+/// channel: they mutate the panel-local rows and are recorded in
+/// `state.pending_clip_rename` / `state.pending_clip_delete` for
+/// [`MarkersPanelState::take_pending_clip_outcome`] (STOP-report
+/// T3089 — applying them to the typed model is the app's job).
 pub fn render_markers_panel(
     ui: &mut Ui,
     state: &mut MarkersPanelState,
@@ -2914,6 +3313,25 @@ pub fn render_markers_panel(
     state.sort_markers();
 
     ui.heading("Markers");
+    render_markers_panel_scope_tabs(ui, &mut state.scope);
+
+    // Clips scope (T3089): flattened clip+master rows from the
+    // panel-local snapshot; the sequence body below is skipped
+    // entirely (web hides the sequence chrome in this scope).
+    if state.scope.is_clips() {
+        let ClipMarkersPanelOutcome {
+            seek_timeline_sec,
+            rename,
+            delete,
+        } = render_clip_markers_panel_rows(ui, state, duration_sec);
+        if rename.is_some() {
+            state.pending_clip_rename = rename;
+        }
+        if delete.is_some() {
+            state.pending_clip_delete = delete;
+        }
+        return seek_timeline_sec;
+    }
 
     // Add-at-playhead row.
     ui.horizontal(|ui| {
@@ -2986,6 +3404,187 @@ pub fn render_markers_panel(
     }
 
     seek_target
+}
+
+/// Render the Clips-scope body over the panel-local rows snapshot
+/// (`state.clip_rows`): clicking a row selects it (by key, seeding
+/// the label draft) and yields its clamped seek in the outcome;
+/// per-row Delete and the selected-row editor's Delete button
+/// remove the local row and record the delete; the selected-row
+/// label editor renames the local row. Renames/deletes are also
+/// mirrored into the state's pending slots by
+/// [`render_markers_panel`]'s Clips branch. See
+/// [`render_clip_markers_panel`] for the row-by-row contract.
+fn render_clip_markers_panel_rows(
+    ui: &mut Ui,
+    state: &mut MarkersPanelState,
+    duration_sec: f64,
+) -> ClipMarkersPanelOutcome {
+    let MarkersPanelState {
+        clip_rows,
+        selected_clip_row,
+        clip_label_draft,
+        ..
+    } = state;
+    render_clip_marker_rows_inner(
+        ui,
+        clip_rows,
+        selected_clip_row,
+        clip_label_draft,
+        duration_sec,
+    )
+}
+
+/// Render the Clips-scope clip-marker list over caller-derived
+/// `rows` (T3089; T3054 audit S4 §3.5 — the audit's
+/// `render_clip_markers_panel(ui, &rows, selected_key, edit_draft,
+/// …) -> ClipMarkersPanelOutcome` shape, with the selection key and
+/// edit draft held on `state` per the panel-state pattern):
+///
+/// - rows are shown in slice order (the caller derives them with
+///   [`flatten_clip_markers`], already timeline-sorted with master
+///   markers repeated per instance); each row is
+///   [`clip_marker_row_text`] with a per-row "Delete" button;
+/// - clicking a row selects it by [`ClipMarkerRowKey`], seeds
+///   `state.clip_label_draft` from its label, and returns its
+///   clamped seek in `outcome.seek_timeline_sec`;
+/// - the selected row gets a label `TextEdit` (mirroring the
+///   sequence panel's live editor): a change renames the working
+///   row (trimmed; a blank draft is rejected) and records the
+///   rename in the outcome — the caller applies it to the typed
+///   list `target` points at (STOP-report T3089);
+/// - Delete (per-row or selected-row) records the delete in the
+///   outcome and stops the row iteration for that frame, as in
+///   [`render_markers_panel`].
+///
+/// This slice form never mutates `rows` or the pending slots: it
+/// renders over a working clone and reports everything through the
+/// outcome, so a caller that derives rows each frame (the audit's
+/// intended host pattern) applies the outcome to the model and the
+/// next frame's rows already reflect it. The stored-snapshot form
+/// used inside [`render_markers_panel`] is
+/// `render_clip_markers_panel_rows` above.
+pub fn render_clip_markers_panel(
+    ui: &mut Ui,
+    state: &mut MarkersPanelState,
+    rows: &[FlattenedClipMarker],
+    duration_sec: f64,
+) -> ClipMarkersPanelOutcome {
+    let mut working = rows.to_vec();
+    render_clip_marker_rows_inner(
+        ui,
+        &mut working,
+        &mut state.selected_clip_row,
+        &mut state.clip_label_draft,
+        duration_sec,
+    )
+}
+
+/// Shared Clips-scope body for [`render_clip_markers_panel`] and
+/// [`render_clip_markers_panel_rows`]: renders `rows` (mutating the
+/// working copy on rename/delete), tracks the key-based selection
+/// and label draft, and reports seek/rename/delete as an outcome.
+fn render_clip_marker_rows_inner(
+    ui: &mut Ui,
+    rows: &mut Vec<FlattenedClipMarker>,
+    selected: &mut Option<ClipMarkerRowKey>,
+    clip_label_draft: &mut String,
+    duration_sec: f64,
+) -> ClipMarkersPanelOutcome {
+    let mut outcome = ClipMarkersPanelOutcome::default();
+
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            if rows.is_empty() {
+                ui.label("No clip markers");
+                ui.weak("Clip markers appear here once a clip or its media has markers.");
+                return;
+            }
+            for idx in 0..rows.len() {
+                let (text, is_selected) = {
+                    let row = &rows[idx];
+                    (
+                        clip_marker_row_text(row),
+                        selected.as_ref() == Some(&row.row_key()),
+                    )
+                };
+                let mut row_clicked = false;
+                let mut row_delete = false;
+                ui.horizontal(|ui| {
+                    row_clicked = ui.selectable_label(is_selected, text).clicked();
+                    row_delete = ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete this clip marker")
+                        .clicked();
+                });
+                if row_clicked {
+                    let row = &rows[idx];
+                    *selected = Some(row.row_key());
+                    *clip_label_draft = row.resolved.marker.label.clone();
+                    outcome.seek_timeline_sec =
+                        Some(row.seek_target_clamped(duration_sec));
+                }
+                if row_delete {
+                    // Indices after this row shift; stop iterating
+                    // this frame (as in `render_markers_panel`).
+                    let removed = rows.remove(idx);
+                    if selected.as_ref() == Some(&removed.row_key()) {
+                        *selected = None;
+                        clip_label_draft.clear();
+                    }
+                    outcome.delete = Some(ClipMarkerDelete {
+                        target: removed.target(),
+                        marker_id: removed.resolved.marker.id.clone(),
+                    });
+                    break;
+                }
+            }
+        });
+
+    // Selected-row editor + delete (mirrors the sequence panel).
+    let selected_idx = selected
+        .as_ref()
+        .and_then(|key| rows.iter().position(|row| &row.row_key() == key));
+    match selected_idx {
+        Some(idx) => {
+            ui.label("Selected clip marker");
+            let response = ui.add(egui::TextEdit::singleline(&mut *clip_label_draft));
+            if response.changed() {
+                // Live edit, trimmed on the working row; a blank
+                // draft is rejected (no rename recorded), mirroring
+                // `rename_marker`. The draft itself is left as typed.
+                let trimmed = clip_label_draft.trim().to_string();
+                if !trimmed.is_empty() {
+                    let row = &mut rows[idx];
+                    row.resolved.marker.label = trimmed.clone();
+                    outcome.rename = Some(ClipMarkerRename {
+                        target: row.target(),
+                        marker_id: row.resolved.marker.id.clone(),
+                        label: trimmed,
+                    });
+                }
+            }
+            if ui.button("Delete marker").clicked() {
+                let removed = rows.remove(idx);
+                outcome.delete = Some(ClipMarkerDelete {
+                    target: removed.target(),
+                    marker_id: removed.resolved.marker.id.clone(),
+                });
+                *selected = None;
+                clip_label_draft.clear();
+            }
+        }
+        None => {
+            if selected.is_some() {
+                *selected = None;
+                clip_label_draft.clear();
+            }
+            ui.label("Select a clip marker to edit");
+        }
+    }
+
+    outcome
 }
 
 /// Render the beat-markers section (migration 3.4.12 partial): an
@@ -3346,6 +3945,83 @@ pub fn flatten_clip_markers<'a>(
             .unwrap_or(Ordering::Equal)
     });
     flattened
+}
+
+impl FlattenedClipMarker {
+    /// The list this row's marker must be written back to: master
+    /// rows route to the media item (`MediaItem.markers`, so the edit
+    /// shows on every instance), clip rows to the clip instance
+    /// (`Clip.markers`) — web `targetOf` (`ClipMarkersList.tsx:42-49`).
+    pub fn target(&self) -> ClipMarkerTarget {
+        match self.resolved.scope {
+            ClipMarkerScope::Master => ClipMarkerTarget::Media(self.media_id.clone()),
+            ClipMarkerScope::Clip => ClipMarkerTarget::Clip(self.clip_id.clone()),
+        }
+    }
+
+    /// This row's stable panel identity (see [`ClipMarkerRowKey`]):
+    /// distinguishes the same master marker repeated per instance.
+    pub fn row_key(&self) -> ClipMarkerRowKey {
+        ClipMarkerRowKey {
+            clip_id: self.clip_id.clone(),
+            scope: self.resolved.scope,
+            marker_id: self.resolved.marker.id.clone(),
+        }
+    }
+
+    /// Scope tag shown on the panel row (`"Master"` / `"Clip"`, web
+    /// `ClipMarkersList.tsx:100-106`).
+    pub fn scope_tag(&self) -> &'static str {
+        match self.resolved.scope {
+            ClipMarkerScope::Master => "Master",
+            ClipMarkerScope::Clip => "Clip",
+        }
+    }
+
+    /// Playhead position a click on this row seeks to: the resolved
+    /// timeline time, sanitized (see [`sanitize_sec`]). The resolved
+    /// time already is `sourceToTimelineTime` clamped into the
+    /// clip's visible source range by [`resolve_clip_markers`], which
+    /// is the web `seekToClipMarker` mapping
+    /// (`clip-marker-commands.ts:116-122`). Pure.
+    pub fn seek_target(&self) -> f64 {
+        sanitize_sec(self.resolved.timeline_time)
+    }
+
+    /// Seek target additionally clamped to `duration_sec` (see
+    /// [`clamp_time_sec`]). Pure.
+    pub fn seek_target_clamped(&self, duration_sec: f64) -> f64 {
+        clamp_time_sec(self.resolved.timeline_time, duration_sec)
+    }
+}
+
+/// Display text for one Clips-scope panel row (T3089): timeline
+/// timecode (from `resolved.timeline_time` via
+/// `preview::format_timecode`), label (`<untitled>` when blank,
+/// mirroring the sequence list), the marker colour when non-empty,
+/// then `"{clip_id} · {Master|Clip}"`. The flattened row carries
+/// the clip *id*, not a clip name — [`FlattenedClipMarker`] has no
+/// name field — so the id stands in for the web row's clip name.
+pub fn clip_marker_row_text(row: &FlattenedClipMarker) -> String {
+    let marker = &row.resolved.marker;
+    let text = if marker.label.trim().is_empty() {
+        "<untitled>"
+    } else {
+        marker.label.as_str()
+    };
+    let color_suffix = if marker.color.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", marker.color)
+    };
+    format!(
+        "{}  {}{}  {} · {}",
+        crate::preview::format_timecode(row.resolved.timeline_time),
+        text,
+        color_suffix,
+        row.clip_id,
+        row.scope_tag()
+    )
 }
 
 /// The clip a new clip marker at `playhead` lands on (audit §1.3,
@@ -6462,7 +7138,7 @@ mod tests {
                 flat[1].resolved.timeline_time,
                 flat[1].resolved.scope
             ),
-            ("a", 14.0, ClipMarkerScope::Clip)
+            ("a", 4.0, ClipMarkerScope::Clip)
         );
         assert_eq!(
             (
@@ -6593,5 +7269,362 @@ mod tests {
         // Minted ids are unique per call (the `fresh_id("marker")` style
         // already used for sequence markers in this module).
         assert_ne!(new_clip_marker_id(), new_clip_marker_id());
+    }
+
+    // -----------------------------------------------------------------
+    // Markers panel Clips scope (T3089; T3054 audit S4 panel-side):
+    // scope tab state, flatten-row derivation (master duplicates per
+    // instance), panel-local click/rename/delete outcomes, re-seed
+    // selection stability, and headless render smokes for both
+    // scopes. Typed-model write-back of rename/delete is the app's
+    // job (STOP-report T3089) and is not exercised here.
+    // -----------------------------------------------------------------
+
+    /// Flattened fixture shared by the panel-scope tests: clip `a`
+    /// at timeline 0 with its own marker, clip `b` (same media `m`)
+    /// at timeline 100 at 2x, and one master marker on `m` that
+    /// resolves on both instances. Rows (timeline-sorted):
+    /// `[a/master/shared @2, a/clip/own-a @4, b/master/shared @101]`.
+    fn cm_panel_fixture_rows() -> Vec<FlattenedClipMarker> {
+        let media = vec![cm_marker("shared", 22.0, None)];
+        let mut a = cm_clip("a");
+        a.start_time = 0.0;
+        a.markers = Some(vec![cm_marker("own-a", 24.0, None)]);
+        let mut b = cm_clip("b");
+        b.start_time = 100.0;
+        b.speed = Some(2.0);
+        b.duration = 2.5;
+        let tracks = vec![
+            cm_track("t-a", model::TrackType::Video, vec![a]),
+            cm_track("t-b", model::TrackType::Video, vec![b]),
+        ];
+        flatten_clip_markers(&tracks, |media_id| {
+            if media_id == "m" {
+                Some(media.as_slice())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn markers_panel_scope_tab_state_round_trip_and_spellings() {
+        // Default tab is Sequence everywhere a panel state is born.
+        let mut state = MarkersPanelState::default();
+        assert_eq!(state.scope, MarkersPanelScope::Sequence);
+        assert!(state.scope.is_sequence());
+        assert!(!state.is_clips_scope());
+        assert_eq!(
+            MarkersPanelState::from_model(&[model_marker()]).scope,
+            MarkersPanelScope::Sequence,
+            "from_model opens on Sequence"
+        );
+
+        // Tab order, labels and web spellings (round trip; case matters).
+        assert_eq!(
+            MarkersPanelScope::ALL,
+            [MarkersPanelScope::Sequence, MarkersPanelScope::Clips]
+        );
+        for (scope, label, spelling) in [
+            (MarkersPanelScope::Sequence, "Sequence", "sequence"),
+            (MarkersPanelScope::Clips, "Clips", "clips"),
+        ] {
+            assert_eq!(scope.label(), label);
+            assert_eq!(scope.web_spelling(), spelling);
+            assert_eq!(MarkersPanelScope::from_web_spelling(spelling), Some(scope));
+            assert_eq!(scope.is_clips(), scope == MarkersPanelScope::Clips);
+        }
+        assert_eq!(MarkersPanelScope::from_web_spelling("Sequence"), None);
+        assert_eq!(MarkersPanelScope::from_web_spelling(""), None);
+        assert_eq!(MarkersPanelScope::from_web_spelling("master"), None);
+
+        // Round trip: switching tabs preserves both selections, both
+        // lists and the sequence selection index.
+        state.markers = vec![view(1.0, "seq", "#111111")];
+        state.selected = Some(0);
+        state.set_clip_rows(cm_panel_fixture_rows());
+        assert_eq!(state.click_clip_row(0, 60.0), Some(2.0), "click seeds clip selection");
+        let clip_key = state.selected_clip_row.clone();
+        assert!(clip_key.is_some());
+
+        state.set_scope(MarkersPanelScope::Clips);
+        assert!(state.is_clips_scope());
+        assert_eq!(state.selected, Some(0), "sequence selection survives the switch");
+        assert_eq!(state.markers.len(), 1, "sequence list untouched by Clips scope");
+        assert_eq!(state.clip_rows.len(), 3, "clip rows untouched by the switch");
+        assert_eq!(state.selected_clip_row, clip_key);
+
+        state.set_scope(MarkersPanelScope::Sequence);
+        assert!(state.scope.is_sequence());
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            state.selected_clip_row, clip_key,
+            "clip selection survives switching back"
+        );
+
+        state.set_scope(MarkersPanelScope::Clips);
+        assert_eq!(
+            state.selected_clip_marker().map(|row| row.resolved.marker.id.as_str()),
+            Some("shared")
+        );
+    }
+
+    #[test]
+    fn clip_scope_derivation_flatten_rows_targets_seeks_and_text() {
+        // Scope derivation table: flattened rows incl. the master
+        // marker duplicated once per instance, with routing targets.
+        let rows = cm_panel_fixture_rows();
+        let table: Vec<(&str, ClipMarkerScope, &str, f64, ClipMarkerTarget)> = vec![
+            (
+                "a",
+                ClipMarkerScope::Master,
+                "shared",
+                2.0,
+                ClipMarkerTarget::Media("m".to_string()),
+            ),
+            (
+                "a",
+                ClipMarkerScope::Clip,
+                "own-a",
+                4.0,
+                ClipMarkerTarget::Clip("a".to_string()),
+            ),
+            (
+                "b",
+                ClipMarkerScope::Master,
+                "shared",
+                101.0,
+                ClipMarkerTarget::Media("m".to_string()),
+            ),
+        ];
+        assert_eq!(rows.len(), table.len(), "master repeats per instance plus a's own");
+        for (row, (clip_id, scope, marker_id, timeline_time, target)) in
+            rows.iter().zip(table)
+        {
+            assert_eq!(row.clip_id, clip_id);
+            assert_eq!(row.resolved.scope, scope);
+            assert_eq!(row.resolved.marker.id, marker_id);
+            assert_cm_close(row.resolved.timeline_time, timeline_time);
+            assert_eq!(&row.target(), &target, "master -> Media, clip -> Clip");
+            assert_eq!(row.target().id(), target.id());
+            assert_eq!(row.target().is_media(), scope.is_master());
+            assert_eq!(
+                row.row_key(),
+                ClipMarkerRowKey {
+                    clip_id: clip_id.to_string(),
+                    scope,
+                    marker_id: marker_id.to_string(),
+                }
+            );
+        }
+        // The two `shared` rows are distinct rows (per-instance keys).
+        assert_ne!(rows[0].row_key(), rows[2].row_key());
+        assert_ne!(rows[0].row_key(), rows[1].row_key());
+
+        // Seek targets: resolved timeline time, clamped on request.
+        assert_eq!(rows[0].seek_target(), 2.0);
+        assert_eq!(rows[0].seek_target_clamped(60.0), 2.0);
+        assert_eq!(rows[2].seek_target(), 101.0);
+        assert_eq!(rows[2].seek_target_clamped(50.0), 50.0, "clamped to duration");
+
+        // Row text: timecode + label + colour + "{clip_id} · {tag}".
+        let master_text = clip_marker_row_text(&rows[0]);
+        assert!(master_text.contains("00:02.0"), "{master_text}");
+        assert!(master_text.contains("shared"), "{master_text}");
+        assert!(master_text.contains("a · Master"), "{master_text}");
+        let own_text = clip_marker_row_text(&rows[1]);
+        assert!(own_text.contains("own-a"), "{own_text}");
+        assert!(own_text.contains("a · Clip"), "{own_text}");
+        assert_eq!(rows[0].scope_tag(), "Master");
+        assert_eq!(rows[1].scope_tag(), "Clip");
+
+        // Display-scope filtering: seeding clip rows never touches
+        // the sequence list/selection, and vice versa.
+        let mut state = MarkersPanelState::default();
+        state.markers = vec![view(7.0, "seq-only", "#222222")];
+        state.selected = Some(0);
+        state.set_clip_rows(rows);
+        assert_eq!(state.markers.len(), 1, "sequence scope list is separate");
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.clip_rows.len(), 3, "Clips scope lists the flattened rows");
+    }
+
+    #[test]
+    fn clip_row_click_rename_delete_record_panel_local_outcome() {
+        let mut state = MarkersPanelState::default();
+        state.set_clip_rows(cm_panel_fixture_rows());
+
+        // Out-of-bounds click mirrors the sequence click: clears.
+        assert_eq!(state.click_clip_row(0, 60.0), Some(2.0));
+        assert!(state.selected_clip_row.is_some());
+        assert_eq!(state.click_clip_row(99, 60.0), None);
+        assert_eq!(state.selected_clip_row, None, "OOB click clears clip selection");
+        assert!(state.clip_label_draft.is_empty());
+
+        // Click the `b` master row: clamped seek, key selection, draft.
+        assert_eq!(state.click_clip_row(2, 50.0), Some(50.0), "101 clamped to 50");
+        assert_eq!(
+            state.selected_clip_marker().map(|row| row.clip_id.as_str()),
+            Some("b")
+        );
+        assert_eq!(state.clip_label_draft, "shared", "draft seeded from row label");
+
+        // Blank rename rejected: no local change, nothing recorded.
+        assert!(!state.rename_selected_clip_row("   "));
+        assert_eq!(
+            state.selected_clip_marker().map(|row| row.resolved.marker.label.as_str()),
+            Some("shared")
+        );
+        assert_eq!(state.take_pending_clip_outcome(), ClipMarkersPanelOutcome::default());
+
+        // Valid rename: trimmed locally + pending outcome recorded.
+        assert!(state.rename_selected_clip_row("  Chorus  "));
+        assert_eq!(
+            state.selected_clip_marker().map(|row| row.resolved.marker.label.as_str()),
+            Some("Chorus")
+        );
+        assert_eq!(
+            state.take_pending_clip_outcome(),
+            ClipMarkersPanelOutcome {
+                seek_timeline_sec: None,
+                rename: Some(ClipMarkerRename {
+                    target: ClipMarkerTarget::Media("m".to_string()),
+                    marker_id: "shared".to_string(),
+                    label: "Chorus".to_string(),
+                }),
+                delete: None,
+            }
+        );
+        assert_eq!(
+            state.take_pending_clip_outcome(),
+            ClipMarkersPanelOutcome::default(),
+            "drain consumes the pending slots"
+        );
+
+        // Delete the selected (master) row: local row gone, pending
+        // delete routed to the media item, selection cleared; the
+        // other instance's master row is still shown locally.
+        let removed = state.delete_selected_clip_row().expect("selected row removed");
+        assert_eq!(removed.clip_id, "b");
+        assert_eq!(
+            state.take_pending_clip_outcome().delete,
+            Some(ClipMarkerDelete {
+                target: ClipMarkerTarget::Media("m".to_string()),
+                marker_id: "shared".to_string(),
+            })
+        );
+        assert_eq!(state.selected_clip_row, None);
+        assert!(state.clip_label_draft.is_empty());
+        assert_eq!(state.clip_rows.len(), 2);
+        assert_eq!(
+            state
+                .clip_rows
+                .iter()
+                .filter(|row| row.resolved.marker.id == "shared")
+                .count(),
+            1,
+            "only the deleted instance's row is removed locally"
+        );
+
+        // Delete-by-index on a clip-scope row routes to the clip.
+        let removed = state.delete_clip_row(1).expect("own-a row removed");
+        assert_eq!(removed.resolved.marker.id, "own-a");
+        assert_eq!(
+            state.pending_clip_delete,
+            Some(ClipMarkerDelete {
+                target: ClipMarkerTarget::Clip("a".to_string()),
+                marker_id: "own-a".to_string(),
+            })
+        );
+        assert!(state.delete_clip_row(99).is_none(), "OOB delete is a no-op");
+        assert_eq!(state.clip_rows.len(), 1);
+
+        // Rename-by-index with a blank label records nothing.
+        assert!(!state.rename_clip_row(0, " "));
+        assert_eq!(state.pending_clip_rename, None);
+    }
+
+    #[test]
+    fn clip_rows_reseed_preserves_selection_by_key_then_clears() {
+        let mut state = MarkersPanelState::default();
+        state.set_clip_rows(cm_panel_fixture_rows());
+        assert_eq!(state.click_clip_row(2, 200.0), Some(101.0), "b's master row");
+        state.clip_label_draft = "half-typed".to_string();
+
+        // A fresh flatten (new vec, same rows) keeps the selection
+        // on instance `b` and keeps the in-progress draft.
+        state.set_clip_rows(cm_panel_fixture_rows());
+        assert_eq!(
+            state.selected_clip_marker().map(|row| row.clip_id.as_str()),
+            Some("b"),
+            "selection followed its key across the re-seed"
+        );
+        assert_eq!(state.clip_label_draft, "half-typed");
+
+        // A re-seed without that row clears selection and draft.
+        let without_b = cm_panel_fixture_rows()[..2].to_vec();
+        state.set_clip_rows(without_b);
+        assert_eq!(state.selected_clip_row, None);
+        assert_eq!(state.selected_clip_marker(), None);
+        assert!(state.clip_label_draft.is_empty());
+    }
+
+    #[test]
+    fn render_smoke_both_scopes_headless() {
+        // Headless egui harness (same pattern as
+        // `render_beat_markers_section_smoke_headless_empty_and_sorted`):
+        // both scopes render without panicking; with no pointer input
+        // nothing is clicked/renamed/deleted, the sequence list is
+        // still sorted by the render, and the clip rows are unchanged.
+        let ctx = egui::Context::default();
+
+        // Sequence scope (default): existing behaviour preserved.
+        let mut seq_state = MarkersPanelState {
+            markers: vec![view(10.0, "later", "#111111"), view(2.0, "earlier", "#222222")],
+            ..MarkersPanelState::default()
+        };
+        let mut seq_seek: Option<f64> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seq_seek = render_markers_panel(ui, &mut seq_state, 0.0, 60.0);
+            });
+        });
+        assert_eq!(seq_seek, None, "no clicks in a headless pass");
+        assert_eq!(seq_state.scope, MarkersPanelScope::Sequence);
+        assert_eq!(
+            seq_state.markers.iter().map(|m| m.time_sec).collect::<Vec<_>>(),
+            vec![2.0, 10.0],
+            "render keeps the sequence list sorted"
+        );
+
+        // Clips scope through `render_markers_panel` (stored rows):
+        // sequence chrome hidden, seek channel still live (None here).
+        let mut clips_state = MarkersPanelState::default();
+        clips_state.set_scope(MarkersPanelScope::Clips);
+        clips_state.set_clip_rows(cm_panel_fixture_rows());
+        let mut clips_seek: Option<f64> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clips_seek = render_markers_panel(ui, &mut clips_state, 0.0, 60.0);
+            });
+        });
+        assert_eq!(clips_seek, None, "no clicks in a headless pass");
+        assert_eq!(clips_state.scope, MarkersPanelScope::Clips);
+        assert_eq!(clips_state.clip_rows.len(), 3, "no rows deleted without clicks");
+        assert_eq!(clips_state.selected_clip_row, None);
+        assert_eq!(clips_state.take_pending_clip_outcome(), ClipMarkersPanelOutcome::default());
+
+        // Clips scope via the slice form + empty rows: default outcome.
+        let rows = cm_panel_fixture_rows();
+        let mut slice_state = MarkersPanelState::default();
+        let mut outcome = ClipMarkersPanelOutcome::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = render_clip_markers_panel(ui, &mut slice_state, &rows, 60.0);
+                outcome = render_clip_markers_panel(ui, &mut slice_state, &[], 60.0);
+            });
+        });
+        assert_eq!(outcome, ClipMarkersPanelOutcome::default());
+        assert_eq!(rows.len(), 3, "slice form never mutates the caller's rows");
     }
 }

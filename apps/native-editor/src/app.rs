@@ -299,6 +299,204 @@ impl undo::Undoable for SubtitleSnapshotCommand {
     }
 }
 
+/// Retained handles for one executed
+/// [`undo::ClipMarkersSnapshotCommand`] (T3088): the addressed
+/// clip's id, the command's shared project handle (seeded from the
+/// typed model at add time), and the command's own `touched` flag.
+///
+/// Wire-owner choice: **(a) retained handle**, over (b) an
+/// app-owned shared mirror seeded like `undo_subtitles`
+/// (`sync_undo_subtitles_from_model`). (b)'s single app-owned
+/// touched flag — the load-bearing half of the subtitle precedent —
+/// is unattainable here: `ClipMarkersSnapshotCommand::with_project`
+/// mints its own `touched` cell per command and exposes no
+/// injection point, so a decoy app flag would miss every undo but
+/// the latest add's. (b)'s project half would still need these
+/// retained touched handles, plus a placeholder `ProjectFile` seed
+/// for `blank()` (the type has no `Default`) and a sync-before-add
+/// reseed whose shared flattened index basis goes stale under
+/// structural edits between adds (the caveat on
+/// `ClipMarkersSnapshotCommand` itself) — materially more invasive
+/// for no correctness gain. Retained per-command handles are
+/// seeded fresh from the model at add time (index basis current by
+/// construction) and each undo/redo reads back through its own
+/// command's handle by clip id, so older commands restore
+/// correctly after newer ones.
+struct ClipMarkerUndoMirror {
+    /// Typed clip id the command addressed (copy-back identity;
+    /// never the flattened index, which structural edits can stale).
+    clip_id: String,
+    /// The command's shared project handle: undo/redo mutate the
+    /// addressed clip's `markers` here; the restore hook copies
+    /// that one list back onto the typed model by id.
+    project: Rc<RefCell<model::ProjectFile>>,
+    /// The command's `touched` flag (`touched_handle()`), raised on
+    /// every apply; the add path clears it after `execute` (the
+    /// subtitle write-back pattern) so only a real
+    /// undo/redo/history jump restores through it.
+    touched: Rc<Cell<bool>>,
+}
+
+/// Cloned `markers` of the typed clip with `clip_id`: the outer
+/// `None` means no such clip (identity miss — a restore no-op,
+/// never a panic); the inner `None` is the clip's absent-on-clear
+/// state. Pure read; shared by the add copy-back and the undo
+/// restore so both resolve identity the same way.
+fn typed_clip_markers_by_id(
+    project: &model::ProjectFile,
+    clip_id: &str,
+) -> Option<Option<Vec<model::Marker>>> {
+    project
+        .project
+        .timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| clip.id == clip_id)
+        .map(|clip| clip.markers.clone())
+}
+
+/// Write `markers` (markers-only — no other clip field is touched)
+/// onto the typed clip with `clip_id`. Returns `false` on an
+/// identity miss (the stale-index/removed-clip case: silent no-op,
+/// mirroring the command's own out-of-range rule).
+fn set_typed_clip_markers_by_id(
+    project: &mut model::ProjectFile,
+    clip_id: &str,
+    markers: Option<Vec<model::Marker>>,
+) -> bool {
+    match project
+        .project
+        .timeline
+        .tracks
+        .iter_mut()
+        .flat_map(|track| track.clips.iter_mut())
+        .find(|clip| clip.id == clip_id)
+    {
+        Some(clip) => {
+            clip.markers = markers;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Cloned `markers` of the typed media item with `media_id` (T3090):
+/// the media analogue of [`typed_clip_markers_by_id`] — the master
+/// list a Clips-scope master row routes to (`MediaItem.markers`).
+/// The outer `None` means no such media item (identity miss); the
+/// inner `None` is the item's absent-on-clear state.
+fn typed_media_markers_by_id(
+    project: &model::ProjectFile,
+    media_id: &str,
+) -> Option<Option<Vec<model::Marker>>> {
+    project
+        .project
+        .media_library
+        .items
+        .iter()
+        .find(|item| item.id == media_id)
+        .map(|item| item.markers.clone())
+}
+
+/// Write `markers` (markers-only — no other media field is touched)
+/// onto the typed media item with `media_id` (T3090, the media
+/// analogue of [`set_typed_clip_markers_by_id`]). Returns `false` on
+/// an identity miss (silent no-op).
+fn set_typed_media_markers_by_id(
+    project: &mut model::ProjectFile,
+    media_id: &str,
+    markers: Option<Vec<model::Marker>>,
+) -> bool {
+    match project
+        .project
+        .media_library
+        .items
+        .iter_mut()
+        .find(|item| item.id == media_id)
+    {
+        Some(item) => {
+            item.markers = markers;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Normalise a marker list to the absent-on-clear form (T3090): an
+/// empty list becomes `None`, mirroring `ClipMarkersSnapshotCommand`'s
+/// normalisation for `Clip.markers` (both fields serialise absent
+/// when `None`).
+fn normalize_model_markers(markers: Vec<model::Marker>) -> Option<Vec<model::Marker>> {
+    if markers.is_empty() {
+        None
+    } else {
+        Some(markers)
+    }
+}
+
+/// `before` with the marker `marker_id` renamed to `label` (T3090):
+/// `Some(after)` only when the marker exists and the label actually
+/// changes; only the `label` field differs. Pure.
+fn renamed_model_markers(
+    before: &[model::Marker],
+    marker_id: &str,
+    label: &str,
+) -> Option<Vec<model::Marker>> {
+    let mut after: Vec<model::Marker> = Vec::with_capacity(before.len());
+    let mut changed = false;
+    for marker in before {
+        let mut marker = marker.clone();
+        if marker.id == marker_id && marker.label != label {
+            marker.label = label.to_string();
+            changed = true;
+        }
+        after.push(marker);
+    }
+    if changed {
+        Some(after)
+    } else {
+        None
+    }
+}
+
+/// `before` without the marker `marker_id` (T3090): `Some(after)`
+/// only when the marker was present. Pure.
+fn model_markers_without_id(
+    before: &[model::Marker],
+    marker_id: &str,
+) -> Option<Vec<model::Marker>> {
+    if before.iter().any(|marker| marker.id == marker_id) {
+        Some(
+            before
+                .iter()
+                .filter(|marker| marker.id != marker_id)
+                .cloned()
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether the only difference between two model marker lists is
+/// label text (T3090, the `model::Marker` analogue of
+/// [`marker_change_is_label_only`] for panel `MarkerView`s): same
+/// length, and every position equal once `label` is cleared.
+fn model_marker_change_is_label_only(
+    before: &[model::Marker],
+    after: &[model::Marker],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(b, a)| {
+            let mut b = b.clone();
+            b.label.clear();
+            let mut a = a.clone();
+            a.label.clear();
+            b == a
+        })
+}
+
 /// A caption track id no existing cue uses (web
 /// `uniqueCaptionTrackId`, `caption-translate.ts:68-76`): `wanted`
 /// when free, else `{wanted}-2`, `-3`, … (empty `wanted` falls back
@@ -2184,10 +2382,10 @@ fn extend_edit_for_chord(key: egui::Key, modifiers: egui::Modifiers) -> bool {
 /// `Ctrl/Cmd+Alt+M` clear-marker-at-playhead (web
 /// `tools.clearMarker`) and exact-`Cmd+Alt+Shift`
 /// `Ctrl/Cmd+Alt+Shift+M` clear-all-markers (web
-/// `tools.clearAllMarkers`). Web's `Alt+Shift+M` clip marker
-/// (`tools.addClipMarker`) is DEFERRED — it needs clip-marker
-/// plumbing the native panel does not carry — so it stays
-/// unclassified (and uncatalogued) until that plumbing lands.
+/// `tools.clearAllMarkers`). T3088 adds exact-`Alt+Shift`
+/// `Alt+Shift+M` add-clip-marker-at-playhead (web
+/// `tools.addClipMarker`; the `exact_alt_shift_only` gate keeps it
+/// disjoint from the Cmd-bearing clear-all chord).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -2228,6 +2426,11 @@ enum PlayheadKeyAction {
     /// `Ctrl/Cmd+Alt+Shift+M`: delete every marker (web
     /// `tools.clearAllMarkers`, T3053).
     ClearAllMarkers,
+    /// `Alt+Shift+M`: add a clip marker on the selected/topmost
+    /// clip covering the playhead, at its source time (web
+    /// `tools.addClipMarker`, T3088; exact-Alt+Shift only — any
+    /// command form stays the clear-all chord above).
+    AddClipMarkerAtPlayhead,
     /// `Shift+ArrowUp`: jump to the previous marker and stop (web
     /// `tools.prevMarker`, T2948).
     JumpToPreviousMarker,
@@ -2295,13 +2498,15 @@ const PLAYHEAD_ALT_SHIFT_STEP_FRAMES: f64 = 5.0;
 /// `Ctrl/Cmd+Alt+Shift+M` (web `tools.clearAllMarkers`) only
 /// with Alt+Shift plus a command form. Every other modified `M`
 /// form never classifies: `Shift+M` and `Ctrl/Cmd+M` alone stay
-/// inert (web parity — web binds neither), and `Alt+Shift+M`
-/// (web `tools.addClipMarker`, add clip marker) is DEFERRED
-/// pending clip-marker plumbing the native markers panel does
-/// not carry, so it classifies nowhere and has no catalogue row
-/// either. No native handler binds any of the three T3053
-/// chords in any form, so nothing is shadowed; their poll
-/// letters fire regardless of non-text focus like plain `M`.
+/// inert (web parity — web binds neither). T3088 adds the last
+/// modified-`M` chord: exact-`Alt+Shift` `Alt+Shift+M` (web
+/// `tools.addClipMarker`, add clip marker at the playhead) via
+/// the `exact_alt_shift_only` gate — disjoint from
+/// `Ctrl/Cmd+Alt+Shift+M` because that chord requires a command
+/// form, which `exact_alt_shift_only` rejects. No native handler
+/// binds any of the T3053/T3088 chords in any form, so nothing is
+/// shadowed; their poll letters fire regardless of non-text
+/// focus like plain `M`.
 ///
 /// T2957 adds two more exact-modifier exceptions. `Shift+I`/
 /// `Shift+O` (web `playback.goToIn`/`goToOut`) classify only with
@@ -2406,12 +2611,16 @@ fn playhead_key_action_for(
         }
         egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
         // T3053: exact-Alt `Alt+M` edit, exact-Cmd+Alt clear-at,
-        // exact-Cmd+Alt+Shift clear-all. `Alt+Shift+M` (web
-        // `tools.addClipMarker`) deliberately has no arm: clip
-        // markers are deferred pending clip-marker plumbing.
+        // exact-Cmd+Alt+Shift clear-all. T3088: exact-Alt+Shift
+        // `Alt+Shift+M` add-clip-marker — `exact_alt_shift_only`
+        // rejects every command form, so it can never shadow
+        // clear-all above.
         egui::Key::M if exact_alt_only => Some(PlayheadKeyAction::EditMarkerAtPlayhead),
         egui::Key::M if exact_cmd_alt_only => Some(PlayheadKeyAction::ClearMarkerAtPlayhead),
         egui::Key::M if exact_cmd_alt_shift_only => Some(PlayheadKeyAction::ClearAllMarkers),
+        egui::Key::M if exact_alt_shift_only => {
+            Some(PlayheadKeyAction::AddClipMarkerAtPlayhead)
+        }
         egui::Key::OpenBracket if exact_plain => {
             Some(PlayheadKeyAction::JumpToPreviousEditPoint)
         }
@@ -10322,6 +10531,17 @@ pub struct NativeEditorApp {
     /// right after `execute`, so only a real undo/redo/history jump
     /// through the translate entry restores subtitles.
     undo_subtitles_touched: Rc<Cell<bool>>,
+    /// Retained handles for every executed clip-marker undo entry
+    /// (T3088, wire-owner choice (a) — see [`ClipMarkerUndoMirror`]):
+    /// one per `Alt+Shift+M` add, in execute order, each carrying
+    /// its command's project handle (seeded from the typed model
+    /// at add time) and touched flag. `restore_clip_markers_from_
+    /// undo_mirror` consumes the raised flag(s) at the undo/redo/
+    /// history-jump sites and copies that clip's markers (only)
+    /// back onto the typed model by id. Cleared on project rebuild
+    /// (the undo stack itself is cleared there, so no retained
+    /// handle may restore into the replaced project).
+    undo_clip_markers_mirrors: Vec<ClipMarkerUndoMirror>,
     /// Measured word timings of the last successful transcription
     /// whose generated captions have not been written back yet
     /// (T2179, path (b)): set by `poll_transcribe` alongside the
@@ -12130,6 +12350,7 @@ impl NativeEditorApp {
             preserve_hidden_caption_tail: false,
             undo_subtitles: Rc::new(RefCell::new(Vec::new())),
             undo_subtitles_touched: Rc::new(Cell::new(false)),
+            undo_clip_markers_mirrors: Vec::new(),
             pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
@@ -15589,6 +15810,8 @@ impl NativeEditorApp {
                 self.restore_automation_lanes_from_undo_mirror();
                 // T2986: same subtitles-mirror restore as `do_undo`.
                 self.restore_subtitles_from_undo_mirror();
+                // T3088: same clip-markers-mirror restore as `do_undo`.
+                self.restore_clip_markers_from_undo_mirror();
                 // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
                 for idx in 0..self.timeline_clips.len() {
                     self.sync_and_apply_text_clip_at(idx);
@@ -16745,6 +16968,56 @@ impl NativeEditorApp {
         self.sync_active_sequence_to_store();
     }
 
+    /// Copy retained clip-marker undo mirrors back onto the typed
+    /// model after an undo/redo/history jump went through a
+    /// clip-marker entry (T3088, the
+    /// `restore_subtitles_from_undo_mirror` pattern over retained
+    /// handles — see [`ClipMarkerUndoMirror`] for the wire-owner
+    /// choice): a no-op unless a `ClipMarkersSnapshotCommand`
+    /// raised its mirror's `touched` flag, so clip-only undo/redo
+    /// steps can never clobber clip markers with a stale handle.
+    /// Every raised flag is consumed here (a history jump may have
+    /// applied several marker commands in sequence); each raised
+    /// mirror's addressed clip markers are read from its own
+    /// handle by clip id and written markers-only onto the typed
+    /// clip with the same id — never the whole `ProjectFile`, and
+    /// never by the command's flattened index (structural edits
+    /// may have staled it; an identity miss on either side is a
+    /// silent skip). The active sequence is flushed only when a
+    /// list actually changed. Dirty is the caller's
+    /// (`do_undo`/`do_redo`/history jump already mark dirty).
+    fn restore_clip_markers_from_undo_mirror(&mut self) {
+        let mut raised: Vec<(String, Option<Vec<model::Marker>>)> = Vec::new();
+        for mirror in &self.undo_clip_markers_mirrors {
+            if mirror.touched.take() {
+                let markers = typed_clip_markers_by_id(&mirror.project.borrow(), &mirror.clip_id);
+                if let Some(markers) = markers {
+                    raised.push((mirror.clip_id.clone(), markers));
+                }
+            }
+        }
+        if raised.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let Some(f) = self.project_file.as_mut() else {
+                return;
+            };
+            for (clip_id, markers) in &raised {
+                if typed_clip_markers_by_id(f, clip_id)
+                    .is_some_and(|current| current != *markers)
+                    && set_typed_clip_markers_by_id(f, clip_id, markers.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.sync_active_sequence_to_store();
+        }
+    }
+
     /// Apply a marker-row seek target to the transport (T2625):
     /// `transport.seek` clamps into the known duration (the panel
     /// already clamped to the same duration via
@@ -16831,6 +17104,296 @@ impl NativeEditorApp {
                 "Marker edits cannot be saved: no typed project open".to_string();
         }
         applied
+    }
+
+    /// Seed the Clips-scope panel rows from the typed model (T3090;
+    /// markers.rs `MarkersPanelState::set_clip_rows` docs): per frame
+    /// in `markers_window`, before `render_markers_panel`, derive the
+    /// flattened rows with
+    /// [`crate::markers::flatten_clip_markers`] over the typed tracks,
+    /// resolving each clip's media master list from
+    /// `media_library.items` by id (master markers therefore repeat
+    /// once per clip instance). Mirror-only mode (no typed project)
+    /// leaves the rows empty — there is no typed list to derive them
+    /// from (audit D5). Seeding preserves the key-based selected row
+    /// and its draft inside `set_clip_rows`, never dirties, and does
+    /// not clear pending rename/delete requests (callers drain those
+    /// first / beside the write-back — see
+    /// [`Self::drain_pending_clip_marker_outcome`]).
+    fn seed_markers_clip_rows(&mut self) {
+        let rows = match self.project_file.as_ref() {
+            Some(f) => {
+                let tracks = &f.project.timeline.tracks;
+                let items = &f.project.media_library.items;
+                crate::markers::flatten_clip_markers(tracks, |media_id| {
+                    items
+                        .iter()
+                        .find(|item| item.id == media_id)
+                        .and_then(|item| item.markers.as_deref())
+                })
+            }
+            None => Vec::new(),
+        };
+        self.markers_panel.set_clip_rows(rows);
+    }
+
+    /// Drain the Clips-scope rename/delete recorded by the panel
+    /// during the render above (T3090; beside
+    /// [`Self::write_back_markers_if_changed`] in `markers_window`):
+    /// takes the pending
+    /// [`crate::markers::ClipMarkersPanelOutcome`] (seek is never
+    /// pending — row clicks return it directly from the render and
+    /// `markers_window` already applied it) and applies a present
+    /// rename, then a present delete, to the typed model. Each
+    /// re-reads the current typed list, so a same-frame rename+delete
+    /// pair applies sequentially. Returns `true` iff anything was
+    /// applied to a typed project (and dirtied). Factored out of
+    /// `markers_window` so headless tests drive it without egui (the
+    /// `write_back_markers_if_changed` precedent). A no-op with no
+    /// typed project (mirror-only: the outcome is still drained so
+    /// it cannot replay against a later project) or on an identity
+    /// miss / blank label / unchanged label.
+    fn drain_pending_clip_marker_outcome(&mut self) -> bool {
+        let outcome = self.markers_panel.take_pending_clip_outcome();
+        let mut applied = false;
+        if let Some(rename) = outcome.rename {
+            if self.apply_pending_clip_marker_rename(&rename) {
+                applied = true;
+            }
+        }
+        if let Some(delete) = outcome.delete {
+            if self.apply_pending_clip_marker_delete(&delete) {
+                applied = true;
+            }
+        }
+        applied
+    }
+
+    /// Apply one panel clip-marker rename (T3090): the after-list is
+    /// derived from the current typed list the rename's target points
+    /// at (clip instance or media item) by marker id.
+    fn apply_pending_clip_marker_rename(
+        &mut self,
+        rename: &crate::markers::ClipMarkerRename,
+    ) -> bool {
+        let label = rename.label.trim();
+        if label.is_empty() {
+            return false;
+        }
+        match &rename.target {
+            crate::markers::ClipMarkerTarget::Clip(clip_id) => {
+                let after = {
+                    let Some(f) = self.project_file.as_ref() else {
+                        return false;
+                    };
+                    let Some(before) = typed_clip_markers_by_id(f, clip_id) else {
+                        return false;
+                    };
+                    renamed_model_markers(&before.unwrap_or_default(), &rename.marker_id, label)
+                };
+                match after {
+                    Some(after) => {
+                        self.apply_clip_marker_list_change(clip_id, after, "Rename clip marker")
+                    }
+                    None => false,
+                }
+            }
+            crate::markers::ClipMarkerTarget::Media(media_id) => {
+                let after = {
+                    let Some(f) = self.project_file.as_ref() else {
+                        return false;
+                    };
+                    let Some(before) = typed_media_markers_by_id(f, media_id) else {
+                        return false;
+                    };
+                    renamed_model_markers(&before.unwrap_or_default(), &rename.marker_id, label)
+                };
+                match after {
+                    Some(after) => self.apply_media_marker_list_change(media_id, after),
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Apply one panel clip-marker deletion (T3090): see
+    /// [`Self::apply_pending_clip_marker_rename`] for the routing.
+    fn apply_pending_clip_marker_delete(
+        &mut self,
+        delete: &crate::markers::ClipMarkerDelete,
+    ) -> bool {
+        match &delete.target {
+            crate::markers::ClipMarkerTarget::Clip(clip_id) => {
+                let after = {
+                    let Some(f) = self.project_file.as_ref() else {
+                        return false;
+                    };
+                    let Some(before) = typed_clip_markers_by_id(f, clip_id) else {
+                        return false;
+                    };
+                    model_markers_without_id(&before.unwrap_or_default(), &delete.marker_id)
+                };
+                match after {
+                    Some(after) => {
+                        self.apply_clip_marker_list_change(clip_id, after, "Delete clip marker")
+                    }
+                    None => false,
+                }
+            }
+            crate::markers::ClipMarkerTarget::Media(media_id) => {
+                let after = {
+                    let Some(f) = self.project_file.as_ref() else {
+                        return false;
+                    };
+                    let Some(before) = typed_media_markers_by_id(f, media_id) else {
+                        return false;
+                    };
+                    model_markers_without_id(&before.unwrap_or_default(), &delete.marker_id)
+                };
+                match after {
+                    Some(after) => self.apply_media_marker_list_change(media_id, after),
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Write `after` onto the typed clip `clip_id`, markers-only,
+    /// with the add-op's undo pattern (T3090, mirroring
+    /// `add_clip_marker_at_playhead_from_key`): one
+    /// [`undo::ClipMarkersSnapshotCommand::with_project`] over a
+    /// handle seeded fresh from the typed model, its `touched` flag
+    /// cleared after `execute` and the handle+flag+clip-id triple
+    /// retained in `undo_clip_markers_mirrors`, then the markers-only
+    /// copy-back by id, active-sequence flush, dirty. The one
+    /// exception is a label-only change (a rename — see
+    /// [`model_marker_change_is_label_only`]): like the sequence
+    /// panel's per-keystroke label edit using
+    /// `marker_change_is_label_only` in `write_back_markers_if_changed`
+    /// (the Clips editor is the same live `TextEdit`), it writes back
+    /// without an undo entry. Returns `false` on a typed-project /
+    /// clip identity miss or when `after` equals the current list.
+    fn apply_clip_marker_list_change(
+        &mut self,
+        clip_id: &str,
+        after: Vec<model::Marker>,
+        label: &str,
+    ) -> bool {
+        let (before, clip_index) = {
+            let Some(f) = self.project_file.as_ref() else {
+                return false;
+            };
+            let Some(before) = typed_clip_markers_by_id(f, clip_id) else {
+                return false;
+            };
+            let clip_index = f
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .position(|clip| clip.id == clip_id);
+            (before.unwrap_or_default(), clip_index)
+        };
+        if before == after {
+            return false;
+        }
+        let after_opt = normalize_model_markers(after.clone());
+        if model_marker_change_is_label_only(&before, &after) {
+            let applied = match self.project_file.as_mut() {
+                Some(f) => set_typed_clip_markers_by_id(f, clip_id, after_opt),
+                None => false,
+            };
+            if !applied {
+                return false;
+            }
+        } else {
+            let (Some(clip_index), Some(seed_project)) =
+                (clip_index, self.project_file.clone())
+            else {
+                return false;
+            };
+            let project_handle = Rc::new(RefCell::new(seed_project));
+            let cmd = undo::ClipMarkersSnapshotCommand::with_project(
+                project_handle.clone(),
+                clip_index,
+                after_opt,
+            )
+            .with_label(label.to_string());
+            let touched = cmd.touched_handle().clone();
+            self.undo_stack.execute(Box::new(cmd));
+            touched.set(false);
+            self.undo_clip_markers_mirrors.push(ClipMarkerUndoMirror {
+                clip_id: clip_id.to_string(),
+                project: project_handle.clone(),
+                touched,
+            });
+            let applied_markers =
+                typed_clip_markers_by_id(&project_handle.borrow(), clip_id);
+            let mut applied = false;
+            if let (Some(markers), Some(f)) = (applied_markers, self.project_file.as_mut()) {
+                applied = set_typed_clip_markers_by_id(f, clip_id, markers);
+            }
+            if !applied {
+                return false;
+            }
+        }
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        true
+    }
+
+    /// Write `after` onto the typed media item `media_id`,
+    /// markers-only (T3090 master scope): typed write by id
+    /// ([`set_typed_media_markers_by_id`]), active-sequence flush,
+    /// dirty — hereafter the next per-frame seed shows the edit on
+    /// every instance of the media.
+    ///
+    /// STOP-report (master undo gap, T3090): this path records **no
+    /// undo entry**, deliberately. [`undo::ClipMarkersSnapshotCommand`]
+    /// (undo.rs, T3081) addresses a *clip* only — a flattened
+    /// typed-timeline `clip_index` resolved via `typed_clip_at_mut`,
+    /// writing that clip's `markers` — so a master-list edit cannot
+    /// ride it, and no media-marker snapshot command exists. This
+    /// slice is confined to `app.rs`, so the gap is pinned rather
+    /// than papered over with a decoy clip command: master
+    /// rename/delete apply to the typed model and dirty, but
+    /// undo/redo will not resurrect them until a media analogue of
+    /// `ClipMarkersSnapshotCommand` lands in undo.rs with a
+    /// generalized app mirror (by media id). (A master *rename* is
+    /// label-only and would skip undo even then, per the
+    /// `marker_change_is_label_only` precedent; the gap bites
+    /// deletes.) Returns `false` on a typed-project / media identity
+    /// miss or when `after` equals the current list.
+    fn apply_media_marker_list_change(
+        &mut self,
+        media_id: &str,
+        after: Vec<model::Marker>,
+    ) -> bool {
+        let before = {
+            let Some(f) = self.project_file.as_ref() else {
+                return false;
+            };
+            match typed_media_markers_by_id(f, media_id) {
+                Some(before) => before.unwrap_or_default(),
+                None => return false,
+            }
+        };
+        if before == after {
+            return false;
+        }
+        let applied = match self.project_file.as_mut() {
+            Some(f) => {
+                set_typed_media_markers_by_id(f, media_id, normalize_model_markers(after))
+            }
+            None => false,
+        };
+        if !applied {
+            return false;
+        }
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        true
     }
 
     /// Apply the beat-synced timings previewed in the markers window
@@ -17285,6 +17848,16 @@ impl NativeEditorApp {
     /// `Ok` snapshot) latches a flag the post-render tail consumes
     /// via `apply_beat_sync` (stale-key guard, typed+mirror write,
     /// one undo snapshot), so nothing writes mid-render.
+    ///
+    /// T3090 (Clips scope threading): per frame, before the panel
+    /// renders, `seed_markers_clip_rows` derives the flattened
+    /// clip+master rows from the typed model (mirror-only leaves
+    /// them empty); after the render, beside
+    /// `write_back_markers_if_changed`,
+    /// `drain_pending_clip_marker_outcome` applies any panel
+    /// rename/delete to the typed clip/media list. The sequence
+    /// colour row below is suppressed while the Clips tab is
+    /// showing (sequence chrome, like the panel body itself).
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -17306,6 +17879,12 @@ impl NativeEditorApp {
         // `beat_detect_requested` pattern).
         let mut beat_sync_apply_requested = false;
         let beat_in_flight = self.beat_detection_rx.is_some();
+        // T3090 (1): seed the Clips-scope rows from the typed model
+        // per frame, before `render_markers_panel` reads them
+        // (mirror-only: rows stay empty). `set_clip_rows`
+        // deliberately does not clear the pending rename/delete
+        // slots, which the drain after the render below consumes.
+        self.seed_markers_clip_rows();
         egui::Window::new(self.i18n.t("Markers", &[]))
             .id(egui::Id::new("openeditor.markers"))
             .open(&mut open)
@@ -17322,10 +17901,17 @@ impl NativeEditorApp {
                 // `set_marker_color`, so only canonical web colours
                 // are stored; the change is picked up by the
                 // snapshot write-back below (one undo step).
-                let selected_marker = self
-                    .markers_panel
-                    .selected
-                    .filter(|idx| *idx < self.markers_panel.markers.len());
+                // T3090 (4): suppressed in Clips scope — this row
+                // edits the *sequence* selection, which the Clips tab
+                // hides (the sequence selection itself is preserved
+                // in panel state for the return to Sequence).
+                let selected_marker = if self.markers_panel.scope.is_clips() {
+                    None
+                } else {
+                    self.markers_panel
+                        .selected
+                        .filter(|idx| *idx < self.markers_panel.markers.len())
+                };
                 if let Some(idx) = selected_marker {
                     ui.horizontal(|ui| {
                         ui.label("Marker colour");
@@ -17422,6 +18008,15 @@ impl NativeEditorApp {
         // T1248 §2.3 snapshot write-back (factored, T2625): undo
         // snapshot + model apply + sequence flush + dirty.
         self.write_back_markers_if_changed();
+        // T3090 (2): drain the Clips-scope rename/delete the panel
+        // recorded during the render above, beside the sequence
+        // write-back: clip-target edits go through
+        // `ClipMarkersSnapshotCommand` (label-only renames skip undo,
+        // the sequence precedent); master-target edits write the
+        // typed media list directly with NO undo command — the
+        // STOP-report master-undo gap on
+        // `apply_media_marker_list_change`.
+        self.drain_pending_clip_marker_outcome();
         // T2809: the beat-sync section's Apply click lands here
         // (post-render, after the markers write-back above) so the
         // apply resolves the typed model without borrowing it
@@ -27638,6 +28233,12 @@ impl NativeEditorApp {
         // cleared below, so no restore may land in the new project).
         self.pending_caption_translation = None;
         self.undo_subtitles_touched.set(false);
+        // T3088: likewise drop every retained clip-marker undo
+        // handle (the undo stack itself is cleared below, so no
+        // retained mirror may restore markers into the replaced
+        // project; fresh handles seed from the new model at add
+        // time).
+        self.undo_clip_markers_mirrors.clear();
         // T2586: likewise drop any in-flight loudness measure (the
         // detached worker still deletes its temp WAV; its send then
         // fails silently).
@@ -34921,6 +35522,9 @@ impl NativeEditorApp {
             // T2986: a translate snapshot restores through its own
             // mirror the same way (removes the appended track).
             self.restore_subtitles_from_undo_mirror();
+            // T3088: a clip-marker snapshot restores through its
+            // retained mirror the same way (markers-only, by id).
+            self.restore_clip_markers_from_undo_mirror();
             // T1261 T4b: undo restores only the mirror; re-sync text
             // timings into the view + model so they cannot diverge.
             for idx in 0..self.timeline_clips.len() {
@@ -34945,6 +35549,8 @@ impl NativeEditorApp {
             self.restore_automation_lanes_from_undo_mirror();
             // T2986: see `do_undo`.
             self.restore_subtitles_from_undo_mirror();
+            // T3088: see `do_undo`.
+            self.restore_clip_markers_from_undo_mirror();
             // T1261 T4b: see `do_undo`.
             for idx in 0..self.timeline_clips.len() {
                 self.sync_and_apply_text_clip_at(idx);
@@ -36131,6 +36737,11 @@ impl NativeEditorApp {
     /// press in the running app. Plain `Alt+Left`/`Right` (the
     /// one-frame clip nudge) are modifier-distinct and stay
     /// unconsumed for the widget, as do yielded presses.
+    ///
+    /// T3088: exact-`Alt+Shift` `Alt+Shift+M` adds a clip marker
+    /// via [`Self::add_clip_marker_at_playhead_from_key`] (like
+    /// the other letters it fires regardless of non-text focus;
+    /// the classifier's text-edit guard is the only gate).
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -36201,8 +36812,9 @@ impl NativeEditorApp {
         };
         // Arrows yield to a focused non-timeline widget (see doc);
         // the I/O/Q/W/M letters (and T2957's Shift+I/O, Alt+X,
-        // T2967's plain brackets, and T3053's Alt/Cmd+Alt(+Shift)+M
-        // marker edit/clears) fire regardless of non-text
+        // T2967's plain brackets, T3053's Alt/Cmd+Alt(+Shift)+M
+        // marker edit/clears, and T3088's Alt+Shift+M add-clip-
+        // marker) fire regardless of non-text
         // focus, like transport's J/K/L. T2948's Shift+arrows
         // marker jumps yield with the plain arrows, as do T3028's
         // Alt+Shift+Left/Right five-frame seeks.
@@ -36302,6 +36914,9 @@ impl NativeEditorApp {
             }
             PlayheadKeyAction::ClearAllMarkers => {
                 self.clear_all_markers_from_key();
+            }
+            PlayheadKeyAction::AddClipMarkerAtPlayhead => {
+                self.add_clip_marker_at_playhead_from_key();
             }
             PlayheadKeyAction::JumpToPreviousMarker => {
                 self.jump_to_adjacent_marker(false);
@@ -36522,6 +37137,132 @@ impl NativeEditorApp {
         if self.write_back_markers_if_changed() {
             self.status_line = format!("Marker added at {:.2}s", marker.time_sec);
         }
+    }
+
+    /// Add a clip marker at the playhead (T3088; web
+    /// `tools.addClipMarker` / `addClipMarkerAtPlayhead`,
+    /// `clip-marker-commands.ts:92-107`): resolve the target clip
+    /// with [`crate::markers::clip_for_marker_at`] over the typed
+    /// tracks — first the selected clip covering the playhead
+    /// (selection mapped mirror-index →
+    /// `clip_media[i].model_clip_id`; text/shape ids simply never
+    /// match a typed clip, as in web), else the topmost covering
+    /// video/audio/image clip — map the playhead to source time
+    /// with [`crate::markers::source_time_for_timeline_marker`],
+    /// and append [`crate::markers::make_clip_marker_for_clip`]
+    /// to that clip's own list (never the media item's master
+    /// list: native has no Source monitor, audit D1). No
+    /// same-spot dedupe (web stacks one per press). The transport
+    /// is not stopped or moved.
+    ///
+    /// Failure statuses (single-line `status_line`, the existing
+    /// marker wording pattern): mirror-only mode (no typed
+    /// project — audit D5) names `"Clip markers need a typed
+    /// project"` and writes nothing; no clip covering the
+    /// playhead lands web's toast title+body collapsed
+    /// (`"No clip at the playhead — select a clip or park the
+    /// playhead over one"`, `en.json` `"No clip at the playhead"`
+    /// + `"Select a clip or park the playhead over one to add a
+    /// clip marker."`). A `None` source time (off-clip/NaN
+    /// geometry the cover test let through) is web's silent stop.
+    ///
+    /// Undo (T3088; audit §S2/D3): one
+    /// [`undo::ClipMarkersSnapshotCommand`] per add over a project
+    /// handle seeded fresh from the typed model at add time
+    /// (wire-owner choice (a), retained handle — see
+    /// [`ClipMarkerUndoMirror`]), labelled `"Add clip marker"`.
+    /// `execute` applies the whole after-list to the handle; the
+    /// handle's touched flag is then cleared (the
+    /// `SubtitleSnapshotCommand` write-back pattern) and the
+    /// handle+flag+clip-id triple retained. The typed model takes
+    /// the markers-only copy-back by clip id (never the whole
+    /// `ProjectFile` clone), then the active sequence flushes and
+    /// the project dirties. Undo/redo restore through
+    /// [`Self::restore_clip_markers_from_undo_mirror`] at the
+    /// `do_undo`/`do_redo`/history-jump sites.
+    ///
+    /// T3090 (D6): on success only, the markers panel is switched to
+    /// the Clips tab and the window opened (`markers_open = true`),
+    /// so the new marker is visible/editable where it landed; the
+    /// failure statuses above change neither. A project rebuild
+    /// reseeds the panel via `MarkersPanelState::from_model`, whose
+    /// scope defaults back to Sequence.
+    fn add_clip_marker_at_playhead_from_key(&mut self) {
+        if self.project_file.is_none() {
+            // Audit D5: clip markers have no typed home to write
+            // to in mirror-only mode (a provisional mirror tick
+            // would vanish on rebuild) — status no-op.
+            self.status_line = "Clip markers need a typed project".to_string();
+            return;
+        }
+        let playhead_sec = self.transport.playhead_sec;
+        let selected_ids: HashSet<String> = self
+            .inspector_selection_indices()
+            .iter()
+            .filter_map(|&index| self.clip_media.get(index))
+            .filter_map(|media| media.model_clip_id.clone())
+            .collect();
+        let resolved = self.project_file.as_ref().and_then(|f| {
+            let tracks = &f.project.timeline.tracks;
+            let clip = crate::markers::clip_for_marker_at(tracks, &selected_ids, playhead_sec)?;
+            let clip_index = tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .position(|candidate| candidate.id == clip.id)?;
+            Some((clip.id.clone(), clip_index, clip.clone()))
+        });
+        let Some((clip_id, clip_index, clip)) = resolved else {
+            self.status_line =
+                "No clip at the playhead — select a clip or park the playhead over one"
+                    .to_string();
+            return;
+        };
+        let Some(source_time) =
+            crate::markers::source_time_for_timeline_marker(&clip, playhead_sec)
+        else {
+            return;
+        };
+        let new_marker = crate::markers::make_clip_marker_for_clip(&clip, source_time);
+        let marker_time = new_marker.time;
+        let mut after = clip.markers.clone().unwrap_or_default();
+        after.push(new_marker);
+        let Some(seed_project) = self.project_file.clone() else {
+            return;
+        };
+        let project_handle = Rc::new(RefCell::new(seed_project));
+        let cmd = undo::ClipMarkersSnapshotCommand::with_project(
+            project_handle.clone(),
+            clip_index,
+            Some(after),
+        )
+        .with_label("Add clip marker");
+        let touched = cmd.touched_handle().clone();
+        self.undo_stack.execute(Box::new(cmd));
+        // `execute` applied the after-state and raised `touched`;
+        // the typed model takes that same state below, so clear
+        // the flag — only a later undo/redo may restore through it.
+        touched.set(false);
+        self.undo_clip_markers_mirrors.push(ClipMarkerUndoMirror {
+            clip_id: clip_id.clone(),
+            project: project_handle.clone(),
+            touched,
+        });
+        // Markers-only copy-back onto the typed clip by id (never
+        // the whole seeded `ProjectFile`).
+        let applied_markers =
+            typed_clip_markers_by_id(&project_handle.borrow(), &clip_id);
+        if let (Some(markers), Some(f)) = (applied_markers, self.project_file.as_mut()) {
+            set_typed_clip_markers_by_id(f, &clip_id, markers);
+        }
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        self.status_line = format!("Clip marker added at {marker_time:.2}s");
+        // T3090 (3, D6): a successful add lands in Clips scope with
+        // the markers window open (failures above return earlier and
+        // touch neither).
+        self.markers_panel
+            .set_scope(crate::markers::MarkersPanelScope::Clips);
+        self.markers_open = true;
     }
 
     /// Panel index of the marker web's `markerAt` resolves at the
@@ -66637,16 +67378,17 @@ mod tests {
             (egui::Key::ArrowDown, shift_alt),
             (egui::Key::ArrowUp, ctrl),
             (egui::Key::ArrowDown, alt),
-            // T2948/T3053: plain M is exact-plain only — Shift+M,
-            // Ctrl/Cmd/MacCmd+M alone (web binds neither), and
-            // Alt+Shift+M (web addClipMarker, deferred pending
-            // clip-marker plumbing) stay unclassified here.
-            // Alt+M / Cmd+Alt(+Shift)+M classify below.
+            // T2948/T3053: plain M is exact-plain only — Shift+M
+            // and Ctrl/Cmd/MacCmd+M alone (web binds neither)
+            // stay unclassified here. Alt+M / Cmd+Alt(+Shift)+M
+            // classify below, as does T3088's exact-Alt+Shift+M
+            // (positive rows below); Alt+Shift plus any command
+            // form is the Cmd+Alt+Shift clear-all chord, never
+            // the clip-marker add.
             (egui::Key::M, shift),
             (egui::Key::M, ctrl),
             (egui::Key::M, command),
             (egui::Key::M, mac_cmd),
-            (egui::Key::M, shift_alt),
             (egui::Key::M, shift_ctrl),
             (egui::Key::M, shift_command),
             // T2967: brackets are exact-plain only — Alt+[ / ]
@@ -66814,10 +67556,17 @@ mod tests {
         // chord (distinct from plain M's add above), Cmd+Alt+M
         // (any command form: Ctrl, Cmd or MacCmd, Alt required,
         // no Shift) is clear-marker-at-playhead, and
-        // Cmd+Alt+Shift+M is clear-all-markers; the text guard
-        // blocks every row too.
+        // Cmd+Alt+Shift+M is clear-all-markers; T3088 adds
+        // exact-Alt+Shift M (Alt+Shift, NO command form — the
+        // disjointness from Cmd+Alt+Shift clear-all) as the web
+        // add-clip-marker chord; the text guard blocks every
+        // row too.
         for (modifiers, expected) in [
             (alt, Some(PlayheadKeyAction::EditMarkerAtPlayhead)),
+            (
+                shift_alt,
+                Some(PlayheadKeyAction::AddClipMarkerAtPlayhead),
+            ),
             (alt_ctrl, Some(PlayheadKeyAction::ClearMarkerAtPlayhead)),
             (
                 alt_command,
@@ -68098,9 +68847,10 @@ mod tests {
         // line; exact-Cmd+Alt+Shift `Ctrl/Cmd+Alt+Shift+M` (web
         // `tools.clearAllMarkers`) empties panel + typed model in
         // that same single write-back. Inert neighbours:
-        // Shift+M, Ctrl+M and Alt+Shift+M (web add-clip-marker,
-        // deferred) do nothing, and the Welcome screen ignores
-        // the whole suite.
+        // Shift+M and Ctrl+M do nothing, Alt+Shift+M (web
+        // add-clip-marker, T3088) dispatches to the no-clip
+        // status on this clip-less project, and the Welcome
+        // screen ignores the whole suite.
         use egui::{Event, Modifiers, RawInput};
 
         fn ready_with(times: &[f64]) -> NativeEditorApp {
@@ -68379,13 +69129,11 @@ mod tests {
         assert!(!app.dirty && !app.undo_stack.can_undo());
 
         // Inert neighbours at poll level: Shift+M adds/selects/
-        // opens nothing, Ctrl+M alone likewise, and Alt+Shift+M
-        // (web tools.addClipMarker) stays deferred — no clip
-        // marker, panel marker, selection or window change.
+        // opens nothing, Ctrl+M alone likewise.
         let ctx = egui::Context::default();
         let mut app = ready();
         app.transport.playhead_sec = 12.0;
-        for modifiers in [shift, ctrl, alt_shift] {
+        for modifiers in [shift, ctrl] {
             press(&ctx, &mut app, egui::Key::M, modifiers);
         }
         assert_eq!(app.markers_panel.markers.len(), 3, "inert M forms add nothing");
@@ -68393,6 +69141,29 @@ mod tests {
         assert_eq!(app.markers_panel.selected, None, "inert M forms select nothing");
         assert!(!app.markers_open, "inert M forms open nothing");
         assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // T3088 flip of the former deferred pin: Alt+Shift+M (web
+        // tools.addClipMarker) now classifies and dispatches —
+        // on this clip-less fixture project it resolves no clip
+        // covering the playhead, so web's no-clip status lands
+        // and nothing is written (no panel marker, selection,
+        // window, dirty or undo). The positive add path (typed
+        // clips, source-time mapping, undo/redo) is pinned by
+        // `add_clip_marker_at_playhead_through_poll`.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        assert_eq!(
+            app.status_line,
+            "No clip at the playhead — select a clip or park the playhead over one",
+            "Alt+Shift+M with no covering clip names the no-clip status"
+        );
+        assert_eq!(app.markers_panel.markers.len(), 3, "no sequence marker added");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.markers_panel.selected, None, "clip-marker add selects nothing");
+        assert!(!app.markers_open, "clip-marker add opens nothing here");
         assert!(!app.dirty && !app.undo_stack.can_undo());
 
         // Welcome screen: the poll is editor-only, so the whole
@@ -68404,9 +69175,325 @@ mod tests {
         press(&ctx, &mut app, egui::Key::M, alt);
         press(&ctx, &mut app, egui::Key::M, ctrl_alt);
         press(&ctx, &mut app, egui::Key::M, ctrl_alt_shift);
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
         assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
         assert_eq!(app.markers_panel.selected, None, "Welcome: Alt+M selects nothing");
         assert!(!app.markers_open, "Welcome: Alt+M opens nothing");
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+    }
+
+    #[test]
+    fn add_clip_marker_at_playhead_through_poll() {
+        // T3088 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`): exact-Alt+Shift `Alt+Shift+M`
+        // (web `tools.addClipMarker`) resolves via
+        // `clip_for_marker_at` — the selected covering clip wins
+        // over the topmost, else the first track's covering clip —
+        // maps the playhead to source time, appends one clip
+        // marker to that clip's own list through one
+        // `ClipMarkersSnapshotCommand` ("Add clip marker"), copies
+        // markers-only back onto the typed clip by id, flushes,
+        // dirties and names the add on the status line; undo/redo
+        // round-trip through `restore_clip_markers_from_undo_mirror`
+        // (including two stacked adds undoing in order through
+        // their retained handles). No covering clip → web's
+        // no-clip status and no write; mirror-only → audit D5
+        // status; Welcome and text-field focus stay inert, as
+        // does the disjoint Cmd+Alt+Shift+M clear-all chord.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            let state =
+                welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            let mut file = minimal_project_file(&state);
+            // clip-a: video track 1, timeline [0, 10], source
+            // window [5, 15] (in-point offset: timeline 7 -> source
+            // 12 at speed 1). clip-b: video track 1, timeline
+            // [10, 20]. clip-c: audio track 2, timeline [0, 20]
+            // (covers the same playheads, loses the topmost pass).
+            let mut clip_a = model_clip_for_pool(
+                "clip-a".to_string(),
+                "media-a".to_string(),
+                "track-1".to_string(),
+                "A".to_string(),
+                0.0,
+                10.0,
+            );
+            clip_a.in_point = 5.0;
+            clip_a.out_point = 15.0;
+            let clip_b = model_clip_for_pool(
+                "clip-b".to_string(),
+                "media-b".to_string(),
+                "track-1".to_string(),
+                "B".to_string(),
+                10.0,
+                10.0,
+            );
+            let clip_c = model_clip_for_pool(
+                "clip-c".to_string(),
+                "media-c".to_string(),
+                "track-2".to_string(),
+                "C".to_string(),
+                0.0,
+                20.0,
+            );
+            file.project.timeline.tracks[0].clips = vec![clip_a, clip_b];
+            file.project.timeline.tracks[1].clips = vec![clip_c];
+            app.project_file = Some(file);
+            app.rebuild_from_project();
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            // Deterministic selection baseline (rebuild already
+            // clears it; make the cases below explicit anyway).
+            timeline::clear_clip_selection(&mut app.timeline);
+            app.selected_clip = None;
+            app.dirty = false;
+            app.status_line = "sentinel".to_string();
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        fn mirror_index(app: &NativeEditorApp, clip_id: &str) -> usize {
+            app.clip_media
+                .iter()
+                .position(|media| media.model_clip_id.as_deref() == Some(clip_id))
+                .unwrap_or_else(|| panic!("mirror row for {clip_id}"))
+        }
+
+        fn clip_markers(app: &NativeEditorApp, clip_id: &str) -> Option<Vec<model::Marker>> {
+            typed_clip_markers_by_id(
+                app.project_file.as_ref().expect("typed project"),
+                clip_id,
+            )
+            .unwrap_or_else(|| panic!("typed clip {clip_id}"))
+        }
+
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Selected covering clip beats the topmost: clip-c (audio
+        // track 2) is selected and covers playhead 7 together with
+        // clip-a (video track 1, the topmost pass's winner). The
+        // marker lands on clip-c at source 7 (in 0, speed 1); a
+        // second press stacks "Marker 2" (no same-spot dedupe,
+        // web parity), and the two adds undo/redo in order through
+        // their retained mirrors back to absent-on-clear.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.selected_clip = Some(mirror_index(&app, "clip-c"));
+        app.transport.playhead_sec = 7.0;
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        let added = clip_markers(&app, "clip-c").expect("one clip marker on clip-c");
+        assert_eq!(added.len(), 1, "selected clip-c takes the marker");
+        assert_eq!(added[0].time, 7.0, "source time = timeline 7 at in 0, speed 1");
+        assert_eq!(added[0].label, "Marker 1");
+        assert_eq!(added[0].color, "#3b82f6", "web DEFAULT_MARKER_COLOR");
+        assert_eq!(added[0].duration, None, "point marker");
+        assert_eq!(clip_markers(&app, "clip-a"), None, "topmost clip-a untouched");
+        assert!(
+            app.project_file.as_ref().expect("typed").project.timeline.markers.is_empty(),
+            "no sequence marker added"
+        );
+        assert_eq!(app.status_line, "Clip marker added at 7.00s");
+        assert!(app.dirty, "the add dirties");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Add clip marker"),
+            "one undo step for the add"
+        );
+        // T3090 (D6 flip): a successful clip-marker add now opens
+        // the markers window on the Clips tab, so the new marker is
+        // visible where it landed (the failure paths below still
+        // open nothing).
+        assert!(app.markers_open, "successful add opens the markers panel (D6)");
+        assert_eq!(
+            app.markers_panel.scope,
+            crate::markers::MarkersPanelScope::Clips,
+            "successful add switches the panel to Clips scope (D6)"
+        );
+
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        let stacked = clip_markers(&app, "clip-c").expect("two clip markers on clip-c");
+        assert_eq!(stacked.len(), 2, "a second press stacks (no dedupe)");
+        assert_eq!(stacked[1].label, "Marker 2", "per-clip count labels the stack");
+        assert_ne!(stacked[0].id, stacked[1].id, "fresh ids per add");
+
+        app.do_undo();
+        assert_eq!(
+            clip_markers(&app, "clip-c").map(|markers| markers.len()),
+            Some(1),
+            "undo of the second add removes only it (retained mirror)"
+        );
+        app.do_undo();
+        assert_eq!(
+            clip_markers(&app, "clip-c"),
+            None,
+            "undo of the first add restores absent-on-clear"
+        );
+        app.do_redo();
+        assert_eq!(
+            clip_markers(&app, "clip-c").map(|markers| markers.len()),
+            Some(1),
+            "redo re-applies the first add"
+        );
+        app.do_redo();
+        assert_eq!(
+            clip_markers(&app, "clip-c").map(|markers| markers.len()),
+            Some(2),
+            "redo re-applies the second add"
+        );
+        assert_eq!(clip_markers(&app, "clip-a"), None, "clip-a never touched");
+
+        // No selection: the topmost covering clip wins (track 1
+        // composites on top), and the in-point offset puts the
+        // marker at source 12 for timeline playhead 7.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 7.0;
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        let added = clip_markers(&app, "clip-a").expect("one clip marker on clip-a");
+        assert_eq!(added.len(), 1, "topmost covering clip-a takes the marker");
+        assert_eq!(added[0].time, 12.0, "source = in 5 + timeline 7 at speed 1");
+        assert_eq!(added[0].label, "Marker 1");
+        assert_eq!(clip_markers(&app, "clip-c"), None, "audio clip-c untouched");
+        assert_eq!(app.status_line, "Clip marker added at 12.00s");
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("Add clip marker"));
+        app.do_undo();
+        assert_eq!(clip_markers(&app, "clip-a"), None, "undo removes the topmost add");
+
+        // Disjoint chord: Cmd+Alt+Shift+M is clear-all-markers
+        // (sequence), never the clip-marker add — at a covering
+        // playhead with an empty sequence list it stays silent.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 7.0;
+        press(&ctx, &mut app, egui::Key::M, ctrl_alt_shift);
+        assert_eq!(clip_markers(&app, "clip-a"), None, "clear-all adds no clip marker");
+        assert_eq!(clip_markers(&app, "clip-c"), None);
+        assert_eq!(app.status_line, "sentinel", "empty clear-all stays silent");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // No clip covering the playhead: web's no-clip status, no
+        // write, no dirty, no undo.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 55.0;
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        assert_eq!(
+            app.status_line,
+            "No clip at the playhead — select a clip or park the playhead over one"
+        );
+        assert_eq!(clip_markers(&app, "clip-a"), None);
+        assert_eq!(clip_markers(&app, "clip-b"), None);
+        assert_eq!(clip_markers(&app, "clip-c"), None);
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Mirror-only (no typed project, audit D5): status
+        // no-op, nothing recorded.
+        let ctx = egui::Context::default();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.screen = welcome::AppScreen::Editor;
+        app.transport.set_duration(60.0);
+        app.transport.playhead_sec = 7.0;
+        app.status_line = "sentinel".to_string();
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        assert_eq!(app.status_line, "Clip markers need a typed project");
+        assert!(!app.undo_stack.can_undo());
+
+        // Welcome screen: the poll is editor-only.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.transport.playhead_sec = 7.0;
+        press(&ctx, &mut app, egui::Key::M, alt_shift);
+        assert_eq!(clip_markers(&app, "clip-a"), None, "Welcome: no clip marker");
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Text-field focus: the chord stays ordinary field input
+        // (the request-focus-then-press harness from the T2957
+        // test).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 7.0;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        let events = vec![
+            Event::Key {
+                key: egui::Key::M,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: alt_shift,
+            },
+            Event::Key {
+                key: egui::Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: alt_shift,
+            },
+        ];
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_playhead_keys(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(clip_markers(&app, "clip-a"), None, "text focus: no clip marker");
         assert_eq!(app.status_line, "sentinel");
         assert!(!app.dirty && !app.undo_stack.can_undo());
     }
@@ -71535,6 +72622,267 @@ mod tests {
         app.project_file = None;
         app.feed_timeline_clip_markers();
         assert!(app.timeline_clips[0].clip_markers.is_empty());
+    }
+
+    #[test]
+    fn markers_clip_rows_seed_and_drain_clip_and_master_edits() {
+        // T3090: seeding derives flattened rows with master markers
+        // repeating per instance; draining a clip rename writes the
+        // typed clip + dirty without an undo entry (label-only
+        // precedent), a clip delete writes + records one undo step
+        // that undo/redo round-trips, and master rename/delete write
+        // the typed media item + dirty with NO undo entry (the
+        // pinned master-undo gap: `ClipMarkersSnapshotCommand` is
+        // clip-index-only, undo.rs T3081). Rebuild reseeds scope to
+        // Sequence (from_model) and mirror-only seeding empties rows.
+        fn clip1_markers(app: &NativeEditorApp) -> Option<Vec<model::Marker>> {
+            typed_clip_markers_by_id(
+                app.project_file.as_ref().expect("typed project"),
+                "clip-ticks-1",
+            )
+            .expect("clip-ticks-1 exists")
+        }
+        fn media_markers(app: &NativeEditorApp) -> Option<Vec<model::Marker>> {
+            typed_media_markers_by_id(
+                app.project_file.as_ref().expect("typed project"),
+                "media-ticks",
+            )
+            .expect("media-ticks exists")
+        }
+        fn row_index(app: &NativeEditorApp, marker_id: &str) -> usize {
+            app.markers_panel
+                .clip_rows
+                .iter()
+                .position(|row| row.resolved.marker.id == marker_id)
+                .unwrap_or_else(|| panic!("row for {marker_id}"))
+        }
+
+        let mut app = app_with_clip_marker_ticks();
+        assert_eq!(
+            app.markers_panel.scope,
+            crate::markers::MarkersPanelScope::Sequence,
+            "rebuild reseeds via from_model: scope defaults to Sequence"
+        );
+        assert!(
+            app.markers_panel.clip_rows.is_empty(),
+            "rebuild itself does not seed clip rows (markers_window does, per frame)"
+        );
+
+        // Seed: clip-ticks-1 master (timeline 11) + own (13), then
+        // clip-ticks-2 master again (21) — master duplicates.
+        app.seed_markers_clip_rows();
+        assert_eq!(app.markers_panel.clip_rows.len(), 3, "master per instance plus own");
+        let rows = &app.markers_panel.clip_rows;
+        assert_eq!(rows[0].clip_id, "clip-ticks-1");
+        assert_eq!(rows[0].resolved.marker.id, "master-1");
+        assert_eq!(rows[0].resolved.scope, crate::markers::ClipMarkerScope::Master);
+        assert_eq!(
+            rows[0].target(),
+            crate::markers::ClipMarkerTarget::Media("media-ticks".to_string())
+        );
+        assert_eq!(rows[1].clip_id, "clip-ticks-1");
+        assert_eq!(rows[1].resolved.marker.id, "own-1");
+        assert_eq!(rows[1].resolved.scope, crate::markers::ClipMarkerScope::Clip);
+        assert_eq!(
+            rows[1].target(),
+            crate::markers::ClipMarkerTarget::Clip("clip-ticks-1".to_string())
+        );
+        assert_eq!(rows[2].clip_id, "clip-ticks-2");
+        assert_eq!(rows[2].resolved.marker.id, "master-1", "master repeats on instance 2");
+        assert_eq!(
+            rows[2].target(),
+            crate::markers::ClipMarkerTarget::Media("media-ticks".to_string())
+        );
+        assert!(!app.dirty, "seeding alone must not dirty");
+
+        // Clip rename: panel-local until drained, then typed + dirty,
+        // no undo entry (label-only).
+        app.markers_panel
+            .set_scope(crate::markers::MarkersPanelScope::Clips);
+        let own_idx = row_index(&app, "own-1");
+        assert!(app.markers_panel.rename_clip_row(own_idx, "Renamed own"));
+        assert!(!app.dirty, "panel-local rename alone does not dirty the typed model");
+        assert!(app.drain_pending_clip_marker_outcome(), "rename applies on drain");
+        assert!(app.dirty, "applied rename dirties");
+        let markers = clip1_markers(&app).expect("clip-ticks-1 keeps its list");
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].id, "own-1");
+        assert_eq!(markers[0].label, "Renamed own");
+        assert_eq!(markers[0].time, 3.0, "rename touches only the label");
+        assert_eq!(markers[0].color, "#00ff00");
+        assert!(
+            app.markers_panel.pending_clip_rename.is_none()
+                && app.markers_panel.pending_clip_delete.is_none(),
+            "drain consumes both pending slots"
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "label-only rename skips undo (marker_change_is_label_only precedent)"
+        );
+
+        // Clip delete: typed write + dirty + one undo step, round-trip.
+        app.seed_markers_clip_rows();
+        app.dirty = false;
+        let own_idx = row_index(&app, "own-1");
+        assert!(app.markers_panel.delete_clip_row(own_idx).is_some());
+        assert!(app.drain_pending_clip_marker_outcome(), "delete applies on drain");
+        assert!(app.dirty, "applied delete dirties");
+        assert_eq!(clip1_markers(&app), None, "sole clip marker deleted: absent-on-clear");
+        assert_eq!(app.undo_stack.peek_undo_label(), Some("Delete clip marker"));
+        app.do_undo();
+        let restored = clip1_markers(&app).expect("undo restores the clip list");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].label, "Renamed own", "undo restores through the retained mirror");
+        app.do_redo();
+        assert_eq!(clip1_markers(&app), None, "redo re-deletes");
+
+        // Master rename: typed media write, visible on reseeding both
+        // instances, no new undo entry.
+        app.seed_markers_clip_rows();
+        assert_eq!(app.markers_panel.clip_rows.len(), 2, "only the two master rows remain");
+        let undo_len_before = app.undo_stack.undo_len();
+        app.dirty = false;
+        let master_idx = row_index(&app, "master-1");
+        assert!(app.markers_panel.rename_clip_row(master_idx, "Renamed master"));
+        assert!(app.drain_pending_clip_marker_outcome(), "master rename applies");
+        assert!(app.dirty);
+        let media = media_markers(&app).expect("media-ticks keeps its master list");
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].label, "Renamed master");
+        assert_eq!(media[0].time, 1.0, "rename touches only the label");
+        assert_eq!(app.undo_stack.undo_len(), undo_len_before, "master rename adds no undo entry");
+        app.seed_markers_clip_rows();
+        assert_eq!(app.markers_panel.clip_rows.len(), 2);
+        assert!(
+            app.markers_panel
+                .clip_rows
+                .iter()
+                .all(|row| row.resolved.marker.label == "Renamed master"),
+            "reseeded master rows on every instance show the rename"
+        );
+
+        // Master delete (GAP PIN, T3090 STOP-report): typed media
+        // write + dirty, rows lose the master on every instance,
+        // but NO undo entry is recorded — ClipMarkersSnapshotCommand
+        // (undo.rs, T3081) addresses a flattened clip_index only and
+        // no media analogue exists in this app.rs-confined slice.
+        let undo_len_before = app.undo_stack.undo_len();
+        app.dirty = false;
+        let master_idx = row_index(&app, "master-1");
+        assert!(app.markers_panel.delete_clip_row(master_idx).is_some());
+        assert!(app.drain_pending_clip_marker_outcome(), "master delete applies to the typed media");
+        assert!(app.dirty, "master delete dirties");
+        assert_eq!(media_markers(&app), None, "sole master marker deleted: absent-on-clear");
+        assert_eq!(
+            app.undo_stack.undo_len(),
+            undo_len_before,
+            "GAP PIN: master delete records no undo entry (clip-only ClipMarkersSnapshotCommand)"
+        );
+        app.seed_markers_clip_rows();
+        assert!(
+            app.markers_panel.clip_rows.is_empty(),
+            "master gone from the media item: no rows on any instance after reseeding"
+        );
+
+        // Mirror-only: seeding leaves rows empty.
+        app.project_file = None;
+        app.seed_markers_clip_rows();
+        assert!(app.markers_panel.clip_rows.is_empty(), "mirror-only rows stay empty");
+        assert!(!app.drain_pending_clip_marker_outcome(), "nothing pending to apply");
+    }
+
+    #[test]
+    fn markers_window_seeds_clip_rows_per_frame_and_clears_mirror_only() {
+        // T3090 integration: `markers_window` seeds before rendering
+        // (rows populated with no clicks, scope/content untouched,
+        // no dirty) and mirror-only frames clear the rows. The
+        // Clips-scope colour-row suppression is a render guard
+        // (sequence chrome hidden when `scope.is_clips()`); headless
+        // egui cannot assert the absent row, so this pins the
+        // observable seed/dirty contract of that path.
+        let mut app = app_with_clip_marker_ticks();
+        app.markers_open = true;
+        app.markers_panel
+            .set_scope(crate::markers::MarkersPanelScope::Clips);
+        app.dirty = false;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        assert_eq!(app.markers_panel.clip_rows.len(), 3, "window seeded master duplicates + own");
+        assert_eq!(
+            app.markers_panel.scope,
+            crate::markers::MarkersPanelScope::Clips,
+            "render keeps Clips scope"
+        );
+        assert!(app.markers_open, "window stays open with no clicks");
+        assert!(!app.dirty, "no-click render must not dirty");
+
+        app.project_file = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        assert!(app.markers_panel.clip_rows.is_empty(), "mirror-only frame clears rows");
+        assert!(!app.dirty, "mirror-only render must not dirty");
+    }
+
+    #[test]
+    fn add_clip_marker_at_playhead_sets_clips_scope_and_opens_panel() {
+        // T3090 (D6): a successful clip-marker add switches the
+        // panel to Clips scope and opens the markers window; the
+        // no-clip failure leaves both untouched.
+        let mut app = app_with_clip_marker_ticks();
+        assert_eq!(app.markers_panel.scope, crate::markers::MarkersPanelScope::Sequence);
+        assert!(!app.markers_open);
+        app.transport.playhead_sec = 11.0;
+        app.dirty = false;
+        app.add_clip_marker_at_playhead_from_key();
+        assert_eq!(
+            app.markers_panel.scope,
+            crate::markers::MarkersPanelScope::Clips,
+            "successful add sets Clips scope"
+        );
+        assert!(app.markers_open, "successful add opens the markers window");
+        let markers = typed_clip_markers_by_id(
+            app.project_file.as_ref().expect("typed project"),
+            "clip-ticks-1",
+        )
+        .expect("clip-ticks-1 exists")
+        .expect("clip-ticks-1 has markers");
+        assert_eq!(markers.len(), 2, "own-1 plus the new marker");
+        assert_eq!(markers[1].time, 1.0, "timeline 11 -> source 1 on clip-ticks-1");
+        assert_eq!(markers[1].label, "Marker 2", "per-clip count labels the add");
+        assert_eq!(app.status_line, "Clip marker added at 1.00s");
+
+        let mut app = app_with_clip_marker_ticks();
+        app.transport.playhead_sec = 55.0;
+        app.dirty = false;
+        app.add_clip_marker_at_playhead_from_key();
+        assert_eq!(
+            app.markers_panel.scope,
+            crate::markers::MarkersPanelScope::Sequence,
+            "failed add leaves scope on Sequence"
+        );
+        assert!(!app.markers_open, "failed add opens nothing");
+        assert_eq!(
+            app.status_line,
+            "No clip at the playhead — select a clip or park the playhead over one"
+        );
+        assert!(!app.dirty && !app.undo_stack.can_undo());
     }
 
     #[test]
