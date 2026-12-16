@@ -46,11 +46,16 @@
 //!   toggle the Collaboration window, plus (T2535) `Ctrl`/`Cmd+X` cut,
 //!   `Ctrl`/`Cmd+C` copy and `Ctrl`/`Cmd+V` paste the selected clips
 //!   (paste at the playhead, non-ripple; backed by the clip clipboard
-//!   via `cut_selected_clips` / `copy_selected_clips` / `paste_clips`).
+//!   via `cut_selected_clips` / `copy_selected_clips` / `paste_clips`),
+//!   plus (T2939) `Ctrl`/`Cmd+0` fit the timeline and `Ctrl`/`Cmd+I`
+//!   import media (both editor screen only; plain `I` stays the
+//!   playhead loop-in mark below, whose exact-plain-modifier rule
+//!   keeps the two `I` chords disjoint).
 //!   A command modifier (`Ctrl`, `Cmd`
 //!   or `mac_cmd`) is required and `Alt` never matches; Shift is
 //!   required for save-as / Shift+Z redo and rejected for the plain
-//!   Open/Export/Y/New/SelectAll/ToggleCollab/Cut/Copy/Paste chords, so
+//!   Open/Export/Y/New/SelectAll/ToggleCollab/Cut/Copy/Paste and
+//!   (T2939) Fit/Import chords, so
 //!   e.g. `Ctrl+Shift+N` does nothing and there is no
 //!   `Ctrl`/`Cmd+Shift+V` paste-insert chord.
 //! - The split-edit chords in `app::NativeEditorApp::poll_split_edit_key`
@@ -182,8 +187,10 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// `Alt+[`/`Alt+]` loop trim), timeline rows mirror
 /// `timeline::apply_timeline_editing_key_presses`, app-level rows
 /// mirror `app::app_shortcut_for`/`handle_app_shortcuts` (including
-/// the T2535 `Ctrl/Cmd+X`/`C`/`V` clipboard chords) plus the `?`
-/// help opener ([`help_open_key_pressed`], polled in `app::update`;
+/// the T2535 `Ctrl/Cmd+X`/`C`/`V` clipboard chords and the T2939
+/// `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords, editor only) plus
+/// the `?` help opener ([`help_open_key_pressed`], polled in
+/// `app::update`;
 /// the plain-`Escape` [`help_close_key_pressed`] classifier is not
 /// polled there, so the help close has no row of its own); the
 /// `Alt+J`/`Alt+L` rows mirror `app::poll_split_edit_key` (T2573),
@@ -268,6 +275,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+X", "Cut selected clips"),
     ("Ctrl/Cmd+C", "Copy selected clips"),
     ("Ctrl/Cmd+V", "Paste clips at playhead"),
+    ("Ctrl/Cmd+0", "Fit timeline (editor only)"),
+    ("Ctrl/Cmd+I", "Import media (editor only)"),
     ("1", "Switch multicam angle 1 (Multicam tab only)"),
     ("2", "Switch multicam angle 2 (Multicam tab only)"),
     ("3", "Switch multicam angle 3 (Multicam tab only)"),
@@ -1020,17 +1029,18 @@ mod tests {
         // ripple-trim rows in the loop cluster) + 2
         // split-edit (Alt+J/Alt+L, T2573) + 12 timeline (4 editing +
         // 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240
-        // audit, + `B` blade toggle) + 14 app-level (7 pre-existing
+        // audit, + `B` blade toggle) + 16 app-level (7 pre-existing
         // file/edit chords incl. both Redo chords + the 3 T2190
         // chords N/A/J, + the 3 T2535 clipboard chords X/C/V, + the
-        // T793 `?` help opener) + 9 multicam digit rows (`1`-`9`,
+        // T793 `?` help opener, + the 2 T2939 fit/import chords
+        // `0`/`I`, editor only) + 9 multicam digit rows (`1`-`9`,
         // T2456/T2904) + 6 scoped (Escape incl. the timeline
         // blade-select scope, Up/Down Welcome recents incl. the
         // T2902 editor ±5s seek scopes, Enter incl. the
         // transcript/Welcome/export/Media Pool/History scopes,
         // Shift+Enter transcript prev, Backspace keyframes). The
         // T2902 arrows add no rows: they share the Up/Down rows.
-        assert_eq!(SHORTCUTS.len(), 64);
+        assert_eq!(SHORTCUTS.len(), 66);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1130,7 +1140,9 @@ mod tests {
         // the T2190 chords (app.rs `app_shortcut_for`): Ctrl/Cmd+N new
         // (Welcome switch), Ctrl/Cmd+A select all clips, Ctrl/Cmd+J
         // toggle Collaboration, plus the T2535 clipboard chords
-        // Ctrl/Cmd+X/C/V (T2904) — and the T793 `?` help opener (polled
+        // Ctrl/Cmd+X/C/V (T2904), plus the T2939 editor-only
+        // Ctrl/Cmd+0 fit / Ctrl/Cmd+I import chords — and the T793
+        // `?` help opener (polled
         // in `app::update` via `help_open_key_pressed`; the
         // plain-Escape `help_close_key_pressed` classifier is defined
         // but not polled there, so it has no row of its own — see
@@ -1149,6 +1161,8 @@ mod tests {
             "Ctrl/Cmd+X",
             "Ctrl/Cmd+C",
             "Ctrl/Cmd+V",
+            "Ctrl/Cmd+0",
+            "Ctrl/Cmd+I",
             "?",
         ] {
             assert!(has_key(key), "missing app shortcut {key:?}");
@@ -1295,8 +1309,18 @@ mod tests {
         assert_eq!(action_for("Ctrl/Cmd+X"), "Cut selected clips");
         assert_eq!(action_for("Ctrl/Cmd+C"), "Copy selected clips");
         assert_eq!(action_for("Ctrl/Cmd+V"), "Paste clips at playhead");
+        // T2939 (T2888 audit slices 8/10, catalogued here): the web
+        // `cmd+0` fit and `cmd+i` import classify in
+        // `app_shortcut_for` (`Num0`/`I`, plain forms) and dispatch
+        // editor-screen only in `handle_app_shortcuts` (fit latches
+        // `pending_timeline_fit`; import opens the media picker).
+        // Plain `I` stays the playhead loop-in mark, so the two `I`
+        // chords are disjoint by modifier, not by label.
+        assert_eq!(action_for("Ctrl/Cmd+0"), "Fit timeline (editor only)");
+        assert_eq!(action_for("Ctrl/Cmd+I"), "Import media (editor only)");
         // Exact-modifier rule: Shift is rejected for the plain
-        // N/A/J (and O/E/Y, and the T2535 X/C/V) chords, so their
+        // N/A/J (and O/E/Y, the T2535 X/C/V, and the T2939 0/I)
+        // chords, so their
         // Shift forms (which do nothing — there is no Shift+V
         // paste-insert) must not be advertised either.
         for key in [
@@ -1309,6 +1333,8 @@ mod tests {
             "Ctrl/Cmd+Shift+X",
             "Ctrl/Cmd+Shift+C",
             "Ctrl/Cmd+Shift+V",
+            "Ctrl/Cmd+Shift+0",
+            "Ctrl/Cmd+Shift+I",
         ] {
             assert!(!has_key(key), "Shift-rejected chord {key:?} must have no row");
         }
@@ -1432,9 +1458,10 @@ mod tests {
         // at T2904; T2902 then added the `I`/`O` loop marks (its
         // arrow seeks share the Up/Down rows), for 62; T2915 then
         // added the plain `Q`/`W` ripple trims on the same playhead
-        // poll (after `I`/`O`), for 64.
-        assert_eq!(SHORTCUTS.len(), 64);
-        assert_eq!(shortcut_count(), 64);
+        // poll (after `I`/`O`), for 64; T2939 then added the
+        // `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords, for 66.
+        assert_eq!(SHORTCUTS.len(), 66);
+        assert_eq!(shortcut_count(), 66);
     }
 
     #[test]
@@ -1524,12 +1551,13 @@ mod tests {
         );
         // Exact-plain-modifier rule: the Shift forms (web
         // go-to-in/out and prev/next marker) and modified marks
-        // stay unclassified in `playhead_key_action_for`, and
-        // `Ctrl/Cmd+O` remains Open — none may be advertised.
+        // stay unclassified in `playhead_key_action_for` — none may
+        // be advertised as playhead rows. `Ctrl/Cmd+O` remains the
+        // app-level Open chord and `Ctrl/Cmd+I` the T2939 app-level
+        // Import chord, disjoint from plain `I` by modifier.
         for key in [
             "Shift+I",
             "Shift+O",
-            "Ctrl/Cmd+I",
             "Alt+I",
             "Alt+O",
             "Shift+Up Arrow",
@@ -1543,11 +1571,13 @@ mod tests {
             );
         }
         assert_eq!(action_for("Ctrl/Cmd+O"), "Open project");
+        assert_eq!(action_for("Ctrl/Cmd+I"), "Import media (editor only)");
         // 60 rows at T2904 + `I`/`O` (arrows share existing rows)
         // = 62 at T2902; T2915 then added `Q`/`W` on the same
-        // playhead poll, for 64.
-        assert_eq!(SHORTCUTS.len(), 64);
-        assert_eq!(shortcut_count(), 64);
+        // playhead poll, for 64; T2939 then added the
+        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66.
+        assert_eq!(SHORTCUTS.len(), 66);
+        assert_eq!(shortcut_count(), 66);
     }
 
     #[test]
@@ -1630,9 +1660,92 @@ mod tests {
             find_shortcut_conflicts(SHORTCUTS).is_empty(),
             "plain `Q`/`W` must not duplicate any existing chord"
         );
-        // 62 rows at T2902 + `Q`/`W` = 64.
-        assert_eq!(SHORTCUTS.len(), 64);
-        assert_eq!(shortcut_count(), 64);
+        // 62 rows at T2902 + `Q`/`W` = 64; T2939 then added the
+        // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66.
+        assert_eq!(SHORTCUTS.len(), 66);
+        assert_eq!(shortcut_count(), 66);
+    }
+
+    #[test]
+    fn shortcuts_mirror_t2939_fit_import_rows() {
+        // T2939 (T2888 audit slices 8/10): the app-level classifier
+        // (`app_shortcut_for`) adds the web `cmd+0` fit and `cmd+i`
+        // import chords — command required (`ctrl || command ||
+        // mac_cmd`, spelled as the combined `Ctrl/Cmd+` label like
+        // every other app chord), Alt rejected, Shift rejected for
+        // both plain forms, editor screen only, and ignored while a
+        // text field wants keyboard input like every app chord.
+        // Plain `I` stays the playhead loop-in mark
+        // (`playhead_key_action_for`'s exact-plain rule), so
+        // `Ctrl/Cmd+I` and plain `I` are disjoint by modifier; plain
+        // `0` is nothing (the multicam digits are plain `1`-`9`).
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(action_for("Ctrl/Cmd+0"), "Fit timeline (editor only)");
+        assert_eq!(action_for("Ctrl/Cmd+I"), "Import media (editor only)");
+        for key in ["Ctrl/Cmd+0", "Ctrl/Cmd+I"] {
+            assert_eq!(
+                SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
+                1,
+                "exactly one row for {key:?}"
+            );
+        }
+        // Lookup helpers resolve the combined chords (trim/case
+        // normalized exactly like the conflict finder), while plain
+        // `I` still resolves to the loop-in mark and plain `0` to
+        // nothing.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "ctrl/cmd+0"),
+            Some("Fit timeline (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, " Ctrl/Cmd+I "),
+            Some("Import media (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "i"),
+            Some("Mark loop in point at playhead (editor only)")
+        );
+        assert_eq!(shortcut_for_chord(SHORTCUTS, "0"), None);
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "fit timeline"),
+            vec!["Ctrl/Cmd+0"]
+        );
+        assert_eq!(
+            shortcut_chords_for_action(SHORTCUTS, "import media"),
+            vec!["Ctrl/Cmd+I"]
+        );
+        let fit_keys: Vec<&str> = filter_shortcuts("fit timeline")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(fit_keys, ["Ctrl/Cmd+0"]);
+        let import_keys: Vec<&str> = filter_shortcuts("import media")
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(import_keys, ["Ctrl/Cmd+I"]);
+        // Exact-modifier rule: the Shift forms stay unclassified in
+        // `app_shortcut_for`, and bare `0` never matches there (nor
+        // as a multicam digit) — none may be advertised.
+        for key in ["Ctrl/Cmd+Shift+0", "Ctrl/Cmd+Shift+I", "0"] {
+            assert!(
+                !has_key(key),
+                "unclassified fit/import chord {key:?} must have no row"
+            );
+        }
+        assert!(
+            find_shortcut_conflicts(SHORTCUTS).is_empty(),
+            "`Ctrl/Cmd+0`/`Ctrl/Cmd+I` must not duplicate any existing chord"
+        );
+        // 64 rows at T2915 + the 2 T2939 fit/import chords = 66.
+        assert_eq!(SHORTCUTS.len(), 66);
+        assert_eq!(shortcut_count(), 66);
     }
 
     #[test]
@@ -1644,7 +1757,11 @@ mod tests {
         // first app chord, and the T2273 Alt-bracket loop trim sits in
         // the transport block after `Shift+L`, with the T2902 `I`/`O`
         // loop marks and the T2915 `Q`/`W` ripple trims between them
-        // (same loop cluster; `Q`/`W` immediately after `I`/`O`). The T2902
+        // (same loop cluster; `Q`/`W` immediately after `I`/`O`). The
+        // T2939 `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords sit in
+        // the app-level block immediately after the T2535 clipboard
+        // chords (classifier tail order: `0` then `I`) and before the
+        // multicam digits. The T2902
         // arrow seeks add no rows: they share the scoped Welcome
         // `Up Arrow`/`Down Arrow` rows further down, whose position
         // is pinned at the end of this test.
@@ -1725,8 +1842,16 @@ mod tests {
             "copy before paste"
         );
         assert!(
-            index_of("Ctrl/Cmd+V") < index_of("1"),
-            "clipboard chords before multicam digits"
+            index_of("Ctrl/Cmd+V") < index_of("Ctrl/Cmd+0"),
+            "clipboard chords before T2939 fit"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+0") < index_of("Ctrl/Cmd+I"),
+            "T2939 fit (`0`) before import (`I`)"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+I") < index_of("1"),
+            "T2939 chords before multicam digits"
         );
         assert!(index_of("1") < index_of("2"), "multicam `1` before `2`");
         assert!(index_of("8") < index_of("9"), "multicam `8` before `9`");
@@ -1771,10 +1896,12 @@ mod tests {
         // plus the 2 T2902 rows (`I`/`O` loop marks; the ±5s arrow
         // seeks share the Welcome Up/Down rows, so add no rows)
         // plus the 2 T2915 rows (`Q`/`W` ripple trims on the same
-        // playhead poll), pinned exactly by the length asserts above.
+        // playhead poll) plus the 2 T2939 rows (`Ctrl/Cmd+0` fit /
+        // `Ctrl/Cmd+I` import, editor only, after the clipboard
+        // chords), pinned exactly by the length asserts above.
         assert!(
-            SHORTCUTS.len() > 62,
-            "T1240/T2190/T2273/T2904/T2902/T2915 additions must grow the list past 62"
+            SHORTCUTS.len() > 64,
+            "T1240/T2190/T2273/T2904/T2902/T2915/T2939 additions must grow the list past 64"
         );
     }
 
@@ -1947,7 +2074,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 64 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 66 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -1976,6 +2103,8 @@ mod tests {
             "Ctrl/Cmd+X",
             "Ctrl/Cmd+C",
             "Ctrl/Cmd+V",
+            "Ctrl/Cmd+0",
+            "Ctrl/Cmd+I",
         ];
         for query in ["ctrl", "CTRL", "Ctrl"] {
             let filtered = filter_shortcuts(query);
@@ -2384,19 +2513,20 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 64 SHORTCUTS chord labels by hand
+        // T1800: inspected all 66 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, Shift+L, the T2902 plain
         // `I`/`O` loop marks, the T2915 plain `Q`/`W` ripple trims,
         // Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
-        // Ctrl/Cmd+Y, the T2190 Ctrl/Cmd+N/A/J and the T2535
-        // Ctrl/Cmd+X/C/V, the plain multicam digits `1`-`9`,
+        // Ctrl/Cmd+Y, the T2190 Ctrl/Cmd+N/A/J, the T2535
+        // Ctrl/Cmd+X/C/V and the T2939 Ctrl/Cmd+0/I, the plain
+        // multicam digits `1`-`9`,
         // Alt(+Shift)+arrows, `[`/`]`, N, B, `?`, Escape, the single
         // shared Up/Down Arrow rows (Welcome + editor scopes),
         // Enter, Shift+Enter, Backspace): every label is distinct
         // even after trimming/lowercasing — near-misses such as
-        // `L`/`Shift+L`, `Ctrl/Cmd+O`/`O` and
+        // `L`/`Shift+L`, `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I` and
         // `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ in the chord
         // itself — so the pinned conflict count is 0.
         let conflicts = find_shortcut_conflicts(SHORTCUTS);

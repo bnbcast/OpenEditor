@@ -1980,7 +1980,11 @@ fn split_edit_direction_for_chord(
 /// key press by [`playhead_key_action_for`] and dispatched by
 /// [`NativeEditorApp::poll_playhead_keys`]. T2915 extends the same
 /// classifier/poll with the web `q`/`w` ripple trims to the playhead
-/// (`editing.trimStart`/`editing.trimEnd`).
+/// (`editing.trimStart`/`editing.trimEnd`). T2948 (T2888 audit slice
+/// 7, markers) extends it further with plain `M` add-marker-at-
+/// playhead (web `tools.addMarker`) and `Shift+ArrowUp`/
+/// `Shift+ArrowDown` previous/next-marker jumps (web
+/// `tools.prevMarker`/`tools.nextMarker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -1997,6 +2001,15 @@ enum PlayheadKeyAction {
     /// `W`: ripple-trim the target clip(s)' end to the playhead
     /// (web `editing.trimEnd`, T2915).
     RippleTrimEndToPlayhead,
+    /// `M`: add a marker at the playhead (web `tools.addMarker`,
+    /// T2948).
+    AddMarkerAtPlayhead,
+    /// `Shift+ArrowUp`: jump to the previous marker and stop (web
+    /// `tools.prevMarker`, T2948).
+    JumpToPreviousMarker,
+    /// `Shift+ArrowDown`: jump to the next marker and stop (web
+    /// `tools.nextMarker`, T2948).
+    JumpToNextMarker,
 }
 
 /// Seconds jumped by the `ArrowUp`/`ArrowDown` playhead seeks
@@ -2009,33 +2022,57 @@ const PLAYHEAD_JUMP_SEC: f64 = 5.0;
 /// `poll_multicam_angle_key` precedent): no Shift/Alt/Ctrl/Cmd at
 /// all, so `Ctrl/Cmd+O` stays the app-level Open chord
 /// ([`app_shortcut_for`]), `Shift+I`/`Shift+O` (web go-to-in/out)
-/// and `Shift+ArrowUp`/`Shift+ArrowDown` (web prev/next marker)
 /// stay unclassified, and plain `J`/`K`/`L` stay transport shuttle.
 /// The T2915 `Q`/`W` ripple trims follow the same rule: modified
 /// `Q`/`W` (e.g. `Ctrl+Q`, `Shift+W`) never classify. No native
 /// handler binds plain `Q`/`W` (transport reserves only `J`/`K`/`L`
 /// shuttle), so nothing is shadowed.
+///
+/// T2948 adds the one exact-Shift exception: `Shift+ArrowUp`/
+/// `Shift+ArrowDown` (web prev/next marker) classify only with
+/// Shift alone — no Alt/Ctrl/Cmd alongside (`Ctrl+Shift+ArrowUp`
+/// and friends never classify) — and plain `M` joins the
+/// exact-plain letters (web `tools.addMarker`; modified `M` such
+/// as web `Alt+M` edit-marker or `Shift+M` never classifies
+/// here). No native handler binds plain `M` or the Shift+arrows
+/// (transport reserves only `Shift+Left`/`Shift+Right` ±1s seeks),
+/// so nothing is shadowed.
+///
 /// `text_field_focused` is the text-edit guard: while a text field
 /// wants the keyboard the press is ordinary field input (arrow
-/// caret movement, typed `i`/`o`/`q`/`w`), never a playhead action.
-/// The editor-screen and non-text-focus arrow gates live in the
-/// poll (Welcome keeps its own `Up`/`Down` recents navigation
-/// there).
+/// caret movement, typed `i`/`o`/`q`/`w`/`m`), never a playhead
+/// action. The editor-screen and non-text-focus arrow gates live
+/// in the poll (Welcome keeps its own `Up`/`Down` recents
+/// navigation there).
 fn playhead_key_action_for(
     key: egui::Key,
     modifiers: egui::Modifiers,
     text_field_focused: bool,
 ) -> Option<PlayheadKeyAction> {
-    if text_field_focused || !modifiers.is_none() {
+    if text_field_focused {
+        return None;
+    }
+    let exact_plain = modifiers.is_none();
+    let exact_shift_only = modifiers.shift
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd
+        && !modifiers.alt;
+    if !exact_plain && !exact_shift_only {
         return None;
     }
     match key {
-        egui::Key::ArrowUp => Some(PlayheadKeyAction::SeekBack5Sec),
-        egui::Key::ArrowDown => Some(PlayheadKeyAction::SeekForward5Sec),
-        egui::Key::I => Some(PlayheadKeyAction::MarkLoopIn),
-        egui::Key::O => Some(PlayheadKeyAction::MarkLoopOut),
-        egui::Key::Q => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
-        egui::Key::W => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
+        egui::Key::ArrowUp if exact_plain => Some(PlayheadKeyAction::SeekBack5Sec),
+        egui::Key::ArrowUp if exact_shift_only => {
+            Some(PlayheadKeyAction::JumpToPreviousMarker)
+        }
+        egui::Key::ArrowDown if exact_plain => Some(PlayheadKeyAction::SeekForward5Sec),
+        egui::Key::ArrowDown if exact_shift_only => Some(PlayheadKeyAction::JumpToNextMarker),
+        egui::Key::I if exact_plain => Some(PlayheadKeyAction::MarkLoopIn),
+        egui::Key::O if exact_plain => Some(PlayheadKeyAction::MarkLoopOut),
+        egui::Key::Q if exact_plain => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
+        egui::Key::W if exact_plain => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
+        egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
         _ => None,
     }
 }
@@ -2071,7 +2108,8 @@ fn is_timeline_focus_lock_id(
 /// set — Left/Right (any modifiers, incl. the Alt layer's nudge
 /// chords) act on the widget instead of moving focus, and, since
 /// T2902 gave the timeline a vertical-arrow consumer
-/// (`poll_playhead_keys` ±5s seeks), Up/Down do too instead of
+/// (`poll_playhead_keys` ±5s seeks; since T2948 also its
+/// `Shift+Up`/`Shift+Down` marker jumps), Up/Down do too instead of
 /// spatially navigating away from the canvas on every seek. Tab
 /// and Escape keep their defaults deliberately: Tab/Shift+Tab
 /// still leave the widget and Escape still surrenders focus.
@@ -34264,6 +34302,15 @@ impl NativeEditorApp {
     /// letters they fire regardless of non-text focus (only the
     /// classifier's text-edit guard stops them), and no other
     /// native handler binds plain `Q`/`W`.
+    ///
+    /// T2948: plain `M` adds a marker at the playhead via
+    /// [`Self::add_marker_at_playhead_from_key`] (like the other
+    /// letters it fires regardless of non-text focus), and
+    /// exact-`Shift` `ArrowUp`/`ArrowDown` jump to the
+    /// previous/next marker via [`Self::jump_to_adjacent_marker`]
+    /// — like the plain vertical arrows they yield to a focused
+    /// non-timeline widget, and no other native handler binds
+    /// plain `M` or `Shift+Up`/`Shift+Down`.
     fn poll_playhead_keys(&mut self, ctx: &egui::Context) {
         if !self.screen.is_editor() {
             return;
@@ -34286,11 +34333,15 @@ impl NativeEditorApp {
             return;
         };
         // Arrows yield to a focused non-timeline widget (see doc);
-        // the I/O letters fire regardless of non-text focus, like
-        // transport's J/K/L.
+        // the I/O/Q/W/M letters fire regardless of non-text focus,
+        // like transport's J/K/L. T2948's Shift+arrows marker jumps
+        // yield with the plain arrows.
         if matches!(
             action,
-            PlayheadKeyAction::SeekBack5Sec | PlayheadKeyAction::SeekForward5Sec
+            PlayheadKeyAction::SeekBack5Sec
+                | PlayheadKeyAction::SeekForward5Sec
+                | PlayheadKeyAction::JumpToPreviousMarker
+                | PlayheadKeyAction::JumpToNextMarker
         ) {
             let timeline_focused = focused.map_or(true, |id| {
                 is_timeline_focus_lock_id(id, transport::canvas_id(), self.timeline_clips.len())
@@ -34332,7 +34383,105 @@ impl NativeEditorApp {
             PlayheadKeyAction::RippleTrimEndToPlayhead => {
                 self.apply_ripple_trim_to_playhead(false);
             }
+            PlayheadKeyAction::AddMarkerAtPlayhead => {
+                self.add_marker_at_playhead_from_key();
+            }
+            PlayheadKeyAction::JumpToPreviousMarker => {
+                self.jump_to_adjacent_marker(false);
+            }
+            PlayheadKeyAction::JumpToNextMarker => {
+                self.jump_to_adjacent_marker(true);
+            }
         }
+    }
+
+    /// Add a marker at the playhead (T2948; web `tools.addMarker`,
+    /// `marker-commands.ts:82-92`): the markers panel's manual add
+    /// path verbatim — `markers_panel.add_marker_at_playhead` (the
+    /// add button in `render_markers_panel`, `markers.rs:2910-11`;
+    /// default label / draft-label + selection semantics included,
+    /// time clamped to the timeline duration) followed by
+    /// [`Self::write_back_markers_if_changed`], the post-render
+    /// write-back `markers_window` runs for a panel add: one
+    /// "Add marker" undo snapshot over `undo_markers`, apply to the
+    /// typed model, active-sequence flush, then dirty. With no
+    /// typed project the write-back lands the panel-only marker,
+    /// records the same undo step and names the cannot-save error
+    /// on `status_line` (kept here — only an applied add gets the
+    /// success status). Web's press-M-again-on-the-same-spot edit
+    /// (`marker-commands.ts:45-88`, within `0.04s`) is not this
+    /// slice: a second `M` stacks another marker at the playhead.
+    fn add_marker_at_playhead_from_key(&mut self) {
+        let marker = self.markers_panel.add_marker_at_playhead(
+            self.transport.playhead_sec,
+            self.export_duration_sec(),
+        );
+        if self.write_back_markers_if_changed() {
+            self.status_line = format!("Marker added at {:.2}s", marker.time_sec);
+        }
+    }
+
+    /// Jump the playhead to the next (`next == true`) or previous
+    /// marker (T2948; web `tools.nextMarker`/`tools.prevMarker`,
+    /// `useKeyboardShortcuts.ts:571-572`): web resolves the target
+    /// over `project.timeline.markers` only
+    /// (`marker-commands.ts:42,56-68`) with the core strict rule
+    /// (`marker-nav.ts:20-35`: first time `> t + 1e-6`, resp. last
+    /// time `< t - 1e-6` — a marker exactly at the playhead is
+    /// skipped), then pauses + seeks (`seekToMarker`,
+    /// `marker-commands.ts:49-54`). Beat markers are out of web
+    /// scope for these chords and are not consulted. Natively the
+    /// typed timeline markers are canonical; the panel mirror
+    /// (`markers_panel.markers`, seeded from the model on rebuild
+    /// and re-applied to it on every write-back, including undo
+    /// restores) is unioned in so the same panel-only markers that
+    /// `markers_window` row clicks already seek to in mirror-only
+    /// mode (no typed project to write back to) are jump targets
+    /// too — in typed mode the two lists carry the same times, so
+    /// the union changes nothing. Non-finite stored times are
+    /// skipped. A found target seeks through
+    /// [`Self::apply_marker_seek`] (transport-clamped) and stops
+    /// the transport, like the ±5s seek pattern; with no marker
+    /// in that direction nothing moves and playback is untouched
+    /// (web's silent `false`).
+    fn jump_to_adjacent_marker(&mut self, next: bool) {
+        let playhead_sec = self.transport.playhead_sec;
+        if !playhead_sec.is_finite() {
+            return;
+        }
+        const EPS: f64 = 1e-6;
+        let mut times: Vec<f64> = Vec::new();
+        if let Some(f) = self.project_file.as_ref() {
+            times.extend(f.project.timeline.markers.iter().map(|marker| marker.time));
+        }
+        times.extend(
+            self.markers_panel
+                .markers
+                .iter()
+                .map(|marker| marker.time_sec),
+        );
+        let target = times
+            .into_iter()
+            .filter(|time_sec| time_sec.is_finite())
+            .filter(|&time_sec| {
+                if next {
+                    time_sec > playhead_sec + EPS
+                } else {
+                    time_sec < playhead_sec - EPS
+                }
+            })
+            .reduce(|best, time_sec| {
+                if next {
+                    best.min(time_sec)
+                } else {
+                    best.max(time_sec)
+                }
+            });
+        let Some(target) = target else {
+            return;
+        };
+        self.apply_marker_seek(target);
+        self.transport.stop();
     }
 
     /// Target indices for a ripple trim to the playhead (T2915):
@@ -39032,6 +39181,8 @@ impl eframe::App for NativeEditorApp {
         // Ctrl/Cmd+O stays Open in `handle_app_shortcuts` above
         // and plain J/K/L stay transport shuttle. T2915 adds
         // plain Q/W ripple trims to the playhead on the same poll.
+        // T2948 adds plain M add-marker + Shift+Up/Down
+        // previous/next-marker jumps on the same poll.
         self.poll_playhead_keys(ctx);
 
         match self.screen {
@@ -61419,9 +61570,12 @@ mod tests {
     fn playhead_key_classifier_table_incl_text_guard() {
         // T2902 classifier table: exact-plain Up/Down/I/O classify;
         // the text-field guard blocks every row; any modifier
-        // (Ctrl/Cmd+O = Open, Shift+I/O and Shift+arrows) and
-        // neighbouring chords (J shuttle, Escape help-close, `?`
-        // help-open) never classify here.
+        // (Ctrl/Cmd+O = Open, Shift+I/O) and neighbouring chords
+        // (J shuttle, Escape help-close, `?` help-open) never
+        // classify here. T2948 rows: plain M classifies (modified
+        // M never does), and Shift+Up/Down classify ONLY as the
+        // exact-shift marker jumps — any Shift+Ctrl/Cmd/Alt arrow
+        // combination never classifies.
         use egui::Modifiers;
 
         let ctrl = Modifiers {
@@ -61438,6 +61592,21 @@ mod tests {
         };
         let shift = Modifiers {
             shift: true,
+            ..Modifiers::NONE
+        };
+        let shift_ctrl = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let shift_command = Modifiers {
+            shift: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
             ..Modifiers::NONE
         };
 
@@ -61458,6 +61627,8 @@ mod tests {
                 egui::Key::W,
                 Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
             ),
+            // T2948: web tools.addMarker default.
+            (egui::Key::M, Some(PlayheadKeyAction::AddMarkerAtPlayhead)),
         ] {
             assert_eq!(
                 playhead_key_action_for(key, Modifiers::NONE, false),
@@ -61478,10 +61649,21 @@ mod tests {
             (egui::Key::O, alt),
             (egui::Key::I, shift),
             (egui::Key::O, shift),
-            (egui::Key::ArrowUp, shift),
-            (egui::Key::ArrowDown, shift),
+            // T2948: Shift+arrows classify only exact-shift (see
+            // the positive rows below); any extra modifier refuses.
+            (egui::Key::ArrowUp, shift_ctrl),
+            (egui::Key::ArrowDown, shift_ctrl),
+            (egui::Key::ArrowUp, shift_command),
+            (egui::Key::ArrowDown, shift_alt),
             (egui::Key::ArrowUp, ctrl),
             (egui::Key::ArrowDown, alt),
+            // T2948: M is exact-plain only — Shift+M and Alt+M
+            // (web editMarker) stay unclassified here.
+            (egui::Key::M, shift),
+            (egui::Key::M, ctrl),
+            (egui::Key::M, command),
+            (egui::Key::M, alt),
+            (egui::Key::M, shift_ctrl),
             // T2915: Q/W are exact-plain only, like I/O.
             (egui::Key::Q, ctrl),
             (egui::Key::Q, command),
@@ -61499,6 +61681,30 @@ mod tests {
                 playhead_key_action_for(key, modifiers, false),
                 None,
                 "{key:?} with {modifiers:?} must not classify"
+            );
+        }
+        // T2948 positive rows: exact-Shift vertical arrows are the
+        // web prev/next-marker jumps (distinct from the plain
+        // ±5s seeks above), and the text guard blocks them too.
+        for (key, expected) in [
+            (
+                egui::Key::ArrowUp,
+                Some(PlayheadKeyAction::JumpToPreviousMarker),
+            ),
+            (
+                egui::Key::ArrowDown,
+                Some(PlayheadKeyAction::JumpToNextMarker),
+            ),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, shift, false),
+                expected,
+                "exact-Shift {key:?} must classify as a marker jump"
+            );
+            assert_eq!(
+                playhead_key_action_for(key, shift, true),
+                None,
+                "exact-Shift {key:?} must not fire while a text field has focus"
             );
         }
         // The modifier-distinct neighbours still classify in their
@@ -61947,6 +62153,320 @@ mod tests {
             (5.0, 4.0),
             "typed follower: start shifted by the removed head"
         );
+    }
+
+    #[test]
+    fn marker_keys_add_at_playhead_and_jump_through_poll() {
+        // T2948 poll-level wiring (release-then-press injection,
+        // handler inside `ctx.run`, mirroring
+        // `playhead_keys_seek_and_mark_through_poll`): plain M adds
+        // a marker at the playhead through the panel manual-add
+        // path (panel + typed model, "Add marker" undo step, dirty,
+        // undo/redo round-trip); Shift+Down/Shift+Up jump to the
+        // next/previous timeline marker (strict — a marker exactly
+        // at the playhead is skipped; beat markers are out of
+        // scope) and stop the transport, with no marker in that
+        // direction leaving playhead/playback/status untouched.
+        // Guards: Shift+M never adds, no markers never jumps, the
+        // Welcome screen ignores both keys, and a focused text
+        // field keeps M/arrows as ordinary input.
+        use egui::{CentralPanel, Event, Modifiers, RawInput};
+
+        fn ready_with(times: &[f64]) -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            let state =
+                welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+            let mut file = minimal_project_file(&state);
+            file.project.timeline.markers = times
+                .iter()
+                .enumerate()
+                .map(|(index, time)| {
+                    crate::markers::MarkerView::new_with_id(
+                        format!("m{index}"),
+                        *time,
+                        format!("M{index}"),
+                        "#ff0000",
+                    )
+                    .to_model()
+                })
+                .collect();
+            app.project_file = Some(file);
+            app.rebuild_from_project();
+            app.screen = welcome::AppScreen::Editor;
+            app.transport.set_duration(60.0);
+            app
+        }
+
+        fn ready() -> NativeEditorApp {
+            ready_with(&[2.0, 8.0, 20.0])
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_playhead_keys(ctx),
+            );
+        }
+
+        fn model_marker_times(app: &NativeEditorApp) -> Vec<f64> {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .markers
+                .iter()
+                .map(|marker| marker.time)
+                .collect()
+        }
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        // Plain M at playhead 12: the panel manual-add path lands
+        // the marker in panel AND typed model (default label),
+        // selects it, records one "Add marker" undo step, dirties,
+        // and undo/redo round-trips both lists.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, Modifiers::NONE);
+        assert_eq!(app.markers_panel.markers.len(), 4, "panel gains the marker");
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0, 12.0, 20.0],
+            "typed timeline markers gain the playhead marker"
+        );
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .markers[2]
+                .label,
+            "Marker 4",
+            "default label for the fourth marker (web rule)"
+        );
+        assert_eq!(
+            app.markers_panel.selected.and_then(|idx| {
+                app.markers_panel.markers.get(idx).map(|m| m.time_sec)
+            }),
+            Some(12.0),
+            "the new marker becomes the panel selection"
+        );
+        assert_eq!(app.status_line, "Marker added at 12.00s");
+        assert!(app.dirty, "the write-back marks dirty, like a panel add");
+        assert_eq!(
+            app.undo_stack.peek_undo_label(),
+            Some("Add marker"),
+            "one undo step, labelled like a panel add"
+        );
+        app.do_undo();
+        assert_eq!(app.markers_panel.markers.len(), 3, "undo removes it from the panel");
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0, 20.0],
+            "undo removes it from the typed model"
+        );
+        app.do_redo();
+        assert_eq!(app.markers_panel.markers.len(), 4, "redo restores the panel");
+        assert_eq!(
+            model_marker_times(&app),
+            vec![2.0, 8.0, 12.0, 20.0],
+            "redo restores the typed model"
+        );
+
+        // Shift+Down/Shift+Up: strict next/previous over the
+        // timeline markers, each successful jump stops playback;
+        // no target in a direction is a silent no-op (web `false`).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 8.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        assert_eq!(
+            app.transport.playhead_sec, 20.0,
+            "next marker strictly after the playhead (8.0 skipped)"
+        );
+        assert!(!app.transport.playing, "a marker jump stops, like the ±5s seek");
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        assert_eq!(app.transport.playhead_sec, 20.0, "no next marker: playhead stays");
+        assert!(
+            app.transport.playing,
+            "no next marker: playback untouched (web seeks only on a hit)"
+        );
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(app.transport.playhead_sec, 8.0, "previous marker strictly before");
+        assert!(!app.transport.playing, "a marker jump stops");
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(app.transport.playhead_sec, 2.0);
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(app.transport.playhead_sec, 2.0, "no previous marker: playhead stays");
+        app.transport.playhead_sec = 9.0;
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        assert_eq!(app.transport.playhead_sec, 20.0, "between markers: next is 20");
+        app.transport.playhead_sec = 9.0;
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(app.transport.playhead_sec, 8.0, "between markers: previous is 8");
+        // Plain arrows keep their T2902 ±5s meaning (disjoint chords).
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(app.transport.playhead_sec, 13.0, "plain ArrowDown still seeks +5s");
+        assert!(!app.transport.playing);
+        assert_eq!(app.status_line, "sentinel", "marker jumps set no status");
+
+        // Beat markers are out of scope (web resolves over
+        // `timeline.markers` only): a beat at 15 is jumped over in
+        // both directions.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .beat_markers = Some(vec![model::TimelineBeatMarker {
+            time: 15.0,
+            strength: 1.0,
+            index: 0,
+            is_downbeat: false,
+            extra: Default::default(),
+        }]);
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        assert_eq!(
+            app.transport.playhead_sec, 20.0,
+            "next TIMELINE marker (20), not the beat at 15"
+        );
+        app.transport.playhead_sec = 20.0;
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(
+            app.transport.playhead_sec, 8.0,
+            "previous TIMELINE marker (8), not the beat at 15"
+        );
+
+        // Shift+M is not plain M: nothing is added (classifier
+        // exactness at poll level).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, shift);
+        assert_eq!(app.markers_panel.markers.len(), 3, "Shift+M adds nothing");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // No markers at all: both jumps are no-ops.
+        let ctx = egui::Context::default();
+        let mut app = ready_with(&[]);
+        app.status_line = "sentinel".to_string();
+        app.transport.playhead_sec = 10.0;
+        app.transport.playing = true;
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        press(&ctx, &mut app, egui::Key::ArrowUp, shift);
+        assert_eq!(app.transport.playhead_sec, 10.0);
+        assert!(app.transport.playing, "playing untouched with no markers");
+        assert_eq!(app.status_line, "sentinel");
+
+        // Welcome screen: the poll is editor-only, so M adds
+        // nothing and Shift+Down keeps the playhead (Welcome owns
+        // its plain Up/Down recents navigation there).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.screen = welcome::AppScreen::Welcome;
+        app.status_line = "sentinel".to_string();
+        app.dirty = false;
+        app.transport.playhead_sec = 12.0;
+        press(&ctx, &mut app, egui::Key::M, Modifiers::NONE);
+        press(&ctx, &mut app, egui::Key::ArrowDown, shift);
+        assert_eq!(app.markers_panel.markers.len(), 3, "Welcome: M is inert");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.transport.playhead_sec, 12.0, "Welcome: Shift+Down is inert");
+        assert_eq!(app.status_line, "sentinel");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // Text-field focus: M and Shift+Down stay ordinary field
+        // input (the request-focus-then-press harness from the
+        // T2915 test).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.dirty = false;
+        app.transport.playhead_sec = 12.0;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        for (key, modifiers) in [
+            (egui::Key::M, Modifiers::NONE),
+            (egui::Key::ArrowDown, shift),
+        ] {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_playhead_keys(ctx);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                    });
+                },
+            );
+        }
+        assert_eq!(app.markers_panel.markers.len(), 3, "M must not fire in a text field");
+        assert_eq!(model_marker_times(&app), vec![2.0, 8.0, 20.0]);
+        assert_eq!(app.transport.playhead_sec, 12.0, "Shift+Down must not fire in a text field");
+        assert!(!app.dirty && !app.undo_stack.can_undo());
     }
 
     #[test]
