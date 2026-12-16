@@ -286,6 +286,23 @@
 //! feeding/sync wiring is the documented follow-up (see
 //! [`PreviewPane::set_planar_quad`]).
 //!
+//! Caption cue overlay (T3040): [`PreviewPane::captions`] (model
+//! subtitles fed by the embedder) is painted by [`PreviewPane::ui`]
+//! over the fitted program rect, after the planar quad and before
+//! the transport bar, via [`paint_preview_captions`]: the cues
+//! active at the playhead (hidden cues skipped, T2983 burn-in
+//! parity) render with their model's font size / text colour /
+//! vertical position (the fields burn-in's
+//! `crate::export::ass_style_from_subtitle` consumes), their
+//! horizontal alignment from `cue_settings.align` (read by no
+//! burn-in consumer — `CaptionCueView` carries no cue settings),
+//! and a background box when `style.background_color` is present
+//! and not transparent. Paint-only: feeding cues never re-grabs a
+//! frame or restarts the pump. The app feed from
+//! `project.timeline.subtitles` is a documented follow-up in
+//! `app.rs` (see [`PreviewPane::set_captions`]); until it lands a
+//! default pane paints byte-identically to before.
+//!
 //! Pane loop range (T2441): [`TransportState`] carries `loop_enabled` /
 //! `loop_in_sec` / `loop_out_sec` (defaults off/unset, cleared on
 //! source load/clear), mirroring canonical `transport::TransportState`
@@ -5698,6 +5715,20 @@ pub struct PreviewPane {
     /// [`Self::set_planar_quad`] again on the next frame — feeding
     /// first would clear an unconsumed edit.
     pub planar_quad_edited: bool,
+    /// Caption cues painted over the program frame in [`Self::ui`]
+    /// (T3040; see [`paint_preview_captions`]): the embedder-fed
+    /// [`crate::model::Subtitle`]s whose `[start_time, end_time)`
+    /// window contains the playhead render with their style and
+    /// `cue_settings` (hidden cues always skipped — T2983 burn-in
+    /// parity). Empty (the default) paints no captions, so a default
+    /// pane is byte-identical to the pre-T3040 paint. Paint-only:
+    /// changing it never re-grabs a frame or restarts the pump (unlike
+    /// [`crop`](Self::crop)). Caller-owned like
+    /// `crop`/`guides`/`planar_quad`: `load_source`/`clear_source` do
+    /// not reset it. Set it via [`Self::set_captions`]; the app feed
+    /// from `project.timeline.subtitles` beside its `set_masks` sync
+    /// is a documented follow-up in `app.rs` (see that setter).
+    pub captions: Vec<crate::model::Subtitle>,
     /// Effects applied to grabbed preview stills and pumped frames
     /// (T1223; pump threading T1301): when
     /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
@@ -5872,6 +5903,9 @@ impl Default for PreviewPane {
             // a default pane paints byte-identically to before.
             planar_quad: None,
             planar_quad_edited: false,
+            // Empty by default (T3040), like the hidden planar quad:
+            // a default pane paints byte-identically to before.
+            captions: Vec::new(),
             effects: Vec::new(),
             external_playing: false,
             grab_cancel: None,
@@ -6656,6 +6690,33 @@ impl PreviewPane {
         }
         self.planar_quad_edited = false;
         self.planar_quad_state()
+    }
+
+    /// Set the caption cues painted over the program frame in
+    /// [`Self::ui`] (T3040; see the [`captions`](Self::captions)
+    /// field): stored verbatim (every consumer re-resolves style,
+    /// alignment, visibility and active-at-playhead on read, so a
+    /// direct field write paints identically). Paint-only: the cues
+    /// change no grabbed pixels, enter no `RequestKey` fingerprint
+    /// or pump config, so feeding them invalidates *nothing* (no
+    /// re-grab, no pump restart) and `load_source`/`clear_source`
+    /// preserve them (caller-owned, like [`crop`](Self::crop)). This
+    /// setter is the seam the app follow-up feeds: call e.g.
+    /// `pane.set_captions(project.timeline.subtitles.clone())` beside
+    /// its `set_masks` sync (that `app.rs` wiring is a documented
+    /// follow-up, not done here — until it lands no host feeds cues
+    /// and the pane paints none). Feeding is a clone: feed on change,
+    /// not per frame.
+    pub fn set_captions(&mut self, captions: Vec<crate::model::Subtitle>) {
+        self.captions = captions;
+    }
+
+    /// The caption cues stored in [`captions`](Self::captions)
+    /// (T3040): exactly what [`Self::ui`] will consider for the next
+    /// program frame (the [`guides_state`](Self::guides_state)
+    /// read-back pattern). Empty paints no overlay.
+    pub fn captions_state(&self) -> &[crate::model::Subtitle] {
+        &self.captions
     }
 
     /// Corner-handle drag interaction for the planar quad overlay
@@ -8559,6 +8620,17 @@ impl PreviewPane {
                         if let Some(quad) = self.planar_quad_state() {
                             paint_planar_quad(&clipped, paint_rect, self.crop.as_ref(), quad);
                         }
+                        // T3040 caption cues over the planar quad,
+                        // clipped exactly like the magnified
+                        // image/guides/quad above it. Paint-only and
+                        // decorative (no sense), so it cannot capture
+                        // clicks from the picture allocation.
+                        paint_preview_captions(
+                            &clipped,
+                            paint_rect,
+                            &self.captions,
+                            self.transport.playhead_sec,
+                        );
                     } else {
                         painter.image(texture_id, paint_rect, uv, Color32::WHITE);
                         // T2634 guides, unclipped path: at/below fit
@@ -8570,6 +8642,16 @@ impl PreviewPane {
                         if let Some(quad) = self.planar_quad_state() {
                             paint_planar_quad(painter, paint_rect, self.crop.as_ref(), quad);
                         }
+                        // T3040 caption cues, unclipped path (painted
+                        // rect already inside the picture rect; the
+                        // layout itself clamps every block inside it
+                        // whenever the block fits).
+                        paint_preview_captions(
+                            painter,
+                            paint_rect,
+                            &self.captions,
+                            self.transport.playhead_sec,
+                        );
                     }
                     drew_texture = true;
                 }
@@ -9513,6 +9595,579 @@ pub fn paint_planar_quad(
             FontId::proportional(10.0),
             Color32::WHITE,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caption cue overlay (T3040)
+//
+// Audit (what existed before this section — consumed-before table):
+// this module painted NO caption cues at all: grepping
+// `caption`/`subtitle`/`cue` here found no paint path, state, or
+// geometry — the pane drew the frame, the guides (T2634), the planar
+// quad (T2682), and placeholders only. So preview consumed NONE of
+// the cue style fields. The burn-in path it must mirror
+// (`crate::captions::build_ass_with_style` +
+// `crate::export::ass_style_from_subtitle`) consumes, per cue:
+// `font_family` -> ASS Fontname, `font_size` (rounded, clamped
+// `12..=200`, non-finite -> 48), `color` (hex -> opaque primary,
+// unparseable -> opaque white), `stroke_width` -> outline, and
+// `position` -> ASS alignment (`top` 8 / `center` 5 / `bottom` 2,
+// always horizontally centred); it skips hidden cues (T2983), blank
+// cues, and cues whose sanitized end is not after their start. It
+// does NOT consume `cue_settings.align` (burn-in's carrier
+// `CaptionCueView` has no cue-settings field at all) or
+// `background_color` (the ASS builder emits fixed opaque-black
+// BackColour/OutlineColour with BorderStyle 1 — no filled box), and
+// the T3034 inspector edits both of those on the model cue.
+//
+// After (this section): preview consumes the same model carrier
+// burn-in reads (`model::Subtitle::style` semantics above, plus the
+// sibling `cue_settings.align` that only the model carrier has) —
+// font size (PlayRes-clamped as burn-in, then scaled by
+// `frame_height / ASS_PLAY_RES_Y` exactly as an ASS player scales
+// PlayRes coordinates to the video), text colour, vertical
+// position, horizontal alignment, background box (+ colour), and
+// the hidden/blank/degenerate/active-window selection (hidden
+// parity pinned by test — before T3040 there was no preview cue
+// paint to show a hidden cue with). Deliberate divergences, all
+// preview-only: `font_family` is not honoured (egui's proportional
+// font has no family selection here, so every cue paints in the
+// pane font); `stroke_width`/`stroke_color`/shadow/box fields stay
+// unconsumed (burn-in renders stroke as an ASS outline; egui text
+// carries no outline here); a fully transparent text colour reads
+// as burn-in's white fallback instead of painting invisible text;
+// and the background-box padding/margins are the fixed fractions
+// below (burn-in has no filled box to take them from).
+// ---------------------------------------------------------------------------
+
+/// Frame fraction inset on every side for a caption block's
+/// position anchor (T3040): the block's top/center/bottom and
+/// start/center/end edges sit this far inside the painted frame
+/// rect (per axis). Preview-only — burn-in ASS uses fixed 10-unit
+/// margins on a 1920x1080 PlayRes, which egui points cannot take
+/// literally at preview sizes.
+pub const CAPTION_MARGIN_FRACTION: f32 = 0.04;
+
+/// Background-box padding per side, as a fraction of the cue font
+/// size (T3040): x (`0.30`) and y (`0.15`) components of the padding
+/// [`paint_preview_captions`] expands the measured text block by
+/// when the cue's background colour is present. Preview-only (no
+/// burn-in filled box exists to mirror).
+pub const CAPTION_BACKGROUND_PADDING_X_FRACTION: f32 = 0.30;
+/// See [`CAPTION_BACKGROUND_PADDING_X_FRACTION`].
+pub const CAPTION_BACKGROUND_PADDING_Y_FRACTION: f32 = 0.15;
+
+/// Vertical placement of a caption cue block (T3040): the model's
+/// `style.position` spellings, mapped exactly as burn-in maps them
+/// ([`caption_position_from_str`] mirrors
+/// `ass_style_from_subtitle`'s position -> ASS alignment table,
+/// minus the horizontal component, which burn-in always centres).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionPosition {
+    /// `"top"` — ASS alignment 8's row.
+    Top,
+    /// `"center"` — ASS alignment 5's row.
+    Center,
+    /// `"bottom"` — ASS alignment 2's row; also the fallback for
+    /// absent/unknown spellings (burn-in's builder-default fallback)
+    /// and the [`Default`].
+    #[default]
+    Bottom,
+}
+
+/// Horizontal alignment of a caption cue block (T3040): the model's
+/// `cue_settings.align` spellings (`"start" | "center" | "end"`,
+/// with `"left"`/`"right"` as the model's documented aliases).
+/// No burn-in consumer reads this field (its `CaptionCueView`
+/// carrier has no cue settings); preview is its first native
+/// consumer, following the inspector's T3034 read (absent/unknown
+/// reads as Center, the web `cue.align ?? "center"` default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionAlign {
+    /// `"start"` / `"left"` — block at the frame's left margin,
+    /// each line left-aligned inside it.
+    Start,
+    /// `"center"` — and the [`Default`] for absent/unknown
+    /// spellings.
+    #[default]
+    Center,
+    /// `"end"` / `"right"` — block at the frame's right margin,
+    /// each line right-aligned inside it.
+    End,
+}
+
+/// Read a stored `style.position` spelling (T3040): trimmed,
+/// case-insensitive `"top"`/`"center"`; anything else (including
+/// empty) reads as [`CaptionPosition::Bottom`] — burn-in's
+/// fallback. Pure.
+pub fn caption_position_from_str(value: &str) -> CaptionPosition {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "top" => CaptionPosition::Top,
+        "center" => CaptionPosition::Center,
+        _ => CaptionPosition::Bottom,
+    }
+}
+
+/// Read a stored `cue_settings.align` spelling (T3040): trimmed,
+/// case-insensitive `"start"`/`"left"` -> Start, `"end"`/`"right"`
+/// -> End, anything else (including `None`) -> Center. Pure.
+pub fn caption_align_from_str(value: Option<&str>) -> CaptionAlign {
+    match value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("start") | Some("left") => CaptionAlign::Start,
+        Some("end") | Some("right") => CaptionAlign::End,
+        _ => CaptionAlign::Center,
+    }
+}
+
+/// Indices of the cues [`paint_preview_captions`] draws at
+/// `playhead_sec` (T3040), sorted by (sanitized) start then end —
+/// burn-in's `exportable_cues` order, so overlapping cues paint in
+/// the same sequence burn-in emits them. Selection mirrors burn-in
+/// exactly, plus the active window:
+///
+/// * hidden cues (`hidden == Some(true)`) are skipped (T2983:
+///   `build_ass_with_style`'s `!cue.hidden` filter — before T3040
+///   preview painted no cues at all, so this pins the parity the
+///   new paint path must keep);
+/// * blank-text cues and cues whose sanitized end is not strictly
+///   after their sanitized start are skipped (times sanitized like
+///   `sanitize_sec`: non-finite/negative -> `0.0`);
+/// * the cue must be active at the sanitized playhead:
+///   `start <= playhead < end` (the ASS Dialogue `[start, end)`
+///   window).
+///
+/// Pure: reads `subtitles` only.
+pub fn active_caption_cue_indices(
+    subtitles: &[crate::model::Subtitle],
+    playhead_sec: f64,
+) -> Vec<usize> {
+    let playhead = sanitize_sec(playhead_sec);
+    let mut indices: Vec<usize> = subtitles
+        .iter()
+        .enumerate()
+        .filter(|(_, cue)| {
+            !cue.hidden.unwrap_or(false)
+                && !cue.text.trim().is_empty()
+                && sanitize_sec(cue.end_time) > sanitize_sec(cue.start_time)
+                && sanitize_sec(cue.start_time) <= playhead
+                && playhead < sanitize_sec(cue.end_time)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        sanitize_sec(subtitles[a].start_time)
+            .partial_cmp(&sanitize_sec(subtitles[b].start_time))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                sanitize_sec(subtitles[a].end_time)
+                    .partial_cmp(&sanitize_sec(subtitles[b].end_time))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+/// Parse a CSS colour string into a straight-alpha [`Color32`]
+/// (T3040), mirroring the inspector's T3034 picker parser
+/// (`parse_css_color_rgba`, private there): `#RGB`, `#RRGGBB` and
+/// `#RRGGBBAA` hex (case-insensitive), `rgb()`/`rgba()` with numeric
+/// (non-percentage) channels clamped to range, and the keyword
+/// `transparent` (transparent black). Anything else — colour names,
+/// percentages, other digit counts — returns `None`; callers
+/// substitute their documented fallback. Pure.
+fn parse_caption_css_color(value: &str) -> Option<Color32> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("transparent") {
+        return Some(Color32::TRANSPARENT);
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |digits: &str| -> Option<u8> { u8::from_str_radix(digits, 16).ok() };
+        return match hex.len() {
+            3 => {
+                let nibble = |index: usize| -> Option<u8> {
+                    let digit = u8::from_str_radix(&hex[index..index + 1], 16).ok()?;
+                    Some(digit * 17)
+                };
+                Some(Color32::from_rgba_unmultiplied(
+                    nibble(0)?,
+                    nibble(1)?,
+                    nibble(2)?,
+                    255,
+                ))
+            }
+            6 => Some(Color32::from_rgba_unmultiplied(
+                byte(&hex[0..2])?,
+                byte(&hex[2..4])?,
+                byte(&hex[4..6])?,
+                255,
+            )),
+            8 => Some(Color32::from_rgba_unmultiplied(
+                byte(&hex[0..2])?,
+                byte(&hex[2..4])?,
+                byte(&hex[4..6])?,
+                byte(&hex[6..8])?,
+            )),
+            _ => None,
+        };
+    }
+    let lower = value.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))?;
+    let inner = inner.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let channel = |text: &str| -> Option<u8> {
+        let number: f64 = text.parse().ok()?;
+        Some(number.clamp(0.0, 255.0).round() as u8)
+    };
+    let alpha = if parts.len() == 4 {
+        let number: f64 = parts[3].parse().ok()?;
+        (number.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        255
+    };
+    Some(Color32::from_rgba_unmultiplied(
+        channel(parts[0])?,
+        channel(parts[1])?,
+        channel(parts[2])?,
+        alpha,
+    ))
+}
+
+/// The web-fallback background box colour (T3040): straight
+/// `rgba(0, 0, 0, 0.7)` — the inspector's unparseable-background
+/// fallback (`SubtitleCueProps::from_model_subtitle`, web
+/// `backgroundChannels`), alpha byte `178` (`round(0.7 * 255)`).
+fn caption_background_fallback_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(0, 0, 0, 178)
+}
+
+/// The text colour [`paint_preview_captions`] paints a cue with
+/// (T3040): the model's `style.color` parsed as CSS (see
+/// `parse_caption_css_color`), falling back to opaque white —
+/// burn-in's fallback for an unparseable colour
+/// (`ass_style_from_subtitle`). An absent style, an unparseable
+/// colour, and a fully transparent colour all read as that white:
+/// burn-in's hex parser rejects `transparent` to white too, and
+/// preview must never paint a cue invisible where burn-in shows
+/// it. (Divergence: a parseable `rgba(...)` text colour keeps its
+/// alpha here, where burn-in's alpha-less primary drops it.) Pure.
+pub fn caption_text_color(style: Option<&crate::model::SubtitleStyle>) -> Color32 {
+    let Some(style) = style else {
+        return Color32::WHITE;
+    };
+    parse_caption_css_color(&style.color)
+        .filter(|color| color.a() > 0)
+        .unwrap_or(Color32::WHITE)
+}
+
+/// The background-box colour for a cue (T3040), or `None` when no
+/// box paints: an absent style (unstyled cues carry no box — the
+/// inspector's seeded default), the keyword `transparent` (the
+/// model's "no box" spelling, T3034), and any colour whose alpha
+/// byte is `0` paint nothing. A present, non-transparent but
+/// unparseable `background_color` paints the web fallback
+/// `rgba(0, 0, 0, 0.7)` (mirroring the inspector's seed of a
+/// stored-but-unparseable background: box shown at the fallback).
+/// Burn-in consumes none of this (fixed opaque-black BackColour);
+/// preview is its first native consumer. Pure.
+pub fn caption_background_color(
+    style: Option<&crate::model::SubtitleStyle>,
+) -> Option<Color32> {
+    let style = style?;
+    if style
+        .background_color
+        .trim()
+        .eq_ignore_ascii_case("transparent")
+    {
+        return None;
+    }
+    let color = parse_caption_css_color(&style.background_color)
+        .unwrap_or_else(caption_background_fallback_color);
+    if color.a() == 0 {
+        None
+    } else {
+        Some(color)
+    }
+}
+
+/// The egui font size (points) [`paint_preview_captions`] paints a
+/// cue at (T3040): the model's `font_size` clamped to the ASS
+/// sanitized range `12..=200` (non-finite/absent -> the `48`
+/// default — burn-in's `ass_style_from_subtitle` rounding aside,
+/// kept fractional here since egui sizes are fractional), scaled
+/// from the burn-in PlayRes height to the painted frame height
+/// (`base * frame_height / ASS_PLAY_RES_Y`, exactly as an ASS
+/// player scales PlayRes coordinates: a `48` cue is `48`pt on a
+/// 1080-tall painted frame, `24`pt on a 540-tall one). A
+/// non-finite/non-positive `frame_height` yields the unscaled
+/// base. Pure.
+pub fn caption_font_size_points(font_size: Option<f64>, frame_height: f32) -> f32 {
+    let base = match font_size {
+        Some(value) if value.is_finite() => {
+            value.clamp(
+                crate::inspector::MIN_SUBTITLE_FONT_SIZE,
+                crate::inspector::MAX_SUBTITLE_FONT_SIZE,
+            ) as f32
+        }
+        _ => crate::inspector::DEFAULT_SUBTITLE_FONT_SIZE as f32,
+    };
+    if !frame_height.is_finite() || frame_height <= 0.0 {
+        return base;
+    }
+    let scaled = base * frame_height / crate::captions::ASS_PLAY_RES_Y as f32;
+    if scaled.is_finite() && scaled > 0.0 {
+        scaled
+    } else {
+        base
+    }
+}
+
+/// The resolved paint geometry of one caption cue block (T3040):
+/// where its text lines anchor, and the rect its background box
+/// fills when the cue carries one. Produced by
+/// [`caption_cue_layout`]; consumed by [`paint_preview_captions`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptionCueLayout {
+    /// The background-box rect (the whole block incl. padding) when
+    /// the cue carries a background colour, or `None` — the
+    /// present/absent half of the layout. Equal to the block rect
+    /// exactly when present.
+    pub background_rect: Option<Rect>,
+    /// The background colour [`background_rect`](Self::background_rect)
+    /// fills with (`None` exactly when the rect is `None`).
+    pub background_color: Option<Color32>,
+    /// The text area inside the padding: lines anchor horizontally
+    /// per the cue's alignment and stack from its top.
+    pub text_rect: Rect,
+    /// Anchor point for `painter.text`: x is the text rect's left
+    /// (Start), centre (Center) or right (End); y is its top.
+    pub anchor: Pos2,
+    /// The `Align2` pairing with [`anchor`](Self::anchor):
+    /// `LEFT_TOP`/`CENTER_TOP`/`RIGHT_TOP` per alignment.
+    pub align2: Align2,
+}
+
+/// Resolve one cue block's layout inside `frame_rect` (T3040): the
+/// pure geometry [`paint_preview_captions`] draws and the tables
+/// the unit tests pin.
+///
+/// The block measures `text_size + 2 * padding`. Its x follows
+/// `align` at [`CAPTION_MARGIN_FRACTION`] of the frame width inside
+/// the frame (left edge / centred / right edge), its y follows
+/// `position` at the same fraction of the frame height (top /
+/// centred / bottom). A block that fits is then clamped fully
+/// inside `frame_rect`; an oversize block starts at the frame's
+/// left/top edge. `background_rect` is the block rect when
+/// `background` is a non-transparent colour, else `None` (a
+/// zero-alpha colour counts as absent); `text_rect` is the block
+/// inset by `padding`.
+///
+/// `None` for an invalid `frame_rect` (see `fit_box_is_valid`), a
+/// non-finite or non-positive `text_size`, or a non-finite/negative
+/// `padding`. Pure.
+pub fn caption_cue_layout(
+    frame_rect: Rect,
+    position: CaptionPosition,
+    align: CaptionAlign,
+    text_size: Vec2,
+    padding: Vec2,
+    background: Option<Color32>,
+) -> Option<CaptionCueLayout> {
+    if !fit_box_is_valid(frame_rect) {
+        return None;
+    }
+    if !text_size.x.is_finite()
+        || !text_size.y.is_finite()
+        || text_size.x <= 0.0
+        || text_size.y <= 0.0
+    {
+        return None;
+    }
+    if !padding.x.is_finite() || !padding.y.is_finite() || padding.x < 0.0 || padding.y < 0.0 {
+        return None;
+    }
+    let block_size = text_size + 2.0 * padding;
+    let margin_x = frame_rect.width() * CAPTION_MARGIN_FRACTION;
+    let margin_y = frame_rect.height() * CAPTION_MARGIN_FRACTION;
+    let mut x = match align {
+        CaptionAlign::Start => frame_rect.left() + margin_x,
+        CaptionAlign::Center => frame_rect.center().x - block_size.x * 0.5,
+        CaptionAlign::End => frame_rect.right() - margin_x - block_size.x,
+    };
+    if block_size.x <= frame_rect.width() {
+        x = x.clamp(frame_rect.left(), frame_rect.right() - block_size.x);
+    } else {
+        x = frame_rect.left();
+    }
+    let mut y = match position {
+        CaptionPosition::Top => frame_rect.top() + margin_y,
+        CaptionPosition::Center => frame_rect.center().y - block_size.y * 0.5,
+        CaptionPosition::Bottom => frame_rect.bottom() - margin_y - block_size.y,
+    };
+    if block_size.y <= frame_rect.height() {
+        y = y.clamp(frame_rect.top(), frame_rect.bottom() - block_size.y);
+    } else {
+        y = frame_rect.top();
+    }
+    let block_rect = Rect::from_min_size(Pos2::new(x, y), block_size);
+    let text_rect = Rect::from_min_max(
+        Pos2::new(block_rect.left() + padding.x, block_rect.top() + padding.y),
+        Pos2::new(block_rect.right() - padding.x, block_rect.bottom() - padding.y),
+    );
+    let background_color = background.filter(|color| color.a() > 0);
+    let (anchor_x, align2) = match align {
+        CaptionAlign::Start => (text_rect.left(), Align2::LEFT_TOP),
+        CaptionAlign::Center => (text_rect.center().x, Align2::CENTER_TOP),
+        CaptionAlign::End => (text_rect.right(), Align2::RIGHT_TOP),
+    };
+    Some(CaptionCueLayout {
+        background_rect: background_color.map(|_| block_rect),
+        background_color,
+        text_rect,
+        anchor: Pos2::new(anchor_x, text_rect.top()),
+        align2,
+    })
+}
+
+/// The painted lines of one cue (T3040): the text's lines with
+/// CR/LF normalized and leading/trailing blank lines dropped
+/// (burn-in's `escape_ass_text` trim), interior blank lines kept,
+/// and a non-blank speaker prefixed to the first line as
+/// `Speaker: ` (burn-in's Dialogue body; the speaker is trimmed
+/// with CR/LF -> space). Pure.
+fn caption_cue_lines(cue: &crate::model::Subtitle) -> Vec<String> {
+    let normalized = cue.text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    while matches!(lines.first(), Some(line) if line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while matches!(lines.last(), Some(line) if line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut owned: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    if let Some(speaker) = cue.speaker.as_deref() {
+        if !speaker.trim().is_empty() {
+            if let Some(first) = owned.first_mut() {
+                let speaker = speaker.trim().replace(['\r', '\n'], " ");
+                *first = format!("{speaker}: {first}");
+            }
+        }
+    }
+    owned
+}
+
+/// Paints the caption cues active at `playhead_sec` over
+/// `frame_rect` with `painter` (T3040): selection via
+/// [`active_caption_cue_indices`] (hidden cues skipped — T2983
+/// burn-in parity), then per cue the background box (when
+/// [`caption_background_color`] yields one), and its lines laid out
+/// by [`caption_cue_layout`] from the resolved font size
+/// ([`caption_font_size_points`]), text colour
+/// ([`caption_text_color`]), vertical position
+/// (`style.position`), and horizontal alignment
+/// (`cue_settings.align`). Lines are measured with
+/// `layout_no_wrap`; the block is the widest line by the summed
+/// line heights, expanded by
+/// [`CAPTION_BACKGROUND_PADDING_X_FRACTION`]/
+/// [`CAPTION_BACKGROUND_PADDING_Y_FRACTION`] of the font size.
+///
+/// Paint-only and decorative: allocates no [`Ui`] space and takes
+/// no sense, so captions can never capture a click; the caller owns
+/// clipping ([`PreviewPane::ui`] clips to the picture rect when
+/// zoomed past 100, exactly like the frame image, guides and
+/// planar quad). An empty `subtitles`, no active cue, or an
+/// invalid `frame_rect` paints nothing. The [`PreviewPane::ui`]
+/// call sites paint after the planar quad and before the transport
+/// bar; an embedder painting the pane texture manually may call
+/// this with the rect it painted into.
+pub fn paint_preview_captions(
+    painter: &Painter,
+    frame_rect: Rect,
+    subtitles: &[crate::model::Subtitle],
+    playhead_sec: f64,
+) {
+    if subtitles.is_empty() || !fit_box_is_valid(frame_rect) {
+        return;
+    }
+    for index in active_caption_cue_indices(subtitles, playhead_sec) {
+        let cue = &subtitles[index];
+        let style = cue.style.as_ref();
+        let font_size = caption_font_size_points(
+            style.map(|style| style.font_size),
+            frame_rect.height(),
+        );
+        let font_id = FontId::proportional(font_size);
+        let text_color = caption_text_color(style);
+        let background = caption_background_color(style);
+        let lines = caption_cue_lines(cue);
+        if lines.is_empty() {
+            continue;
+        }
+        let mut text_width = 0.0f32;
+        let mut line_height = 0.0f32;
+        for line in &lines {
+            let galley = painter.layout_no_wrap(line.clone(), font_id.clone(), text_color);
+            text_width = text_width.max(galley.size().x);
+            line_height = line_height.max(galley.size().y);
+        }
+        if !text_width.is_finite()
+            || !line_height.is_finite()
+            || text_width <= 0.0
+            || line_height <= 0.0
+        {
+            continue;
+        }
+        let text_size = Vec2::new(text_width, line_height * lines.len() as f32);
+        let padding = Vec2::new(
+            font_size * CAPTION_BACKGROUND_PADDING_X_FRACTION,
+            font_size * CAPTION_BACKGROUND_PADDING_Y_FRACTION,
+        );
+        let position = style
+            .map(|style| caption_position_from_str(&style.position))
+            .unwrap_or_default();
+        let align = caption_align_from_str(
+            cue.cue_settings
+                .as_ref()
+                .and_then(|settings| settings.align.as_deref()),
+        );
+        let Some(layout) = caption_cue_layout(
+            frame_rect,
+            position,
+            align,
+            text_size,
+            padding,
+            background,
+        ) else {
+            continue;
+        };
+        if let (Some(rect), Some(color)) = (layout.background_rect, layout.background_color) {
+            painter.rect_filled(rect, 2.0, color);
+        }
+        let mut y = layout.anchor.y;
+        for line in &lines {
+            if !line.trim().is_empty() {
+                painter.text(
+                    Pos2::new(layout.anchor.x, y),
+                    layout.align2,
+                    line.as_str(),
+                    font_id.clone(),
+                    text_color,
+                );
+            }
+            y += line_height;
+        }
     }
 }
 
@@ -17670,5 +18325,431 @@ mod tests {
             ),
             None
         );
+    }
+
+    // --- caption cue overlay (T3040) ---------------------------------------
+
+    fn test_caption_subtitle(
+        text: &str,
+        start_time: f64,
+        end_time: f64,
+    ) -> crate::model::Subtitle {
+        crate::model::Subtitle {
+            id: "cue-1".to_string(),
+            text: text.to_string(),
+            start_time,
+            end_time,
+            style: None,
+            words: None,
+            animation_style: None,
+            speaker: None,
+            speaker_base: None,
+            language: None,
+            caption_track_id: None,
+            hidden: None,
+            cue_settings: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn test_caption_style(
+        color: &str,
+        background_color: &str,
+        font_size: f64,
+        position: &str,
+    ) -> crate::model::SubtitleStyle {
+        crate::model::SubtitleStyle {
+            font_family: "Arial".to_string(),
+            font_size,
+            color: color.to_string(),
+            background_color: background_color.to_string(),
+            position: position.to_string(),
+            highlight_color: None,
+            upcoming_color: None,
+            stroke_color: None,
+            stroke_width: None,
+            shadow_color: None,
+            shadow_blur: None,
+            shadow_offset_x: None,
+            shadow_offset_y: None,
+            box_padding_x: None,
+            box_padding_y: None,
+            box_radius: None,
+            safe_margin: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn active_caption_cue_indices_window_hidden_blank_and_sort() {
+        // Index map: 0 visible [1,3), 1 hidden, 2 blank, 3 degenerate
+        // (end == start), 4 reversed, 5 visible [0,2), 6 visible
+        // [3,5), 7 explicitly-visible [0,10).
+        let mut cues = vec![
+            test_caption_subtitle("a", 1.0, 3.0),
+            test_caption_subtitle("hidden", 1.0, 3.0),
+            test_caption_subtitle("  ", 1.0, 3.0),
+            test_caption_subtitle("flat", 2.0, 2.0),
+            test_caption_subtitle("reversed", 4.0, 2.0),
+            test_caption_subtitle("early", 0.0, 2.0),
+            test_caption_subtitle("late", 3.0, 5.0),
+            test_caption_subtitle("shown", 0.0, 10.0),
+        ];
+        cues[1].hidden = Some(true);
+        cues[7].hidden = Some(false);
+
+        // T2983 parity: the hidden cue (1) is skipped at every
+        // playhead where burn-in would skip it — and so are the
+        // blank (2), flat (3) and reversed (4) cues.
+        assert_eq!(active_caption_cue_indices(&cues, 0.5), vec![5, 7]);
+        assert_eq!(active_caption_cue_indices(&cues, 1.0), vec![5, 7, 0]);
+        assert_eq!(active_caption_cue_indices(&cues, 2.5), vec![7, 0]);
+        // Boundaries: [start, end) — at t == end the cue is gone, at
+        // t == start it is present.
+        assert_eq!(active_caption_cue_indices(&cues, 2.0), vec![7, 0]);
+        assert_eq!(active_caption_cue_indices(&cues, 3.0), vec![7, 6]);
+        assert_eq!(active_caption_cue_indices(&cues, 5.0), vec![7]);
+        assert_eq!(active_caption_cue_indices(&cues, 10.0), Vec::<usize>::new());
+        assert_eq!(active_caption_cue_indices(&cues, -1.0), vec![5, 7]);
+        assert_eq!(active_caption_cue_indices(&cues, f64::NAN), vec![5, 7]);
+        assert_eq!(active_caption_cue_indices(&[], 1.0), Vec::<usize>::new());
+        // Sorting is by (start, end), not input order: at 1.0 the
+        // [0,2) cue (5) precedes [0,10) (7) precedes [1,3) (0).
+    }
+
+    #[test]
+    fn caption_align_and_position_reads_table() {
+        for (stored, expected) in [
+            (Some("start"), CaptionAlign::Start),
+            (Some(" Start "), CaptionAlign::Start),
+            (Some("left"), CaptionAlign::Start),
+            (Some("LEFT"), CaptionAlign::Start),
+            (Some("end"), CaptionAlign::End),
+            (Some("right"), CaptionAlign::End),
+            (Some(" End"), CaptionAlign::End),
+            (Some("center"), CaptionAlign::Center),
+            (Some(""), CaptionAlign::Center),
+            (Some("banana"), CaptionAlign::Center),
+            (None, CaptionAlign::Center),
+        ] {
+            assert_eq!(
+                caption_align_from_str(stored),
+                expected,
+                "align {stored:?}"
+            );
+        }
+        assert_eq!(CaptionAlign::default(), CaptionAlign::Center);
+
+        for (stored, expected) in [
+            ("top", CaptionPosition::Top),
+            (" Top ", CaptionPosition::Top),
+            ("center", CaptionPosition::Center),
+            ("CENTER", CaptionPosition::Center),
+            ("bottom", CaptionPosition::Bottom),
+            ("", CaptionPosition::Bottom),
+            ("banana", CaptionPosition::Bottom),
+        ] {
+            assert_eq!(
+                caption_position_from_str(stored),
+                expected,
+                "position {stored:?}"
+            );
+        }
+        assert_eq!(CaptionPosition::default(), CaptionPosition::Bottom);
+    }
+
+    #[test]
+    fn caption_cue_layout_align_position_offsets_table() {
+        // 200x100 frame at the origin, zero padding, 40x20 text:
+        // margins are 4% per axis (8 x, 4 y).
+        let frame = Rect::from_min_max(Pos2::ZERO, Pos2::new(200.0, 100.0));
+        let text_size = Vec2::new(40.0, 20.0);
+        let layout = |position, align| {
+            caption_cue_layout(frame, position, align, text_size, Vec2::ZERO, None)
+                .expect("layout")
+        };
+
+        // Start/Bottom: left margin 8, bottom margin 4.
+        let start_bottom = layout(CaptionPosition::Bottom, CaptionAlign::Start);
+        assert_eq!(start_bottom.text_rect.min, Pos2::new(8.0, 76.0));
+        assert_eq!(start_bottom.anchor, Pos2::new(8.0, 76.0));
+        assert_eq!(start_bottom.align2, Align2::LEFT_TOP);
+        assert_eq!(start_bottom.background_rect, None);
+
+        // Center/Center: block centred on the frame.
+        let center = layout(CaptionPosition::Center, CaptionAlign::Center);
+        assert_eq!(center.text_rect.min, Pos2::new(80.0, 40.0));
+        assert_eq!(center.anchor, Pos2::new(100.0, 40.0));
+        assert_eq!(center.align2, Align2::CENTER_TOP);
+
+        // End/Top: right margin 8, top margin 4.
+        let end_top = layout(CaptionPosition::Top, CaptionAlign::End);
+        assert_eq!(end_top.text_rect.min, Pos2::new(152.0, 4.0));
+        assert_eq!(end_top.anchor, Pos2::new(192.0, 4.0));
+        assert_eq!(end_top.align2, Align2::RIGHT_TOP);
+
+        // Padding expands the block (and the text inset) without
+        // moving the anchored edges: Start/Bottom with 5x2 padding
+        // -> block 50x24 at (8, 72), text at (13, 74).
+        let padded = caption_cue_layout(
+            frame,
+            CaptionPosition::Bottom,
+            CaptionAlign::Start,
+            text_size,
+            Vec2::new(5.0, 2.0),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178)),
+        )
+        .expect("padded layout");
+        assert_eq!(
+            padded.background_rect,
+            Some(Rect::from_min_max(Pos2::new(8.0, 72.0), Pos2::new(58.0, 96.0)))
+        );
+        assert_eq!(padded.text_rect.min, Pos2::new(13.0, 74.0));
+        assert_eq!(padded.anchor, Pos2::new(13.0, 74.0));
+
+        // Oversize block: starts at the frame edge whatever the
+        // alignment (never a negative/clipped-away origin).
+        let oversize = caption_cue_layout(
+            frame,
+            CaptionPosition::Bottom,
+            CaptionAlign::End,
+            Vec2::new(300.0, 20.0),
+            Vec2::ZERO,
+            None,
+        )
+        .expect("oversize layout");
+        assert_eq!(oversize.text_rect.min.x, 0.0);
+
+        // Degenerates reject: zero/NaN text size, negative or NaN
+        // padding, invalid frame.
+        for (bad_text, bad_padding, bad_frame) in [
+            (Vec2::ZERO, Vec2::ZERO, frame),
+            (Vec2::new(f32::NAN, 20.0), Vec2::ZERO, frame),
+            (text_size, Vec2::new(-1.0, 0.0), frame),
+            (text_size, Vec2::new(0.0, f32::NAN), frame),
+            (
+                text_size,
+                Vec2::ZERO,
+                Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+            ),
+        ] {
+            assert_eq!(
+                caption_cue_layout(
+                    bad_frame,
+                    CaptionPosition::Bottom,
+                    CaptionAlign::Center,
+                    bad_text,
+                    bad_padding,
+                    None,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn caption_background_and_text_color_resolution_table() {
+        let bg = |background: &str| {
+            caption_background_color(Some(&test_caption_style(
+                "#ffffff",
+                background,
+                48.0,
+                "bottom",
+            )))
+        };
+        // Absent style / transparent spellings / zero alpha: no box.
+        assert_eq!(caption_background_color(None), None);
+        assert_eq!(bg("transparent"), None);
+        assert_eq!(bg(" Transparent "), None);
+        assert_eq!(bg("rgba(255, 0, 0, 0)"), None);
+        assert_eq!(bg("#00000000"), None);
+        // Present colours paint the box with exactly that colour.
+        assert_eq!(
+            bg("#f5d547"),
+            Some(Color32::from_rgb(0xf5, 0xd5, 0x47))
+        );
+        assert_eq!(
+            bg("rgba(0, 0, 0, 0.8)"),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 204))
+        );
+        assert_eq!(
+            bg("rgba(0, 0, 0, 0.7)"),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178))
+        );
+        assert_eq!(
+            bg("#12345678"),
+            Some(Color32::from_rgba_unmultiplied(0x12, 0x34, 0x56, 0x78))
+        );
+        // Present but unparseable: the web fallback box.
+        assert_eq!(
+            bg("banana"),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 178))
+        );
+
+        let text = |color: &str| {
+            caption_text_color(Some(&test_caption_style(color, "transparent", 48.0, "bottom")))
+        };
+        assert_eq!(caption_text_color(None), Color32::WHITE);
+        assert_eq!(text("#ffff00"), Color32::from_rgb(255, 255, 0));
+        assert_eq!(text("#fff"), Color32::WHITE);
+        assert_eq!(
+            text("rgba(255, 0, 0, 0.5)"),
+            Color32::from_rgba_unmultiplied(255, 0, 0, 128)
+        );
+        // Burn-in fallbacks preserved: unparseable and transparent
+        // text colours read as opaque white, never invisible.
+        assert_eq!(text("banana"), Color32::WHITE);
+        assert_eq!(text("transparent"), Color32::WHITE);
+        assert_eq!(text("rgba(255, 0, 0, 0)"), Color32::WHITE);
+    }
+
+    #[test]
+    fn caption_font_size_points_clamp_scale_and_fallbacks() {
+        let size = caption_font_size_points;
+        // Unscaled at the PlayRes height; halved at half height.
+        assert_eq!(size(None, 1080.0), 48.0);
+        assert_eq!(size(Some(48.0), 1080.0), 48.0);
+        assert_eq!(size(Some(48.0), 540.0), 24.0);
+        assert_eq!(size(Some(32.0), 1080.0), 32.0);
+        // ASS sanitized clamp 12..=200 (burn-in parity).
+        assert_eq!(size(Some(1.0), 1080.0), 12.0);
+        assert_eq!(size(Some(1000.0), 1080.0), 200.0);
+        assert_eq!(size(Some(12.0), 1080.0), 12.0);
+        assert_eq!(size(Some(200.0), 1080.0), 200.0);
+        // Non-finite model size and invalid frame heights fall back
+        // to the unscaled default/base.
+        assert_eq!(size(Some(f64::NAN), 1080.0), 48.0);
+        assert_eq!(size(Some(f64::INFINITY), 1080.0), 48.0);
+        assert_eq!(size(Some(48.0), 0.0), 48.0);
+        assert_eq!(size(Some(48.0), f32::NAN), 48.0);
+    }
+
+    #[test]
+    fn pane_set_captions_paint_only_and_preserved_across_source() {
+        let mut pane = PreviewPane::default();
+        // Empty by default: nothing painted, byte-identical baseline.
+        assert!(pane.captions.is_empty());
+        assert!(pane.captions_state().is_empty());
+
+        let mut visible = test_caption_subtitle("Hello", 1.0, 3.0);
+        visible.style = Some(test_caption_style("#ffffff", "#000000", 48.0, "bottom"));
+        visible.cue_settings = Some(crate::model::CueSettings {
+            line: None,
+            snap_to_lines: None,
+            line_align: None,
+            position: None,
+            position_align: None,
+            size: None,
+            align: Some("end".to_string()),
+            extra: Default::default(),
+        });
+        pane.set_captions(vec![visible.clone()]);
+        assert_eq!(pane.captions_state().len(), 1);
+        assert_eq!(pane.captions_state()[0], visible);
+
+        // Paint-only: unlike `set_crop`, feeding cues invalidates
+        // NOTHING — both grab trackers survive (the planar-quad
+        // precedent).
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ));
+        pane.set_captions(vec![test_caption_subtitle("Next", 5.0, 6.0)]);
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "cue feed keeps grab tracker");
+        assert!(pane.last_attempted_key.is_some(), "cue feed keeps grab key");
+
+        // Caller-owned like `crop`/`guides`: source load/clear
+        // preserve the fed cues; an empty feed clears them.
+        pane.clear_source();
+        assert_eq!(pane.captions_state().len(), 1);
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.captions_state().len(), 1);
+        pane.set_captions(Vec::new());
+        assert!(pane.captions_state().is_empty());
+    }
+
+    #[test]
+    fn paint_preview_captions_smoke_headless_and_degenerate() {
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let mut styled = test_caption_subtitle("Bottom start\nsecond line", 1.0, 3.0);
+        styled.style = Some(test_caption_style(
+            "#ffff00",
+            "rgba(0, 0, 0, 0.7)",
+            48.0,
+            "bottom",
+        ));
+        styled.cue_settings = Some(crate::model::CueSettings {
+            line: None,
+            snap_to_lines: None,
+            line_align: None,
+            position: None,
+            position_align: None,
+            size: None,
+            align: Some("start".to_string()),
+            extra: Default::default(),
+        });
+        let mut hidden = test_caption_subtitle("Never shown", 1.0, 3.0);
+        hidden.hidden = Some(true);
+        let mut top_end = test_caption_subtitle("Top end", 1.0, 3.0);
+        top_end.speaker = Some("Ada".to_string());
+        top_end.style = Some(test_caption_style("#ffffff", "transparent", 22.0, "top"));
+        top_end.cue_settings = Some(crate::model::CueSettings {
+            line: None,
+            snap_to_lines: None,
+            line_align: None,
+            position: None,
+            position_align: None,
+            size: None,
+            align: Some("end".to_string()),
+            extra: Default::default(),
+        });
+        let unstyled = test_caption_subtitle("Plain centre", 1.0, 3.0);
+        let cues = vec![styled, hidden, top_end, unstyled];
+
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                // Active styled/unstyled cues (hidden skipped),
+                // inactive playhead, and clipped painter (the
+                // zoomed `ui` path).
+                paint_preview_captions(painter, frame, &cues, 2.0);
+                paint_preview_captions(painter, frame, &cues, 9.0);
+                let clipped = painter.with_clip_rect(frame);
+                paint_preview_captions(&clipped, frame, &cues, 2.0);
+                // Empty input and degenerate rects paint nothing
+                // (and must not panic).
+                paint_preview_captions(painter, frame, &[], 2.0);
+                for bad in [
+                    Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                    Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+                    Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(10.0, 10.0)),
+                ] {
+                    paint_preview_captions(painter, bad, &cues, 2.0);
+                }
+
+                // The integrated `ui` paint path (no texture: the
+                // placeholder + transport bar still draw, captions
+                // paint only over a drawn frame) with cues fed must
+                // not panic and must keep the feed.
+                let mut pane = PreviewPane::default();
+                pane.set_captions(cues.clone());
+                pane.ui(ui);
+                assert_eq!(pane.captions_state(), cues.as_slice());
+                // And with no cues at all (the default path).
+                let mut bare = PreviewPane::default();
+                bare.ui(ui);
+            });
+        });
     }
 }

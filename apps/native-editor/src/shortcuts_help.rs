@@ -95,8 +95,10 @@
 //!   screen only, ignored while a text field has focus — plus, from
 //!   T2948, exact-`Shift`-only marker jumps and, from T2957,
 //!   exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out,
-//!   exact-`Alt` `Alt+X` clear-loop and, from T3028, exact-
-//!   `Alt+Shift` five-frame arrow-seek exceptions below): plain
+//!   exact-`Alt` `Alt+X` clear-loop, from T3028 exact-
+//!   `Alt+Shift` five-frame arrow-seeks and, from T3039,
+//!   exact-`Shift` `Shift+Q`/`Shift+W` ripple-trim aliases
+//!   exceptions below): plain
 //!   `Up`/`Down` seek ∓5s and stop (also yielding to a focused
 //!   non-timeline widget, like transport's Left/Right), plain
 //!   `I`/`O` mark the loop in/out point at the playhead, plain
@@ -143,18 +145,28 @@
 //!   their position); plain `Alt+Left`/`Right` keep their
 //!   one-frame clip-nudge rows and Shift-only arrows keep
 //!   transport's ±1s seeks, all disjoint by exact modifier.
-//!   `Shift+Q`/`Shift+W`, modified `M` (`Shift+M`, web `Alt+M`
-//!   edit-marker, `Ctrl/Cmd+M`) stay unclassified, and `Ctrl/Cmd+O`
+//!   T3039 (T3033 audit, Option A) adds exact-`Shift` `Shift+Q`/
+//!   `Shift+W` to the same poll, classifying to the same
+//!   ripple-trim actions as plain `Q`/`W` (a native leniency
+//!   alias — the web app binds plain `q`/`w` only and has no
+//!   `Shift+Q`/`Shift+W` chord): same targets, one undo step and
+//!   status strings, firing regardless of non-text focus like the
+//!   plain letters; every other modified `Q`/`W` form stays
+//!   unclassified.
+//!   Modified `M` (`Shift+M`, web `Alt+M`
+//!   edit-marker, `Ctrl/Cmd+M`) stays unclassified, and `Ctrl/Cmd+O`
 //!   stays the app-level Open chord above. The plain arrows share
 //!   the single scoped `Up Arrow`/`Down Arrow` rows below with the
 //!   Welcome recents navigation (the History-`Enter` sharing
 //!   precedent: one row per chord, scopes named in the action), so
-//!   only `I`/`O`, the T2957 `Shift+I`/`Shift+O`/`Alt+X`, `Q`/`W`
-//!   and the T2948 `M`/`Shift+Up`/`Shift+Down` add rows of their
+//!   only `I`/`O`, the T2957 `Shift+I`/`Shift+O`/`Alt+X`, `Q`/`W`,
+//!   the T3039 `Shift+Q`/`Shift+W` aliases and the T2948
+//!   `M`/`Shift+Up`/`Shift+Down` add rows of their
 //!   own, in the loop cluster after `Shift+L` (`Shift+I`/
 //!   `Shift+O`/`Alt+X` immediately after `I`/`O`, `Q`/`W`
-//!   immediately after them, the marker rows immediately after
-//!   `Q`/`W`); the T2967 bracket jumps add no row — their
+//!   immediately after them, the `Shift+Q`/`Shift+W` alias rows
+//!   immediately after `Q`/`W`, the marker rows immediately after
+//!   them); the T2967 bracket jumps add no row — their
 //!   pre-existing `[`/`]` rows keep their timeline-block position
 //!   below, reworded to the edit-point actions. T3028 likewise adds
 //!   no row: its `Alt+Shift+Left Arrow`/`Alt+Shift+Right Arrow`
@@ -292,8 +304,9 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// (T2456, Multicam tab only), the `I`/`O` loop-mark, the T2957
 /// exact-`Shift` `Shift+I`/`Shift+O` go-to-loop-in/out and
 /// exact-`Alt` `Alt+X` clear-loop rows, and `Q`/`W`
-/// ripple-trim rows mirror
-/// `app::playhead_key_action_for`/`poll_playhead_keys` (T2902/T2915/T2957,
+/// ripple-trim rows (plus the T3039 exact-`Shift` `Shift+Q`/
+/// `Shift+W` alias rows immediately after them) mirror
+/// `app::playhead_key_action_for`/`poll_playhead_keys` (T2902/T2915/T2957/T3039,
 /// editor only, in the loop cluster after `Shift+L`, the T2957
 /// go-to/clear rows immediately after `I`/`O` and `Q`/`W`
 /// immediately after them; the same poll's `Up`/`Down` ±5s seeks
@@ -306,7 +319,8 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// timeline-block rows in place, immediately after the plain Alt
 /// nudges), plus the T2948 `M` add-marker-at-playhead and
 /// exact-`Shift` `Shift+Up Arrow`/`Shift+Down Arrow` previous/next
-/// marker-jump rows immediately after `Q`/`W` in the same cluster,
+/// marker-jump rows immediately after the `Shift+Q`/`Shift+W`
+/// alias rows in the same cluster,
 /// plus the T2952 `Shift+K` targeted-tracks and
 /// `Ctrl/Cmd+Shift+K` every-unlocked-track add-edit rows (mirroring
 /// `app::add_edit_key_action_for`/`poll_add_edit_keys`, editor only)
@@ -340,6 +354,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+X", "Clear loop range (editor only)"),
     ("Q", "Ripple trim start to playhead (editor only)"),
     ("W", "Ripple trim end to playhead (editor only)"),
+    ("Shift+Q", "Ripple trim start to playhead (editor only)"),
+    ("Shift+W", "Ripple trim end to playhead (editor only)"),
     ("M", "Add marker at playhead (editor only)"),
     ("Shift+Up Arrow", "Go to previous marker (editor only)"),
     ("Shift+Down Arrow", "Go to next marker (editor only)"),
@@ -1148,10 +1164,11 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 29 transport/playhead/add-edit (17 pre-T2902 incl. Shift+L /
+        // 31 transport/playhead/add-edit (17 pre-T2902 incl. Shift+L /
         // Shift+arrows + the 4 Alt-bracket loop-trim rows, + the
         // T2902 `I`/`O` loop-mark rows + the T2915 `Q`/`W`
-        // ripple-trim rows + the T2948 `M` add-marker and
+        // ripple-trim rows + the 2 T3039 exact-Shift `Shift+Q`/
+        // `Shift+W` alias rows + the T2948 `M` add-marker and
         // `Shift+Up`/`Shift+Down` marker-jump rows + the 3 T2957
         // go-to/clear rows (`Shift+I`/`Shift+O` go to loop
         // in/out, `Alt+X` clears the loop range, editor only) in
@@ -1178,7 +1195,7 @@ mod tests {
         // Backspace keyframes). The T2902 plain arrows add no rows:
         // they share the Up/Down rows (the T2948 Shift+arrows are
         // distinct chords with their own rows).
-        assert_eq!(SHORTCUTS.len(), 75);
+        assert_eq!(SHORTCUTS.len(), 77);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -1227,14 +1244,17 @@ mod tests {
         // Alt-bracket loop trim (`loop_nudge_key`: Alt required,
         // Shift = x10 expand); plus the T2902 app playhead poll's
         // plain `I`/`O` loop marks, the T2915 plain `Q`/`W`
-        // ripple trims, the T2948 plain `M` add-marker plus
+        // ripple trims plus the T3039 exact-Shift `Shift+Q`/
+        // `Shift+W` aliases (same actions), the T2948 plain `M` add-marker plus
         // exact-Shift `Shift+Up`/`Shift+Down` marker jumps, and
         // the T2957 exact-Shift `Shift+I`/`Shift+O` go-to-loop-
         // in/out plus exact-Alt `Alt+X` clear-loop chords
         // (`playhead_key_action_for`), which sit in the loop
         // cluster after `Shift+L` (`Shift+I`/`Shift+O`/`Alt+X`
         // immediately after `I`/`O`, `Q`/`W` immediately after
-        // them, the marker rows immediately after `Q`/`W`; the
+        // them, the T3039 `Shift+Q`/`Shift+W` alias rows
+        // immediately after `Q`/`W`, the marker rows immediately
+        // after them; the
         // plain ±5s arrow seeks share the scoped Up/Down rows,
         // asserted below); plus the T2952 add-edit poll's
         // exact-Shift `Shift+K` targeted-tracks and
@@ -1255,6 +1275,8 @@ mod tests {
             "Alt+X",
             "Q",
             "W",
+            "Shift+Q",
+            "Shift+W",
             "M",
             "Shift+Up Arrow",
             "Shift+Down Arrow",
@@ -1656,9 +1678,10 @@ mod tests {
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the `Shift+K` targeted / `Ctrl/Cmd+Shift+K`
         // all-unlocked add-edit rows, for 74; T3031 then added
-        // the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -1779,9 +1802,10 @@ mod tests {
         // `Shift+I`/`Shift+O`/`Alt+X` go-to/clear-loop rows on
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the 2 add-edit rows, for 74; T3031 then added
-        // the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -1794,6 +1818,12 @@ mod tests {
         // modifiers only, editor screen only, ignored while a text
         // field has focus, firing regardless of non-text focus
         // like `I`/`O`; no other native handler binds plain `Q`/`W`.
+        // T3039 (T3033 audit, Option A): exact-`Shift` `Shift+Q`/
+        // `Shift+W` classify to the same ripple-trim variants and
+        // carry the same action text — a native leniency alias
+        // (web binds plain `q`/`w` only, no `Shift+Q`/`Shift+W`
+        // chord); every other modified `Q`/`W` form stays
+        // unclassified and unadvertised.
         let action_for = |key: &str| {
             SHORTCUTS
                 .iter()
@@ -1809,15 +1839,27 @@ mod tests {
             action_for("W"),
             "Ripple trim end to playhead (editor only)"
         );
-        for key in ["Q", "W"] {
+        // T3039: the Shift aliases carry the identical action text.
+        assert_eq!(
+            action_for("Shift+Q"),
+            "Ripple trim start to playhead (editor only)"
+        );
+        assert_eq!(
+            action_for("Shift+W"),
+            "Ripple trim end to playhead (editor only)"
+        );
+        for key in ["Shift+Q", "Shift+W"] {
+            assert!(has_key(key), "missing Shift-alias shortcut entry for {key:?}");
+        }
+        for key in ["Q", "W", "Shift+Q", "Shift+W"] {
             assert_eq!(
                 SHORTCUTS.iter().filter(|(k, _)| *k == key).count(),
                 1,
                 "exactly one row for {key:?}"
             );
         }
-        // Lookup helpers resolve the plain chords (case/trim
-        // normalized exactly like the conflict finder).
+        // Lookup helpers resolve the plain and Shift-alias chords
+        // (case/trim normalized exactly like the conflict finder).
         assert_eq!(
             shortcut_for_chord(SHORTCUTS, "q"),
             Some("Ripple trim start to playhead (editor only)")
@@ -1827,29 +1869,36 @@ mod tests {
             Some("Ripple trim end to playhead (editor only)")
         );
         assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "shift+q"),
+            Some("Ripple trim start to playhead (editor only)")
+        );
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "Shift+W"),
+            Some("Ripple trim end to playhead (editor only)")
+        );
+        assert_eq!(
             shortcut_chords_for_action(SHORTCUTS, "ripple trim"),
-            vec!["Q", "W"]
+            vec!["Q", "W", "Shift+Q", "Shift+W"]
         );
         assert_eq!(
             shortcut_chords_for_action(SHORTCUTS, "ripple trim start"),
-            vec!["Q"]
+            vec!["Q", "Shift+Q"]
         );
         assert_eq!(
             shortcut_chords_for_action(SHORTCUTS, "ripple trim end"),
-            vec!["W"]
+            vec!["W", "Shift+W"]
         );
         let trim_keys: Vec<&str> = filter_shortcuts("ripple trim")
             .iter()
             .map(|(key, _)| *key)
             .collect();
-        assert_eq!(trim_keys, ["Q", "W"]);
-        // Exact-plain-modifier rule: modified `Q`/`W` stay
-        // unclassified in `playhead_key_action_for`, so none may be
-        // advertised (plain `Q`/`W` are new chords — no existing
-        // row bound them, and the conflict finder stays clean).
+        assert_eq!(trim_keys, ["Q", "W", "Shift+Q", "Shift+W"]);
+        // Modifier rule: plain `Q`/`W` and the T3039 exact-Shift
+        // aliases classify in `playhead_key_action_for`; every
+        // other modified `Q`/`W` form stays unclassified, so none
+        // may be advertised (none bound these chords before, and
+        // the conflict finder stays clean).
         for key in [
-            "Shift+Q",
-            "Shift+W",
             "Ctrl/Cmd+Q",
             "Ctrl/Cmd+W",
             "Alt+Q",
@@ -1862,7 +1911,7 @@ mod tests {
         }
         assert!(
             find_shortcut_conflicts(SHORTCUTS).is_empty(),
-            "plain `Q`/`W` must not duplicate any existing chord"
+            "`Q`/`W`/`Shift+Q`/`Shift+W` must not duplicate any existing chord"
         );
         // 62 rows at T2902 + `Q`/`W` = 64; T2939 then added the
         // `Ctrl/Cmd+0`/`Ctrl/Cmd+I` fit/import chords, for 66;
@@ -1871,9 +1920,10 @@ mod tests {
         // `Shift+I`/`Shift+O`/`Alt+X` go-to/clear-loop rows on
         // the same poll (catalogued T2960), for 72; T2952 then
         // added the 2 add-edit rows, for 74; T3031 then added
-        // the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -1958,9 +2008,10 @@ mod tests {
         // rows, for 69; T2957 then added the `Shift+I`/`Shift+O`/
         // `Alt+X` go-to/clear-loop rows (catalogued T2960), for 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
-        // then added the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // then added the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2089,9 +2140,10 @@ mod tests {
         // T2957 then added the `Shift+I`/`Shift+O`/`Alt+X`
         // go-to/clear-loop rows (catalogued T2960), for 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
-        // then added the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // then added the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2230,9 +2282,10 @@ mod tests {
         );
         // 69 rows at T2948 + the 3 T2957 go-to/clear chords = 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
-        // then added the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // then added the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2367,9 +2420,10 @@ mod tests {
         // 72 rows at T2957; T2967 rewords the pre-existing `[`/`]`
         // rows in place, so that change alone left the count at 72;
         // T2952 then added the 2 add-edit rows, for 74; T3031
-        // then added the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // then added the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2525,9 +2579,10 @@ mod tests {
         // T3028 rewords the pre-existing Alt+Shift rows in place,
         // so that change alone left the count at 74; T3031 then
         // added the plain `E` extend row (and re-chorded the
-        // Alt+J/Alt+L rows in place), for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // Alt+J/Alt+L rows in place), for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2651,9 +2706,10 @@ mod tests {
         );
         // 72 rows at T2960/T2967 + the 2 T2952 add-edit chords
         // (after the marker jumps, before the Alt-bracket trim)
-        // = 74; T3031 then added the plain `E` extend row, for 75.
-        assert_eq!(SHORTCUTS.len(), 75);
-        assert_eq!(shortcut_count(), 75);
+        // = 74; T3031 then added the plain `E` extend row, for 75; T3039 then added
+        // the `Shift+Q`/`Shift+W` alias rows, for 77.
+        assert_eq!(SHORTCUTS.len(), 77);
+        assert_eq!(shortcut_count(), 77);
     }
 
     #[test]
@@ -2668,8 +2724,10 @@ mod tests {
         // go-to/clear rows and the T2915 `Q`/`W` ripple trims
         // between them (same loop cluster; the T2957 rows
         // immediately after `I`/`O`, `Q`/`W` immediately after
-        // them), and the T2948 `M`/`Shift+Up`/`Shift+Down` marker
-        // rows immediately after `Q`/`W`, followed by the T2952
+        // them, the T3039 `Shift+Q`/`Shift+W` alias rows
+        // immediately after `Q`/`W`), and the T2948
+        // `M`/`Shift+Up`/`Shift+Down` marker rows immediately
+        // after them, followed by the T2952
         // `Shift+K`/`Ctrl/Cmd+Shift+K` add-edit rows, before the
         // Alt-bracket trim.
         // The T2939 `Ctrl/Cmd+0` fit / `Ctrl/Cmd+I` import chords sit in
@@ -2872,7 +2930,9 @@ mod tests {
         // targeted-tracks and `Ctrl/Cmd+Shift+K` every-unlocked-
         // track add-edit on their own poll, after the marker
         // jumps) plus the 1 T3031 row (plain `E` extend, between
-        // the Alt+L cut and `Shift+L`), pinned exactly by the
+        // the Alt+L cut and `Shift+L`) plus the 2 T3039 rows
+        // (`Shift+Q`/`Shift+W` ripple-trim aliases on the same
+        // playhead poll, after `Q`/`W`), pinned exactly by the
         // length asserts above.
         assert!(
             SHORTCUTS.len() > 72,
@@ -3049,7 +3109,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 75 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 77 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -3489,12 +3549,13 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 75 SHORTCUTS chord labels by hand
+        // T1800: inspected all 77 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Alt+J/Alt+L, the T3031 plain `E` extend,
         // Shift+L, the T2902 plain
         // `I`/`O` loop marks, the T2957 exact-Shift
         // `Shift+I`/`Shift+O` go-to marks and exact-Alt `Alt+X`
-        // clear, the T2915 plain `Q`/`W` ripple trims,
+        // clear, the T2915 plain `Q`/`W` ripple trims and the
+        // T3039 exact-`Shift` `Shift+Q`/`Shift+W` alias rows,
         // the T2948 plain `M` add-marker and exact-Shift
         // `Shift+Up Arrow`/`Shift+Down Arrow` marker jumps,
         // the T2952 `Shift+K` targeted and `Ctrl/Cmd+Shift+K`
@@ -3511,7 +3572,8 @@ mod tests {
         // even after trimming/lowercasing — near-misses such as
         // `L`/`Shift+L`, `K`/`Shift+K`/`Ctrl/Cmd+Shift+K`,
         // `Ctrl/Cmd+O`/`O`, `Ctrl/Cmd+I`/`I`, `E`/`Ctrl/Cmd+E`,
-        // `I`/`Shift+I`, `O`/`Shift+O`, `Ctrl/Cmd+X`/`Alt+X`,
+        // `I`/`Shift+I`, `O`/`Shift+O`, `Q`/`Shift+Q`, `W`/`Shift+W`,
+        // `Ctrl/Cmd+X`/`Alt+X`,
         // `Up Arrow`/`Shift+Up Arrow` and
         // `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ in the chord
         // itself — so the pinned conflict count is 0. (The deferred

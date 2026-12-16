@@ -2176,6 +2176,10 @@ fn clamp_split_edit_frames(frames: u32) -> u32 {
 /// the project rate instead of the former native `Alt+Shift` ±1s
 /// clip nudge (the poll consumes the press, superseding it in the
 /// running app — see `poll_playhead_keys`).
+/// T3039 (T3033 audit, Option A) adds exact-`Shift` `Shift+Q`/
+/// `Shift+W` as aliases classifying to the same ripple-trim
+/// variants as plain `Q`/`W` — a native leniency alias with no
+/// web chord (web binds plain `q`/`w` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayheadKeyAction {
     /// `ArrowUp`: seek back [`PLAYHEAD_JUMP_SEC`] and stop.
@@ -2195,11 +2199,13 @@ enum PlayheadKeyAction {
     /// `Alt+X`: clear both loop-range endpoints (web
     /// `playback.clearInOut`, T2957).
     ClearLoopRange,
-    /// `Q`: ripple-trim the target clip(s)' start to the playhead
-    /// (web `editing.trimStart`, T2915).
+    /// `Q`/`Shift+Q`: ripple-trim the target clip(s)' start to the
+    /// playhead (web `editing.trimStart` for plain `Q`, T2915;
+    /// exact-`Shift` is a native alias with no web chord, T3039).
     RippleTrimStartToPlayhead,
-    /// `W`: ripple-trim the target clip(s)' end to the playhead
-    /// (web `editing.trimEnd`, T2915).
+    /// `W`/`Shift+W`: ripple-trim the target clip(s)' end to the
+    /// playhead (web `editing.trimEnd` for plain `W`, T2915;
+    /// exact-`Shift` is a native alias with no web chord, T3039).
     RippleTrimEndToPlayhead,
     /// `M`: add a marker at the playhead (web `tools.addMarker`,
     /// T2948).
@@ -2242,10 +2248,15 @@ const PLAYHEAD_ALT_SHIFT_STEP_FRAMES: f64 = 5.0;
 /// `poll_multicam_angle_key` precedent): no Shift/Alt/Ctrl/Cmd at
 /// all, so `Ctrl/Cmd+O` stays the app-level Open chord
 /// ([`app_shortcut_for`]) and plain `J`/`K`/`L` stay transport
-/// shuttle. The T2915 `Q`/`W` ripple trims follow the same rule:
-/// modified `Q`/`W` (e.g. `Ctrl+Q`, `Shift+W`) never classify. No
-/// native handler binds plain `Q`/`W` (transport reserves only
-/// `J`/`K`/`L` shuttle), so nothing is shadowed.
+/// shuttle. The T2915 `Q`/`W` ripple trims follow the same rule,
+/// with one T3039 exact-Shift exception: exact-`Shift` `Shift+Q`/
+/// `Shift+W` classify to the same ripple-trim actions as plain
+/// `Q`/`W` (native leniency alias, T3033 audit Option A — the web
+/// app binds plain `q`/`w` only, so the Shift forms have no web
+/// chord). Every other modified `Q`/`W` form (e.g. `Ctrl+Q`,
+/// `Alt+Shift+W`) never classifies. No native handler binds plain
+/// or exact-Shift `Q`/`W` (transport reserves only `J`/`K`/`L`
+/// shuttle), so nothing is shadowed.
 ///
 /// T2948 adds the one exact-Shift exception: `Shift+ArrowUp`/
 /// `Shift+ArrowDown` (web prev/next marker) classify only with
@@ -2338,8 +2349,12 @@ fn playhead_key_action_for(
         egui::Key::O if exact_plain => Some(PlayheadKeyAction::MarkLoopOut),
         egui::Key::O if exact_shift_only => Some(PlayheadKeyAction::GoToLoopOut),
         egui::Key::X if exact_alt_only => Some(PlayheadKeyAction::ClearLoopRange),
-        egui::Key::Q if exact_plain => Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
-        egui::Key::W if exact_plain => Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
+        egui::Key::Q if exact_plain || exact_shift_only => {
+            Some(PlayheadKeyAction::RippleTrimStartToPlayhead)
+        }
+        egui::Key::W if exact_plain || exact_shift_only => {
+            Some(PlayheadKeyAction::RippleTrimEndToPlayhead)
+        }
         egui::Key::M if exact_plain => Some(PlayheadKeyAction::AddMarkerAtPlayhead),
         egui::Key::OpenBracket if exact_plain => {
             Some(PlayheadKeyAction::JumpToPreviousEditPoint)
@@ -35606,12 +35621,19 @@ impl NativeEditorApp {
     /// `Shift+L` loop toggle stay in transport. Polled from
     /// `update()` after `handle_app_shortcuts`.
     ///
-    /// T2915: plain `Q`/`W` (same exact-plain-modifier classifier)
+    /// T2915: plain `Q`/`W` (exact-plain-modifier classifier)
     /// ripple-trim to the playhead via
     /// [`Self::apply_ripple_trim_to_playhead`] — like the `I`/`O`
     /// letters they fire regardless of non-text focus (only the
     /// classifier's text-edit guard stops them), and no other
     /// native handler binds plain `Q`/`W`.
+    ///
+    /// T3039: exact-`Shift` `Shift+Q`/`Shift+W` classify to the
+    /// same ripple-trim variants and dispatch identically here
+    /// (native leniency alias; the web app binds plain `q`/`w`
+    /// only, with no `Shift+Q`/`Shift+W` chord) — no poll,
+    /// consumption, op, or undo change: same targets, one undo
+    /// step, and the same status strings as the plain letters.
     ///
     /// T2948: plain `M` adds a marker at the playhead via
     /// [`Self::add_marker_at_playhead_from_key`] (like the other
@@ -41140,7 +41162,9 @@ impl eframe::App for NativeEditorApp {
         // screen/text-focus itself). No chord conflict:
         // Ctrl/Cmd+O stays Open in `handle_app_shortcuts` above
         // and plain J/K/L stay transport shuttle. T2915 adds
-        // plain Q/W ripple trims to the playhead on the same poll.
+        // plain Q/W ripple trims to the playhead on the same poll;
+        // T3039 adds exact-Shift Shift+Q/Shift+W aliases to the
+        // same ripple trims (native only; no web chord).
         // T2948 adds plain M add-marker + Shift+Up/Down
         // previous/next-marker jumps on the same poll.
         // T2967 adds plain [ / ] previous/next edit-point jumps on
@@ -65476,7 +65500,11 @@ mod tests {
         // seeks — plain Alt arrows (timeline one-frame clip nudge),
         // Shift-only arrows (transport ±1s seeks) and every
         // Ctrl/Cmd-bearing form, plus Alt+Shift on the vertical
-        // arrows, never classify here.
+        // arrows, never classify here. T3039 rows: exact-Shift
+        // Shift+Q/Shift+W classify to the SAME ripple-trim variants
+        // as plain Q/W (native alias; web binds plain q/w only) —
+        // the text guard blocks them too — while every other
+        // modified Q/W form never classifies.
         use egui::Modifiers;
 
         let ctrl = Modifiers {
@@ -65650,15 +65678,19 @@ mod tests {
             (egui::Key::ArrowRight, alt_shift_command),
             (egui::Key::ArrowUp, shift_alt),
             (egui::Key::ArrowDown, alt_shift_ctrl),
-            // T2915: Q/W are exact-plain only, like I/O.
+            // T2915/T3039: Q/W classify exact-plain and (alias)
+            // exact-Shift only (see the positive rows below);
+            // every other modified form never classifies.
             (egui::Key::Q, ctrl),
             (egui::Key::Q, command),
             (egui::Key::Q, alt),
-            (egui::Key::Q, shift),
+            (egui::Key::Q, shift_ctrl),
+            (egui::Key::Q, shift_alt),
             (egui::Key::W, ctrl),
             (egui::Key::W, command),
             (egui::Key::W, alt),
-            (egui::Key::W, shift),
+            (egui::Key::W, shift_ctrl),
+            (egui::Key::W, shift_alt),
             (egui::Key::J, Modifiers::NONE),
             (egui::Key::Escape, Modifiers::NONE),
             (egui::Key::Questionmark, Modifiers::NONE),
@@ -65740,6 +65772,32 @@ mod tests {
                 playhead_key_action_for(key, shift_alt, true),
                 None,
                 "exact-Alt+Shift {key:?} must not fire while a text field has focus"
+            );
+        }
+        // T3039 positive rows: exact-Shift Q/W are native aliases
+        // for the plain ripple trims (same variants — web binds
+        // plain q/w only, so there is no web Shift chord; T3033
+        // audit Option A); the text guard blocks them too, so a
+        // capital Q/W typed in a field stays ordinary input.
+        for (key, expected) in [
+            (
+                egui::Key::Q,
+                Some(PlayheadKeyAction::RippleTrimStartToPlayhead),
+            ),
+            (
+                egui::Key::W,
+                Some(PlayheadKeyAction::RippleTrimEndToPlayhead),
+            ),
+        ] {
+            assert_eq!(
+                playhead_key_action_for(key, shift, false),
+                expected,
+                "exact-Shift {key:?} must classify to the plain-Q/W ripple-trim variant"
+            );
+            assert_eq!(
+                playhead_key_action_for(key, shift, true),
+                None,
+                "exact-Shift {key:?} must not fire while a text field has focus"
             );
         }
         // The modifier-distinct neighbours still classify in their
@@ -66215,10 +66273,14 @@ mod tests {
         // target start to the playhead and closes the gap, W trims
         // the end and pulls followers in (web spans `[[2,5],[5,9]]`
         // / `[[2,3],[3,7]]` for `a[2,6] b[6,10]` at `t=3`), other
-        // tracks stay put, and the edit is one undo step. Guards:
+        // tracks stay put, and the edit is one undo step. T3039:
+        // exact-Shift Shift+Q/Shift+W dispatch identically through
+        // the same poll/apply path (same spans, status, undo/redo;
+        // native alias — web binds plain q/w only). Guards:
         // selection not under the playhead never falls back, a
         // playhead on a clip edge / past every clip trims nothing,
-        // a locked track / below-floor trim rejects untouched, and
+        // a locked track / below-floor trim rejects untouched, a
+        // focused text field keeps Q (and Shift+Q) as input, and
         // the Welcome screen ignores Q/W.
         use egui::{CentralPanel, Event, Modifiers, RawInput};
 
@@ -66324,6 +66386,64 @@ mod tests {
             "W closes the [playhead, end) gap on the target track only"
         );
         assert_eq!(app.status_line, "Ripple trim: clip 0 end to 3.00s");
+
+        // T3039: Shift+Q mirrors plain Q exactly (same spans,
+        // status, dirty, one undo step, undo/redo) — the poll
+        // dispatches the alias variant through the same apply fn.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        press(
+            &ctx,
+            &mut app,
+            egui::Key::Q,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 5.0), (5.0, 9.0), (2.0, 6.0)],
+            "Shift+Q closes the [start, playhead) gap like plain Q"
+        );
+        assert_eq!(app.status_line, "Ripple trim: clip 0 start to 3.00s");
+        assert!(app.dirty, "Shift+Q ripple trim marks dirty");
+        assert!(app.undo_stack.can_undo(), "Shift+Q records one undo step");
+        app.do_undo();
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "undo of Shift+Q restores target and followers together"
+        );
+        app.do_redo();
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 5.0), (5.0, 9.0), (2.0, 6.0)],
+            "redo re-applies the Shift+Q ripple trim"
+        );
+
+        // T3039: Shift+W mirrors plain W exactly.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        press(
+            &ctx,
+            &mut app,
+            egui::Key::W,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 3.0), (3.0, 7.0), (2.0, 6.0)],
+            "Shift+W closes the [playhead, end) gap like plain W"
+        );
+        assert_eq!(app.status_line, "Ripple trim: clip 0 end to 3.00s");
+        assert!(app.dirty, "Shift+W ripple trim marks dirty");
+        assert!(app.undo_stack.can_undo(), "Shift+W records one undo step");
 
         // A selection under the playhead wins (here clip B at
         // 6..10 with the playhead at 8): only it trims.
@@ -66459,6 +66579,58 @@ mod tests {
             spans(&app),
             vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
             "Q must not fire while a text edit is focused"
+        );
+        assert!(!app.dirty && !app.undo_stack.can_undo());
+
+        // T3039: Shift+Q stays ordinary field input too (the
+        // classifier text guard runs before the alias arm) — same
+        // request-focus-then-press harness, Shift held.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        app.transport.playhead_sec = 3.0;
+        let mut text = String::from("hi");
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            });
+        });
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let events = vec![
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: shift,
+            },
+            Event::Key {
+                key: egui::Key::Q,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift,
+            },
+        ];
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_playhead_keys(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(
+            spans(&app),
+            vec![(2.0, 6.0), (6.0, 10.0), (2.0, 6.0)],
+            "Shift+Q must not fire while a text edit is focused"
         );
         assert!(!app.dirty && !app.undo_stack.can_undo());
     }
