@@ -9376,6 +9376,31 @@ pub(crate) fn preview_captions_for_project(
         .unwrap_or_default()
 }
 
+/// Caption cues fed to the preview pane for one
+/// `central_preview_ui` frame (T3049 gate on the T3045 feed):
+/// the timeline cues ONLY on the plain Program branch
+/// (`preview_tab == Program` with no nested target — the
+/// canonical-playhead copy-in at the foot of the bridge chain,
+/// mirroring the T2291 text/shape Program-only overlay gate).
+/// In Source, Multicam, or over a nested Program target the
+/// pane clock is media time, so timeline-timed cues would
+/// window against the wrong transport; those branches feed
+/// EMPTY instead, which also clears cues a previous Program
+/// frame left in the pane (T3040 caller-owned preservation).
+/// `nested_target_present` is captured by the caller before
+/// the bridge chain moves its `nested_target`. Pure.
+pub(crate) fn preview_captions_feed_for_project(
+    project_file: Option<&model::ProjectFile>,
+    preview_tab: PreviewTab,
+    nested_target_present: bool,
+) -> Vec<model::Subtitle> {
+    if preview_tab == PreviewTab::Program && !nested_target_present {
+        preview_captions_for_project(project_file)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Preview grab quality (T2302, T2291 quality seam): the header
 /// dropdown's rendition for the pane's frame grabs. Applied app-side
 /// at load time only — `load_preview_for_selection` /
@@ -32672,6 +32697,29 @@ impl NativeEditorApp {
             && matches!(&self.inspector_multi_seed, Some((seeded, _)) if seeded.as_slice() == indices)
     }
 
+    /// T3049 (T3042 follow-up): sync the hosted audio rack
+    /// panel's multi-clip gate
+    /// (`AudioRackPanelState::set_multi_clip_mode`, which swaps
+    /// the chain Presets section for the multi-clip reason) from
+    /// the exact multi-selection predicate every other inspector
+    /// host branch uses. The panel renders inside
+    /// `inspector::render_inspector` (its Audio effects section
+    /// passes `props.audio_fx` — the app-held
+    /// `inspector_props` snapshot — to
+    /// `render_audio_rack_panel`), so the app host sets the flag
+    /// on that shared instance before rendering; there is no
+    /// other `AudioRackPanelState` render site in this file.
+    /// Panel-only state: never converted to the model and never
+    /// diffed at write-back, so syncing it every inspector frame
+    /// (before the `inspector_before` snapshot in `editor_ui`)
+    /// cannot dirty or write the rack. No props, no-op.
+    fn sync_inspector_audio_rack_multi_clip_mode(&mut self) {
+        let multi_active = self.inspector_multi_active(&self.inspector_selection_indices());
+        if let Some(props) = self.inspector_props.as_mut() {
+            props.audio_fx.set_multi_clip_mode(multi_active);
+        }
+    }
+
     /// Inspector header text for a multi-selection (T2540): web
     /// `MultiClipInspector` parity (`"{n} clip(s) selected"` card,
     /// `MultiClipInspector.tsx:443`). `None` at <=1 (the single-clip
@@ -37004,6 +37052,15 @@ impl NativeEditorApp {
                 }
                 self.inspector_audio_presets_seeded_for = self.inspector_seeded_for.clone();
             }
+            // T3049: gate the hosted rack panel's Presets section
+            // for multi-clip selections (T3042 setter) on the
+            // shared `inspector_props.audio_fx` instance, BEFORE
+            // the snapshot below and the `render_inspector` calls
+            // in this panel (both the warp/duck reserved-height
+            // branch and the plain branch) — so the panel the
+            // inspector renders already carries the flag and the
+            // host snapshot diff never reads it as a user edit.
+            self.sync_inspector_audio_rack_multi_clip_mode();
             let inspector_before = self.inspector_props.clone();
             // T2540: multi-selection header (web `MultiClipInspector`
             // "{n} clips selected" card parity): the app host shows
@@ -38449,6 +38506,11 @@ impl NativeEditorApp {
         } else {
             None
         };
+        // T3049 caption gate (captured here, before the bridge
+        // chain below moves `nested_target`): plain Program only
+        // feeds timeline cues — see
+        // `preview_captions_feed_for_project`.
+        let nested_target_present = nested_target.is_some();
         if self.preview_tab == PreviewTab::Source {
             self.transport.pause();
             self.preview.set_external_playing(false);
@@ -38570,8 +38632,15 @@ impl NativeEditorApp {
         // window and hidden cues at paint, egui repaints on cue
         // edits, and the pump/grab paths request repaints while
         // playing, so the next paint reads the fed cues.
-        self.preview.set_captions(preview_captions_for_project(
+        // T3049: gated to plain Program via
+        // `preview_captions_feed_for_project` (Source / Multicam
+        // / nested pane time is media time — wrong window for
+        // timeline cues, so those branches feed empty and clear
+        // any Program cues a tab switch left behind).
+        self.preview.set_captions(preview_captions_feed_for_project(
             self.project_file.as_ref(),
+            self.preview_tab,
+            nested_target_present,
         ));
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -43354,6 +43423,88 @@ mod tests {
             Some(before),
             "audio_fx edit must not reach the track rack in multi mode"
         );
+    }
+
+    #[test]
+    fn inspector_audio_rack_multi_clip_mode_syncs_from_multi_selection() {
+        // T3049 (T3042 follow-up): the app host syncs the hosted
+        // rack panel's multi-clip gate
+        // (`AudioRackPanelState::set_multi_clip_mode`) from the
+        // exact `inspector_multi_active` predicate — seeded
+        // states default the flag off, the sync (called in
+        // `editor_ui` before the inspector snapshot + render)
+        // turns it on for an active multi-selection and clears
+        // a stale on for a single selection. Uses the T2540
+        // multi-clip fixture + reconcile harness of
+        // `inspector_audio_fx_write_back_skipped_in_multi_mode`
+        // above (no egui frame: the sync itself is the host
+        // call under test).
+        let mut app = app_with_inspector_multi_clips();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app.reconcile_inspector();
+        assert!(
+            app.inspector_multi_seed.is_some(),
+            "multi mode seeded for the selection set"
+        );
+        assert!(
+            !app
+                .inspector_props
+                .as_ref()
+                .expect("merged view")
+                .audio_fx
+                .is_multi_clip_mode(),
+            "seeded panel state defaults the multi-clip gate off"
+        );
+        app.sync_inspector_audio_rack_multi_clip_mode();
+        assert!(
+            app.inspector_props
+                .as_ref()
+                .expect("merged view")
+                .audio_fx
+                .is_multi_clip_mode(),
+            "host sync sets the flag for an active multi-selection"
+        );
+        app.sync_inspector_audio_rack_multi_clip_mode();
+        assert!(
+            app.inspector_props
+                .as_ref()
+                .expect("merged view")
+                .audio_fx
+                .is_multi_clip_mode(),
+            "sync is idempotent while multi stays active"
+        );
+
+        // Shrink to a single selection: reconcile reseeds the
+        // single view (multi seed cleared); a manually staled
+        // flag is cleared by the same sync.
+        app.timeline.selection_set.clear();
+        app.reconcile_inspector();
+        assert!(
+            app.inspector_multi_seed.is_none(),
+            "single selection clears the multi seed"
+        );
+        app.inspector_props
+            .as_mut()
+            .expect("single view")
+            .audio_fx
+            .set_multi_clip_mode(true);
+        app.sync_inspector_audio_rack_multi_clip_mode();
+        assert!(
+            !app
+                .inspector_props
+                .as_ref()
+                .expect("single view")
+                .audio_fx
+                .is_multi_clip_mode(),
+            "host sync clears a stale flag for a single selection"
+        );
+
+        // No props (no selection): sync is a no-op, never panics.
+        let mut bare = NativeEditorApp::blank(settings::Settings::default());
+        bare.sync_inspector_audio_rack_multi_clip_mode();
+        assert!(bare.inspector_props.is_none());
     }
 
     /// Styled cue fixture for the T3035 inspector subtitle tests:
@@ -57073,6 +57224,34 @@ mod tests {
         file.project.timeline.subtitles.push(hidden.clone());
         let fed = preview_captions_for_project(Some(&file));
         assert_eq!(fed, vec![visible, hidden], "verbatim clone, hidden kept");
+        // T3049 gate table over the same stored cues: only plain
+        // Program (no nested target) feeds them; Source, Multicam
+        // and nested Program (media-time pane clocks) feed empty,
+        // as does plain Program with no typed project.
+        assert_eq!(
+            preview_captions_feed_for_project(Some(&file), PreviewTab::Program, false),
+            fed,
+            "plain Program feeds the timeline cues"
+        );
+        assert!(
+            preview_captions_feed_for_project(Some(&file), PreviewTab::Program, true)
+                .is_empty(),
+            "nested Program pane time is media time: feed empty"
+        );
+        assert!(
+            preview_captions_feed_for_project(Some(&file), PreviewTab::Source, false)
+                .is_empty(),
+            "Source pane time is media time: feed empty"
+        );
+        assert!(
+            preview_captions_feed_for_project(Some(&file), PreviewTab::Multicam, false)
+                .is_empty(),
+            "Multicam pane time is the angle's media time: feed empty"
+        );
+        assert!(
+            preview_captions_feed_for_project(None, PreviewTab::Program, false).is_empty(),
+            "plain Program with no project still feeds empty (clear path)"
+        );
         // Clone, not a view: later model edits do not reach `fed`.
         file.project.timeline.subtitles.clear();
         assert_eq!(fed.len(), 2);
@@ -57121,6 +57300,37 @@ mod tests {
             .text = "Edited".to_string();
         run_central_preview_frame(&mut app);
         assert_eq!(app.preview.captions_state().len(), 1);
+        assert_eq!(app.preview.captions_state()[0].text, "Edited");
+
+        // T3049 gate through the same frame harness: Source (the
+        // tab sticks only with a selected visual clip carrying a
+        // media path — pinned below, the `preview_source_target`
+        // enable rule) feeds EMPTY, clearing the Program cues the
+        // pane holds; back on plain Program the edited cue feeds
+        // again. The fixture media path need not exist (the
+        // multicam headless-frame precedent: grab failure is the
+        // pane's placeholder path, assertions cover fed state).
+        app.clip_media[0].path = Some(PathBuf::from("source-clip.mp4"));
+        app.clip_media[0].kind = inspector::ClipKind::Video;
+        app.selected_clip = Some(0);
+        app.preview_tab = PreviewTab::Source;
+        run_central_preview_frame(&mut app);
+        assert_eq!(
+            app.preview_tab,
+            PreviewTab::Source,
+            "Source setup sticks (source enabled)"
+        );
+        assert!(
+            app.preview.captions_state().is_empty(),
+            "Source feeds empty and clears the cues Program fed"
+        );
+        app.preview_tab = PreviewTab::Program;
+        run_central_preview_frame(&mut app);
+        assert_eq!(
+            app.preview.captions_state().len(),
+            1,
+            "plain Program feeds the cues again"
+        );
         assert_eq!(app.preview.captions_state()[0].text, "Edited");
 
         app.project_file = None;
