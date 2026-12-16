@@ -58,8 +58,10 @@
 //! with an atomic temp-sibling-plus-rename save, and
 //! [`load_peaks_cache`] / [`cached_peaks_for_media`] read it back only
 //! when it validates (current version, `peaks.len() == buckets`,
-//! finite values, and — for v2 sidecars — a still-current media
-//! fingerprint). [`decode_peaks_for_media`] wires the sidecar into
+//! finite values, a still-current media fingerprint for v2
+//! sidecars, and — for keyless v1 sidecars under
+//! [`cached_peaks_for_media`] — no media file present to contradict
+//! them). [`decode_peaks_for_media`] wires the sidecar into
 //! the decode path on its worker thread (see that function for the
 //! flow).
 //!
@@ -68,8 +70,10 @@
 //! peaks were computed from (path, modification time, length,
 //! duration bits), followed by the JSON [`PeaksCache`] payload.
 //! Legacy v1 sidecars (headerless JSON, `version == 1`) are still
-//! readable and accepted as-is — they carry no fingerprint, so no
-//! staleness check is possible for them (see [`load_peaks_cache`]).
+//! readable via [`load_peaks_cache`] — they carry no fingerprint,
+//! so no staleness check is possible for them there — while
+//! [`cached_peaks_for_media`] trusts a keyless sidecar only when
+//! the media file is absent (see its docs).
 //!
 //! A [`PeaksCacheKey`] (from [`cache_key_for`] /
 //! [`cache_key_for_with_duration`]) fingerprints a media file by path,
@@ -1263,10 +1267,12 @@ pub const PEAKS_CACHE_VERSION: u32 = 2;
 
 /// Legacy (v1) sidecar payload version: headerless
 /// `{"version":1,"buckets":…,"peaks":[…]}` JSON, as written before
-/// the v2 fingerprint header existed. Still readable (accepted
-/// without any staleness check, since v1 stored no fingerprint);
-/// new saves write it only as a fallback when no current key can be
-/// computed (see [`save_peaks_cache`]).
+/// the v2 fingerprint header existed. Still readable via
+/// [`load_peaks_cache`] without any staleness check (v1 stored no
+/// fingerprint); [`cached_peaks_for_media`] trusts such a keyless
+/// sidecar only when the media file is absent. New saves write it
+/// only as a fallback when no current key can be computed (see
+/// [`save_peaks_cache`]).
 const PEAKS_CACHE_V1_VERSION: u32 = 1;
 
 /// Magic prefix of the v2 sidecar header line: the first line of a
@@ -1606,8 +1612,9 @@ fn peaks_cache_payload_valid(cache: &PeaksCache, expected_version: u32) -> bool 
 ///   [`cached_peaks_for_media`]).
 /// - v1 legacy (anything else): the whole text must be a headerless
 ///   [`PeaksCache`] payload at version 1, returned with no key —
-///   accepted as-is, since v1 stored no fingerprint to check (the
-///   documented legacy behaviour). A headerless payload claiming
+///   at this layer accepted as-is, since v1 stored no fingerprint
+///   to check; callers may still gate a keyless payload (see
+///   [`cached_peaks_for_media`]). A headerless payload claiming
 ///   version 2 (or any other version) is a miss.
 fn parse_peaks_cache_text(text: &str) -> Option<(PeaksCache, Option<PeaksCacheKey>)> {
     if text.starts_with(PEAKS_CACHE_V2_MAGIC) {
@@ -1701,8 +1708,14 @@ fn load_peaks_cache_parsed_with_cap(
 /// bits — so peaks computed from an earlier state of the file, a
 /// copied sidecar, or a missing/unreadable recompute are all a miss,
 /// indistinguishable from no sidecar. A legacy v1 sidecar carries no
-/// fingerprint and is accepted on bucket count alone, as before
-/// (see [`load_peaks_cache`]).
+/// fingerprint and is accepted on bucket count alone only when
+/// `media_path` does not exist — with no current file to contradict
+/// it (offline, cache-only rendering, as [`load_peaks_cache`] still
+/// reads v1 at face value). When the media file is present a
+/// keyless sidecar always misses: it may have been computed from an
+/// earlier file replaced at this path, and a miss makes the decode
+/// worker re-decode and re-stamp a v2 sidecar (see
+/// [`decode_peaks_for_media`]).
 ///
 /// `buckets == 0` is always a miss.
 pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f32>> {
@@ -1713,10 +1726,22 @@ pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f
         &peaks_cache_path(media_path),
         MAX_PEAKS_CACHE_BYTES,
     )?;
-    if let Some(header_key) = key {
-        let current = cache_key_for(media_path)?;
-        if !cache_key_matches(&header_key, &current) {
-            return None;
+    match key {
+        Some(header_key) => {
+            let current = cache_key_for(media_path)?;
+            if !cache_key_matches(&header_key, &current) {
+                return None;
+            }
+        }
+        None => {
+            // Keyless v1 sidecar: no fingerprint to compare, so it
+            // is trusted only when there is no media file to
+            // contradict it. With the media present it must miss —
+            // it could predate a replacement at this path — and the
+            // decode worker's re-decode re-stamps it as v2.
+            if media_path.exists() {
+                return None;
+            }
         }
     }
     if cache.buckets != buckets {
@@ -2226,8 +2251,12 @@ pub fn peaks_center_of_mass_fraction(peaks: &[f32]) -> Option<f32> {
 /// peaks to [`peaks_cache_path`] as a [`PEAKS_CACHE_VERSION`] best
 /// effort before sending them — save errors (e.g. a read-only media
 /// directory) are ignored and never change the result, and a failed
-/// decode (empty result) writes nothing. Keeping the check inside the
-/// worker keeps both the sidecar read (capped at
+/// decode (empty result) writes nothing. The fingerprint stamped
+/// on a successful decode is captured before decoding and
+/// re-checked afterwards; if the media changed while decoding, the
+/// save is skipped (the peaks are still sent) rather than stamping
+/// the new file's fingerprint onto peaks decoded from the old one.
+/// Keeping the check inside the worker keeps both the sidecar read (capped at
 /// [`MAX_PEAKS_CACHE_BYTES`]) and the save's filesystem IO off the
 /// caller thread; the only cost on a hit is the thread spawn itself,
 /// and the return type/flow is unchanged.
@@ -2239,9 +2268,11 @@ pub fn peaks_center_of_mass_fraction(peaks: &[f32]) -> Option<f32> {
 /// worker before a hit — if the media file was replaced or edited
 /// in place since the cache was written, the stale sidecar misses
 /// and the file is re-decoded (and the sidecar re-stamped). A legacy
-/// v1 sidecar carries no fingerprint and is still accepted as-is
-/// until a successful decode overwrites it with a v2 one (see
-/// [`load_peaks_cache`]).
+/// v1 sidecar carries no fingerprint: with the media file present
+/// it misses like any stale sidecar (above), so the successful
+/// decode overwrites it with a v2 one; only with no media file
+/// present is it still accepted as-is (see
+/// [`cached_peaks_for_media`] / [`load_peaks_cache`]).
 pub fn decode_peaks_for_media(
     path: impl AsRef<Path> + Send + 'static,
     buckets: usize,
@@ -2260,24 +2291,35 @@ pub fn decode_peaks_for_media(
             let peaks = match cached_peaks_for_media(&path, buckets) {
                 Some(cached) => cached,
                 None => {
+                    // Capture the fingerprint before decoding, so
+                    // the stamped header describes the file the
+                    // peaks are decoded from; the re-check after the
+                    // decode catches a replacement during it (the
+                    // decode is multi-pass, so peaks from a mid-decode
+                    // swap may span two file states either way).
+                    let key_before = cache_key_for(&path);
                     let peaks = decode_peaks_blocking(&path, buckets);
                     if !peaks.is_empty() && peaks.len() == buckets {
-                        // Stamp the v2 header from this media path
-                        // directly (no duration is known here, so the
-                        // key's duration bits are 0); if the key
-                        // cannot be computed the legacy v1 layout is
-                        // written instead. Best-effort, as before:
-                        // save errors never change the result.
-                        let key = cache_key_for(&path);
-                        let _ = save_peaks_cache_with_key(
-                            &peaks_cache_path(&path),
-                            &PeaksCache {
-                                version: PEAKS_CACHE_VERSION,
-                                buckets,
-                                peaks: peaks.clone(),
-                            },
-                            key.as_ref(),
-                        );
+                        // Stamp the v2 header with the pre-decode key
+                        // (from this media path directly; no duration
+                        // is known here, so its duration bits are 0)
+                        // — only when the file is unchanged since
+                        // before the decode. If the key cannot be
+                        // computed at either point (`None == None`),
+                        // the legacy v1 layout is written instead, as
+                        // before. Best-effort: save errors never
+                        // change the result.
+                        if cache_key_for(&path) == key_before {
+                            let _ = save_peaks_cache_with_key(
+                                &peaks_cache_path(&path),
+                                &PeaksCache {
+                                    version: PEAKS_CACHE_VERSION,
+                                    buckets,
+                                    peaks: peaks.clone(),
+                                },
+                                key_before.as_ref(),
+                            );
+                        }
                     }
                     peaks
                 }
@@ -5914,9 +5956,11 @@ mod tests {
     fn peaks_cache_v1_legacy_sidecar_still_loads_without_header() {
         // Hand-written in the exact pre-v2 layout: headerless,
         // pretty-printed `PeaksCache` JSON at version 1 (the shape
-        // the old `save_project`-delegating save produced). Legacy
-        // values are accepted as-is — v1 stored no fingerprint, so
-        // there is nothing to recompute and no staleness check.
+        // the old `save_project`-delegating save produced). With no
+        // media file present, legacy values are accepted as-is —
+        // v1 stored no fingerprint, so there is nothing to
+        // recompute (for the media-present gate, see
+        // `cached_peaks_for_media_keyless_v1_misses_when_media_present`).
         let dir = peaks_cache_temp_dir("v1-legacy");
         let media_path = dir.join("clip.wav");
         assert!(!media_path.exists(), "legacy reads need no media file");
@@ -5938,6 +5982,71 @@ mod tests {
         );
         // Bucket-count matching still applies to legacy sidecars.
         assert!(cached_peaks_for_media(&media_path, 3).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_peaks_for_media_keyless_v1_misses_when_media_present() {
+        // A v1 sidecar carries no fingerprint, so bucket count alone
+        // cannot distinguish peaks computed from the current media
+        // file from peaks computed from an earlier file replaced at
+        // the same path. With the media present, the media-level
+        // lookup must therefore miss (the decode worker then
+        // re-decodes and re-stamps v2); the keyless sidecar is
+        // trusted only with no media file to contradict it. The
+        // generic loader keeps its documented face-value v1 read.
+        let dir = peaks_cache_temp_dir("v1-replaced-media");
+        let media_path = dir.join("clip.wav");
+        let cache_path = peaks_cache_path(&media_path);
+        std::fs::write(
+            &cache_path,
+            r#"{"version":1,"buckets":2,"peaks":[0.5,0.25]}"#,
+        )
+        .unwrap();
+
+        // No media file: the keyless sidecar is still trusted
+        // (back-compat / offline rendering).
+        assert!(!media_path.exists());
+        assert_eq!(
+            cached_peaks_for_media(&media_path, 2),
+            Some(vec![0.5_f32, 0.25])
+        );
+
+        // Media present (even before any replacement): a keyless
+        // sidecar cannot be validated against it, so it misses —
+        // while the generic loader still returns the v1 payload.
+        std::fs::write(&media_path, b"original media bytes").unwrap();
+        assert!(cached_peaks_for_media(&media_path, 2).is_none());
+        assert_eq!(
+            load_peaks_cache(&cache_path),
+            Some(PeaksCache {
+                version: 1,
+                buckets: 2,
+                peaks: vec![0.5, 0.25],
+            })
+        );
+
+        // Replaced at the same path with different content/length:
+        // still a miss, never the stale peaks. (Deterministic: the
+        // guard is media presence, not an mtime comparison.)
+        std::fs::write(&media_path, b"replaced media, longer").unwrap();
+        assert!(cached_peaks_for_media(&media_path, 2).is_none());
+
+        // The refresh the decode worker performs on a miss: saving
+        // again now that the media exists stamps a v2 fingerprint,
+        // and the same lookup hits with the new peaks.
+        let refreshed = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: 2,
+            peaks: vec![0.75, 0.125],
+        };
+        save_peaks_cache(&cache_path, &refreshed).unwrap();
+        assert_eq!(
+            cached_peaks_for_media(&media_path, 2),
+            Some(refreshed.peaks.clone())
+        );
+        assert_eq!(load_peaks_cache(&cache_path), Some(refreshed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

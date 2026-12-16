@@ -56,15 +56,25 @@
 //! the per-kind clamp/defaults, which supersede the global range
 //! wherever they are narrower.
 //!
-//! Global presets + per-kind panel clamp (T1743): the panel's
-//! duration controls are now bounded by the SELECTED kind's own
-//! range via [`clamp_transition_duration`] (the audit found the
+//! Global presets + per-kind panel clamp (T1743; params/alignment
+//! carried since T2877, MIGRATION 3.6.4): the panel's duration
+//! controls are now bounded by the SELECTED kind's own range via
+//! [`clamp_transition_duration`] (the audit found the
 //! slider/setters using only the global range), and
 //! [`TransitionPreset`] + [`apply_preset_to_state`] / [`save_presets`]
-//! / [`load_presets`] give named, persistable kind+duration
-//! presets (per-user config JSON, atomic temp+rename saves,
-//! missing file loads as empty), sanitised per-kind on save/load
-//! and on apply.
+//! / [`load_presets`] give named, persistable presets (per-user
+//! config JSON, atomic temp+rename saves, missing file loads as
+//! empty), sanitised per-kind on save/load and on apply. Web
+//! presets (`packages/core/src/video/transition-presets.ts`
+//! `TransitionPreset`) carry `params: Record<string, unknown>` —
+//! `buildTransitionAtCut` there reads `params.alignment` and
+//! clones the rest verbatim — so a native preset likewise carries
+//! [`TransitionPreset::params`] plus [`TransitionPreset::alignment`]
+//! (the lifted `params.alignment`, mirroring
+//! [`CutTransition`]): applying a preset that carries them writes
+//! them onto the selected cut, while a pre-T2877 preset carrying
+//! neither leaves the cut's alignment/params exactly as they were
+//! (absent serialises as absent, so old files stay byte-identical).
 //!
 //! Transition cards + per-kind params (T2517, MIGRATION 3.6.4):
 //! the Transitions window kind grid is now a 3-column card grid
@@ -239,7 +249,11 @@
 //!   in [`param_support`] / [`param_default_for`].
 //! - `packages/core/src/video/transition-presets.ts` —
 //!   `FALLBACK_DEFAULT_TRANSITION` (`crossfade`, 1s): the default kind and
-//!   duration used here.
+//!   duration used here. Its `TransitionPreset` also carries
+//!   `params` (with `alignment` inside it — there is no top-level
+//!   alignment field in web), which native presets preserve since
+//!   T2877 (see [`TransitionPreset::params`] /
+//!   [`TransitionPreset::alignment`]).
 //!
 //! State only: the panel mutates a [`TransitionsState`] in place — it does
 //! not touch the project or any `Track.transitions` itself. When wiring into
@@ -2758,7 +2772,8 @@ impl TransitionsState {
     /// Apply a global [`TransitionPreset`] to the selected cut
     /// (T1743): method form of [`apply_preset_to_state`] — sets the
     /// selected kind and its per-kind-clamped duration (inserting
-    /// the selected cut first when absent).
+    /// the selected cut first when absent), plus the preset's
+    /// carried alignment/params when it carries them (T2877).
     pub fn apply_transition_preset(&mut self, preset: &TransitionPreset) {
         apply_preset_to_state(self, preset);
     }
@@ -3673,20 +3688,31 @@ pub fn load_track_cuts_into_state(
 /// per-user config directory (see [`transition_presets_path`]).
 pub const TRANSITION_PRESETS_FILE_NAME: &str = "transition-presets.json";
 
-/// One named global transition preset (T1743): a display `name`,
+/// One named global transition preset (T1743; params/alignment
+/// carried since T2877, MIGRATION 3.6.4): a display `name`,
 /// a transition `kind` as its core wire string (e.g. `"flash"`,
 /// `"crossfade"` — the `String` form, adapted from the typed
 /// [`TransitionKind`] so the struct round-trips plain JSON and
-/// hand-written preset files need no Rust enum knowledge), and a
-/// `duration_sec`. Sanitise with [`sanitize_preset`] /
-/// [`TransitionPreset::sanitize`] before use: durations clamp into
-/// the kind's own range (see [`clamp_transition_duration`]).
+/// hand-written preset files need no Rust enum knowledge), a
+/// `duration_sec`, the cut alignment the preset carries, and the
+/// web `params` entries it carries. Sanitise with
+/// [`sanitize_preset`] / [`TransitionPreset::sanitize`] before
+/// use: durations clamp into the kind's own range (see
+/// [`clamp_transition_duration`]).
 ///
 /// JSON spelling (camelCase): `{"name": "...", "kind": "flash",
-/// "durationSec": 0.3}`. The aliases `"type"` (for `kind`) and
-/// `"duration"` (for `duration_sec`) are also accepted on load,
-/// and missing fields default (`""` / `0.0`) then sanitise.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// "durationSec": 0.3}` for a preset carrying neither alignment
+/// nor params (the pre-T2877 shape, byte-identical on save — both
+/// new fields are skipped when absent/empty). The aliases
+/// `"type"` (for `kind`) and `"duration"` (for `duration_sec`)
+/// are also accepted on load, and missing fields default
+/// (`""` / `0.0` / absent) then sanitise. A web-shaped preset
+/// file entry — `{"name": "...", "type": "wipe", "duration": 0.8,
+/// "params": {"direction": "right", "alignment": "end"}}` —
+/// loads with `direction` in [`Self::params`] and `alignment`
+/// lifted onto [`Self::alignment`] by sanitise (the web stores
+/// it inside `params`; see [`Self::sanitize`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransitionPreset {
     /// Display name; trimmed on sanitise, blank -> the kind's label.
@@ -3701,26 +3727,97 @@ pub struct TransitionPreset {
     /// sanitise (non-finite -> the kind's default).
     #[serde(default, alias = "duration")]
     pub duration_sec: f64,
+    /// The alignment this preset carries (T2877): web
+    /// `CommonTransitionParams.alignment`, i.e. the
+    /// `params.alignment` entry of a web preset, lifted onto this
+    /// field exactly as [`CutTransition::from_model`] lifts it.
+    /// `None` means the preset carries NO alignment (every
+    /// pre-T2877 preset, and anything built with
+    /// [`Self::new`]): applying it leaves the selected cut's
+    /// alignment untouched, serialising it writes no key, and
+    /// [`Self::to_cut_transition`] reads it as
+    /// [`TransitionAlignment::Center`] — the pre-T2877 behaviour
+    /// in every case. `Some(Center)` (what
+    /// [`Self::from_cut`] captures from a centred cut) is a real
+    /// carried value: applying it resets the cut to Center, whose
+    /// model spelling then omits `params.alignment` entirely (the
+    /// web-canonical absent key, via
+    /// `model::Transition::set_alignment` in
+    /// [`CutTransition::to_model`]). Skipped on serialise when
+    /// `None`, so old preset files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<TransitionAlignment>,
+    /// Web `Transition.params` entries other than `alignment`
+    /// (T2877; web `TransitionPreset.params`): direction /
+    /// orientation / axis / corner plus any other web params,
+    /// preserved verbatim (any JSON value). Empty means the
+    /// preset carries no params (every pre-T2877 preset, and
+    /// anything built with [`Self::new`]): applying it leaves the
+    /// selected cut's params untouched, and it is skipped on
+    /// serialise when empty. The map never carries an
+    /// `"alignment"` key after sanitising — that entry lifts onto
+    /// [`Self::alignment`] (see [`Self::sanitize`]), mirroring
+    /// [`CutTransition::params`]. A non-empty map REPLACES the
+    /// applied cut's params wholesale on apply (web
+    /// `buildTransitionAtCut` clones the preset's params onto the
+    /// new transition; there is no merge with the cut's old
+    /// params), then segmented entries the preset kind does not
+    /// take are pruned (see [`apply_preset_to_state`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
 }
 
 impl TransitionPreset {
     /// A sanitised preset for `kind` at `duration_sec` under `name`
     /// (trimmed; blank falls back to the kind's label; the duration
-    /// is clamped into the kind's own range).
+    /// is clamped into the kind's own range). Carries NO alignment
+    /// and NO params (`alignment: None`, empty `params` — the
+    /// pre-T2877 shape): applying it changes only the selected
+    /// cut's kind + duration. Set the public `alignment` / `params`
+    /// fields (then sanitise) or use [`Self::from_cut`] to carry
+    /// them.
     pub fn new(name: impl Into<String>, kind: TransitionKind, duration_sec: f64) -> Self {
         let mut preset = Self {
             name: name.into(),
             kind: kind.as_str().to_string(),
             duration_sec,
+            alignment: None,
+            params: BTreeMap::new(),
         };
         preset.sanitize();
         preset
     }
 
-    /// A sanitised preset capturing `cut`'s kind + (per-kind
-    /// clamped) duration under `name`.
+    /// A sanitised preset capturing `cut` exactly (T2877): kind,
+    /// per-kind-clamped duration, [`Self::alignment`] =
+    /// `Some(cut.alignment)` (Center included — a captured centred
+    /// cut carries an explicit Center, distinct from a legacy
+    /// preset's absent alignment) and [`Self::params`] = the cut's
+    /// params verbatim (minus any stray `"alignment"` key, which
+    /// cannot occur via the `CutTransition` setters but is dropped
+    /// defensively — the field is its only home). Before T2877
+    /// this captured only kind + duration, silently dropping the
+    /// cut's alignment and every web param (e.g. a wipe's
+    /// `direction`): web `saveTransitionPreset` saves
+    /// type + duration + params from the source transition, and
+    /// the native save path (`from_cut` is its builder) now does
+    /// the same, so [`Self::to_cut_transition`] of the result
+    /// reproduces the source cut (duration per-kind clamped).
     pub fn from_cut(name: impl Into<String>, cut: &CutTransition) -> Self {
-        Self::new(name, cut.kind, cut.duration_sec)
+        let mut preset = Self {
+            name: name.into(),
+            kind: cut.kind.as_str().to_string(),
+            duration_sec: cut.duration_sec,
+            alignment: Some(cut.alignment),
+            params: cut
+                .params
+                .iter()
+                .filter(|(key, _)| key.as_str() != "alignment")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+        preset.sanitize();
+        preset
     }
 
     /// The parsed kind, if `kind` (trimmed) is a known core wire
@@ -3737,11 +3834,29 @@ impl TransitionPreset {
 
     /// Sanitise in place: trim `name` (blank -> the kind's display
     /// label), canonicalise `kind` to a known core wire string
-    /// (trimmed; unknown/blank -> `"crossfade"`), and clamp
+    /// (trimmed; unknown/blank -> `"crossfade"`), clamp
     /// `duration_sec` into that kind's own range via
-    /// [`clamp_transition_duration`] (non-finite -> its default).
+    /// [`clamp_transition_duration`] (non-finite -> its default),
+    /// and lift a `params.alignment` entry onto
+    /// [`Self::alignment`] (T2877): web presets store alignment
+    /// inside `params` (there is no web top-level field), so a
+    /// parseable string value there is the web-canonical spelling
+    /// and wins over a top-level [`Self::alignment`] if a
+    /// hand-written file carries both; the key is then removed
+    /// from `params` either way (the field is its only home,
+    /// mirroring [`CutTransition`]), and an unparseable/non-string
+    /// value is dropped with the key, leaving any top-level
+    /// alignment in place (absent = the preset carries none).
     /// After sanitising, the preset always applies cleanly.
     pub fn sanitize(&mut self) {
+        if let Some(value) = self.params.remove("alignment") {
+            if let Some(alignment) = value
+                .as_str()
+                .and_then(TransitionAlignment::from_wire_str)
+            {
+                self.alignment = Some(alignment);
+            }
+        }
         let kind = self.kind_or_default();
         self.kind = kind.as_str().to_string();
         self.duration_sec = clamp_transition_duration(kind, self.duration_sec);
@@ -3760,17 +3875,22 @@ impl TransitionPreset {
     }
 
     /// The cut transition this preset applies: its (sanitised)
-    /// kind + per-kind-clamped duration. Pure. Presets carry no
-    /// alignment (T2413), so the applied cut reads Center (and
-    /// `apply_preset_to_state` leaves the selected cut's own
-    /// alignment untouched — see there).
+    /// kind + per-kind-clamped duration, its carried alignment
+    /// and params (T2877). Pure. A preset carrying NO alignment
+    /// (`alignment: None` — every pre-T2877 preset) reads
+    /// [`TransitionAlignment::Center`] here and empty params when
+    /// it carries none, exactly the pre-T2877 output; note
+    /// [`apply_preset_to_state`] is gentler than this constructor
+    /// for absent fields (it leaves the selected cut's own
+    /// alignment/params untouched instead of resetting them —
+    /// see there).
     pub fn to_cut_transition(&self) -> CutTransition {
         let clean = self.clone().sanitized();
         CutTransition {
             kind: clean.kind_or_default(),
             duration_sec: clean.duration_sec,
-            alignment: TransitionAlignment::Center,
-            params: BTreeMap::new(),
+            alignment: clean.alignment.unwrap_or_default(),
+            params: clean.params,
         }
     }
 }
@@ -3788,21 +3908,51 @@ pub fn sanitize_presets(presets: &mut [TransitionPreset]) {
     }
 }
 
-/// Apply `preset` to the SELECTED cut of `state` (T1743): sets the
-/// selected cut's kind to the preset's kind and its duration to
-/// the preset duration clamped into that kind's own range via
+/// Apply `preset` to the SELECTED cut of `state` (T1743; carried
+/// alignment/params since T2877): sets the selected cut's kind to
+/// the preset's kind and its duration to the preset duration
+/// clamped into that kind's own range via
 /// [`clamp_transition_duration`], inserting the selected cut when
 /// absent (via [`TransitionsState::selected_mut`]). The preset is
 /// sanitised on a copy first, so an unknown kind lands on the
 /// `crossfade` fallback and an out-of-range/non-finite duration
 /// lands in range; `preset` itself is not mutated and no other
 /// cut is touched.
+///
+/// Carried fields are conditional writes (T2877): when the preset
+/// carries an alignment (`alignment: Some(_)` after sanitising —
+/// including an explicit Center captured by
+/// [`TransitionPreset::from_cut`]) the cut's alignment is set to
+/// it; a non-empty carried `params` map REPLACES the cut's params
+/// wholesale (web `buildTransitionAtCut` clones the preset's
+/// params onto the new transition — no merge with the old cut's
+/// params), after which segmented entries the new kind does not
+/// support are pruned via
+/// [`CutTransition::retain_supported_params`] (the
+/// `set_selected_kind` precedent; non-segmented web params are
+/// preserved verbatim). A preset carrying NEITHER (every
+/// pre-T2877 preset: absent alignment, empty params) leaves the
+/// cut's alignment and params exactly as they were — the
+/// pre-T2877 behaviour, byte-identical — so applying a legacy
+/// preset can never silently re-centre a Start/End cut or strand
+/// /clear its directional params. (Consequence: a preset captured
+/// from a params-less cut carries empty params and therefore does
+/// not clear a target cut's existing params; its alignment still
+/// carries, `Some(..)` being distinguishable from absent.)
 pub fn apply_preset_to_state(state: &mut TransitionsState, preset: &TransitionPreset) {
-    let cut_transition = preset.to_cut_transition();
+    let clean = preset.clone().sanitized();
+    let cut_transition = clean.to_cut_transition();
     let cut = state.selected_mut();
     cut.kind = cut_transition.kind;
     cut.duration_sec =
         clamp_transition_duration(cut_transition.kind, cut_transition.duration_sec);
+    if let Some(alignment) = clean.alignment {
+        cut.alignment = alignment;
+    }
+    if !clean.params.is_empty() {
+        cut.params = clean.params.clone();
+        cut.retain_supported_params();
+    }
 }
 
 /// Default location of the global transition-presets file:
@@ -3887,9 +4037,13 @@ fn write_transition_presets_json_atomically(path: &Path, text: &str) -> Result<(
 /// trimmed, kinds canonicalised (unknown -> `crossfade`),
 /// durations per-kind clamped — so the file always loads back
 /// cleanly, and a preset with a non-finite duration is written
-/// with its kind's default rather than JSON `null`. `Err(String)`
-/// on serialisation/IO failure; a failed save leaves any previous
-/// file at `path` intact.
+/// with its kind's default rather than JSON `null`. Carried
+/// alignment/params (T2877) are written with the preset — a
+/// `params.alignment` entry in a hand-built map is lifted onto
+/// the top-level `alignment` key by the sanitise — and presets
+/// carrying neither write exactly their pre-T2877 JSON.
+/// `Err(String)` on serialisation/IO failure; a failed save
+/// leaves any previous file at `path` intact.
 pub fn save_presets(path: impl AsRef<Path>, presets: &[TransitionPreset]) -> Result<(), String> {
     let path = path.as_ref();
     let mut clean: Vec<TransitionPreset> = presets.to_vec();
@@ -7903,6 +8057,8 @@ mod tests {
             name: "  Punch  ".to_string(),
             kind: " flash ".to_string(),
             duration_sec: 99.0,
+            alignment: None,
+            params: BTreeMap::new(),
         };
         sanitize_preset(&mut preset);
         assert_eq!(preset.name, "Punch");
@@ -7915,6 +8071,8 @@ mod tests {
             name: "   ".to_string(),
             kind: "dissolve".to_string(),
             duration_sec: f64::NAN,
+            alignment: None,
+            params: BTreeMap::new(),
         };
         fallback.sanitize();
         assert_eq!(fallback.kind, "crossfade");
@@ -7922,7 +8080,10 @@ mod tests {
         assert_eq!(fallback.duration_sec, 1.0);
         assert_eq!(fallback.parsed_kind(), Some(TransitionKind::Crossfade));
 
-        // Raised floor applies through the preset too.
+        // Raised floor applies through the preset too. A
+        // `new`-built preset carries no alignment/params (T2877),
+        // so it still applies Center + empty params — the
+        // pre-T2877 defaults, unchanged.
         let film = TransitionPreset::new("Slow burn", TransitionKind::FilmBurn, 0.0);
         assert_eq!(film.kind, "filmBurn");
         assert_eq!(film.duration_sec, 0.25);
@@ -7943,6 +8104,8 @@ mod tests {
             name: "Punch".to_string(),
             kind: "flash".to_string(),
             duration_sec: 99.0,
+            alignment: None,
+            params: BTreeMap::new(),
         };
         let mut state = TransitionsState::new();
         apply_preset_to_state(&mut state, &preset);
@@ -7968,6 +8131,395 @@ mod tests {
             state.get(1),
             Some(CutTransition::new(TransitionKind::Wipe, 0.5)),
             "other cuts untouched"
+        );
+    }
+
+    #[test]
+    fn preset_apply_carries_alignment_and_directional_params_into_model_pair() {
+        // T2877 (MIGRATION 3.6.4): web presets carry `params`
+        // (incl. the alignment inside it), so applying one that
+        // carries alignment + directional params writes both onto
+        // the selected cut — replacing its stale alignment/params
+        // wholesale, as web `buildTransitionAtCut` clones the
+        // preset's params onto the new transition — and they
+        // round-trip into the model pair (direction verbatim,
+        // alignment as `params.alignment`). Supersedes the
+        // pre-T2877 drop (apply touched kind+duration only).
+        let preset = TransitionPreset {
+            name: "Wipe right".to_string(),
+            kind: "wipe".to_string(),
+            duration_sec: 0.75,
+            alignment: Some(TransitionAlignment::Start),
+            params: BTreeMap::from([
+                (
+                    "direction".to_string(),
+                    Value::String("right".to_string()),
+                ),
+                (
+                    "softness".to_string(),
+                    Value::Number(serde_json::Number::from_f64(0.5).unwrap()),
+                ),
+            ]),
+        };
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 1.0,
+                alignment: TransitionAlignment::End,
+                params: BTreeMap::from([(
+                    "corner".to_string(),
+                    Value::String("topLeft".to_string()),
+                )]),
+            },
+        );
+        apply_preset_to_state(&mut state, &preset);
+        let cut = state.selected();
+        assert_eq!(cut.kind, TransitionKind::Wipe);
+        assert_eq!(cut.duration_sec, 0.75);
+        assert_eq!(cut.alignment, TransitionAlignment::Start, "carried");
+        assert_eq!(
+            cut.params, preset.params,
+            "carried params replace the cut's stale params wholesale \
+             (stale corner gone, non-segmented softness verbatim)"
+        );
+
+        // Round-trip into the model pair: clipB present, no edge,
+        // direction verbatim, alignment as params.alignment.
+        let model = cut.to_model("t1", "a", Some("b"));
+        assert_eq!(model.clip_b_id.as_deref(), Some("b"), "pair transition");
+        assert_eq!(model.edge, None);
+        assert_eq!(
+            model.params.get("direction"),
+            Some(&Value::String("right".to_string()))
+        );
+        assert_eq!(
+            model.params.get("alignment"),
+            Some(&Value::String("start".to_string()))
+        );
+        assert_eq!(model.alignment(), TransitionAlignment::Start);
+        assert_eq!(
+            CutTransition::from_model(&model),
+            Some(cut.clone()),
+            "model pair reads back as the applied cut"
+        );
+        let models = state.to_models(&["a", "b"]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].alignment(), TransitionAlignment::Start);
+        assert_eq!(
+            models[0].params.get("direction"),
+            Some(&Value::String("right".to_string()))
+        );
+    }
+
+    #[test]
+    fn preset_apply_absent_alignment_and_params_leaves_cut_unchanged() {
+        // T2877 absent-key semantics: a pre-T2877 preset
+        // (`new`-built: alignment None, empty params) must behave
+        // byte-identically to before — serialised JSON unchanged,
+        // `to_cut_transition` still Center + empty, and applying
+        // it onto a cut leaves that cut's alignment and params
+        // exactly as they were (only kind+duration change).
+        let preset = TransitionPreset::new("Punch", TransitionKind::Flash, 0.3);
+        assert_eq!(preset.alignment, None, "absent, not explicit Center");
+        assert!(preset.params.is_empty());
+        assert_eq!(
+            serde_json::to_string(&preset).unwrap(),
+            r#"{"name":"Punch","kind":"flash","durationSec":0.3}"#,
+            "absent fields write no key: pre-T2877 bytes"
+        );
+        assert_eq!(
+            preset.to_cut_transition(),
+            CutTransition {
+                kind: TransitionKind::Flash,
+                duration_sec: 0.3,
+                alignment: TransitionAlignment::Center,
+                params: BTreeMap::new(),
+            },
+            "standalone construction still defaults Center + empty"
+        );
+
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition {
+                kind: TransitionKind::Wipe,
+                duration_sec: 0.5,
+                alignment: TransitionAlignment::Start,
+                params: BTreeMap::from([(
+                    "direction".to_string(),
+                    Value::String("up".to_string()),
+                )]),
+            },
+        );
+        apply_preset_to_state(&mut state, &preset);
+        let cut = state.selected();
+        assert_eq!(cut.kind, TransitionKind::Flash);
+        assert_eq!(cut.duration_sec, 0.3);
+        assert_eq!(
+            cut.alignment,
+            TransitionAlignment::Start,
+            "absent alignment does not re-centre the cut"
+        );
+        assert_eq!(
+            cut.params,
+            BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("up".to_string())
+            )]),
+            "absent params leave the cut's params untouched"
+        );
+    }
+
+    #[test]
+    fn preset_apply_center_alignment_omits_alignment_key_in_model() {
+        // T2877 + T2413/T2517 absent-key semantics: an explicit
+        // carried Center resets the cut to Center, and Center's
+        // model spelling has NO `params.alignment` key at all
+        // (absent is the web-canonical center), while carried
+        // directional params still land.
+        let preset = TransitionPreset {
+            name: "Wipe down".to_string(),
+            kind: "wipe".to_string(),
+            duration_sec: 0.75,
+            alignment: Some(TransitionAlignment::Center),
+            params: BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("down".to_string()),
+            )]),
+        };
+        let mut state = TransitionsState::new();
+        state.set_cut(
+            0,
+            CutTransition::new_with_alignment(
+                TransitionKind::Wipe,
+                0.5,
+                TransitionAlignment::Start,
+            ),
+        );
+        apply_preset_to_state(&mut state, &preset);
+        let cut = state.selected();
+        assert_eq!(
+            cut.alignment,
+            TransitionAlignment::Center,
+            "explicit Center carries (unlike absent)"
+        );
+        let model = cut.to_model("t1", "a", Some("b"));
+        assert_eq!(
+            model.params,
+            BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("down".to_string())
+            )]),
+            "Center writes no alignment key; direction round-trips"
+        );
+        assert!(!model.params.contains_key("alignment"));
+        assert_eq!(model.alignment(), TransitionAlignment::Center);
+        assert_eq!(CutTransition::from_model(&model), Some(cut));
+
+        // Documented asymmetry (see `apply_preset_to_state`): a
+        // carried Center with EMPTY params resets alignment but
+        // leaves existing params (empty cannot be told apart from
+        // absent) — still with no alignment key in the model.
+        let empty_params = TransitionPreset {
+            name: "Wipe".to_string(),
+            kind: "wipe".to_string(),
+            duration_sec: 0.5,
+            alignment: Some(TransitionAlignment::Center),
+            params: BTreeMap::new(),
+        };
+        apply_preset_to_state(&mut state, &empty_params);
+        // `state` still holds the first applied cut (direction
+        // down); re-point it at a params-bearing cut first.
+        state.set_cut(
+            0,
+            CutTransition {
+                kind: TransitionKind::Wipe,
+                duration_sec: 0.5,
+                alignment: TransitionAlignment::End,
+                params: BTreeMap::from([(
+                    "direction".to_string(),
+                    Value::String("up".to_string()),
+                )]),
+            },
+        );
+        apply_preset_to_state(&mut state, &empty_params);
+        let cut = state.selected();
+        assert_eq!(cut.alignment, TransitionAlignment::Center);
+        assert_eq!(
+            cut.params,
+            BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("up".to_string())
+            )]),
+            "empty carried params = absent: existing params kept"
+        );
+        let model = cut.to_model("t1", "a", Some("b"));
+        assert!(!model.params.contains_key("alignment"));
+    }
+
+    #[test]
+    fn preset_from_cut_captures_alignment_and_params_and_persists() {
+        // T2877 save side: `from_cut` (the builder behind the
+        // app's Save-preset flow) captured only kind+duration
+        // before, dropping alignment and every web param. It now
+        // captures the cut exactly — alignment always `Some(..)`,
+        // Center included — so `to_cut_transition` reproduces the
+        // source cut and the carried fields persist to JSON.
+        // (The app wrapper/docs pinning the old drop live in
+        // `app.rs`; see the T2877 report.)
+        let cut = CutTransition {
+            kind: TransitionKind::SplitReveal,
+            duration_sec: 0.75,
+            alignment: TransitionAlignment::End,
+            params: BTreeMap::from([(
+                "orientation".to_string(),
+                Value::String("vertical".to_string()),
+            )]),
+        };
+        let preset = TransitionPreset::from_cut("  Split  ", &cut);
+        assert_eq!(preset.name, "Split", "name trimmed");
+        assert_eq!(preset.kind, "splitReveal");
+        assert_eq!(preset.duration_sec, 0.75);
+        assert_eq!(
+            preset.alignment,
+            Some(TransitionAlignment::End),
+            "alignment captured, no longer dropped"
+        );
+        assert_eq!(preset.params, cut.params, "params captured verbatim");
+        assert_eq!(
+            preset.to_cut_transition(),
+            cut,
+            "captured preset reproduces the source cut"
+        );
+
+        let centered = CutTransition {
+            kind: TransitionKind::Wipe,
+            duration_sec: 0.5,
+            alignment: TransitionAlignment::Center,
+            params: BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("left".to_string()),
+            )]),
+        };
+        let centered_preset = TransitionPreset::from_cut("Wipe left", &centered);
+        assert_eq!(
+            centered_preset.alignment,
+            Some(TransitionAlignment::Center),
+            "captured Center is explicit Some(..), unlike absent"
+        );
+        assert_eq!(centered_preset.to_cut_transition(), centered);
+
+        // Carried fields survive the presets file round-trip.
+        let path = transition_preset_temp_path("carry");
+        let presets = vec![preset.clone(), centered_preset.clone()];
+        save_presets(&path, &presets).expect("carrying presets save");
+        let raw = std::fs::read_to_string(&path).expect("file written");
+        assert!(raw.contains("\"alignment\":\"end\""), "{raw}");
+        assert!(
+            raw.contains("\"orientation\":\"vertical\""),
+            "{raw}"
+        );
+        assert!(raw.contains("\"direction\":\"left\""), "{raw}");
+        assert_eq!(
+            load_presets(&path).expect("carrying presets load"),
+            presets,
+            "alignment + params round-trip through the file"
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preset_sanitize_lifts_web_params_alignment_and_apply_prunes() {
+        // T2877 web shape: a web preset file entry stores
+        // alignment INSIDE `params` (no top-level field) beside
+        // its other params. Loading + sanitising lifts it onto
+        // the alignment field and out of the map, mirroring
+        // `CutTransition::from_model`.
+        let web: TransitionPreset = serde_json::from_str(
+            r#"{"name":"Web wipe","type":"wipe","duration":0.8,"params":{"direction":"right","alignment":"end","softness":0.5}}"#,
+        )
+        .expect("web-shaped preset must parse");
+        let clean = web.sanitized();
+        assert_eq!(clean.kind, "wipe", "type alias");
+        assert_eq!(clean.duration_sec, 0.8, "duration alias");
+        assert_eq!(clean.alignment, Some(TransitionAlignment::End));
+        assert!(!clean.params.contains_key("alignment"));
+        assert_eq!(
+            clean.params.get("direction"),
+            Some(&Value::String("right".to_string()))
+        );
+        assert_eq!(
+            clean.params.get("softness").and_then(Value::as_f64),
+            Some(0.5),
+            "non-segmented web params preserved verbatim"
+        );
+
+        // Both spellings present (hand-written file): the
+        // web-canonical `params.alignment` wins, key removed.
+        let both: TransitionPreset = serde_json::from_str(
+            r#"{"name":"Both","kind":"wipe","durationSec":0.8,"alignment":"start","params":{"alignment":"end"}}"#,
+        )
+        .expect("both-spellings preset must parse");
+        let both = both.sanitized();
+        assert_eq!(both.alignment, Some(TransitionAlignment::End));
+        assert!(both.params.is_empty());
+
+        // Unparseable `params.alignment`: key dropped, preset
+        // carries no alignment (top-level kept if present).
+        let bogus: TransitionPreset = serde_json::from_str(
+            r#"{"name":"Bogus","kind":"wipe","durationSec":0.8,"params":{"alignment":"bogus","direction":"left"}}"#,
+        )
+        .expect("bogus-alignment preset must parse");
+        let bogus = bogus.sanitized();
+        assert_eq!(bogus.alignment, None);
+        assert_eq!(
+            bogus.params,
+            BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("left".to_string())
+            )])
+        );
+        assert_eq!(
+            bogus.to_cut_transition().alignment,
+            TransitionAlignment::Center,
+            "absent reads Center standalone, as before T2877"
+        );
+
+        // Pruning on apply: segmented params the preset's kind
+        // does not take (`orientation` on wipe) are dropped by
+        // the replace+`retain_supported_params` write, while a
+        // supported direction and the alignment land.
+        let preset = TransitionPreset {
+            name: "Wipe up".to_string(),
+            kind: "wipe".to_string(),
+            duration_sec: 0.75,
+            alignment: Some(TransitionAlignment::Start),
+            params: BTreeMap::from([
+                (
+                    "orientation".to_string(),
+                    Value::String("vertical".to_string()),
+                ),
+                (
+                    "direction".to_string(),
+                    Value::String("up".to_string()),
+                ),
+            ]),
+        };
+        let mut state = TransitionsState::new();
+        apply_preset_to_state(&mut state, &preset);
+        let cut = state.selected();
+        assert_eq!(cut.alignment, TransitionAlignment::Start);
+        assert_eq!(
+            cut.params,
+            BTreeMap::from([(
+                "direction".to_string(),
+                Value::String("up".to_string())
+            )]),
+            "unsupported segmented param pruned, supported one kept"
         );
     }
 
@@ -8020,6 +8572,8 @@ mod tests {
                 name: "  Slow burn ".to_string(),
                 kind: "filmBurn".to_string(),
                 duration_sec: 99.0,
+                alignment: None,
+                params: BTreeMap::new(),
             },
         ];
         save_presets(&path, &presets).expect("presets save");

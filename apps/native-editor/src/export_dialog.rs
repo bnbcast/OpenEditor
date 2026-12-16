@@ -1350,7 +1350,9 @@ pub enum PresetStatusKind {
 }
 
 /// State for the export dialog window: the settings being edited, the
-/// caption burn-in toggle (persisted via `settings`, T2569) and the
+/// caption burn-in toggle (persisted via `settings`, T2569), the
+/// CEA-608 SEI embed toggle (likewise persisted via `settings`,
+/// T2879) and the
 /// dialog-only loudness-normalize toggle, the
 /// dialog-only export-range fields, the dialog-only HDR colour
 /// choices, caller-supplied source dimensions and named-preset UI
@@ -1381,6 +1383,41 @@ pub struct ExportDialogState {
     /// aborts with [`BURN_IN_UNAVAILABLE_ERROR`] when the filter is
     /// unavailable, rather than exporting without burn-in.
     pub burn_in_captions: bool,
+    /// CEA-608 SEI embed toggle edited by the window's "Embed CEA-608
+    /// captions (SEI)" checkbox (default `false`; [`Self::reset`]
+    /// clears this dialog toggle).
+    ///
+    /// Persisted via settings (the T2330 `ExportSettings::sei_embed`
+    /// field; this dialog twin landed in T2879): mirrored into
+    /// [`ExportSettings::sei_embed`] in [`Self::ui`] and at confirm
+    /// (the `burn_in_captions`/T2569 precedent), and written by
+    /// [`Self::snapshot_settings_json`] (see
+    /// [`settings_to_json_value`]), so settings/preset/queue
+    /// snapshots carry it and a queued re-export re-attaches the
+    /// embed from the persisted flag. Web parity for the `false`
+    /// default: the web export defaults carry no CEA-608 key and
+    /// embedding there is the opt-in File > Embed CEA-608 captions
+    /// action, never default-on.
+    ///
+    /// Unlike `burn_in_captions`, restoring settings also syncs this
+    /// toggle *from* the restored `settings.sei_embed` ([`Self::new`],
+    /// [`Self::restore_settings_json`], named-preset apply): before
+    /// T2879 the checkbox read `settings.sei_embed` directly, so the
+    /// toggle following a restore preserves that behaviour -- a
+    /// restore that left the toggle stale would be silently cleared
+    /// by the next render's mirror back into settings.
+    ///
+    /// When on, the native app path builds the per-frame CEA-608
+    /// schedule from the project subtitles at `settings.fps` because
+    /// `settings.sei_embed` is set, and queue stage `'sei'` embeds it
+    /// into the muxed MP4 (no re-encode). Honest gates, labelled in
+    /// [`Self::ui`]: embedding requires captions to embed, a
+    /// 29.97/30 fps export, and an MP4/H.264 output. Those are
+    /// enforced downstream (the schedule builder's fps check, the
+    /// empty-schedule refusal, and the embed pass's own errors), not
+    /// probe-gated here like burn-in's `subtitles` filter -- the
+    /// embed pass rewrites the finished MP4 and spawns no filter.
+    pub sei_embed: bool,
     /// Loudness-normalize toggle edited by the window's
     /// "Loudness normalize" checkbox (default `false`;
     /// [`Self::reset`] clears it).
@@ -1605,9 +1642,15 @@ pub fn preset_combo_label(current: Option<&str>) -> &str {
 impl ExportDialogState {
     /// State with the given settings and no export in flight.
     pub fn new(settings: ExportSettings) -> Self {
+        // The SEI dialog toggle starts in sync with the given
+        // settings (see the `sei_embed` field doc); every other
+        // dialog toggle starts at its `false` default. With default
+        // settings both readings coincide (`sei_embed: false`).
+        let sei_embed = settings.sei_embed;
         Self {
             settings,
             burn_in_captions: false,
+            sei_embed,
             loudnorm: false,
             range_in_sec: None,
             range_out_sec: None,
@@ -1668,7 +1711,9 @@ impl ExportDialogState {
     /// queued snapshots therefore carry the burn-in intent (captions
     /// burned into the picture at export, probe-gated on the ffmpeg
     /// `subtitles` filter), and a queued re-export re-attaches it
-    /// from the persisted flag.
+    /// from the persisted flag. The dialog `sei_embed` toggle is
+    /// likewise synced from its dialog field in `ui()`/confirm
+    /// (T2879), so snapshots carry the SEI intent the same way.
     /// `loudnorm` is likewise
     /// deliberately *not* included, for the same reason; confirm
     /// instead threads the in-memory toggle into the runner via
@@ -1701,7 +1746,11 @@ impl ExportDialogState {
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
     /// `self.settings` is replaced (including the persisted
-    /// `settings.burn_in_captions` flag): the dialog
+    /// `settings.burn_in_captions` flag), plus the one dialog twin
+    /// synced from it: the dialog `sei_embed` toggle is set from the
+    /// restored `settings.sei_embed` (see the `sei_embed` field doc
+    /// for why it follows the restore, unlike the burn-in toggle).
+    /// The dialog
     /// `burn_in_captions` toggle, `loudnorm`,
     /// `range_in_sec`/`range_out_sec`, the HDR choices
     /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
@@ -1717,6 +1766,7 @@ impl ExportDialogState {
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
         let settings = settings_from_json_value(value)?;
+        self.sei_embed = settings.sei_embed;
         self.settings = settings;
         Ok(())
     }
@@ -1833,11 +1883,16 @@ impl ExportDialogState {
     /// `preset_names`/`preset_name_draft`, the dialog
     /// burn-in/loudnorm toggles, range/source dimensions and the run
     /// state untouched (`settings.burn_in_captions` is replaced with
-    /// `settings`; the dialog burn-in toggle is not synced here).
+    /// `settings`; the dialog burn-in toggle is not synced here. The
+    /// dialog `sei_embed` toggle *is* synced from the loaded
+    /// `settings.sei_embed` on success, like
+    /// [`Self::restore_settings_json`] -- see the `sei_embed` field
+    /// doc).
     pub fn apply_named_preset_from(&mut self, path: &Path, name: &str) -> bool {
         let name = name.trim();
         match load_named_export_preset(path, name) {
             Ok(Some(settings)) => {
+                self.sei_embed = settings.sei_embed;
                 self.settings = settings;
                 self.current_preset_name = Some(name.to_string());
                 self.set_preset_status_info(format!("Loaded preset {name}"));
@@ -1986,7 +2041,9 @@ impl ExportDialogState {
     }
 
     /// Clear `started`/`progress`/`result`, the `burn_in_captions`
-    /// dialog toggle (the flag itself persists via settings, T2569)
+    /// dialog toggle (the flag itself persists via settings, T2569),
+    /// the `sei_embed` dialog toggle (likewise persisted via
+    /// settings, T2879)
     /// and the dialog-only `loudnorm` toggle, the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
     /// the dialog-only HDR choices (`hdr_color_primaries`/
@@ -1997,8 +2054,9 @@ impl ExportDialogState {
     /// `current_preset_name` back to `None` -- the preset combo
     /// returns to its `"Select preset"` prompt), back to a pristine
     /// dialog. Settings are kept as-is (including
-    /// `settings.burn_in_captions`; the cleared dialog burn-in
-    /// toggle is re-synced into settings by [`Self::ui`]/confirm,
+    /// `settings.burn_in_captions` and `settings.sei_embed`; the
+    /// cleared dialog burn-in/SEI
+    /// toggles are re-synced into settings by [`Self::ui`]/confirm,
     /// and the loudnorm toggle/range are not settings, so they are
     /// not kept), as are the caller-supplied
     /// `source_dimensions` (external context the caller re-supplies
@@ -2013,6 +2071,7 @@ impl ExportDialogState {
         self.progress = None;
         self.result = None;
         self.burn_in_captions = false;
+        self.sei_embed = false;
         self.loudnorm = false;
         self.range_in_sec = None;
         self.range_out_sec = None;
@@ -2100,7 +2159,13 @@ impl ExportDialogState {
     /// queued export burns captions into the picture at export
     /// (requires the ffmpeg `subtitles` filter; a queued re-export
     /// re-attaches burn-in from the persisted flag) -- see
-    /// [`Self::burn_in_captions`]. Likewise the dialog-only export
+    /// [`Self::burn_in_captions`]. Likewise the SEI embed toggle is
+    /// persisted into `settings.sei_embed` before enqueue (below,
+    /// T2879, the same mirror), so the queued snapshot carries the
+    /// intent and the native app path attaches the per-frame
+    /// schedule from the persisted flag at export/drain (see
+    /// [`Self::sei_embed`]; no probe gate -- the fps/caption/MP4
+    /// requirements fail named downstream). Likewise the dialog-only export
     /// range (`range_in_sec`/`range_out_sec`, see
     /// [`Self::effective_range`]) is *not* threaded: [`ExportSettings`]
     /// has no range fields and the runner/extractor take no range
@@ -2146,6 +2211,10 @@ impl ExportDialogState {
         // the queued snapshot carries the burn-in intent (the drain
         // re-export path re-attaches from it).
         self.settings.burn_in_captions = self.burn_in_captions;
+        // T2879: persist the SEI toggle the same way, so the queued
+        // snapshot/job settings carry the embed intent the native
+        // app path gates its schedule on.
+        self.settings.sei_embed = self.sei_embed;
         let _job_id = self.enqueue_to_queue(&queue);
         self.started = true;
         self.progress = None;
@@ -2294,7 +2363,7 @@ impl ExportDialogState {
         let mut format = self.settings.format;
         let mut burn_in_captions = self.burn_in_captions;
         let mut loudnorm = self.loudnorm;
-        let mut sei_embed = self.settings.sei_embed;
+        let mut sei_embed = self.sei_embed;
         ui.horizontal(|ui| {
             ui.label("Format:");
             for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
@@ -2317,20 +2386,22 @@ impl ExportDialogState {
             // the choice untouched.
             ui.checkbox(&mut loudnorm, "Loudness normalize");
             // CEA-608 SEI embed toggle next to loudnorm, editing a
-            // settings-local copy exactly like the toggles above:
-            // unlike loudnorm this is an `ExportSettings` field (as
-            // burn-in now is, T2569), so it persists in settings
-            // snapshots/presets and the app attaches the schedule it
-            // gates at export start. A headless/no-click render
-            // leaves it untouched.
+            // local copy exactly like the toggles above (see the
+            // field doc on `sei_embed`): unlike loudnorm this is an
+            // `ExportSettings` field (as burn-in now is, T2569), so
+            // it persists in settings snapshots/presets and the app
+            // attaches the schedule it gates at export start. A
+            // headless/no-click render leaves it untouched.
             ui.checkbox(&mut sei_embed, "Embed CEA-608 captions (SEI)")
                 .on_hover_text(
-                    "Embeds caption SEI into MP4 at export; requires 29.97/30 fps H.264",
+                    "Embeds CEA-608 caption SEI into MP4 at export; requires \
+                     captions and 29.97/30 fps H.264 MP4",
                 );
         });
         self.settings.format = format;
         self.burn_in_captions = burn_in_captions;
         self.loudnorm = loudnorm;
+        self.sei_embed = sei_embed;
         self.settings.sei_embed = sei_embed;
         self.settings.burn_in_captions = burn_in_captions;
         if self.burn_in_captions {
@@ -2345,9 +2416,10 @@ impl ExportDialogState {
                  ignored without audio",
             );
         }
-        if self.settings.sei_embed {
+        if self.sei_embed {
             ui.label(
-                "Embeds caption SEI into MP4 at export; requires 29.97/30 fps H.264",
+                "Embeds CEA-608 caption SEI into MP4 at export; requires \
+                 captions and 29.97/30 fps H.264 MP4",
             );
         }
 
@@ -3530,16 +3602,19 @@ mod tests {
 
     #[test]
     fn dialog_ui_headless_render_with_resolution_preset_leaves_state_unchanged() {
-        // A preset size selected (720p) plus both toggles on
-        // (burn-in persisted via settings, loudnorm dialog-only): a
+        // A preset size selected (720p) plus all toggles on
+        // (burn-in and SEI persisted via settings, loudnorm
+        // dialog-only): a
         // no-click headless pass renders the preset row (with
-        // 720p selected) and the burn-in/loudnorm checkboxes without
+        // 720p selected) and the burn-in/loudnorm/SEI checkboxes without
         // clicking Export or changing any state.
         let ctx = Context::default();
         let mut state = ExportDialogState::default();
         apply_resolution_preset(&mut state.settings, 1280, 720);
         state.burn_in_captions = true;
         state.settings.burn_in_captions = true;
+        state.sei_embed = true;
+        state.settings.sei_embed = true;
         state.loudnorm = true;
         let before = state.clone();
         let mut clicked = false;
@@ -3802,10 +3877,12 @@ mod tests {
         let mut state = ExportDialogState {
             settings: ExportSettings {
                 width: 1280,
+                sei_embed: true,
                 ..ExportSettings::new("renders/final.mp4")
             },
             started: true,
             burn_in_captions: true,
+            sei_embed: true,
             loudnorm: true,
             range_in_sec: Some(1.5),
             range_out_sec: Some(4.5),
@@ -3845,7 +3922,9 @@ mod tests {
         }
 
         // Restoring replaces only the settings (including
-        // `settings.burn_in_captions`); run state, the dialog
+        // `settings.burn_in_captions` and `settings.sei_embed`, with
+        // the dialog `sei_embed` toggle synced from the restored
+        // flag, T2879); run state, the dialog
         // burn-in/loudnorm toggles, the range fields, the HDR choices
         // and the source dimensions are untouched.
         let mut restored = ExportDialogState {
@@ -3869,6 +3948,10 @@ mod tests {
         assert!(
             restored.burn_in_captions,
             "restore must not touch the dialog burn-in toggle"
+        );
+        assert!(
+            restored.sei_embed,
+            "restore syncs the dialog SEI toggle from the restored settings flag"
         );
         assert!(
             restored.loudnorm,
@@ -3921,6 +4004,8 @@ mod tests {
         assert_eq!(state.settings.width, 1920);
         assert_eq!(state.settings.format, ExportFormat::Mp4);
         assert!(!state.burn_in_captions);
+        assert!(!state.sei_embed);
+        assert!(!state.settings.sei_embed);
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
         assert_eq!(state.range_out_sec, None);
@@ -3931,6 +4016,8 @@ mod tests {
 
         state.started = true;
         state.burn_in_captions = true;
+        state.sei_embed = true;
+        state.settings.sei_embed = true;
         state.loudnorm = true;
         state.range_in_sec = Some(1.0);
         state.range_out_sec = Some(2.0);
@@ -3950,10 +4037,16 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset clears the dialog burn-in/loudnorm toggles (burn-in
-        // also persists via settings, T2569) and the dialog-only
+        // Reset clears the dialog burn-in/SEI/loudnorm toggles
+        // (burn-in and SEI also persist via settings, T2569/T2879)
+        // and the dialog-only
         // range fields...
         assert!(!state.burn_in_captions);
+        assert!(!state.sei_embed);
+        assert!(
+            state.settings.sei_embed,
+            "reset keeps the persisted settings SEI flag (the cleared dialog toggle re-syncs on ui/confirm)"
+        );
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
         assert_eq!(state.range_out_sec, None);
@@ -3967,12 +4060,66 @@ mod tests {
         let state = ExportDialogState::new(settings.clone());
         assert_eq!(state.settings, settings);
         assert!(!state.burn_in_captions);
+        assert!(!state.sei_embed);
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
         assert_eq!(state.range_out_sec, None);
         assert!(state.source_dimensions.is_empty());
         assert!(!state.started);
         assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn dialog_sei_embed_defaults_false_new_syncs_and_snapshot_roundtrips() {
+        // T2879: the dialog SEI toggle defaults `false` (web export
+        // defaults carry no CEA-608 key; embedding is opt-in there),
+        // `new` starts it in sync with the given settings, and a
+        // render-mirrored `true` round-trips through the settings
+        // snapshot back into both the settings flag and the dialog
+        // toggle -- the burn-in (T2569) mirror pattern.
+        assert!(!ExportDialogState::default().sei_embed);
+        assert!(!ExportSettings::default().sei_embed);
+
+        let mut sei_settings = ExportSettings::new("sei.mp4");
+        sei_settings.sei_embed = true;
+        let from_settings = ExportDialogState::new(sei_settings);
+        assert!(
+            from_settings.sei_embed,
+            "new() syncs the dialog SEI toggle from settings.sei_embed"
+        );
+
+        // A headless render mirrors the dialog toggle into settings
+        // (both directions exercised via the matched on/off states),
+        // and the snapshot then carries `sei_embed`.
+        let ctx = Context::default();
+        let mut on = ExportDialogState {
+            sei_embed: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = on.ui(ui, 90);
+            });
+        });
+        assert!(on.settings.sei_embed, "ui() mirrors the SEI toggle into settings");
+        let snapshot = on.snapshot_settings_json();
+        assert_eq!(snapshot["sei_embed"], serde_json::json!(true));
+
+        let mut restored = ExportDialogState::default();
+        restored
+            .restore_settings_json(&snapshot)
+            .expect("sei snapshot must restore");
+        assert!(restored.settings.sei_embed);
+        assert!(
+            restored.sei_embed,
+            "restore syncs the dialog SEI toggle from the restored flag"
+        );
+
+        // Reset clears only the dialog toggle; the persisted
+        // settings flag is kept (re-synced on the next ui()/confirm).
+        restored.reset();
+        assert!(!restored.sei_embed);
+        assert!(restored.settings.sei_embed);
     }
 
     #[test]
@@ -4424,6 +4571,8 @@ mod tests {
         // it back to MP4.
         state.settings.format = ExportFormat::Mkv;
         state.burn_in_captions = true;
+        state.sei_embed = true;
+        state.settings.sei_embed = true;
         state.loudnorm = true;
         state.started = true;
         state.finish(Ok("out.mkv".to_string()));
@@ -4431,11 +4580,14 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset clears the dialog burn-in/loudnorm toggles even
+        // Reset clears the dialog burn-in/SEI/loudnorm toggles even
         // though the MKV format selection is kept (loudnorm is
-        // dialog-only; burn-in persists via settings, T2569, and the
-        // dialog toggle is re-synced into settings by ui()/confirm).
+        // dialog-only; burn-in and SEI persist via settings,
+        // T2569/T2879, and the
+        // dialog toggles are re-synced into settings by ui()/confirm).
         assert!(!state.burn_in_captions);
+        assert!(!state.sei_embed);
+        assert!(state.settings.sei_embed);
         assert!(!state.loudnorm);
         assert_eq!(state.settings.format, ExportFormat::Mkv);
     }
@@ -4737,6 +4889,58 @@ mod tests {
     }
 
     #[test]
+    fn confirm_and_start_export_threads_sei_embed_into_queued_settings() {
+        // T2879: confirming mirrors the dialog `sei_embed` toggle
+        // into `settings.sei_embed` before enqueue (the burn-in
+        // T2569 mirror), so the queued job -- and its persisted
+        // snapshot -- carries the embed intent the native app path
+        // gates its per-frame schedule on, for both toggle values.
+        // `total_frames == 0` fails the worker before any provider
+        // call or ffmpeg spawn (the loudnorm confirm-test pattern),
+        // so this runs with no encode.
+        for sei_embed in [true, false] {
+            let mut state = ExportDialogState {
+                sei_embed,
+                ..Default::default()
+            };
+            let queue = Arc::new(Mutex::new(ExportQueue::new()));
+            let calls = Arc::new(AtomicU64::new(0));
+            let provider_calls = Arc::clone(&calls);
+
+            let started = state.confirm_and_start_export(
+                Arc::clone(&queue),
+                move |_index: u64| -> Result<Vec<u8>, String> {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+                0,
+                3.0,
+                None,
+            );
+            let (_runner, handle) =
+                started.expect("valid settings must start the export worker");
+            let job_id = handle.join().expect("export worker thread must join");
+            assert_eq!(
+                state.settings.sei_embed, sei_embed,
+                "confirm must mirror the dialog SEI toggle into settings (sei_embed={sei_embed})"
+            );
+            {
+                let queue = queue.lock().expect("queue lock");
+                let job = queue.get(job_id).expect("enqueued job");
+                assert_eq!(
+                    job.settings.sei_embed, sei_embed,
+                    "queued job must carry the SEI intent (sei_embed={sei_embed})"
+                );
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "total_frames=0 must fail before the provider is called"
+            );
+        }
+    }
+
+    #[test]
     fn burn_in_probe_ok_only_affirmative_probe_permits_burn_in() {
         // Only `Ok(true)` (ffmpeg lists the `subtitles` filter) permits
         // the export; an absent filter and any probe error both gate it
@@ -4891,6 +5095,34 @@ mod tests {
         assert!(!clicked, "no click in a headless pass");
         assert_eq!(state, before);
         assert!(state.burn_in_captions);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_sei_embed_leaves_state_unchanged() {
+        // SEI embed on (checkbox ticked, hint label shown), in sync
+        // with the settings flag: a no-click headless pass neither
+        // clicks Export nor toggles the checkbox (the burn-in
+        // headless precedent above).
+        let ctx = Context::default();
+        let mut state = ExportDialogState {
+            sei_embed: true,
+            settings: ExportSettings {
+                sei_embed: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert!(state.sei_embed);
+        assert!(state.settings.sei_embed);
     }
 
     #[test]

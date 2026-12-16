@@ -2101,9 +2101,14 @@ pub(crate) fn apply_preview_hsl_stage_bounded(
 // or `noMotion` midrange target -> centre-row delta -> one affine
 // (`stabilizeOnly`: `strength = 1`, `zoom = 1`, byte-identical to
 // the T2752 path; crop framings: a crop-budget solve for
-// strength/zoom — plan-global (one constant pair for the whole
-// analysis) on the pane's effective path since T2831, per-frame in
-// the bare [`warp_preview_transform`] — see that function's and
+// strength/zoom, realised as web `withCrop` does (`plan.ts:181-185`)
+// — auto-scale folds the zoom into the matrix, `stabilizeCrop`
+// keeps the zoom-`1` matrix and carries `cropFraction = 1/zoom`
+// on the affine for the post-warp clear in
+// [`apply_affine_warp_rgba`] (T2875) — plan-global (one constant
+// pair for the whole analysis) on the pane's effective path since
+// T2831, per-frame in the bare [`warp_preview_transform`] — see
+// that function's and
 // [`warp_plan_global_solve`]'s docs for the exact subset boundary
 // and deviations from the web plan),
 // rasterised by [`apply_affine_warp_rgba`] with an inverse map and
@@ -2148,6 +2153,22 @@ pub type WarpMotionSample = (f64, f64, f64, f64, f64, f64, f64, f64);
 /// delta. Keep local/simple — no dependency on
 /// `tracking.rs` homography types (read-only reference only; the
 /// 3x3/perspective machinery is the part this subset drops).
+///
+/// `crop_fraction` (T2875) is the web `WarpPlan.cropFraction`
+/// channel (`plan.ts:39-40`): it does not enter the geometry
+/// above (`apply_forward`/`inverse` ignore it) — it is a
+/// rasterisation mask [`apply_affine_warp_rgba`] applies after
+/// warping, clearing everything outside the centred crop rect
+/// (web `render-canvas.ts:129-136` after the draw, and the CPU
+/// reference skip in `render-cpu.ts:58-67`). `1.0` is "no crop"
+/// (the identity/default, and every framing except
+/// `stabilizeCrop`, whose plan stores `cropFraction = 1/zoom`
+/// with the matrix zoom kept at `1`, `plan.ts:181-185`).
+/// Values `> 1` also clear nothing (web's
+/// `half = cropFraction < 1 ? cropFraction : 1`,
+/// `render-cpu.ts:58`); a hand-built value `< 1` is honoured
+/// as written (`<= 0` clears the whole frame — not producible
+/// by the plan fns, whose solved zoom is floored at `1`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarpAffine2d {
     pub a: f64,
@@ -2156,23 +2177,30 @@ pub struct WarpAffine2d {
     pub d: f64,
     pub tx: f64,
     pub ty: f64,
+    /// Centred visible-rect fraction (`1.0` = no crop); see the
+    /// struct docs. Set by the plan fns from the framing/solve.
+    pub crop_fraction: f64,
 }
 
 impl WarpAffine2d {
-    /// The identity affine: every pixel maps onto itself.
+    /// The identity affine: every pixel maps onto itself, with
+    /// `crop_fraction = 1.0` (no clear), so applying it is a
+    /// byte-identical no-op.
     pub fn identity() -> Self {
-        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0, crop_fraction: 1.0 }
     }
 
-    /// Exact identity (field-for-field; `-0.0` fields compare equal
-    /// to `0.0`, which is fine — they map identically).
+    /// Exact identity (field-for-field, `crop_fraction` included
+    /// — an identity matrix with `crop_fraction < 1` is *not*
+    /// identity, since applying it still clears; `-0.0` fields
+    /// compare equal to `0.0`, which is fine — they map identically).
     pub fn is_identity(&self) -> bool {
         *self == Self::identity()
     }
 
-    /// Whether every field is finite.
+    /// Whether every field is finite (including `crop_fraction`).
     pub fn is_finite(&self) -> bool {
-        [self.a, self.b, self.c, self.d, self.tx, self.ty]
+        [self.a, self.b, self.c, self.d, self.tx, self.ty, self.crop_fraction]
             .iter()
             .all(|v| v.is_finite())
     }
@@ -2190,7 +2218,11 @@ impl WarpAffine2d {
     /// The inverse affine (shown -> source), or `None` when the map
     /// is singular/non-finite. The singularity threshold mirrors
     /// web `invert3` (`plan.ts:228-237`, `|det| < 1e-14`), applied
-    /// to the 2x2 determinant.
+    /// to the 2x2 determinant. This is the *geometric* inverse
+    /// only: the returned affine carries `crop_fraction = 1.0`,
+    /// because the crop mask lives in the forward warp's shown
+    /// picture and does not transfer to the inverse map (whose
+    /// "shown" side is the source).
     pub fn inverse(&self) -> Option<Self> {
         if !self.is_finite() {
             return None;
@@ -2207,6 +2239,7 @@ impl WarpAffine2d {
             d: self.a * k,
             tx: (self.b * self.ty - self.d * self.tx) * k,
             ty: (self.c * self.tx - self.a * self.ty) * k,
+            crop_fraction: 1.0,
         })
     }
 }
@@ -2301,10 +2334,16 @@ impl WarpPreviewMethod {
 /// `stabilizeOnly` draws at `strength = 1`, `zoom = 1` (uncovered
 /// borders transparent). The crop framings run the crop-budget
 /// solve (audit §1.2 step 5; see [`warp_preview_transform`] /
-/// [`warp_plan_global_solve`] for the faithful web budget math and
-/// the remaining preview deviation: `stabilizeCrop`'s web
-/// `cropFraction` mask approximated by the same matrix zoom as
-/// auto-scale because [`WarpAffine2d`] has no crop-rect channel).
+/// [`warp_plan_global_solve`] for the faithful web budget math).
+/// Realisation follows web `withCrop` (`plan.ts:181-185`):
+/// auto-scale applies the solved zoom in the matrix with
+/// `cropFraction = 1`; `stabilizeCrop` applies the
+/// strength-scaled zoom-`1` matrix and carries
+/// `cropFraction = 1/zoom` on [`WarpAffine2d`], cleared to
+/// transparent outside the centred rect by
+/// [`apply_affine_warp_rgba`] (T2875 — this replaces the T2795
+/// "zoom-approximated in the affine for both crop framings"
+/// preview deviation).
 /// The bare [`warp_preview_transform`] solves per frame (T2795,
 /// retained verbatim); the pane's effective path solves once
 /// plan-globally (T2831) — one constant `(strength, zoom)` sampled
@@ -2315,12 +2354,13 @@ impl WarpPreviewMethod {
 pub enum WarpPreviewFraming {
     /// `"stabilizeOnly"` — Stabilize Only.
     StabilizeOnly,
-    /// `"stabilizeCrop"` — Stabilize, Crop (T2795 subset: solved
-    /// zoom applied in the affine — see the enum docs).
+    /// `"stabilizeCrop"` — Stabilize, Crop (T2875: zoom-`1`
+    /// strength-scaled matrix + `crop_fraction = 1/zoom` clear —
+    /// see the enum docs).
     StabilizeCrop,
     /// `"stabilizeCropAutoScale"` — Stabilize, Crop, Auto-scale
-    /// (web default; T2795 subset: solved budget zoom in the
-    /// affine, as web).
+    /// (web default; solved budget zoom in the affine,
+    /// `crop_fraction = 1`, as web).
     StabilizeCropAutoScale,
     /// `"synthesizeEdges"` — Synthesize Edges (subset boundary:
     /// `None`).
@@ -2490,8 +2530,7 @@ impl WarpPreviewSettings {
 /// `plan.ts:165-185` — `requiredZoom` is the max over every analysed
 /// frame, `plan.ts:321-327`, "so the picture never pulses").
 /// `strength` scales every frame's centre-row delta before the
-/// affine is built; `zoom` is the constant centre zoom applied in
-/// it. Produced by [`warp_plan_global_solve`] (binary search over
+/// affine is built; `zoom` is the solved constant. Produced by [`warp_plan_global_solve`] (binary search over
 /// strength against the crop-less/smooth-more budget, as web) and
 /// carried on [`WarpAnalysisData::solved`] by
 /// [`effective_warp_analysis`]. Pure value type; validity
@@ -2504,10 +2543,13 @@ pub struct WarpPlanGlobal {
     /// Correction fraction `0..=1` the plan applies (web
     /// `WarpPlan.strength`).
     pub strength: f64,
-    /// Constant auto-scale zoom `>= 1` (web `WarpPlan.zoom`; for
-    /// `stabilizeCrop` web stores `cropFraction = 1/zoom` instead —
-    /// the preview subset applies the zoom in the affine for both
-    /// crop framings, see [`WarpPreviewFraming`]).
+    /// The solved zoom `z >= 1` of web's `withCrop` argument
+    /// (`plan.ts:181-185`): for `stabilizeCropAutoScale` it is
+    /// web `WarpPlan.zoom` and is applied in the affine; for
+    /// `stabilizeCrop` web instead keeps `zoom = 1` and stores
+    /// `cropFraction = 1/z` — [`warp_preview_transform_global`]
+    /// applies that split (T2875), so this field always holds
+    /// the pre-split solved `z`, never `1/z`.
     pub zoom: f64,
 }
 
@@ -2792,6 +2834,13 @@ pub(crate) fn effective_warp_analysis(
 /// for effective data, and a stale/hand-written `solved` cannot
 /// fork the fingerprint — `set_warp_analysis` dedupes on this hash
 /// before the stored clone's solve is ever consulted.
+///
+/// T2875: the derived `crop_fraction` needs no new hash input
+/// either — on the pane's effective (plan-global) path it is a
+/// deterministic function of the same hashed inputs (framing +
+/// sanitised `cropLessSmoothMore` + motion/fps/analysis size via
+/// the solved zoom: `1` except `stabilizeCrop`, where it is
+/// `1/z` of that solve).
 pub(crate) fn warp_analysis_fingerprint_local(analysis: Option<&WarpAnalysisData>) -> u64 {
     let Some(analysis) = analysis else {
         return 0;
@@ -3316,8 +3365,9 @@ fn warp_plan_global_solve_f64(
 /// Strength/zoom (T2795), mirroring web `buildPlan`
 /// (`plan.ts:165-185`, audit §1.2 step 5): `stabilizeOnly` is
 /// `strength = 1`, `zoom = 1` — the exact T2752 path. The crop
-/// framings run [`warp_crop_solve`] on this frame's delta:
-/// budget `1.05 + 0.45*cropLessSmoothMore/100`; full strength
+/// framings run [`warp_crop_solve`] on this frame's delta,
+/// giving a solved `(strength, z)`: budget
+/// `1.05 + 0.45*cropLessSmoothMore/100`; full strength
 /// when the closed-form required zoom ([`warp_required_zoom`],
 /// the analytic form of web `frameZoom`/`requiredZoom`,
 /// `plan.ts:296-327`) fits the budget, else 9-step binary search
@@ -3331,8 +3381,21 @@ fn warp_plan_global_solve_f64(
 /// through [`warp_preview_transform_global`] (see
 /// [`WarpAnalysisData::transform_at`]).
 ///
+/// How the solved `z` is realised is web `withCrop`
+/// (`plan.ts:181-185`, quoted in [`WarpPlanGlobal`]'s `zoom`
+/// docs): `stabilizeCropAutoScale` applies it in the matrix
+/// (`zoom = z`, `crop_fraction = 1`); `stabilizeCrop` keeps the
+/// matrix at `zoom = 1` and carries `cropFraction = 1/z` on the
+/// returned affine (T2875), so the picture is strength-scaled
+/// but unmagnified, and [`apply_affine_warp_rgba`] clears
+/// outside the centred crop rect afterwards — exactly web's
+/// draw-then-clear (`render-canvas.ts:124-136`: the row matrices
+/// are built with `plan.zoom`, which is `1` for this framing,
+/// `render-canvas.ts:19-20`, then the border is cleared).
+///
 /// The forward affine is then `rowMatrix` (`plan.ts:240-257`)
-/// with perspective 0: `Back . Zoom . RotScale . ToCentre`
+/// with perspective 0 and the framing's matrix zoom above:
+/// `Back . Zoom . RotScale . ToCentre`
 /// expanded about the centre `(source_width/2,
 /// source_height/2)` — linear part
 /// `zoom * exp(strength*delta.logScale) * R(strength*delta.rotation)`

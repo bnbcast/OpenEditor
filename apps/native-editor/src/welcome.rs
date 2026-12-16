@@ -71,6 +71,16 @@
 //! cards as *the* preset flow (the app shell's "Custom size"
 //! heading was the T2384 half of this label split).
 //!
+//! T2883 (T2730 R1/R13): the cards are no longer a bare multiline
+//! `Button` text — each paints a proportional aspect rect centred
+//! above its label/aspect/dimensions/fps/use-case lines and carries
+//! a [`PRESET_CARD_CREATE_TEXT`] button (whole-card click mirrors
+//! the templates-gallery card), and the heading gained
+//! [`NEW_PROJECT_PRESETS_HINT_TEXT`] spelling out quick-start
+//! (Untitled/30 fps, immediate create) vs. the typed Custom size
+//! form. Outcome unchanged: every click path still emits
+//! `WelcomeAction::NewProject(format.spec())`.
+//!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
 //! [`crate::autosave::recovery_decision`] (against the sibling path
@@ -84,7 +94,12 @@
 //! without a manual refresh (T1310; see [`WelcomeState::refresh`]
 //! for why that one check is synchronous while the recents scan
 //! stays asynchronous, T1132). `show_welcome*` renders a
-//! dismissible banner for an offer; its Recover button calls
+//! dismissible banner for an offer, headed by
+//! [`recovery_banner_text`] — [`RECOVERY_BANNER_TEXT`] plus the
+//! offer's autosave mtime when it has one (`" · saved …"`, T2886;
+//! zero/unrepresentable mtimes omit the time rather than invent
+//! 1970, mirroring the app status line in `app.rs`); its Recover
+//! button calls
 //! [`WelcomeState::accept_recovery`] and stashes the autosave path
 //! in the pending slot drained by
 //! [`WelcomeState::take_recovery_accept`]. Recovery deliberately
@@ -293,6 +308,10 @@ pub const RECENTS_SEARCH_HINT_TEXT: &str = "Search recents";
 
 /// Heading of the crash-recovery banner shown when
 /// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`].
+/// This is the base text: [`recovery_banner_text`] appends the
+/// autosave mtime (`" · saved YYYY-MM-DD HH:MM:SS"`) when the offer
+/// carries one, and returns this constant exactly when it does not
+/// (T2886).
 pub const RECOVERY_BANNER_TEXT: &str = "Recovered autosave available";
 
 /// Label of the recovery banner's accept button (see
@@ -325,6 +344,72 @@ pub const RECOVERY_NO_CLIPS_TEXT: &str = "No clips yet";
 /// native cards "presets" keeps that flow recognisable while the
 /// custom form stays available as the distinct advanced path.
 pub const NEW_PROJECT_PRESETS_HEADING_TEXT: &str = "New project presets";
+
+/// One-line hint under [`NEW_PROJECT_PRESETS_HEADING_TEXT`] (T2883,
+/// T2730 R1 remainder): T2693 renamed the heading, but nothing said
+/// the two create paths differ in inputs/timing — a preset card
+/// creates *immediately* with the fixed Untitled/30 fps preset,
+/// while the app shell's "Custom size" form (mounted above this
+/// screen, `app.rs`) first collects a typed name/frame rate/size.
+/// Spelling that out here is the in-file half of R1's hierarchy
+/// clarification; moving the form inside this page's scroll area
+/// (and the form/card merge in `handle_welcome_action`) remain
+/// app-shell hunks, not done here.
+pub const NEW_PROJECT_PRESETS_HINT_TEXT: &str = "Quick-start presets create an Untitled project at 30 fps. For your own name, frame rate, or dimensions, use the Custom size form above.";
+
+/// Width of one preset format card (T2883): the card width the
+/// centred row's `leading_space` math already used as a literal
+/// (190 px), now named so the paint slot below and the centring
+/// math share one value. Unchanged numerically.
+pub const PRESET_CARD_WIDTH: f32 = 190.0;
+
+/// Height of the aspect-shape slot at the top of a preset card
+/// (T2883, T2730 R13): the painted shape's box
+/// ([`PRESET_CARD_ASPECT_MAX_WIDTH`] x
+/// [`PRESET_CARD_ASPECT_MAX_HEIGHT`]) is centred inside it.
+pub const PRESET_CARD_ASPECT_SLOT_HEIGHT: f32 = 44.0;
+
+/// Widest the painted aspect shape on a preset card gets (T2883,
+/// T2730 R13); see [`preset_card_aspect_rect`].
+pub const PRESET_CARD_ASPECT_MAX_WIDTH: f32 = 84.0;
+
+/// Tallest the painted aspect shape on a preset card gets (T2883,
+/// T2730 R13); see [`preset_card_aspect_rect`]. A 9:16 card paints
+/// a tall narrow shape, 16:9 a wide short one, 1:1 a square — the
+/// three cards stop being identical text boxes.
+pub const PRESET_CARD_ASPECT_MAX_HEIGHT: f32 = 36.0;
+
+/// Label of the create button at the bottom of each preset card
+/// (T2883, T2730 R13 "no CTA"): the whole card is clickable (the
+/// shape slot and the card gaps route through the same scope click
+/// as the templates-gallery cards), and this button is the
+/// keyboard-focusable path to the identical
+/// `WelcomeAction::NewProject(format.spec())` outcome.
+pub const PRESET_CARD_CREATE_TEXT: &str = "Create project";
+
+/// The rect a preset card paints for a `spec_width` x `spec_height`
+/// format inside `slot` (T2883, T2730 R13): the largest rect with
+/// the format's own proportions that fits `slot`, centred in it.
+/// Pure geometry (no layout reads), so the proportional/centred
+/// behaviour is unit-testable without a render. A zero dimension
+/// or a non-positive slot yields a zero-size rect at the slot
+/// centre (painting it draws nothing), never a panic.
+pub fn preset_card_aspect_rect(
+    spec_width: u32,
+    spec_height: u32,
+    slot: egui::Rect,
+) -> egui::Rect {
+    if spec_width == 0 || spec_height == 0 || slot.width() <= 0.0 || slot.height() <= 0.0 {
+        return egui::Rect::from_center_size(slot.center(), egui::vec2(0.0, 0.0));
+    }
+    let ratio = spec_width as f32 / spec_height as f32;
+    let size = if slot.width() / slot.height() > ratio {
+        egui::vec2(slot.height() * ratio, slot.height())
+    } else {
+        egui::vec2(slot.width(), slot.width() / ratio)
+    };
+    egui::Rect::from_center_size(slot.center(), size)
+}
 
 /// Minimum height of the templates-gallery scroll viewport on the
 /// welcome screen (T2693, was 240.0): the floor in
@@ -2067,6 +2152,45 @@ pub fn recovery_prompt_for_decision(
     }
 }
 
+/// Format an autosave mtime (epoch milliseconds, as carried by
+/// [`RecoveryPrompt::Offer`]) as UTC `"YYYY-MM-DD HH:MM:SS"`
+/// (second precision; any sub-second remainder is truncated by
+/// [`format_mtime`]), or `None` when there is no usable time
+/// (T2886).
+///
+/// This mirrors the app status line's handling in `app.rs`
+/// (`recovered_autosave_status`, T2705) exactly — `0` counts as
+/// unset and an unrepresentable time is omitted, rather than
+/// inventing a 1970 date — while reusing this module's own
+/// [`format_mtime`] instead of duplicating its civil-date
+/// conversion (or importing `app`, which already imports this
+/// module, so that would be a cycle; `autosave.rs` would be the
+/// other shared home, but the UTC formatter already lives here
+/// and `app.rs` consumes it from here).
+pub fn format_autosave_mtime(autosave_mtime_ms: u64) -> Option<String> {
+    if autosave_mtime_ms == 0 {
+        return None;
+    }
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(autosave_mtime_ms))
+        .map(format_mtime)
+}
+
+/// Heading text of the crash-recovery banner for an offer whose
+/// autosave mtime is `autosave_mtime_ms` (epoch milliseconds,
+/// see [`format_autosave_mtime`]): [`RECOVERY_BANNER_TEXT`] with
+/// `" · saved YYYY-MM-DD HH:MM:SS"` appended when the mtime is
+/// usable, and [`RECOVERY_BANNER_TEXT`] exactly when it is not —
+/// so a zero/unrepresentable mtime renders as before, with no
+/// invented 1970 timestamp (T2886). The autosave path itself is
+/// still rendered on its own line by `show_welcome*`, unchanged.
+pub fn recovery_banner_text(autosave_mtime_ms: u64) -> String {
+    match format_autosave_mtime(autosave_mtime_ms) {
+        Some(saved) => format!("{RECOVERY_BANNER_TEXT} · saved {saved}"),
+        None => RECOVERY_BANNER_TEXT.to_string(),
+    }
+}
+
 /// One-line summary of a recovered (autosave-loaded) project for
 /// the crash-recovery banner (T1845):
 /// `"{n} clips · {duration} · saved {when}"`, e.g.
@@ -2929,7 +3053,9 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// and the row actions keep their full-list-index meaning), while
 /// a pinned path missing from the scan is skipped. When
 /// [`WelcomeState::recovery`] holds a [`RecoveryPrompt::Offer`], a
-/// banner ([`RECOVERY_BANNER_TEXT`], the autosave path, and
+/// banner ([`recovery_banner_text`] of the offer's autosave mtime
+/// — [`RECOVERY_BANNER_TEXT`] plus `" · saved …"` when the mtime
+/// is usable, T2886 — the autosave path, and
 /// Recover / Dismiss buttons) is rendered at the top of the panel:
 /// Dismiss calls [`WelcomeState::dismiss_recovery`] after the
 /// layout closure, and Recover calls
@@ -3124,9 +3250,17 @@ pub fn show_welcome_with_thumb_loader(
                 // panel. Deferred like the other state changes: the buttons
                 // only record the click here; accept/dismiss are applied
                 // after the layout closure below.
-                if let RecoveryPrompt::Offer { autosave_path, .. } = &state.recovery {
+                if let RecoveryPrompt::Offer {
+                    autosave_path,
+                    autosave_mtime,
+                    ..
+                } = &state.recovery
+                {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(RECOVERY_BANNER_TEXT).strong());
+                    // T2886: heading carries the autosave mtime
+                    // when the offer has one (zero/unrepresentable
+                    // mtimes fall back to the static heading).
+                    ui.label(egui::RichText::new(recovery_banner_text(*autosave_mtime)).strong());
                     ui.label(autosave_path.display().to_string());
                     ui.horizontal(|ui| {
                         if ui.button(RECOVERY_RECOVER_TEXT).clicked() {
@@ -3152,6 +3286,10 @@ pub fn show_welcome_with_thumb_loader(
                         .size(18.0)
                         .strong(),
                 );
+                // T2883 (T2730 R1): name the hierarchy the heading
+                // rename only implied — these cards create right away
+                // at the fixed preset, the form above is the typed path.
+                ui.label(egui::RichText::new(NEW_PROJECT_PRESETS_HINT_TEXT).weak());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     // T2384 (R1): centre the card row under its centred
@@ -3161,28 +3299,87 @@ pub fn show_welcome_with_thumb_loader(
                     // floated centred over a left-aligned row (and off
                     // the centred 420 px form column above in the app
                     // shell). Lead with half the slack: the row's width
-                    // is the cards' min size plus the inter-card item
+                    // is the cards' width plus the inter-card item
                     // spacing; when the panel is narrower than the row
                     // the lead is 0 and the layout is exactly as before.
-                    let card_min_size = egui::vec2(190.0, 140.0);
                     let card_count = ProjectFormat::ALL.len() as f32;
-                    let cards_width = card_min_size.x * card_count
+                    let cards_width = PRESET_CARD_WIDTH * card_count
                         + ui.ctx().style().spacing.item_spacing.x * (card_count - 1.0);
                     let leading_space = ((ui.available_width() - cards_width) / 2.0).max(0.0);
                     ui.add_space(leading_space);
                     for format in ProjectFormat::ALL {
                         let spec = format.spec();
-                        let card_text = format!(
-                            "{}\n{}\n{} · {} fps\n{}",
-                            format.label(),
-                            format.aspect_label(),
-                            format.dimensions_label(),
-                            spec.fps,
-                            format.description(),
+                        // T2883 (T2730 R13): whole-card scope mirroring
+                        // the templates-gallery card (`templates.rs`
+                        // `show_templates_gallery_inner`): the scope's
+                        // `Sense::click` sits behind its children, so
+                        // the painted shape slot, the labels' gaps and
+                        // the Create button below all create — every
+                        // path emits the identical
+                        // `WelcomeAction::NewProject(spec)` the old
+                        // bare-text `Button` emitted. The button stays
+                        // the keyboard-focusable path inside the card.
+                        let card = ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .layout(egui::Layout::top_down(egui::Align::Center))
+                                .sense(egui::Sense::click()),
+                            |ui| {
+                                let mut create_clicked = false;
+                                let (slot_rect, slot_response) = ui.allocate_exact_size(
+                                    egui::vec2(
+                                        PRESET_CARD_WIDTH,
+                                        PRESET_CARD_ASPECT_SLOT_HEIGHT,
+                                    ),
+                                    egui::Sense::click(),
+                                );
+                                let shape_box = egui::Rect::from_center_size(
+                                    slot_rect.center(),
+                                    egui::vec2(
+                                        PRESET_CARD_ASPECT_MAX_WIDTH,
+                                        PRESET_CARD_ASPECT_MAX_HEIGHT,
+                                    ),
+                                );
+                                let shape_rect =
+                                    preset_card_aspect_rect(spec.width, spec.height, shape_box);
+                                let painter = ui.painter();
+                                painter.rect_filled(
+                                    shape_rect,
+                                    4.0,
+                                    egui::Color32::from_gray(72),
+                                );
+                                painter.rect_stroke(
+                                    shape_rect,
+                                    4.0,
+                                    egui::Stroke::new(1.5, egui::Color32::from_gray(170)),
+                                );
+                                if slot_response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    create_clicked = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(format.label()).strong());
+                                ui.label(format.aspect_label());
+                                ui.label(format!(
+                                    "{} · {} fps",
+                                    format.dimensions_label(),
+                                    spec.fps
+                                ));
+                                ui.label(egui::RichText::new(format.description()).weak());
+                                ui.add_space(4.0);
+                                if ui.button(PRESET_CARD_CREATE_TEXT).clicked() {
+                                    create_clicked = true;
+                                }
+                                create_clicked
+                            },
                         );
-                        let card =
-                            egui::Button::new(egui::RichText::new(card_text)).min_size(card_min_size);
-                        if ui.add(card).clicked() {
+                        let scope_clicked = !card.inner
+                            && card
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked();
+                        if card.inner || scope_clicked {
                             action = WelcomeAction::NewProject(spec);
                         }
                     }
@@ -4934,6 +5131,113 @@ mod tests {
     }
 
     #[test]
+    fn preset_cards_hint_names_quick_start_vs_custom_size() {
+        // T2883 (T2730 R1): the T2693 heading rename stopped the two
+        // create paths sharing a title, but nothing on screen said
+        // they differ in inputs/timing — a card creates immediately
+        // (Untitled, 30 fps preset), the app shell's Custom size form
+        // above collects typed values first. Pin the hint copy (and
+        // the card CTA it sits over) so dropping back to a bare
+        // heading is a deliberate test change, not a silent regression.
+        assert_eq!(PRESET_CARD_CREATE_TEXT, "Create project");
+        assert_eq!(
+            NEW_PROJECT_PRESETS_HINT_TEXT,
+            "Quick-start presets create an Untitled project at 30 fps. For your own name, frame rate, or dimensions, use the Custom size form above."
+        );
+        assert!(NEW_PROJECT_PRESETS_HINT_TEXT.contains("Custom size"));
+        assert!(NEW_PROJECT_PRESETS_HINT_TEXT.contains("Untitled"));
+        assert!(NEW_PROJECT_PRESETS_HINT_TEXT.contains("30 fps"));
+    }
+
+    #[test]
+    fn preset_card_aspect_rect_is_proportional_centered_and_degenerate_safe() {
+        // T2883 (T2730 R13): pin the pure geometry the card paint
+        // uses — each format's shape keeps its own proportions
+        // (9:16 tall, 16:9 wide, 1:1 square), fits the offered box,
+        // and is centred in it; degenerate inputs paint a
+        // zero-size rect instead of panicking or inverting.
+        // Epsilon comparisons: the 16:9 width (`36 * 16/9`) is not
+        // exact in f32.
+        let slot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(84.0, 36.0));
+        for (width, height) in [(1080, 1920), (1920, 1080), (1080, 1080)] {
+            let rect = preset_card_aspect_rect(width, height, slot);
+            assert!(rect.width() > 0.0 && rect.height() > 0.0);
+            assert!(
+                (rect.center().x - slot.center().x).abs() < 0.01
+                    && (rect.center().y - slot.center().y).abs() < 0.01,
+                "centred in the slot for {width}x{height}"
+            );
+            let want_ratio = width as f32 / height as f32;
+            assert!(
+                (rect.width() / rect.height() - want_ratio).abs() < 0.01,
+                "proportional for {width}x{height}: {}x{}",
+                rect.width(),
+                rect.height()
+            );
+            assert!(
+                rect.width() <= slot.width() + 0.01 && rect.height() <= slot.height() + 0.01,
+                "fits the slot for {width}x{height}"
+            );
+        }
+        // The bounding dimension flips with the box shape.
+        let vertical = preset_card_aspect_rect(1080, 1920, slot);
+        assert!((vertical.width() - 20.25).abs() < 0.01);
+        assert_eq!(vertical.height(), 36.0);
+        let square = preset_card_aspect_rect(1080, 1080, slot);
+        assert_eq!(square.width(), 36.0);
+        assert_eq!(square.height(), 36.0);
+        let horizontal = preset_card_aspect_rect(1920, 1080, slot);
+        assert!((horizontal.width() - 64.0).abs() < 0.1);
+        assert_eq!(horizontal.height(), 36.0);
+        let tall_slot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(36.0, 84.0));
+        let tall = preset_card_aspect_rect(1080, 1920, tall_slot);
+        assert_eq!(tall.width(), 36.0);
+        assert!((tall.height() - 64.0).abs() < 0.1);
+        // Degenerate: zero dimension or empty slot -> zero-size rect.
+        let zero_dim = preset_card_aspect_rect(0, 1080, slot);
+        assert_eq!(zero_dim.width(), 0.0);
+        assert_eq!(zero_dim.height(), 0.0);
+        let empty = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(0.0, 0.0));
+        let zero_slot = preset_card_aspect_rect(1920, 1080, empty);
+        assert_eq!(zero_slot.width(), 0.0);
+        assert_eq!(zero_slot.height(), 0.0);
+        // Card constants: width keeps the pre-T2883 190 px the
+        // centred-row leading-space math used (now shared, not a
+        // second literal), and the shape box fits its slot row.
+        assert_eq!(PRESET_CARD_WIDTH, 190.0);
+        assert!(PRESET_CARD_ASPECT_MAX_WIDTH <= PRESET_CARD_WIDTH);
+        assert!(PRESET_CARD_ASPECT_MAX_HEIGHT <= PRESET_CARD_ASPECT_SLOT_HEIGHT);
+    }
+
+    #[test]
+    fn render_smoke_preset_cards_render_without_clicks() {
+        // T2883 (T2730 R13/R1) render smoke (mirrors the browse /
+        // page-scroll smokes): a no-input frame renders the new
+        // scope preset cards (shape-slot allocation + painter rect
+        // per card at the headless harness's zero-size viewport),
+        // emits no action, and leaves state unchanged — the cards
+        // create only on an actual click (shape, gap, or their
+        // Create button), never as a render side effect.
+        let dir = temp_fixture_dir("preset-cards-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        assert!(state.recent.is_empty());
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                action = show_welcome_panel(ctx, &mut state);
+            });
+            assert_eq!(action, WelcomeAction::None);
+            assert!(state.recent.is_empty());
+            assert_eq!(state.selected, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn render_smoke_pinned_recents_render_without_clicks() {
         let dir = temp_fixture_dir("pin-render");
         let mut state = WelcomeState::with_dir(&dir);
@@ -6175,6 +6479,49 @@ mod tests {
         assert_eq!(format_mtime(at(1_709_251_199)), "2024-02-29 23:59:59");
     }
 
+    #[test]
+    fn format_autosave_mtime_and_banner_text_table() {
+        // (autosave_mtime_ms, format_autosave_mtime, recovery_banner_text)
+        // — the T2886 table: known epochs format at second
+        // precision exactly like `app.rs::recovered_autosave_status`
+        // (via `format_mtime`), sub-second remainders truncate,
+        // and zero is unset (no invented 1970), leaving the static
+        // banner heading untouched.
+        let cases = [
+            (
+                1_704_067_200_000,
+                Some("2024-01-01 00:00:00"),
+                "Recovered autosave available · saved 2024-01-01 00:00:00",
+            ),
+            (
+                1_704_067_200_999,
+                Some("2024-01-01 00:00:00"),
+                "Recovered autosave available · saved 2024-01-01 00:00:00",
+            ),
+            (
+                1_709_251_199_000,
+                Some("2024-02-29 23:59:59"),
+                "Recovered autosave available · saved 2024-02-29 23:59:59",
+            ),
+            (0, None, RECOVERY_BANNER_TEXT),
+        ];
+        for (mtime_ms, expected_time, expected_banner) in cases {
+            assert_eq!(
+                format_autosave_mtime(mtime_ms).as_deref(),
+                expected_time,
+                "format_autosave_mtime({mtime_ms})"
+            );
+            assert_eq!(
+                recovery_banner_text(mtime_ms),
+                expected_banner,
+                "recovery_banner_text({mtime_ms})"
+            );
+        }
+        // The zero fallback is the static heading verbatim.
+        assert_eq!(RECOVERY_BANNER_TEXT, "Recovered autosave available");
+        assert_eq!(recovery_banner_text(0), RECOVERY_BANNER_TEXT);
+    }
+
     // -- screen / action transitions -----------------------------------
 
     #[test]
@@ -6651,6 +6998,52 @@ mod tests {
         );
         assert_eq!(state.take_recovery_accept(), None);
         assert_eq!(state.pending_recovery_accept, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_recovery_banner_with_offer_without_clicks() {
+        // T2886 render smoke (mirrors the browse/pinned smokes):
+        // with an offer carrying a known autosave mtime, a
+        // no-input frame renders the banner branch — headed by
+        // `recovery_banner_text(autosave_mtime)` — emits no
+        // action, and leaves the offer (and the pending-accept
+        // slot) unchanged. The headless harness cannot click
+        // Recover/Dismiss or read painted glyphs, so the timestamp
+        // itself is pinned by the `recovery_banner_text` table
+        // above; this proves the timestamped branch renders and
+        // round-trips state. A zero-mtime offer renders the static
+        // heading branch the same way.
+        let dir = temp_fixture_dir("recovery-banner-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+
+        let ctx = egui::Context::default();
+        for autosave_mtime in [1_704_067_200_000, 0] {
+            let offer = RecoveryPrompt::Offer {
+                project_path: PathBuf::from("movie.oreel"),
+                autosave_path: PathBuf::from("movie.autosave.oreel"),
+                autosave_mtime,
+            };
+            state.recovery = offer.clone();
+            assert_eq!(
+                recovery_banner_text(autosave_mtime),
+                match autosave_mtime {
+                    0 => RECOVERY_BANNER_TEXT.to_string(),
+                    _ => "Recovered autosave available · saved 2024-01-01 00:00:00".to_string(),
+                },
+                "heading for autosave_mtime {autosave_mtime}"
+            );
+
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                action = show_welcome_panel(ctx, &mut state);
+            });
+            assert_eq!(action, WelcomeAction::None, "no-click banner frame");
+            assert_eq!(state.recovery, offer, "offer survives a no-click render");
+            assert_eq!(state.pending_recovery_accept, None);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

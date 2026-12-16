@@ -9698,8 +9698,9 @@ mod tests {
             CollabEvent::RemoteOp(sequenced_fixture(&op, 12, "c-me")),
         );
         let out = session.pump();
+        assert!(out.len() == 1, "gap own echo yields one event, got {out:?}");
         assert!(
-            matches!(out.as_slice(), [CollabEvent::RemoteOp(op) if op.seq == 12]),
+            matches!(&out[0], CollabEvent::RemoteOp(op) if op.seq == 12),
             "gap own echo is NOT acked: stays RemoteOp for the \
              app's contiguity drop, got {out:?}"
         );

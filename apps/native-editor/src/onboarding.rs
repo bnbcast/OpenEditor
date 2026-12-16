@@ -150,7 +150,8 @@
 //! # Coach marks (T1680 data layer; T1746 overlay rendering)
 //!
 //! [`COACH_MARKS`] is a pure catalog of first-run lessons (media
-//! pool, timeline, preview, inspector, export). Each
+//! pool, timeline, preview, inspector, export, Graphics,
+//! Essential Sound). Each
 //! [`CoachMark::target`] is a real native UI label/string verified
 //! in `app.rs` (plus the owning module where `app.rs` only hosts
 //! the panel): `"Timeline"` heading (`editor_ui`'s
@@ -164,7 +165,12 @@
 //! in `media_pool.rs`; panel id `"media_pool_panel"` in
 //! `editor_ui`) and `"Inspector"` heading (`render_inspector`
 //! in `inspector.rs`; panel id `"inspector_panel"` from
-//! `render_inspector_panel`). The preview pane has **no
+//! `render_inspector_panel`), `"Graphics"` (`WINDOW_TOGGLE_DEFS`
+//! View/Window entry and `graphic_instances_window`'s window
+//! title in `app.rs`; window id `"openeditor.graphics"`), and
+//! `"Essential Sound"` collapsing header
+//! (`render_essential_sound_section` in `inspector.rs`, inside
+//! the same Inspector panel). The preview pane has **no
 //! heading** in `app.rs` (the `CentralPanel` in `editor_ui`),
 //! so its lesson anchors on the transport `"Play"` button
 //! (`PreviewPane::ui`'s transport bar in `preview.rs`) instead
@@ -699,6 +705,26 @@ pub const COACH_MARKS: &[CoachMark] = &[
                time to open it again.",
         target: "Keyboard Shortcuts",
     },
+    CoachMark {
+        id: "graphics_intro",
+        title: "Graphics",
+        body: "View > Graphics opens the Graphics window listing the \
+               placed graphic instances. Per instance, Expand writes \
+               ordinary member clips, Delete removes the instance and \
+               its members, Ungroup keeps its clips as plain clips, \
+               and Open master appears on linked instances.",
+        target: "Graphics",
+    },
+    CoachMark {
+        id: "essential_sound_intro",
+        title: "Essential Sound",
+        body: "Select an audio clip on the Timeline, then open \
+               Essential Sound in the Inspector. Its Audio type combo \
+               tags the clip as Dialogue, Music, SFX or Ambience \
+               (None leaves it untagged); the section only edits \
+               that tag.",
+        target: "Essential Sound",
+    },
 ];
 
 const fn mark_at(index: usize) -> CoachMark {
@@ -706,7 +732,8 @@ const fn mark_at(index: usize) -> CoachMark {
 }
 
 /// Lessons for the `Welcome` step: the editor-layout tour (media
-/// pool, timeline, preview, inspector, export) shown at landing.
+/// pool, timeline, preview, inspector, export, Graphics,
+/// Essential Sound) shown at landing.
 pub const COACH_MARKS_FOR_WELCOME: &[CoachMark] = &[
     mark_at(0),
     mark_at(1),
@@ -714,6 +741,8 @@ pub const COACH_MARKS_FOR_WELCOME: &[CoachMark] = &[
     mark_at(3),
     mark_at(4),
     mark_at(5),
+    mark_at(8),
+    mark_at(9),
 ];
 /// Lessons for the `Format` step: the timeline and its preview,
 /// whose size/frame rate the format sets.
@@ -2191,7 +2220,7 @@ mod tests {
 
     #[test]
     fn t1680_coach_mark_catalog_ids_unique_and_lookup() {
-        assert_eq!(COACH_MARKS.len(), 8);
+        assert_eq!(COACH_MARKS.len(), 10);
         let mut ids: Vec<&str> = Vec::new();
         for mark in COACH_MARKS {
             assert!(!mark.id.is_empty());
@@ -2205,6 +2234,20 @@ mod tests {
         }
         assert_eq!(coach_mark_by_id("timeline_intro").map(|m| m.title), Some("Timeline"));
         assert_eq!(coach_mark_by_id("export_cuts_only").map(|m| m.target), Some("Export"));
+        // T2884: appended at the end of the catalog (ids stable,
+        // append-only — earlier indices never move).
+        assert_eq!(COACH_MARKS[8].id, "graphics_intro");
+        assert_eq!(coach_mark_by_id("graphics_intro").map(|m| m.title), Some("Graphics"));
+        assert_eq!(coach_mark_by_id("graphics_intro").map(|m| m.target), Some("Graphics"));
+        assert_eq!(COACH_MARKS[9].id, "essential_sound_intro");
+        assert_eq!(
+            coach_mark_by_id("essential_sound_intro").map(|m| m.title),
+            Some("Essential Sound")
+        );
+        assert_eq!(
+            coach_mark_by_id("essential_sound_intro").map(|m| m.target),
+            Some("Essential Sound")
+        );
         assert_eq!(coach_mark_by_id("no_such_mark"), None);
         assert_eq!(coach_mark_by_id(""), None);
     }
@@ -2223,7 +2266,11 @@ mod tests {
         // (File-menu item in `menu_bar`), "Export" (`export_window`
         // title), "Templates" (`WINDOW_TOGGLE_DEFS` /
         // `templates_window`), "Keyboard Shortcuts" (Help-menu
-        // item in `menu_bar`).
+        // item in `menu_bar`), "Graphics" (`WINDOW_TOGGLE_DEFS`
+        // View/Window entry + `graphic_instances_window` title,
+        // window id "openeditor.graphics", in app.rs), and
+        // "Essential Sound" (`render_essential_sound_section`'s
+        // collapsing header in inspector.rs; T2884 anchors).
         let targets: Vec<&str> = COACH_MARKS.iter().map(|m| m.target).collect();
         assert_eq!(
             targets,
@@ -2236,6 +2283,8 @@ mod tests {
                 "Export",
                 "Templates",
                 "Keyboard Shortcuts",
+                "Graphics",
+                "Essential Sound",
             ]
         );
         // No invented labels.
@@ -2252,6 +2301,15 @@ mod tests {
             .expect("exists")
             .body
             .contains("Export MP4..."));
+        // T2884 bodies name the real controls they point at.
+        let graphics = coach_mark_by_id("graphics_intro").expect("exists");
+        assert!(graphics.body.contains("Graphics"), "{}", graphics.id);
+        assert!(graphics.body.contains("Expand"), "{}", graphics.id);
+        assert!(graphics.body.contains("Ungroup"), "{}", graphics.id);
+        let essential = coach_mark_by_id("essential_sound_intro").expect("exists");
+        assert!(essential.body.contains("Essential Sound"), "{}", essential.id);
+        assert!(essential.body.contains("Audio type"), "{}", essential.id);
+        assert!(essential.body.contains("Dialogue"), "{}", essential.id);
     }
 
     #[test]
@@ -2278,6 +2336,9 @@ mod tests {
                 "inspector_intro",
                 "export_intro",
                 "export_cuts_only",
+                // T2884: appended at the end of the Welcome tour.
+                "graphics_intro",
+                "essential_sound_intro",
             ]
         );
         assert_eq!(ids_for(Format), vec!["timeline_intro", "preview_intro"]);
@@ -2472,6 +2533,8 @@ mod tests {
                 "inspector_intro",
                 "export_intro",
                 "export_cuts_only",
+                "graphics_intro",
+                "essential_sound_intro",
             ]
         );
         // Format does not contain media_pool_intro, so unaffected.
@@ -2535,7 +2598,7 @@ mod tests {
             Some("preview_intro")
         );
         assert_eq!(onboarding_coach_progress(&state).1, COACH_MARKS.len());
-        assert_eq!(onboarding_coach_progress(&state).1, 8);
+        assert_eq!(onboarding_coach_progress(&state).1, 10);
 
         // Marking every catalog mark seen completes progress and
         // empties every step, Done included.
@@ -2679,9 +2742,9 @@ mod tests {
 
     #[test]
     fn t1746_coach_primary_action_finish_only_on_last_mark() {
-        assert_eq!(coach_primary_action((1, 8)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((7, 8)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((8, 8)), CoachOverlayAction::Finish);
+        assert_eq!(coach_primary_action((1, 10)), CoachOverlayAction::Next);
+        assert_eq!(coach_primary_action((9, 10)), CoachOverlayAction::Next);
+        assert_eq!(coach_primary_action((10, 10)), CoachOverlayAction::Finish);
         // Degenerate progress is never "last".
         assert_eq!(coach_primary_action((0, 0)), CoachOverlayAction::Next);
         assert_eq!(coach_primary_action((1, 0)), CoachOverlayAction::Next);
@@ -2704,14 +2767,14 @@ mod tests {
         let mut action = CoachOverlayAction::Finish; // sentinel
         let anchor = t1746_rect(100.0, 100.0, 100.0, 40.0);
         let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, Some(anchor), screen, (2, 8));
+            action = render_coach_mark_overlay(ctx, mark, Some(anchor), screen, (2, 10));
         });
         assert_eq!(action, CoachOverlayAction::None, "no click, no action");
 
         // Unanchored (screen centre), explicit screen rect.
         let mut action = CoachOverlayAction::Next; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, None, screen, (1, 8));
+            action = render_coach_mark_overlay(ctx, mark, None, screen, (1, 10));
         });
         assert_eq!(action, CoachOverlayAction::None);
 
@@ -2719,13 +2782,13 @@ mod tests {
         // anchored and centred both render without a click.
         let mut action = CoachOverlayAction::Dismiss; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, Some(anchor), (8, 8));
+            action = show_coach_mark(ctx, mark, Some(anchor), (10, 10));
         });
         assert_eq!(action, CoachOverlayAction::None);
 
         let mut action = CoachOverlayAction::Finish; // sentinel
         let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, None, (1, 8));
+            action = show_coach_mark(ctx, mark, None, (1, 10));
         });
         assert_eq!(action, CoachOverlayAction::None);
     }

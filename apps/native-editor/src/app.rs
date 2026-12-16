@@ -3979,7 +3979,7 @@ pub(crate) fn coach_anchor_pos(
             };
             egui::Pos2::new(x, media_pool.min.y + COACH_PANEL_TOP_OFFSET)
         }
-        "inspector_intro" => egui::Pos2::new(
+        "inspector_intro" | "essential_sound_intro" => egui::Pos2::new(
             inspector.max.x - card_size.x - COACH_PANEL_INSET,
             inspector.min.y + COACH_PANEL_TOP_OFFSET,
         ),
@@ -3995,7 +3995,7 @@ pub(crate) fn coach_anchor_pos(
             screen.min.y + COACH_PREVIEW_TOP_OFFSET,
         ),
         "export_intro" | "export_cuts_only" | "templates_intro"
-        | "keyboard_shortcuts_intro" => egui::Pos2::new(
+        | "keyboard_shortcuts_intro" | "graphics_intro" => egui::Pos2::new(
             (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
             screen.min.y + COACH_MENU_TOP_OFFSET,
         ),
@@ -10748,6 +10748,8 @@ impl NativeEditorApp {
         // `settings` is moved into the struct literal below; `pin()`
         // de-duplicates and caps, preserving persisted pin order.
         let pinned_recent_projects = settings.pinned_recent_projects.clone();
+        // Seed persisted Snap-beats toggle (T2882) before move.
+        let snap_to_beats = settings.snap_to_beats;
         Self {
             screen: welcome::AppScreen::default(),
             welcome: {
@@ -10792,7 +10794,11 @@ impl NativeEditorApp {
             multicam_analysis_pending: None,
             multicam_analysis_token: 0,
             scopes_state: crate::preview::ScopesPanelState::default(),
-            timeline: timeline::TimelineState::default(),
+            timeline: {
+                let mut timeline = timeline::TimelineState::default();
+                timeline.snap_to_beats = snap_to_beats;
+                timeline
+            },
             timeline_clips: Vec::new(),
             clip_media: Vec::new(),
             // T2535: no copied clips at construction.
@@ -25740,6 +25746,8 @@ impl NativeEditorApp {
         self.transport = transport::TransportState::default();
         self.timeline_view = transport::TimelineViewState::default();
         self.timeline = timeline::TimelineState::default();
+        // T2882: persisted Snap-beats toggle survives rebuilds.
+        self.timeline.snap_to_beats = self.settings.snap_to_beats;
 
         let mut duration = self
             .project
@@ -30994,6 +31002,7 @@ impl NativeEditorApp {
         // (first-clip leak otherwise — merged starts as views[0]).
         if views.iter().any(|v| v.audio_type != views[0].audio_type) {
             merged.audio_type = inspector::AudioTypeKind::None;
+            merged.audio_type_track_role = None;
         }
         merged.masks = inspector::merge_mask_props(views);
         merged.greenscreen = inspector::merge_greenscreen_props(views);
@@ -31293,20 +31302,23 @@ impl NativeEditorApp {
             // borrow of `project_file` spans the assignment below.
             // Text clips resolve to `project.text_clips`, not a track
             // clip, so they keep the neutral seed + overlay below.
-            let model_clip = meta
+            let resolved_clip_and_role = meta
                 .as_ref()
                 .and_then(|m| m.model_clip_id.as_deref())
                 .and_then(|cid| {
                     self.project_file.as_ref().and_then(|f| {
-                        f.project
-                            .timeline
-                            .tracks
-                            .iter()
-                            .flat_map(|t| t.clips.iter())
-                            .find(|c| c.id == cid)
-                            .cloned()
+                        f.project.timeline.tracks.iter().find_map(|t| {
+                            t.clips
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .map(|c| (c.clone(), t.role.clone()))
+                        })
                     })
                 });
+            let (model_clip, track_role) = match resolved_clip_and_role {
+                Some((clip, role)) => (Some(clip), role),
+                None => (None, None),
+            };
             // T2098 per-clip effects seeding: seed the
             // shared effects/color panel state from THIS clip's stored
             // model effects, resolved by the mirror's `model_clip_id`
@@ -31359,10 +31371,11 @@ impl NativeEditorApp {
                 .unwrap_or_default();
             let mut props = match &model_clip {
                 Some(model_clip) => {
-                    inspector::ClipPropsView::from_model_clip_with_context(
+                    inspector::ClipPropsView::from_model_clip_with_context_and_track_role(
                         model_clip,
                         kind,
                         label.clone(),
+                        track_role.as_deref(),
                     )
                 }
                 None => inspector::ClipProps::new(kind, label.clone()),
@@ -31386,14 +31399,13 @@ impl NativeEditorApp {
                             resolved = false;
                             break;
                         };
-                        let Some(sel_clip) = self.project_file.as_ref().and_then(|f| {
-                            f.project
-                                .timeline
-                                .tracks
-                                .iter()
-                                .flat_map(|t| t.clips.iter())
-                                .find(|c| c.id == sel_cid)
-                                .cloned()
+                        let Some((sel_clip, sel_role)) = self.project_file.as_ref().and_then(|f| {
+                            f.project.timeline.tracks.iter().find_map(|t| {
+                                t.clips
+                                    .iter()
+                                    .find(|c| c.id == sel_cid)
+                                    .map(|c| (c.clone(), t.role.clone()))
+                            })
                         }) else {
                             resolved = false;
                             break;
@@ -31404,11 +31416,14 @@ impl NativeEditorApp {
                             .get(sel_idx)
                             .map(|mc| mc.label.clone())
                             .unwrap_or_default();
-                        views.push(inspector::ClipPropsView::from_model_clip_with_context(
-                            &sel_clip,
-                            sel_kind,
-                            sel_label,
-                        ));
+                        views.push(
+                            inspector::ClipPropsView::from_model_clip_with_context_and_track_role(
+                                &sel_clip,
+                                sel_kind,
+                                sel_label,
+                                sel_role.as_deref(),
+                            ),
+                        );
                     }
                     if resolved && views.len() == multi_indices.len() {
                         Some(views)
@@ -34405,10 +34420,8 @@ impl NativeEditorApp {
                     // T2789: the "Snap beats" toggle beside Snap
                     // binds `timeline.snap_to_beats` (default off):
                     // beat snapping additionally requires the master
-                    // Snap toggle above. View-local state only — it
-                    // is NOT persisted to the project in this slice
-                    // (no model write, no dirty), so it resets with
-                    // fresh window state.
+                    // Snap toggle above. Persisted in app settings
+                    // since T2882 (not into the project file).
                     if timeline_header_button(
                         ui,
                         timeline::toggle_header_button_style(self.timeline.snap_enabled),
@@ -34425,11 +34438,13 @@ impl NativeEditorApp {
                         "Snap beats",
                     )
                     .on_hover_text(
-                        "Snap clips to beats (also needs Snap above; not saved with the project)",
+                        "Snap clips to beats (also needs Snap above; saved in app settings)",
                     )
                     .clicked()
                     {
                         self.timeline.snap_to_beats = !self.timeline.snap_to_beats;
+                        self.settings.set_snap_to_beats(self.timeline.snap_to_beats);
+                        let _ = self.settings.save();
                     }
                     if timeline_header_button(
                         ui,
@@ -63296,6 +63311,8 @@ mod tests {
             ("export_cuts_only", egui::Pos2::new(500.0, 40.0)),
             ("templates_intro", egui::Pos2::new(500.0, 40.0)),
             ("keyboard_shortcuts_intro", egui::Pos2::new(500.0, 40.0)),
+            ("graphics_intro", egui::Pos2::new(500.0, 40.0)),
+            ("essential_sound_intro", egui::Pos2::new(992.0, 78.0)),
             // unknown ids only: centred (1280/2-140, 800/2-88)
             ("not_a_coach_mark", egui::Pos2::new(500.0, 312.0)),
         ] {
@@ -63322,6 +63339,8 @@ mod tests {
             ("preview_intro", egui::Pos2::new(360.0, 56.0)),
             ("export_intro", egui::Pos2::new(360.0, 40.0)),
             ("templates_intro", egui::Pos2::new(360.0, 40.0)),
+            ("graphics_intro", egui::Pos2::new(360.0, 40.0)),
+            ("essential_sound_intro", egui::Pos2::new(712.0, 48.0)),
         ] {
             assert_eq!(
                 coach_anchor_pos(mark, none, card, screen),
@@ -63366,6 +63385,8 @@ mod tests {
             ("preview_intro", egui::Pos2::new(460.0, 106.0)),
             ("export_cuts_only", egui::Pos2::new(460.0, 90.0)),
             ("keyboard_shortcuts_intro", egui::Pos2::new(460.0, 90.0)),
+            ("graphics_intro", egui::Pos2::new(460.0, 90.0)),
+            ("essential_sound_intro", egui::Pos2::new(812.0, 98.0)),
         ] {
             assert_eq!(
                 coach_anchor_pos(mark, none, card, screen),

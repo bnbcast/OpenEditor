@@ -24782,6 +24782,59 @@ mod tests {
     }
 
     #[test]
+    fn overlay_keyframed_transform_crop_offsets_negated_golden() {
+        // T2780 overlay arm (T2890): the concat-chain golden in
+        // `export_specs_keyframed_transform_splits_at_keyframes_and_snapshots_midpoints`
+        // pins negated crop offsets for the shared
+        // `keyframed_transform_filter_segment`, but the overlay
+        // chain (which splices the same segment with
+        // `premultiply_alpha=false`) emitted no needle. Position
+        // (+50, -20) displaces content right/up, so the ffmpeg
+        // crop-window origin offsets are negated: -50 / +20.
+        let base = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+        let mut plain_overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        plain_overlay.role = ClipRole::Overlay;
+        let plain = [base.clone(), plain_overlay.clone()];
+
+        let mut positioned = export_test_transform_snapshot(50.0, 1.0, 0.0, 1.0);
+        positioned.position_y = -20.0;
+        let mut overlay = plain_overlay.clone();
+        overlay.transform = Some(positioned);
+        let clips = [base.clone(), overlay];
+        let args = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect("overlay transform builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        // Full-graph golden: pad slack is 2*|position| per axis
+        // (100 / 40) while the crop offsets carry the negated
+        // signs (-50 / +20), spliced in the overlay's own
+        // [1:v]...[ov0] chain after scale/fps and before the
+        // trailing format/setpts shift.
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,pad=w='max(in_w,1280)+100':h='max(in_h,720)+40':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black,crop=1280:720:x='(in_w-1280)/2-50':y='(in_h-720)/2+20',format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout]"
+        );
+        // The un-negated (pre-T2780) spelling must not appear.
+        assert!(
+            !graph.contains("crop=1280:720:x='(in_w-1280)/2+50':y='(in_h-720)/2-20'"),
+            "{graph}"
+        );
+
+        // Identity snapshot on the overlay: no segment splices, so
+        // argv is byte-identical to the legacy overlay with no
+        // transform carrier at all.
+        let mut identity_overlay = plain_overlay;
+        identity_overlay.transform = Some(export_test_transform_snapshot(0.0, 1.0, 0.0, 1.0));
+        let identity = [base, identity_overlay];
+        assert_eq!(
+            build_concat_export_args(&identity, Path::new("joined.mp4"))
+                .expect("identity overlay transform builds"),
+            build_concat_export_args(&plain, Path::new("joined.mp4")).expect("plain builds"),
+            "identity overlay snapshot argv is byte-identical to no transform"
+        );
+    }
+
+    #[test]
     fn export_specs_keyframe_free_transform_none_and_identity_snapshot_byte_identical() {
         // No keyframes anywhere: no carrier on any spec (the
         // exact-mapping goldens elsewhere pin the same specs).

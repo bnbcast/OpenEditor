@@ -192,7 +192,8 @@
 //! model counterpart to write or diff); see
 //! [`LOUDNESS_APPLY_NOTE`].
 //!
-//! Essential Sound tag section (T2825, migration 3.5.11 slice C-tag):
+//! Essential Sound tag section (T2825, migration 3.5.11 slice C-tag;
+//! track-role inference T2872):
 //! [`render_essential_sound_section`] mounts in [`render_inspector`]
 //! after Audio (before Loudness) for audio-carrying kinds, mirroring
 //! the web Essential Sound panel's type tag
@@ -201,15 +202,38 @@
 //! `types/timeline.ts:267-269`). Unlike the loudness snapshot this
 //! one is model-backed and inspector-internal: the model carries the
 //! tag clip-locally as `model::Clip::audio_type: Option<String>`
-//! (web `audioType`), so `from_model_clip*` seeds
-//! [`ClipPropsView::audio_type`] resolved via
+//! (web `audioType`), so the tag-only `from_model_clip*` seeds
+//! [`ClipPropsView::audio_type`] via
 //! [`audio_type_kind_from_model_clip`] (lenient: absent/unknown
-//! spellings — including the track-role spelling `"effects"`, which
-//! web maps to `"sfx"` only via track-role inference — seed
-//! [`AudioTypeKind::None`]), and
+//! spellings seed [`AudioTypeKind::None`]), and
 //! [`ClipPropsView::apply_to_model_clip`] writes it back differ-gated
 //! (the T2335 speed pattern, gated to audio-carrying kinds), with
 //! both `changed_fields` lists reporting `"audio_type"` on a diff.
+//! Track-role inference (T2872, web `resolveAudioType` /
+//! `ROLE_TO_TYPE`, `packages/core/src/audio/essential-sound.ts:54-73`):
+//! the pure [`resolve_audio_type`] resolver lets a valid clip tag
+//! win, else maps the owning track's role
+//! (`dialogue`/`music`/`effects`->`sfx`/`ambience`;
+//! `general`/`captions`/absent/unknown -> [`AudioTypeKind::None`]).
+//! `from_model_clip_with_context` receives no track, so it stays
+//! tag-only; the role-carrying seed variant is
+//! [`ClipPropsView::from_model_clip_with_context_and_track_role`],
+//! which stores the role on
+//! [`ClipPropsView::audio_type_track_role`] and seeds the *resolved*
+//! kind. Display semantics (T2872): a role-derived kind shows in the
+//! combo, but the differ used by `changed_fields` /
+//! `apply_to_model_clip` is the role-aware
+//! [`audio_type_differs_from_model_with_role`] (model side resolved,
+//! tag winning over role), so an untouched role-seeded view is clean
+//! — it neither dirties ([`has_unsynced_changes`]) nor churns a
+//! stored tag on an unrelated apply; picking a *different* kind
+//! (including `None`) in the combo is a diff and writes/clears
+//! `clip.audio_type` on apply. Re-picking the already-displayed
+//! role-derived value is indistinguishable from leaving it alone and
+//! deliberately does not materialize a stored tag. The tag-only
+//! [`audio_type_differs_from_model`] is retained unchanged for
+//! role-less callers. App wiring is the STOP-reported
+//! `reconcile_inspector` hunk (see [`ClipPropsView::audio_type`]).
 //! Tagging only: no loudness match, repair/clarity effects, ducking
 //! or meters, and `metadata.essentialSound` is neither read nor
 //! written in this slice (see [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`]).
@@ -2308,9 +2332,11 @@ impl From<model::TrackType> for ClipKind {
 /// `"effects"` is deliberately not a variant: it is a *track role*
 /// spelling (web `ROLE_TO_TYPE` maps role `"effects"` to type
 /// `"sfx"`, `packages/core/src/audio/essential-sound.ts:54-59`),
-/// never a clip-tag spelling, so it does not parse as a tag here
-/// (track-role inference needs track context `from_model_clip*`
-/// never receives and is a later slice).
+/// never a clip-tag spelling, so it does not parse as a tag here.
+/// Track-role inference (T2872) lives in [`resolve_audio_type`] /
+/// [`audio_type_from_track_role`], which map that role spelling to
+/// [`Sfx`](Self::Sfx) — the variant is the *type*, the role spelling
+/// is only an input to the resolver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AudioTypeKind {
     /// Untagged: the absent model spelling (`audio_type == None`).
@@ -2383,9 +2409,11 @@ impl AudioTypeKind {
     /// The model spelling: `Some(web_str)` for a tagged kind, or
     /// `None` for [`None`](Self::None) — so callers store an absent
     /// `Clip::audio_type` for untagged. Pure conversion; callers
-    /// must gate the write on [`audio_type_differs_from_model`] so
-    /// an unknown stored spelling (canonicalized to untagged on
-    /// both sides) is never churned by an unrelated apply.
+    /// must gate the write on [`audio_type_differs_from_model`] (or
+    /// [`audio_type_differs_from_model_with_role`] for a
+    /// role-seeded view, T2872) so an unknown stored spelling
+    /// (canonicalized to untagged on both sides) is never churned
+    /// by an unrelated apply.
     pub fn to_model_option(self) -> Option<String> {
         self.web_str().map(str::to_string)
     }
@@ -2410,8 +2438,8 @@ pub fn sanitize_audio_type_kind(kind: AudioTypeKind) -> AudioTypeKind {
 /// spelling (T2825): a recognised web spelling maps to its
 /// [`AudioTypeKind`]; `None`, `""`, or any unknown spelling
 /// (including the track-role `"effects"`) reads leniently as
-/// [`AudioTypeKind::None`] — web's `isAudioType` fallback without
-/// the track-role inference this slice does not do. Pure.
+/// [`AudioTypeKind::None`] — web's `isAudioType` fallback, tag-only
+/// (track-role inference is [`resolve_audio_type`], T2872). Pure.
 pub fn audio_type_kind_from_model_str(value: Option<&str>) -> AudioTypeKind {
     value
         .and_then(AudioTypeKind::from_web_str)
@@ -2428,20 +2456,113 @@ pub fn audio_type_kind_from_model_clip(clip: &model::Clip) -> AudioTypeKind {
     audio_type_kind_from_model_str(clip.audio_type.as_deref())
 }
 
+/// The Essential Sound type implied by a track role alone (T2872;
+/// web `audioTypeFromRole` using `ROLE_TO_TYPE`,
+/// `packages/core/src/audio/essential-sound.ts:54-67`, verbatim):
+/// role `"dialogue"` -> [`AudioTypeKind::Dialogue`], `"music"` ->
+/// [`AudioTypeKind::Music`], `"effects"` ->
+/// [`AudioTypeKind::Sfx`], `"ambience"` ->
+/// [`AudioTypeKind::Ambience`]; every other input — `"general"`,
+/// `"captions"`, the type spelling `"sfx"` itself (not a role),
+/// `""`, case variants (exact match, no folding/trimming, like web
+/// record lookup), and `None` — maps to `None`. Pure.
+pub fn audio_type_from_track_role(track_role: Option<&str>) -> Option<AudioTypeKind> {
+    match track_role {
+        Some("dialogue") => Some(AudioTypeKind::Dialogue),
+        Some("music") => Some(AudioTypeKind::Music),
+        Some("effects") => Some(AudioTypeKind::Sfx),
+        Some("ambience") => Some(AudioTypeKind::Ambience),
+        _ => None,
+    }
+}
+
+/// Resolve a clip's displayed Essential Sound type (T2872; web
+/// `resolveAudioType`, `packages/core/src/audio/essential-sound.ts:69-73`):
+/// a valid clip tag (`clip_tag` is a web `AudioType` spelling) wins;
+/// otherwise the type is inferred from the owning track's role via
+/// [`audio_type_from_track_role`]; with neither, the result is
+/// [`AudioTypeKind::None`] (web's `null`). An invalid/absent tag —
+/// including the role spelling `"effects"`, `""`, and case variants,
+/// which fail web's `isAudioType` check (`:61-62`) — falls through
+/// to the role, exactly as web does. Pure; performs no model IO.
+pub fn resolve_audio_type(clip_tag: Option<&str>, track_role: Option<&str>) -> AudioTypeKind {
+    if let Some(kind) = clip_tag.and_then(AudioTypeKind::from_web_str) {
+        return kind;
+    }
+    audio_type_from_track_role(track_role).unwrap_or(AudioTypeKind::None)
+}
+
+/// Essential Sound type seeded from a model clip plus its owning
+/// track's role (T2872): [`resolve_audio_type`] over the clip's
+/// stored tag and `track_role` (`model::Track::role` of the track
+/// holding the clip). The seeding entry point for
+/// [`ClipPropsView::from_model_clip_with_context_and_track_role`];
+/// with `track_role == None` it is exactly
+/// [`audio_type_kind_from_model_clip`]. Pure.
+pub fn audio_type_kind_from_model_clip_and_role(
+    clip: &model::Clip,
+    track_role: Option<&str>,
+) -> AudioTypeKind {
+    resolve_audio_type(clip.audio_type.as_deref(), track_role)
+}
+
+/// Sanitize a seeded Essential Sound track role (T2872): only the
+/// four role spellings [`audio_type_from_track_role`] maps
+/// (`"dialogue"` / `"music"` / `"effects"` / `"ambience"`) survive,
+/// stored verbatim as an owned string; `"general"` / `"captions"` /
+/// unknown / absent all canonicalize to `None` (they resolve to the
+/// untagged kind anyway, so nothing is lost). Pure.
+pub fn sanitize_audio_type_track_role(track_role: Option<&str>) -> Option<String> {
+    match track_role {
+        Some(role) if audio_type_from_track_role(Some(role)).is_some() => {
+            Some(role.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Whether an Essential Sound tag differs from the model clip's
-/// (T2825) — the differ gate for
-/// [`ClipPropsView::apply_to_model_clip`] and both `changed_fields`
-/// lists: both sides canonicalize through
-/// [`AudioTypeKind::to_model_option`] (the view kind's own, and the
-/// seeded kind's via [`audio_type_kind_from_model_clip`]), so a
-/// representation-only difference never materializes a write — an
-/// unknown stored spelling seeds untagged and compares equal to an
-/// untagged view, preserving the stored bytes untouched until the
-/// user picks a real tag (the T2335 speed / T2624 blend canonical
-/// compare). Pure: reads both inputs only.
+/// stored tag (T2825) — the *tag-only* differ gate: both sides
+/// canonicalize through [`AudioTypeKind::to_model_option`] (the
+/// view kind's own, and the seeded kind's via
+/// [`audio_type_kind_from_model_clip`]), so a representation-only
+/// difference never materializes a write — an unknown stored
+/// spelling seeds untagged and compares equal to an untagged view,
+/// preserving the stored bytes untouched until the user picks a
+/// real tag (the T2335 speed / T2624 blend canonical compare).
+/// Retained unchanged for role-less callers; role-seeded views use
+/// [`audio_type_differs_from_model_with_role`] instead (with
+/// `track_role == None` the two agree). Pure: reads both inputs only.
 pub fn audio_type_differs_from_model(kind: AudioTypeKind, clip: &model::Clip) -> bool {
     sanitize_audio_type_kind(kind).to_model_option()
         != audio_type_kind_from_model_clip(clip).to_model_option()
+}
+
+/// Whether an Essential Sound view kind differs from the model
+/// clip's *resolved* type (T2872) — the role-aware differ gate for
+/// [`ClipPropsView::apply_to_model_clip`] and [`changed_fields`] on
+/// a view seeded with
+/// [`ClipPropsView::from_model_clip_with_context_and_track_role`]:
+/// the model side is [`resolve_audio_type`] over the clip's stored
+/// tag (winning) and `track_role`, canonicalized through
+/// [`AudioTypeKind::to_model_option`] on both sides like
+/// [`audio_type_differs_from_model`]. So an untouched role-seeded
+/// view compares clean against an absent (or unknown) stored tag —
+/// showing the role-derived kind in the combo neither dirties the
+/// view nor churns/writes a stored tag on an unrelated apply —
+/// while picking any different kind (including
+/// [`AudioTypeKind::None`]) differs and writes on apply.
+/// Re-picking the already-displayed resolved kind compares clean by
+/// construction and does not materialize a stored tag (see
+/// [`ClipPropsView::audio_type`]). With `track_role == None` this is
+/// exactly [`audio_type_differs_from_model`]. Pure.
+pub fn audio_type_differs_from_model_with_role(
+    kind: AudioTypeKind,
+    clip: &model::Clip,
+    track_role: Option<&str>,
+) -> bool {
+    sanitize_audio_type_kind(kind).to_model_option()
+        != audio_type_kind_from_model_clip_and_role(clip, track_role).to_model_option()
 }
 
 /// Stabilization settings for a clip, as shown in the inspector.
@@ -2863,23 +2984,76 @@ pub struct ClipPropsView {
     /// (see [`ClipKind::has_audio`]) — the section, the differ and
     /// the write-back are all gated to those kinds.
     ///
-    /// Model-backed: seeded from `model::Clip::audio_type` by
-    /// `from_model_clip*` via [`audio_type_kind_from_model_clip`]
-    /// (lenient: absent/unknown -> [`AudioTypeKind::None`]) and
-    /// written back by
+    /// Model-backed: seeded from `model::Clip::audio_type` by the
+    /// tag-only `from_model_clip*` via
+    /// [`audio_type_kind_from_model_clip`] (lenient: absent/unknown
+    /// -> [`AudioTypeKind::None`]), or — when the caller holds the
+    /// owning track — *resolved* (tag winning, else track role) by
+    /// [`from_model_clip_with_context_and_track_role`](Self::from_model_clip_with_context_and_track_role)
+    /// via [`audio_type_kind_from_model_clip_and_role`] (T2872; the
+    /// tag-only seeds leave
+    /// [`audio_type_track_role`](Self::audio_type_track_role) `None`
+    /// and behave exactly as before). Written back by
     /// [`apply_to_model_clip`](Self::apply_to_model_clip)
-    /// differ-gated via [`audio_type_differs_from_model`] /
-    /// [`AudioTypeKind::to_model_option`] (the T2335 speed pattern),
-    /// reported by both `changed_fields` lists as `"audio_type"`
-    /// when it differs, so a tag-only edit dirties the view
-    /// ([`has_unsynced_changes`]) until applied. Tagging only: no
-    /// loudness match, repair/clarity effects or ducking read or
-    /// write this tag yet, and `clip.metadata.essentialSound` is
-    /// preserved untouched (see [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`]).
-    /// Sanitized by [`sanitize`](Self::sanitize) via
-    /// [`sanitize_audio_type_kind`] (identity: enum states are
-    /// valid by construction).
+    /// differ-gated via
+    /// [`audio_type_differs_from_model_with_role`] over the seeded
+    /// track role / [`AudioTypeKind::to_model_option`] (the T2335
+    /// speed pattern), reported by both `changed_fields` lists as
+    /// `"audio_type"` when it differs, so a tag-only edit dirties
+    /// the view ([`has_unsynced_changes`]) until applied.
+    ///
+    /// Display semantics for a role-seeded view (T2872): the
+    /// role-derived kind shows in the combo, but because the differ
+    /// above resolves the model side the same way (stored tag
+    /// winning over the seeded role), the untouched view is clean —
+    /// it neither dirties nor writes/churns `clip.audio_type` on an
+    /// unrelated apply, and an unknown stored spelling is likewise
+    /// preserved. Picking a *different* kind (including `None`)
+    /// differs and writes/clears the stored tag on apply;
+    /// re-picking the already-displayed resolved kind is a no-op by
+    /// construction and deliberately does not materialize a stored
+    /// tag (it is indistinguishable from leaving the combo alone).
+    /// Tagging only: no loudness match, repair/clarity effects or
+    /// ducking read or write this tag yet, and
+    /// `clip.metadata.essentialSound` is preserved untouched (see
+    /// [`ESSENTIAL_SOUND_TAG_ONLY_NOTE`]). Sanitized by
+    /// [`sanitize`](Self::sanitize) via [`sanitize_audio_type_kind`]
+    /// (identity: enum states are valid by construction).
+    ///
+    /// App wiring (STOP-reported hunk, T2872): `reconcile_inspector`
+    /// in `app.rs` holds the owning typed track (it resolves the
+    /// model clip by id in its seed branch) — it should seed via
+    /// [`from_model_clip_with_context_and_track_role`](Self::from_model_clip_with_context_and_track_role)
+    /// with that track's `role`, single-clip and per multi-clip seed
+    /// view, and clear `audio_type_track_role` on the merged view
+    /// wherever it already clears a disagreeing merged `audio_type`
+    /// to `None` in `merge_inspector_seed_views`. Until that lands
+    /// the app seeds tag-only (`audio_type_track_role == None`) and
+    /// the combo shows the stored tag only.
     pub audio_type: AudioTypeKind,
+    /// Owning track's role captured at seed time for Essential
+    /// Sound track-role inference (T2872): the `model::Track::role`
+    /// spelling (`"dialogue"` / `"music"` / `"effects"` /
+    /// `"ambience"`) of the track holding the seeded clip, or `None`
+    /// when no track context was supplied (tag-only seeds:
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context),
+    /// [`new`](Self::new)).
+    ///
+    /// Seed context only — view state, not a model field: it is
+    /// never written to the model clip, never reported by either
+    /// `changed_fields` list by itself, and has no model counterpart
+    /// to diff against. Its sole consumer is the role-aware differ
+    /// ([`audio_type_differs_from_model_with_role`], via
+    /// [`changed_fields`] / [`apply_to_model_clip`] /
+    /// [`refreshed_from_model`]), which resolves the model side
+    /// against it so a role-seeded [`audio_type`](Self::audio_type)
+    /// compares clean until the user picks a different kind.
+    /// Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_audio_type_track_role`]: only the four mapped role
+    /// spellings survive (`"general"` / `"captions"` / unknown /
+    /// absent canonicalize to `None`, which resolves untagged
+    /// anyway).
+    pub audio_type_track_role: Option<String>,
     /// Base playback-rate multiplier for the Speed section, clamped
     /// to `0.1..=4.0` by [`crate::speed::clamp_rate`] in
     /// [`sanitize`](Self::sanitize) (non-finite -> `1.0`); only shown
@@ -3687,6 +3861,7 @@ impl ClipPropsView {
             pan: DEFAULT_PAN,
             muted: false,
             audio_type: AudioTypeKind::None,
+            audio_type_track_role: None,
             speed_rate: crate::speed::DEFAULT_RATE,
             speed_keyframes: Vec::new(),
             transition: None,
@@ -3746,8 +3921,12 @@ impl ClipPropsView {
         self.pan = clamp_pan(self.pan);
         // Essential Sound tag (T2825): enum states are valid by
         // construction, so sanitize is the identity
-        // (`sanitize_audio_type_kind`).
+        // (`sanitize_audio_type_kind`). The seeded track role
+        // (T2872) canonicalizes to one of the four mapped spellings
+        // or `None` (`sanitize_audio_type_track_role`).
         self.audio_type = sanitize_audio_type_kind(self.audio_type);
+        self.audio_type_track_role =
+            sanitize_audio_type_track_role(self.audio_type_track_role.as_deref());
         self.speed_rate = crate::speed::clamp_rate(self.speed_rate);
         self.speed_keyframes = crate::speed::sanitize_speed_keys(&self.speed_keyframes);
         // Transition snapshot (T2331): per-kind duration clamp
@@ -4140,6 +4319,11 @@ impl ClipPropsView {
     /// neutral defaults (`font_family` to [`DEFAULT_FONT_FAMILY`]); the
     /// font catalog cache (`font_entries`) likewise starts empty and is
     /// loaded lazily on first Text render (T2304).
+    ///
+    /// This context carries no track, so the Essential Sound tag
+    /// seeds tag-only (see [`audio_type`](Self::audio_type)); use
+    /// [`from_model_clip_with_context_and_track_role`](Self::from_model_clip_with_context_and_track_role)
+    /// (T2872) when the owning track's role is known.
     pub fn from_model_clip_with_context(
         clip: &model::Clip,
         kind: ClipKind,
@@ -4188,14 +4372,18 @@ impl ClipPropsView {
             // on write-back, never guessed at.
             pan: clip_pan_from_model(clip),
             muted: false,
-            // Essential Sound tag (T2825): seeded *resolved* from
-            // the clip's own `audio_type` here (absent/unknown ->
-            // untagged — see `audio_type_kind_from_model_clip`) —
-            // clip-local data, so no app-host resolution is needed.
-            // Model-backed: `apply_to_model_clip` writes it on a
-            // canonical diff for audio-carrying kinds (see
-            // `audio_type`).
+            // Essential Sound tag (T2825): seeded tag-only from the
+            // clip's own `audio_type` here (absent/unknown ->
+            // untagged — see `audio_type_kind_from_model_clip`).
+            // This context carries no track role, so
+            // `audio_type_track_role` starts `None`; the
+            // role-carrying variant
+            // (`from_model_clip_with_context_and_track_role`, T2872)
+            // overrides both fields after this seed. Model-backed:
+            // `apply_to_model_clip` writes it on a canonical diff
+            // for audio-carrying kinds (see `audio_type`).
             audio_type: audio_type_kind_from_model_clip(clip),
+            audio_type_track_role: None,
             // Speed snapshot (T2285 seed, T2335 write-back): base
             // rate from `clip.speed` via the canonical read
             // (`None` -> neutral `1.0×`, clamped `0.1..=4.0`, as in
@@ -4308,6 +4496,48 @@ impl ClipPropsView {
             // on the first tab (`"Timing"`).
             inspector_tab: 0,
         };
+        view.sanitize();
+        view
+    }
+
+    /// Build a view from a model clip with explicit kind, name, and
+    /// owning-track-role context (T2872).
+    ///
+    /// Identical to
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
+    /// except for the Essential Sound tag: `track_role` is the
+    /// owning track's `model::Track::role` spelling (the caller
+    /// holds the track; this fn only receives the clip), stored
+    /// sanitized on [`audio_type_track_role`](Self::audio_type_track_role),
+    /// and [`audio_type`](Self::audio_type) seeds *resolved* via
+    /// [`audio_type_kind_from_model_clip_and_role`] — a valid stored
+    /// tag wins, else the role maps per web `ROLE_TO_TYPE`
+    /// (`effects` -> `sfx`), else untagged. The role-aware differ
+    /// ([`audio_type_differs_from_model_with_role`], used by
+    /// [`changed_fields`] and
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)) then
+    /// keeps an untouched role-seeded view clean: the displayed
+    /// role-derived kind neither dirties the view nor churns a
+    /// stored tag, and only an explicit different pick writes (see
+    /// [`audio_type`](Self::audio_type)). With `track_role == None`
+    /// (or an unmapped spelling) this is exactly
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context).
+    ///
+    /// App wiring (STOP-reported hunk, T2872): `reconcile_inspector`
+    /// in `app.rs` resolves the typed model clip by id in its seed
+    /// branch but discards the owning track — it should resolve that
+    /// track's `role` there (and per member in its multi-clip seed
+    /// loop) and call this variant instead of
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context).
+    pub fn from_model_clip_with_context_and_track_role(
+        clip: &model::Clip,
+        kind: ClipKind,
+        name: impl Into<String>,
+        track_role: Option<&str>,
+    ) -> Self {
+        let mut view = Self::from_model_clip_with_context(clip, kind, name);
+        view.audio_type_track_role = sanitize_audio_type_track_role(track_role);
+        view.audio_type = audio_type_kind_from_model_clip_and_role(clip, track_role);
         view.sanitize();
         view
     }
@@ -4472,13 +4702,19 @@ impl ClipPropsView {
     /// that field).
     /// [`audio_type`](Self::audio_type) *is* written here (T2825,
     /// the T2233 pan / T2335 speed pattern): for audio-carrying
-    /// kinds only, when [`audio_type_differs_from_model`] reports a
-    /// canonical diff, `clip.audio_type =
-    /// kind.to_model_option()` (untagged -> absent); non-audio
-    /// kinds and canonical-equal tags (including an unknown stored
-    /// spelling seeded as untagged) leave the stored field
-    /// untouched. Both `changed_fields` lists report `"audio_type"`
-    /// on the same diff. `clip.metadata` (including any web
+    /// kinds only, when
+    /// [`audio_type_differs_from_model_with_role`] reports a
+    /// canonical diff against the resolved model type (stored tag
+    /// winning over the view's seeded
+    /// [`audio_type_track_role`](Self::audio_type_track_role),
+    /// T2872), `clip.audio_type = kind.to_model_option()`
+    /// (untagged -> absent); non-audio kinds and canonical-equal
+    /// tags leave the stored field untouched — including a
+    /// role-seeded view showing its role-derived kind over an
+    /// absent/unknown stored tag, which therefore never churns a
+    /// stored tag until the user picks a different kind. Both
+    /// `changed_fields` lists report `"audio_type"` on the same
+    /// diff. `clip.metadata` (including any web
     /// `essentialSound` state) is preserved untouched — tagging
     /// only in this slice. All other
     /// model fields (identity, in/out points, other
@@ -4532,11 +4768,19 @@ impl ClipPropsView {
         }
         // Essential Sound tag write-back (T2825, T2233/T2335
         // pattern): audio-carrying kinds only, differ-gated on the
-        // canonical model spelling, so an untouched tag (or an
-        // unknown stored spelling seeded as untagged) is never
-        // churned by an unrelated apply, and a non-audio view can
-        // never stamp a tag. Untagged writes the absent spelling.
-        if self.kind.has_audio() && audio_type_differs_from_model(self.audio_type, clip) {
+        // canonical resolved model spelling (tag winning over the
+        // seeded track role, T2872), so an untouched tag — or a
+        // role-seeded view still showing its role-derived kind over
+        // an absent/unknown stored tag — is never churned by an
+        // unrelated apply, and a non-audio view can never stamp a
+        // tag. Untagged writes the absent spelling.
+        if self.kind.has_audio()
+            && audio_type_differs_from_model_with_role(
+                self.audio_type,
+                clip,
+                self.audio_type_track_role.as_deref(),
+            )
+        {
             clip.audio_type = self.audio_type.to_model_option();
         }
         // Timing: plain trim of this clip only — neighbouring clips
@@ -4744,15 +4988,21 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// the list's convention (`start_sec`, `scale_x_percent`, ...) —
 /// not for the model field `speed`.
 ///
-/// Essential Sound tag (T2825): `audio_type` is reported only for
-/// audio-carrying kinds ([`ClipKind::has_audio`]), comparing
+/// Essential Sound tag (T2825; role-aware T2872): `audio_type` is
+/// reported only for audio-carrying kinds
+/// ([`ClipKind::has_audio`]), comparing
 /// [`AudioTypeKind::to_model_option`] of the view tag against the
-/// canonical seeded spelling ([`audio_type_kind_from_model_clip`]
-/// — see [`audio_type_differs_from_model`]), so a tag-only edit
-/// dirties the view until `apply_to_model_clip` writes
-/// `clip.audio_type`, a freshly seeded view is clean (including
-/// over an unknown stored spelling, which seeds untagged and is
-/// preserved), and image/text views never report it.
+/// canonical *resolved* seeded spelling
+/// ([`audio_type_kind_from_model_clip_and_role`] over the view's
+/// [`audio_type_track_role`](ClipPropsView::audio_type_track_role)
+/// — see [`audio_type_differs_from_model_with_role`]), so a
+/// tag-only edit dirties the view until `apply_to_model_clip`
+/// writes `clip.audio_type`, a freshly seeded view is clean
+/// (including over an unknown stored spelling, which seeds
+/// untagged and is preserved), a role-seeded view showing its
+/// role-derived kind over an absent tag is likewise clean (no
+/// entry until a different kind is picked), and image/text views
+/// never report it.
 ///
 /// Stabilization (T2057): `stabilization_enabled` compares
 /// `view.stabilization.enabled` verbatim against the model-derived
@@ -4822,11 +5072,18 @@ pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static 
         changed.push("pan");
     }
     // Essential Sound tag (T2825): audio-carrying kinds only,
-    // canonical model-spelling compare (see
-    // `audio_type_differs_from_model`), so a tag-only edit passes
-    // the app write-back gate and a freshly seeded view (unknown
-    // stored spelling included) is clean.
-    if view.kind.has_audio() && audio_type_differs_from_model(view.audio_type, clip) {
+    // canonical resolved model-spelling compare (see
+    // `audio_type_differs_from_model_with_role`, T2872), so a
+    // tag-only edit passes the app write-back gate and a freshly
+    // seeded view (unknown stored spelling, or role-derived kind
+    // over an absent tag, included) is clean.
+    if view.kind.has_audio()
+        && audio_type_differs_from_model_with_role(
+            view.audio_type,
+            clip,
+            view.audio_type_track_role.as_deref(),
+        )
+    {
         changed.push("audio_type");
     }
     // Speed (T2335): compare the sanitized view rate against the
@@ -4949,7 +5206,9 @@ fn changed_fields_between_views(
     }
     // Essential Sound tag (T2825): same entry as `changed_fields`
     // (audio-carrying kinds only), with the baseline view's tag in
-    // place of the canonical model read.
+    // place of the canonical model read. A role-seeded baseline
+    // (T2872) therefore compares clean until a different kind is
+    // picked, exactly like `changed_fields`.
     if current.kind.has_audio()
         && sanitize_audio_type_kind(current.audio_type)
             != sanitize_audio_type_kind(baseline.audio_type)
@@ -5038,7 +5297,8 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// `"pan"` effect), stabilization (T2057), the base speed rate
 /// (T2335, seeded via [`clip_speed_rate_from_model`]), and the
 /// Essential Sound tag (T2825, audio kinds; seeded via
-/// [`audio_type_kind_from_model_clip`]) are
+/// [`audio_type_kind_from_model_clip_and_role`] over the view's
+/// seeded track role, T2872) are
 /// model-backed, so they are canonicalized with the other
 /// model-backed fields above (a differing pan/stabilization/speed/
 /// tag edit makes the view dirty and blocks the refresh); the
@@ -5051,8 +5311,16 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     if has_unsynced_changes(view, clip) {
         return false;
     }
-    let fresh =
-        ClipPropsView::from_model_clip_with_context(clip, view.kind, view.name.clone());
+    // Rebuild through the role-carrying seed (T2872) so a clean
+    // role-seeded view refreshes to the same resolved kind instead
+    // of being reset to the tag-only kind; the view's seeded role
+    // itself is context and is already on `view`.
+    let fresh = ClipPropsView::from_model_clip_with_context_and_track_role(
+        clip,
+        view.kind,
+        view.name.clone(),
+        view.audio_type_track_role.as_deref(),
+    );
     view.start_sec = fresh.start_sec;
     view.duration_sec = fresh.duration_sec;
     view.position_x = fresh.position_x;
@@ -5076,8 +5344,9 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     view.speed_rate = fresh.speed_rate;
     // Essential Sound tag is model-backed since T2825 (in the
     // `changed_fields` set for audio-carrying kinds, seeded via
-    // `audio_type_kind_from_model_clip`), so a clean refresh
-    // canonicalizes it like pan above.
+    // `audio_type_kind_from_model_clip_and_role` over the view's
+    // seeded track role, T2872), so a clean refresh canonicalizes
+    // it like pan above.
     view.audio_type = fresh.audio_type;
     // Stabilization is model-backed since T2057 (in the
     // `changed_fields` set), so a clean refresh canonicalizes it like
@@ -9750,7 +10019,12 @@ fn show_loudness_controls(ui: &mut egui::Ui, loudness: &mut LoudnessProps) {
 /// [`ClipPropsView::apply_to_model_clip`] like volume/pan
 /// (see [`ClipPropsView::audio_type`]). [`render_inspector`] calls
 /// this for audio-carrying kinds, after Audio and before
-/// Loudness; also callable standalone.
+/// Loudness; also callable standalone. On a view seeded with
+/// [`ClipPropsView::from_model_clip_with_context_and_track_role`]
+/// (T2872) the combo shows the *resolved* kind — a role-derived
+/// kind when the clip carries no valid tag — while the differ
+/// stays clean until a different kind is picked (see
+/// [`ClipPropsView::audio_type`]).
 pub fn render_essential_sound_section(ui: &mut egui::Ui, audio_type: &mut AudioTypeKind) {
     *audio_type = sanitize_audio_type_kind(*audio_type);
     let _ = egui::CollapsingHeader::new("Essential Sound")
@@ -20327,6 +20601,220 @@ mod tests {
             AudioTypeKind::default(),
             AudioTypeKind::None
         );
+    }
+
+    #[test]
+    fn resolve_audio_type_role_map_table_tag_wins_and_unknown_role() {
+        // T2872: web `ROLE_TO_TYPE` / `audioTypeFromRole` /
+        // `resolveAudioType` (`essential-sound.ts:54-73`) verbatim:
+        // dialogue->dialogue, music->music, effects->sfx,
+        // ambience->ambience; general/captions/missing -> null
+        // (`AudioTypeKind::None` here).
+        let role_cases: [(Option<&str>, Option<AudioTypeKind>); 11] = [
+            (Some("dialogue"), Some(AudioTypeKind::Dialogue)),
+            (Some("music"), Some(AudioTypeKind::Music)),
+            (Some("effects"), Some(AudioTypeKind::Sfx)),
+            (Some("ambience"), Some(AudioTypeKind::Ambience)),
+            (Some("general"), None),
+            (Some("captions"), None),
+            (None, None),
+            // "sfx" is a type spelling, not a track role: unmapped.
+            (Some("sfx"), None),
+            (Some("bogus"), None),
+            (Some(""), None),
+            (Some("Dialogue"), None),
+        ];
+        for (role, expected) in role_cases {
+            assert_eq!(
+                audio_type_from_track_role(role),
+                expected,
+                "role = {role:?}"
+            );
+            assert_eq!(
+                resolve_audio_type(None, role),
+                expected.unwrap_or(AudioTypeKind::None),
+                "untagged + role = {role:?}"
+            );
+            // Only the four mapped spellings survive role sanitize.
+            assert_eq!(
+                sanitize_audio_type_track_role(role).as_deref(),
+                expected.map(|_| role.expect("mapped role is Some")),
+                "sanitize role = {role:?}"
+            );
+        }
+        // Tag wins over role; an invalid tag falls through to the
+        // role (web `isAudioType` check), including the role
+        // spelling "effects" stored where a tag belongs.
+        let resolve_cases: [(Option<&str>, Option<&str>, AudioTypeKind); 10] = [
+            (Some("music"), Some("dialogue"), AudioTypeKind::Music),
+            (Some("dialogue"), Some("effects"), AudioTypeKind::Dialogue),
+            (Some("sfx"), Some("music"), AudioTypeKind::Sfx),
+            (Some("ambience"), Some("dialogue"), AudioTypeKind::Ambience),
+            (Some("sfx"), None, AudioTypeKind::Sfx),
+            (Some("bogus"), Some("effects"), AudioTypeKind::Sfx),
+            (Some("effects"), Some("dialogue"), AudioTypeKind::Dialogue),
+            (Some(""), Some("music"), AudioTypeKind::Music),
+            (Some("Dialogue"), Some("ambience"), AudioTypeKind::Ambience),
+            (Some("bogus"), Some("general"), AudioTypeKind::None),
+        ];
+        for (tag, role, expected) in resolve_cases {
+            assert_eq!(
+                resolve_audio_type(tag, role),
+                expected,
+                "tag = {tag:?}, role = {role:?}"
+            );
+            let mut clip = sample_model_clip();
+            clip.audio_type = tag.map(str::to_string);
+            assert_eq!(
+                audio_type_kind_from_model_clip_and_role(&clip, role),
+                expected,
+                "clip tag = {tag:?}, role = {role:?}"
+            );
+            // With no role the resolver is the tag-only seed.
+            assert_eq!(
+                audio_type_kind_from_model_clip_and_role(&clip, None),
+                audio_type_kind_from_model_clip(&clip),
+                "clip tag = {tag:?}, no role"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_type_role_seeded_view_is_clean_until_explicit_pick() {
+        // T2872 display semantics: the role-derived kind shows in
+        // the combo (it is seeded into `audio_type`), but the
+        // role-aware differ resolves the model side the same way,
+        // so the untouched view is clean and never churns the
+        // stored tag; picking a different kind dirties and writes.
+        let mut clip = sample_model_clip();
+        clip.audio_type = None;
+        let mut view = ClipPropsView::from_model_clip_with_context_and_track_role(
+            &clip,
+            ClipKind::Audio,
+            "clip",
+            Some("effects"),
+        );
+        let baseline = view.clone();
+        assert_eq!(view.audio_type, AudioTypeKind::Sfx);
+        assert_eq!(
+            view.audio_type_track_role.as_deref(),
+            Some("effects")
+        );
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        assert!(!audio_type_differs_from_model_with_role(
+            view.audio_type,
+            &clip,
+            Some("effects")
+        ));
+        assert_eq!(
+            changed_fields_between_views(&view, &baseline),
+            Vec::<&'static str>::new()
+        );
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+        // The retained tag-only differ still compares against the
+        // stored tag alone, so it alone would report a diff here —
+        // which is why seeded views must go through the role-aware
+        // differ (as `changed_fields` / apply now do).
+        assert!(audio_type_differs_from_model(view.audio_type, &clip));
+        // Untouched apply: no stored tag is materialized/churned.
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_type, None);
+        // A clean role-seeded view refreshes in place (the guard is
+        // not blocked) and keeps showing the role-derived kind.
+        assert!(refreshed_from_model(&mut view, &clip));
+        assert_eq!(view.audio_type, AudioTypeKind::Sfx);
+
+        // Picking a different kind explicitly writes the tag.
+        view.audio_type = AudioTypeKind::Ambience;
+        assert_eq!(changed_fields(&view, &clip), vec!["audio_type"]);
+        assert!(has_unsynced_changes(&view, &clip));
+        assert_eq!(
+            changed_fields_between_views(&view, &baseline),
+            vec!["audio_type"]
+        );
+        assert!(audio_type_differs_from_model_with_role(
+            view.audio_type,
+            &clip,
+            Some("effects")
+        ));
+        // The dirty pick blocks a refresh instead of being clobbered.
+        assert!(!refreshed_from_model(&mut view, &clip));
+        assert_eq!(view.audio_type, AudioTypeKind::Ambience);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_type.as_deref(), Some("ambience"));
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Unknown stored tag + role: seeded from the role, clean,
+        // and preserved untouched until an explicit pick overwrites
+        // it (picking None clears it).
+        let mut unknown = sample_model_clip();
+        unknown.audio_type = Some("bogus".to_string());
+        let mut unknown_view = ClipPropsView::from_model_clip_with_context_and_track_role(
+            &unknown,
+            ClipKind::Audio,
+            "clip",
+            Some("effects"),
+        );
+        assert_eq!(unknown_view.audio_type, AudioTypeKind::Sfx);
+        assert_eq!(
+            changed_fields(&unknown_view, &unknown),
+            Vec::<&'static str>::new()
+        );
+        unknown_view.apply_to_model_clip(&mut unknown);
+        assert_eq!(unknown.audio_type.as_deref(), Some("bogus"));
+        unknown_view.audio_type = AudioTypeKind::None;
+        assert_eq!(changed_fields(&unknown_view, &unknown), vec!["audio_type"]);
+        unknown_view.apply_to_model_clip(&mut unknown);
+        assert_eq!(unknown.audio_type, None);
+
+        // A valid stored tag wins over the role at seed time too.
+        let mut tagged = sample_model_clip();
+        tagged.audio_type = Some("music".to_string());
+        let tagged_view = ClipPropsView::from_model_clip_with_context_and_track_role(
+            &tagged,
+            ClipKind::Audio,
+            "clip",
+            Some("dialogue"),
+        );
+        assert_eq!(tagged_view.audio_type, AudioTypeKind::Music);
+        assert_eq!(
+            changed_fields(&tagged_view, &tagged),
+            Vec::<&'static str>::new()
+        );
+
+        // Unknown/unmapped roles seed untagged and sanitize the
+        // carried role away; a `None` role is exactly the tag-only
+        // seed.
+        for role in [Some("general"), Some("captions"), Some("sfx"), Some("bogus")] {
+            let untagged = ClipPropsView::from_model_clip_with_context_and_track_role(
+                &sample_model_clip(),
+                ClipKind::Audio,
+                "clip",
+                role,
+            );
+            assert_eq!(untagged.audio_type, AudioTypeKind::None, "role = {role:?}");
+            assert_eq!(untagged.audio_type_track_role, None, "role = {role:?}");
+            assert_eq!(
+                changed_fields(&untagged, &sample_model_clip()),
+                Vec::<&'static str>::new(),
+                "role = {role:?}"
+            );
+        }
+        let tag_only = ClipPropsView::from_model_clip_with_context_and_track_role(
+            &tagged,
+            ClipKind::Audio,
+            "clip",
+            None,
+        );
+        assert_eq!(tag_only.audio_type, AudioTypeKind::Music);
+        assert_eq!(tag_only.audio_type_track_role, None);
+        // Role sanitize is applied by `sanitize` on direct writes.
+        let mut dirty_role = tagged_view.clone();
+        dirty_role.audio_type_track_role = Some("bogus".to_string());
+        dirty_role.sanitize();
+        assert_eq!(dirty_role.audio_type_track_role, None);
     }
 
     #[test]

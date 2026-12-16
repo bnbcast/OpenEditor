@@ -623,6 +623,26 @@ pub struct Settings {
     /// sanitizing needed.
     #[serde(default)]
     pub mcp_require_confirmation: bool,
+    /// Whether timeline drag/trim snapping also targets music
+    /// beats (T2882, persisting the T2789 "Snap beats" header
+    /// toggle): `true` copies into the live
+    /// `TimelineState::snap_to_beats` at app start / on timeline
+    /// rebuild (`app.rs` integrator), and the header toggle
+    /// writes it back here via
+    /// [`Settings::set_snap_to_beats`] + [`Settings::save`];
+    /// `false` (the default, and the missing-field value for
+    /// older settings JSON -> `#[serde(default)]` on `bool`,
+    /// like `theme_auto` / `mcp_require_confirmation`) is the
+    /// pre-existing view-local default
+    /// (`TimelineState::default().snap_to_beats == false`), so
+    /// old settings files keep beat snapping off unchanged.
+    /// Persisted like the other false-default bools: no
+    /// `skip_serializing_if`, so `false` serializes present.
+    /// This preference alone does not enable beat snapping at
+    /// use — the timeline consumers also require the master
+    /// `snap_enabled` toggle. Plain `bool`, no sanitizing needed.
+    #[serde(default)]
+    pub snap_to_beats: bool,
 }
 
 impl Default for Settings {
@@ -661,6 +681,7 @@ impl Default for Settings {
             render_cache_enabled: true,
             mcp_allowed_roots: Vec::new(),
             mcp_require_confirmation: false,
+            snap_to_beats: false,
         }
     }
 }
@@ -851,8 +872,9 @@ impl Settings {
     /// order; existence is not checked — the T1663 lexical
     /// guard decides at use; see [`sanitize_mcp_allowed_roots`]).
     /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
-    /// `window_maximized`, `render_cache_enabled`, and
-    /// `mcp_require_confirmation` (T2322) are
+    /// `window_maximized`, `render_cache_enabled`,
+    /// `mcp_require_confirmation` (T2322), and
+    /// `snap_to_beats` (T2882) are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
     /// re-sanitized via `OnboardingState::sanitized()` (drop `Done`,
     /// dedupe `completed` keeping first-occurrence order; no other
@@ -1077,6 +1099,15 @@ impl Settings {
     /// `McpConfirmationPolicy` at start / on settings save).
     pub fn set_mcp_require_confirmation(&mut self, require_confirmation: bool) {
         self.mcp_require_confirmation = require_confirmation;
+    }
+
+    /// Set whether timeline snapping also targets music beats
+    /// (T2882; plain `bool`, no sanitizing — the `app.rs`
+    /// integrator seeds `TimelineState::snap_to_beats` from this
+    /// at start / on timeline rebuild and writes the header
+    /// toggle's new value back here, then saves).
+    pub fn set_snap_to_beats(&mut self, snap_to_beats: bool) {
+        self.snap_to_beats = snap_to_beats;
     }
 
     /// Append one MCP allowed root (trimmed) and return whether
@@ -2932,6 +2963,9 @@ mod tests {
         assert!(settings.mcp_allowed_roots.is_empty());
         // MCP confirmation default (T2322): `false` = AllowAll.
         assert!(!settings.mcp_require_confirmation);
+        // Snap-to-beats default (T2882): `false` = the pre-existing
+        // view-local `TimelineState` default (beat snapping off).
+        assert!(!settings.snap_to_beats);
     }
 
     #[test]
@@ -2964,6 +2998,7 @@ mod tests {
             render_cache_enabled: false,
             mcp_allowed_roots: vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()],
             mcp_require_confirmation: true,
+            snap_to_beats: true,
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -3032,6 +3067,7 @@ mod tests {
             text.contains("\"mcp_require_confirmation\": true"),
             "json: {text}"
         );
+        assert!(text.contains("\"snap_to_beats\": true"), "json: {text}");
 
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
@@ -3418,6 +3454,9 @@ mod tests {
             text.contains("\"mcp_require_confirmation\": false"),
             "json: {text}"
         );
+        // T2882: like the other false-default bools, `false`
+        // serializes present (no `skip_serializing_if`).
+        assert!(text.contains("\"snap_to_beats\": false"), "json: {text}");
         assert!(text.contains("\"theme_auto\": false"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
@@ -3476,6 +3515,8 @@ mod tests {
         assert!(loaded.mcp_allowed_roots.is_empty());
         // Pre-T2322 shape: no `mcp_require_confirmation` key -> `false`.
         assert!(!loaded.mcp_require_confirmation);
+        // Pre-T2882 shape: no `snap_to_beats` key -> `false`.
+        assert!(!loaded.snap_to_beats);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -4125,6 +4166,75 @@ mod tests {
             .expect("write confirmation file");
         let loaded = Settings::load_from_path(&path);
         assert!(loaded.mcp_require_confirmation);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_to_beats_setter_roundtrip_and_legacy_default_false() {
+        // T2882: default `false` = the pre-existing view-local
+        // `TimelineState` default (beat snapping off); the
+        // plain-bool setter flips it verbatim and the serde
+        // roundtrip preserves both values. Like the other
+        // false-default bools (`theme_auto`,
+        // `mcp_require_confirmation`) there is no
+        // `skip_serializing_if`, so `false` serializes present.
+        let mut settings = Settings::default();
+        assert!(!settings.snap_to_beats);
+        settings.set_snap_to_beats(true);
+        assert!(settings.snap_to_beats);
+        settings.set_snap_to_beats(false);
+        assert!(!settings.snap_to_beats);
+        settings.set_snap_to_beats(true);
+        assert!(settings.snap_to_beats);
+
+        let text =
+            serde_json::to_string_pretty(&settings).expect("snap-to-beats settings serialize");
+        assert!(text.contains("\"snap_to_beats\": true"), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("snap-to-beats settings JSON parses back");
+        assert_eq!(parsed, settings);
+        let lenient =
+            settings_from_json_lenient(&text).expect("lenient snap-to-beats import parses");
+        assert_eq!(lenient, settings);
+
+        // `false` roundtrips present, not omitted.
+        settings.set_snap_to_beats(false);
+        let text =
+            serde_json::to_string_pretty(&settings).expect("snap-to-beats false serializes");
+        assert!(text.contains("\"snap_to_beats\": false"), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("snap-to-beats false JSON parses back");
+        assert_eq!(parsed, settings);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // `false`, by raw parse and by file load alike, so old
+        // settings files keep beat snapping off unchanged.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy snap-to-beats-less JSON parses");
+            assert!(!legacy.snap_to_beats, "json: {json}");
+        }
+
+        let dir = temp_dir("snap-to-beats");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(&path, r#"{"language": "fr", "theme_dark": false}"#)
+            .expect("write legacy snap-to-beats-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(!loaded.snap_to_beats);
+
+        std::fs::write(&path, r#"{"snap_to_beats": true}"#)
+            .expect("write snap-to-beats file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(loaded.snap_to_beats);
+
+        std::fs::write(&path, r#"{"snap_to_beats": false}"#)
+            .expect("write snap-to-beats false file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(!loaded.snap_to_beats);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -62,6 +62,10 @@
 //!   half of [`switch_angle_media`], [`multicam_common_range`] and
 //!   [`insert_multicam_clip`] re-express shared endpoints through
 //!   those mappings; see the drift-storage deviations below.
+//! - Drift display (T2880): [`format_drift_summary`] /
+//!   [`worst_drift_angle`] / [`drift_table_rows`] format the stored
+//!   drift for dialogs (ms, ms per second). No drift display existed
+//!   before: storage and mappings only (T2524/T2531).
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
 //! the record/insert-time rebuild invocations
 //! web makes internally (`source.ts:365,486-489`) — those stay an
@@ -3202,6 +3206,159 @@ pub fn apply_drift_analysis(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Drift display (T2880): pure formatting of the stored drift for dialogs.
+// Storage and the drift-aware mappings (T2524/T2531) landed before any
+// display existed; these helpers only read the stored fields.
+// ---------------------------------------------------------------------------
+
+/// One display-ready row of a drift table for a multicam dialog
+/// (T2880): every numeric cell is a pre-formatted string in honest
+/// units (ms / ms per second), with `—` wherever the stored value
+/// (or a derived total) is non-finite. Values are the stored
+/// offset-convention fields verbatim — see [`drift_table_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftTableRow {
+    /// Angle display name, verbatim.
+    pub angle_name: String,
+    /// Stored drift intercept (`drift_intercept_seconds` × 1000).
+    pub intercept_ms: String,
+    /// Stored drift rate (`drift_seconds_per_second` × 1000).
+    pub rate_ms_per_s: String,
+    /// Stored drift correction at the end of the angle's media:
+    /// `(drift_intercept_seconds
+    /// + drift_seconds_per_second × duration) × 1000`.
+    pub end_offset_ms: String,
+}
+
+/// Placeholder for a drift value that cannot be honestly shown
+/// (non-finite stored field, non-finite duration, or a product that
+/// overflowed to infinity when converted to ms): the display helpers
+/// render `—` in that cell instead of `NaN`/`inf` text.
+const DRIFT_UNAVAILABLE: &str = "—";
+
+/// Format a seconds value as signed ms with one decimal, or `—`
+/// when the value (or its ×1000 conversion) is non-finite. `-0.0`
+/// normalises to `+0.0` (negating a zero lag in
+/// [`apply_drift_analysis`] would otherwise display as `-0.0`).
+fn format_drift_ms(seconds: f64) -> String {
+    let ms = seconds * 1000.0;
+    if !ms.is_finite() {
+        return DRIFT_UNAVAILABLE.to_string();
+    }
+    let ms = if ms == 0.0 { 0.0 } else { ms };
+    format!("{ms:+.1} ms")
+}
+
+/// [`format_drift_ms`] at ms-per-second precision: three decimals,
+/// because a 50 ppm clock is 0.050 ms/s, which one decimal would
+/// erase to 0.1.
+fn format_drift_rate_ms_per_s(seconds_per_second: f64) -> String {
+    let ms_per_s = seconds_per_second * 1000.0;
+    if !ms_per_s.is_finite() {
+        return DRIFT_UNAVAILABLE.to_string();
+    }
+    let ms_per_s = if ms_per_s == 0.0 { 0.0 } else { ms_per_s };
+    format!("{ms_per_s:+.3} ms/s")
+}
+
+/// Stored drift correction at the end of `angle`'s media (seconds):
+/// `drift_intercept_seconds + drift_seconds_per_second × duration`,
+/// i.e. the correction [`multicam_offset_at_angle`] adds at shared
+/// time `angle.duration`.
+fn drift_end_seconds(angle: &MulticamAngle) -> f64 {
+    angle.drift_intercept_seconds + angle.drift_seconds_per_second * angle.duration
+}
+
+/// One-line drift summary for one angle (T2880), e.g. for a 3600 s
+/// angle storing intercept −0.1 s and slope −50 ppm:
+/// `"Cam 2: -100.0 ms at start, -0.050 ms/s, -280.0 ms at end"`.
+///
+/// Sign convention: the values are the angle's *stored* fields,
+/// verbatim — the offset convention (`a − b`) that
+/// [`apply_drift_analysis`] stores by negating the analysis lag
+/// (`b − a`, `drift.ts:119-122`; see the module deviations). No
+/// second negation happens here, so a target the analysis measured
+/// lagging the reference by +0.1 s growing +50 ppm (lag +0.28 s at
+/// 3600 s) displays `-100.0 ms` / `-0.050 ms/s` / `-280.0 ms`: the
+/// correction its effective offset carries at those shared times
+/// (see [`multicam_offset_at_angle`]). "At start" is the intercept
+/// (the correction at shared time 0); "at end" is
+/// `intercept + slope × duration` (see `drift_end_seconds` —
+/// `duration` is the angle's media duration in seconds). Each
+/// component separately renders as `—` when its value is
+/// non-finite (including a ×1000 conversion that overflowed, or a
+/// non-finite `duration` poisoning the end total).
+pub fn format_drift_summary(angle: &MulticamAngle) -> String {
+    format!(
+        "{}: {} at start, {}, {} at end",
+        angle.name,
+        format_drift_ms(angle.drift_intercept_seconds),
+        format_drift_rate_ms_per_s(angle.drift_seconds_per_second),
+        format_drift_ms(drift_end_seconds(angle)),
+    )
+}
+
+/// The angle with the worst stored drift (T2880): the largest
+/// absolute drift correction the angle reaches during its media.
+/// The correction is linear in shared time, so its extremes on
+/// `[0, duration]` are the endpoints — the metric is
+/// `max(|intercept|, |intercept + slope × duration|)` in seconds.
+/// An angle whose correction cancels by the end (large intercept,
+/// opposing slope) therefore still ranks by its starting peak.
+///
+/// Ordering rules (pinned by tests): a strictly greater metric
+/// replaces the incumbent, so ties resolve to the earliest angle
+/// in the slice (an all-zero-drift slice yields its first angle —
+/// callers that want no highlight there can compare the returned
+/// angle's stored fields themselves); angles with a non-finite
+/// intercept, slope, duration, or end total are skipped rather
+/// than ranked, since no honest ordering exists for them. `None`
+/// for an empty slice or when every angle is skipped.
+pub fn worst_drift_angle<'a>(angles: &'a [MulticamAngle]) -> Option<&'a MulticamAngle> {
+    let mut best: Option<(&MulticamAngle, f64)> = None;
+    for angle in angles {
+        if !angle.drift_intercept_seconds.is_finite()
+            || !angle.drift_seconds_per_second.is_finite()
+            || !angle.duration.is_finite()
+        {
+            continue;
+        }
+        let metric = angle
+            .drift_intercept_seconds
+            .abs()
+            .max(drift_end_seconds(angle).abs());
+        if !metric.is_finite() {
+            continue;
+        }
+        let wins = match best {
+            None => true,
+            Some((_, current)) => metric > current,
+        };
+        if wins {
+            best = Some((angle, metric));
+        }
+    }
+    best.map(|(angle, _)| angle)
+}
+
+/// Display rows for a multicam drift table (T2880), one per angle
+/// in slice order (empty slice → no rows). Sign and units follow
+/// [`format_drift_summary`]: stored offset-convention values, ms
+/// for the intercept and end total, ms per shared second for the
+/// rate, each cell `—` when its value is non-finite.
+pub fn drift_table_rows(angles: &[MulticamAngle]) -> Vec<DriftTableRow> {
+    angles
+        .iter()
+        .map(|angle| DriftTableRow {
+            angle_name: angle.name.clone(),
+            intercept_ms: format_drift_ms(angle.drift_intercept_seconds),
+            rate_ms_per_s: format_drift_rate_ms_per_s(angle.drift_seconds_per_second),
+            end_offset_ms: format_drift_ms(drift_end_seconds(angle)),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5952,5 +6109,196 @@ mod tests {
         apply_drift_analysis(&mut sources[0], "a2", &model).unwrap();
         let at = multicam_clip_at_time(&clips, &sources, 5.0).unwrap();
         assert!((at.shared_time - 4.9 / 1.00005).abs() < 1e-6, "got {}", at.shared_time);
+    }
+
+    // --- Drift display (T2880) ---
+
+    fn drift_angle(
+        id: &str,
+        name: &str,
+        intercept: f64,
+        slope: f64,
+        duration: f64,
+    ) -> MulticamAngle {
+        MulticamAngle {
+            name: name.into(),
+            drift_intercept_seconds: intercept,
+            drift_seconds_per_second: slope,
+            ..angle(id, "cam", 0.0, duration)
+        }
+    }
+
+    #[test]
+    fn format_drift_summary_goldens_signed_ms_and_ms_per_s() {
+        // Stored +0.25 s intercept growing +1 ms/s over 60 s:
+        // end = 0.25 + 0.001 * 60 = 0.31 s.
+        let cam = drift_angle("a1", "Cam 1", 0.25, 0.001, 60.0);
+        assert_eq!(
+            format_drift_summary(&cam),
+            "Cam 1: +250.0 ms at start, +1.000 ms/s, +310.0 ms at end"
+        );
+        // No drift, and negated-zero fields (applying a zero-lag
+        // model stores -0.0): both normalise to +0.0, never "-0.0".
+        let clean = drift_angle("a1", "Cam 1", -0.0, -0.0, 20.0);
+        assert_eq!(
+            format_drift_summary(&clean),
+            "Cam 1: +0.0 ms at start, +0.000 ms/s, +0.0 ms at end"
+        );
+    }
+
+    #[test]
+    fn format_drift_summary_reflects_negated_lag_b_minus_a_sign() {
+        // The analysis lag is b - a (drift.ts:119-122): intercept
+        // +0.1 s, +50 ppm, i.e. lag +0.28 s at 3600 s.
+        // apply_drift_analysis stores the negation (a - b), and the
+        // display formats the stored fields verbatim, so every
+        // component carries the opposite sign to the lag.
+        let model = fit_multicam_drift_model(&[
+            drift_observation(0.0, 0.1, 1.0),
+            drift_observation(1800.0, 0.19, 0.9),
+            drift_observation(3600.0, 0.28, 1.0),
+        ]);
+        let mut source = take1();
+        source.angles[1].duration = 3600.0;
+        apply_drift_analysis(&mut source, "a2", &model).unwrap();
+        assert_eq!(
+            format_drift_summary(&source.angles[1]),
+            "Cam 2: -100.0 ms at start, -0.050 ms/s, -280.0 ms at end"
+        );
+    }
+
+    #[test]
+    fn drift_table_rows_golden_in_slice_order_and_empty() {
+        let angles = vec![
+            drift_angle("a1", "Cam 1", 0.25, 0.001, 60.0),
+            drift_angle("a2", "Cam 2", -0.1, -0.00005, 3600.0),
+        ];
+        let rows = drift_table_rows(&angles);
+        assert_eq!(
+            rows,
+            vec![
+                DriftTableRow {
+                    angle_name: "Cam 1".to_string(),
+                    intercept_ms: "+250.0 ms".to_string(),
+                    rate_ms_per_s: "+1.000 ms/s".to_string(),
+                    end_offset_ms: "+310.0 ms".to_string(),
+                },
+                DriftTableRow {
+                    angle_name: "Cam 2".to_string(),
+                    intercept_ms: "-100.0 ms".to_string(),
+                    rate_ms_per_s: "-0.050 ms/s".to_string(),
+                    end_offset_ms: "-280.0 ms".to_string(),
+                },
+            ]
+        );
+        assert!(drift_table_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn drift_display_sanitizes_each_non_finite_component() {
+        // NaN intercept poisons start and end; the finite rate shows.
+        let nan_intercept = drift_angle("a1", "Cam 1", f64::NAN, 0.001, 60.0);
+        assert_eq!(
+            format_drift_summary(&nan_intercept),
+            "Cam 1: — at start, +1.000 ms/s, — at end"
+        );
+        // Infinite slope: rate and end unavailable, start intact.
+        let inf_slope = drift_angle("a1", "Cam 1", 0.1, f64::INFINITY, 60.0);
+        assert_eq!(
+            format_drift_summary(&inf_slope),
+            "Cam 1: +100.0 ms at start, —, — at end"
+        );
+        // NaN duration poisons only the end total.
+        let nan_duration = drift_angle("a1", "Cam 1", 0.1, 0.001, f64::NAN);
+        assert_eq!(
+            format_drift_summary(&nan_duration),
+            "Cam 1: +100.0 ms at start, +1.000 ms/s, — at end"
+        );
+        // Finite seconds whose ms conversion overflows: no "+inf ms".
+        let overflow = drift_angle("a1", "Cam 1", 1e308, 0.0, 1.0);
+        assert_eq!(
+            format_drift_summary(&overflow),
+            "Cam 1: — at start, +0.000 ms/s, — at end"
+        );
+        // The table builder sanitises per cell the same way.
+        let rows = drift_table_rows(&[nan_intercept]);
+        assert_eq!(rows[0].intercept_ms, "—");
+        assert_eq!(rows[0].rate_ms_per_s, "+1.000 ms/s");
+        assert_eq!(rows[0].end_offset_ms, "—");
+    }
+
+    #[test]
+    fn worst_drift_angle_picks_largest_reached_correction() {
+        assert_eq!(worst_drift_angle(&[]), None);
+        // a2 reaches 0.2 s by its end; a1 peaks at 0.01 s.
+        let angles = vec![
+            drift_angle("a1", "Cam 1", 0.01, 0.0, 20.0),
+            drift_angle("a2", "Cam 2", 0.0, 0.002, 100.0),
+        ];
+        assert_eq!(
+            worst_drift_angle(&angles).map(|a| a.id.as_str()),
+            Some("a2")
+        );
+        // The metric is the endpoint peak, not the end value: a1's
+        // +0.2 s start correction cancels to 0 by the end, yet it
+        // still outranks a2's 0.15 s end correction.
+        let cancelling = vec![
+            drift_angle("a1", "Cam 1", 0.2, -0.01, 20.0),
+            drift_angle("a2", "Cam 2", 0.0, 0.0075, 20.0),
+        ];
+        assert_eq!(
+            worst_drift_angle(&cancelling).map(|a| a.id.as_str()),
+            Some("a1")
+        );
+    }
+
+    #[test]
+    fn worst_drift_angle_ties_resolve_to_earliest() {
+        let first = drift_angle("a1", "Cam 1", 0.1, 0.0, 10.0);
+        let second = drift_angle("a2", "Cam 2", -0.1, 0.0, 10.0);
+        let third = drift_angle("a3", "Cam 3", 0.0, 0.01, 10.0);
+        // All three peak at 0.1 s (start, negated start, end).
+        let angles = vec![first.clone(), second.clone(), third];
+        assert_eq!(
+            worst_drift_angle(&angles).map(|a| a.id.as_str()),
+            Some("a1")
+        );
+        let reversed = vec![second, first];
+        assert_eq!(
+            worst_drift_angle(&reversed).map(|a| a.id.as_str()),
+            Some("a2")
+        );
+        // All-zero drift is a tie too: the first angle wins.
+        let clean = vec![
+            drift_angle("a1", "Cam 1", 0.0, 0.0, 10.0),
+            drift_angle("a2", "Cam 2", 0.0, 0.0, 10.0),
+        ];
+        assert_eq!(
+            worst_drift_angle(&clean).map(|a| a.id.as_str()),
+            Some("a1")
+        );
+    }
+
+    #[test]
+    fn worst_drift_angle_skips_non_finite_angles() {
+        let small = drift_angle("a9", "Cam 9", 0.001, 0.0, 10.0);
+        // NaN intercept, infinite slope, and a NaN slope over a
+        // zero duration (whose end is NaN despite the finite start)
+        // are all skipped in favour of the finite angle.
+        let angles = vec![
+            drift_angle("a1", "Cam 1", f64::NAN, 0.0, 10.0),
+            drift_angle("a2", "Cam 2", 0.0, f64::INFINITY, 10.0),
+            drift_angle("a3", "Cam 3", 5.0, f64::NAN, 0.0),
+            small,
+        ];
+        assert_eq!(
+            worst_drift_angle(&angles).map(|a| a.id.as_str()),
+            Some("a9")
+        );
+        let all_bad = vec![
+            drift_angle("a1", "Cam 1", f64::NAN, 0.0, 10.0),
+            drift_angle("a2", "Cam 2", 0.0, 0.0, f64::NAN),
+        ];
+        assert_eq!(worst_drift_angle(&all_bad), None);
     }
 }

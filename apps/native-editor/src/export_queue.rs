@@ -291,6 +291,12 @@ impl ExportJob {
     }
 }
 
+/// One job's recorded loudness target (T2723): `(target_lufs,
+/// true_peak)`, either leg `None` for the legacy default (see
+/// [`ExportJob::loudness_target_lufs`]); the outer `None` of
+/// [`job_loudness_target`] itself means an unknown job.
+pub type JobLoudnessTarget = (Option<f64>, Option<f64>);
+
 /// An ordered queue of export jobs (front = next to run).
 ///
 /// `jobs` is public so a panel can render it directly; all mutations should
@@ -313,6 +319,12 @@ impl Default for ExportQueue {
         }
     }
 }
+
+/// One claimed job handed from the claim picker to its runner:
+/// `(job_id, settings)` (see the `claim_next_queued` picker) --
+/// the thread must not hold the queue lock while the runner
+/// executes, hence the cloned settings.
+type ClaimedJob = (ExportJobId, ExportSettings);
 
 impl ExportQueue {
     /// An empty queue; the first enqueued job gets id `ExportJobId(1)`.
@@ -440,7 +452,7 @@ impl ExportQueue {
     pub fn job_loudness_target(
         &self,
         id: ExportJobId,
-    ) -> Option<(Option<f64>, Option<f64>)> {
+    ) -> Option<JobLoudnessTarget> {
         crate::export_queue::job_loudness_target(self, id)
     }
 
@@ -562,7 +574,7 @@ impl ExportQueue {
     /// before; the picker is the guarantee that holds even for a caller
     /// that claims without the single-flight wrapper (or a future
     /// parallel scheduler).
-    fn claim_next_queued(&mut self) -> Option<(ExportJobId, ExportSettings)> {
+    fn claim_next_queued(&mut self) -> Option<ClaimedJob> {
         let running_paths: Vec<PathBuf> = self
             .jobs
             .iter()
@@ -593,7 +605,7 @@ impl ExportQueue {
     /// [`ExportRunner`] runner, the native runner
     /// ([`run_next_in_background_native`]), and (via the closure runner)
     /// the no-provider default runner alike.
-    fn claim_next_single_flight(&mut self) -> Option<(ExportJobId, ExportSettings)> {
+    fn claim_next_single_flight(&mut self) -> Option<ClaimedJob> {
         if self.has_running_job() {
             return None;
         }
@@ -674,18 +686,28 @@ pub struct QueueStats {
 /// counts as one running job regardless of its `progress01`, and
 /// `total` is `queue.jobs.len()`.
 pub fn queue_stats(queue: &ExportQueue) -> QueueStats {
-    let mut stats = QueueStats::default();
+    let mut queued = 0usize;
+    let mut running = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
     for job in &queue.jobs {
         match job.state {
-            JobState::Queued => stats.queued += 1,
-            JobState::Running { .. } => stats.running += 1,
-            JobState::Done { .. } => stats.done += 1,
-            JobState::Failed { .. } => stats.failed += 1,
-            JobState::Cancelled => stats.cancelled += 1,
+            JobState::Queued => queued += 1,
+            JobState::Running { .. } => running += 1,
+            JobState::Done { .. } => done += 1,
+            JobState::Failed { .. } => failed += 1,
+            JobState::Cancelled => cancelled += 1,
         }
     }
-    stats.total = queue.jobs.len();
-    stats
+    QueueStats {
+        queued,
+        running,
+        done,
+        failed,
+        cancelled,
+        total: queue.jobs.len(),
+    }
 }
 
 /// One-line summary label for `queue` (see [`queue_stats`]), composed
@@ -943,7 +965,7 @@ pub fn set_loudness_target(
 pub fn job_loudness_target(
     queue: &ExportQueue,
     id: ExportJobId,
-) -> Option<(Option<f64>, Option<f64>)> {
+) -> Option<JobLoudnessTarget> {
     queue
         .get(id)
         .map(|job| (job.loudness_target_lufs, job.loudness_true_peak))
@@ -2552,6 +2574,10 @@ impl ExportRunnerConfig {
     }
 }
 
+/// Frame-provider trait object the plain runner path erases its
+/// provider to internally: the raw RGBA frame for a frame index.
+type FrameProviderFn<'a> = dyn FnMut(u64) -> Result<Vec<u8>, String> + Send + 'a;
+
 /// Real ffmpeg export runner: spawn one serial ffmpeg process for an
 /// [`ExportSettings`] job, feed it frames, stream progress, and support
 /// cancellation by killing the child.
@@ -2981,8 +3007,7 @@ impl ExportRunner {
     {
         let mut frame_provider = frame_provider;
         let mut on_progress = on_progress;
-        let provider: &mut (dyn FnMut(u64) -> Result<Vec<u8>, String> + Send) =
-            &mut frame_provider;
+        let provider: &mut FrameProviderFn<'_> = &mut frame_provider;
         self.execute(settings, Some(provider), &mut on_progress)
     }
 
@@ -3752,7 +3777,7 @@ impl ExportRunner {
     fn execute<P>(
         &self,
         settings: &ExportSettings,
-        provider: Option<&mut (dyn FnMut(u64) -> Result<Vec<u8>, String> + Send)>,
+        provider: Option<&mut FrameProviderFn<'_>>,
         on_progress: &mut P,
     ) -> Result<PathBuf, String>
     where
@@ -3908,8 +3933,7 @@ impl ExportRunner {
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
-        let frame_provider: &mut (dyn FnMut(u64) -> Result<Vec<u8>, String> + Send) =
-            match provider {
+        let frame_provider: &mut FrameProviderFn<'_> = match provider {
                 Some(provider) => provider,
                 None => return Err(FRAME_PROVIDER_NOT_WIRED_ERROR.to_string()),
             };
@@ -4490,6 +4514,11 @@ fn stage_error_or_cancelled(error: String) -> String {
     }
 }
 
+/// One resolved loudness target pair: `(target_lufs,
+/// true_peak)` after the plan/runner/default precedence in
+/// `resolve_native_loudness_target` has been applied per leg.
+type ResolvedLoudnessTarget = (f64, f64);
+
 /// Resolve the loudness target pair stage `'loudness'` applies
 /// (T2723, factored for T2748 verification): per leg, the plan's
 /// target wins over the runner's ([`ExportRunner::loudness_target_lufs`]
@@ -4503,7 +4532,7 @@ fn resolve_native_loudness_target(
     plan_true_peak: Option<f64>,
     runner_target_lufs: Option<f64>,
     runner_true_peak: Option<f64>,
-) -> (f64, f64) {
+) -> ResolvedLoudnessTarget {
     (
         plan_target_lufs
             .or(runner_target_lufs)
@@ -5108,40 +5137,42 @@ impl NativeExportPlan {
     }
 }
 
-impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64)>
-    for NativeExportPlan
-{
+/// Legacy extractor tuple [`NativeExportPlan::new`] consumes:
+/// `(video_clips, audio_clips, duration_sec)` (see the legacy
+/// `From` impl below).
+pub type NativeExportPlanLegacyTuple = (
+    Vec<crate::export::ExportClipSpec>,
+    Vec<crate::audio_mixdown::MixdownClip>,
+    f64,
+);
+
+/// Current extractor tuple (T2462) [`NativeExportPlan::new`]
+/// plus joins consumes: `(video_clips, audio_clips,
+/// duration_sec, xfade_joins)` (see the current `From` impl
+/// below); identical to `crate::export::ExportProjectSpecs`.
+pub type NativeExportPlanXfadeTuple = (
+    Vec<crate::export::ExportClipSpec>,
+    Vec<crate::audio_mixdown::MixdownClip>,
+    f64,
+    Vec<Option<crate::export::XfadeJoin>>,
+);
+
+impl From<NativeExportPlanLegacyTuple> for NativeExportPlan {
     /// The extractor's legacy `(video, audio, duration_sec)` tuple,
     /// verbatim, with empty xfade joins (cuts-only).
     fn from(
-        (video_clips, audio_clips, duration_sec): (
-            Vec<crate::export::ExportClipSpec>,
-            Vec<crate::audio_mixdown::MixdownClip>,
-            f64,
-        ),
+        (video_clips, audio_clips, duration_sec): NativeExportPlanLegacyTuple,
     ) -> Self {
         Self::new(video_clips, audio_clips, duration_sec)
     }
 }
 
-impl
-    From<(
-        Vec<crate::export::ExportClipSpec>,
-        Vec<crate::audio_mixdown::MixdownClip>,
-        f64,
-        Vec<Option<crate::export::XfadeJoin>>,
-    )> for NativeExportPlan
-{
+impl From<NativeExportPlanXfadeTuple> for NativeExportPlan {
     /// The extractor's current
     /// `(video, audio, duration_sec, xfade_joins)` tuple (T2462),
     /// verbatim — including joins parallel to the video specs.
     fn from(
-        (video_clips, audio_clips, duration_sec, xfade_joins): (
-            Vec<crate::export::ExportClipSpec>,
-            Vec<crate::audio_mixdown::MixdownClip>,
-            f64,
-            Vec<Option<crate::export::XfadeJoin>>,
-        ),
+        (video_clips, audio_clips, duration_sec, xfade_joins): NativeExportPlanXfadeTuple,
     ) -> Self {
         Self::new(video_clips, audio_clips, duration_sec).with_xfade_joins(xfade_joins)
     }
@@ -5278,6 +5309,19 @@ mod tests {
             enabled: true,
         }
     }
+
+    /// One runner-ctx burn-in case: `(wav_path, loudnorm,
+    /// outcome label)` (see the burn-in ctx test).
+    type BurnInCtxCase<'a> = (Option<&'a Path>, bool, &'a str);
+
+    /// One stage-'video' runner-selection row: `(xfade, lut,
+    /// burn_in, masks, sectors, expected)`.
+    type NativeVideoRunnerKindCase =
+        (bool, bool, bool, bool, bool, NativeVideoRunnerKind);
+
+    /// One mixed-state job lookup expectation: `(id, queue
+    /// index, state)`.
+    type JobLookupExpected = (ExportJobId, usize, JobState);
 
     fn shared(queue: ExportQueue) -> Arc<Mutex<ExportQueue>> {
         Arc::new(Mutex::new(queue))
@@ -10588,5 +10632,14 @@ mod tests {
         // reach back into an earlier snapshot.
         queue.jobs[0].label = "a (renamed)".to_string();
         assert_eq!(snapshot[0].label, "a");
+    }
+}
+
+    }
+}
+;
+    }
+}
+
     }
 }

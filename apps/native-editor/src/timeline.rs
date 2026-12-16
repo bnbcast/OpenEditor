@@ -66,7 +66,10 @@
 //! beat-marker ruler ticks),
 //! [`PeerSelectionView`]/[`peer_selection_outline_rect`]/
 //! [`peer_selections_for_clip`]/[`sanitize_peer_selection_indices`]
-//! (T2850 peer-selection outlines),
+//! (T2850 peer-selection outlines) plus
+//! [`first_named_peer_selection_for_clip`]/
+//! [`peer_selection_chip_text`]/[`peer_selection_chip_rect`]
+//! (T2874 peer-selection name chips),
 //! [`clip_tooltip_text`], [`truncate_clip_label`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
@@ -257,17 +260,38 @@
 //!   each frame (see [`TimelineState::feed_peer_playheads`] /
 //!   [`TimelineState::feed_peer_playhead_snapshot`]); empty (the
 //!   default) paints nothing.
-//! - Peer selections (T2850): [`PeerSelectionView`] entries in
+//! - Peer selections (T2850 outlines, T2874 name chips):
+//!   [`PeerSelectionView`] entries in
 //!   [`TimelineState::peer_selections`] paint a
 //!   [`PEER_SELECTION_OUTLINE_STROKE_PX`] outline in the peer's
 //!   colour just *outside* each selected clip's painted rect (see
 //!   [`peer_selection_outline_rect`]), after the local selection
-//!   outline and before the trim hints — outline only v1 (no name
-//!   tag). Web `RemoteClipSelection`
-//!   (`apps/web/src/components/editor/timeline/RemotePresence.tsx`)
-//!   paints an inset `0 0 0 2px <peer colour>` ring plus a name chip
-//!   for the first holder only; here every holder paints in feed
-//!   order (later peers stroke over earlier ones on a shared clip).
+//!   outline and before the trim hints, and — for the first
+//!   *named* holder in feed order only (see
+//!   [`first_named_peer_selection_for_clip`]) — a name chip just
+//!   above the outline's top-left corner (see
+//!   [`peer_selection_chip_rect`]: flipped below the clip when
+//!   there is no headroom above, always clamped into the canvas;
+//!   text via [`peer_selection_chip_text`]). The chip is a filled
+//!   rect in the peer's colour (the web chip's
+//!   `background: <peer colour>`) inked with [`text_color_for`]
+//!   (black/white by WCAG contrast, superior to web's always-white
+//!   on light peer colours). Web `RemoteClipSelection`
+//!   (`apps/web/src/components/editor/timeline/RemotePresence.tsx:38-39`)
+//!   paints an inset `0 0 0 2px <peer colour>` ring plus a name
+//!   chip inside the clip's top-right for the first holder only
+//!   (`holders[0]`, `text-[9px]` white on the peer colour, no
+//!   truncation or width gate); here every holder outlines in
+//!   feed order (later peers stroke over earlier ones on a shared
+//!   clip) while only the first named holder chips, placed
+//!   above-left instead of inside-top-right so it never covers
+//!   the clip label painted inside the left edge. Occlusion
+//!   choice (web has no width gate — its chip sits inside the
+//!   clip): native skips the chip below
+//!   [`PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX`] (the
+//!   [`CLIP_LABEL_MIN_WIDTH_PX`] gate), where the clip's own label
+//!   also does not paint and a chip would dominate the sliver and
+//!   cover its neighbours above; the outline still paints.
 //!   The carrier is slice *indices*, not model clip ids: the mirror
 //!   [`TimelineClip`] carries no stable id (`app.rs`'s parallel
 //!   `clip_media[i].model_clip_id` does), so the caller resolves
@@ -2261,8 +2285,11 @@ pub struct TimelineState {
     /// paints a [`PEER_SELECTION_OUTLINE_STROKE_PX`] outline in the
     /// peer's colour just outside its painted rect (see
     /// [`peer_selection_outline_rect`]), in the clip paint loop
-    /// after the local selection outline — outline only v1 (no name
-    /// tag; the web `RemoteClipSelection` chip is a follow-up).
+    /// after the local selection outline, plus a name chip for
+    /// the first named holder above the outline's top-left
+    /// (T2874; see [`first_named_peer_selection_for_clip`] /
+    /// [`peer_selection_chip_rect`], skipped on clips narrower
+    /// than [`PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX`]).
     /// Empty by default (nothing painted, exactly the pre-T2850
     /// behaviour); the caller owns the list and replaces it
     /// wholesale each frame via [`Self::set_peer_selections`], which
@@ -10017,6 +10044,43 @@ pub const PEER_SELECTION_MAX_CLIPS_PER_PEER: usize = 200;
 /// [`peer_selection_outline_rect`]).
 pub const PEER_SELECTION_OUTLINE_STROKE_PX: f32 = 2.0;
 
+/// Font size (points) of a peer-selection name chip (T2874): 9.0,
+/// the web `RemoteClipSelection` chip's `text-[9px]`
+/// (`RemotePresence.tsx:39`) and the peer-playhead flag's size
+/// ([`PEER_PLAYHEAD_FLAG_FONT_SIZE`]); the paint site uses
+/// `FontId::proportional(PEER_SELECTION_CHIP_FONT_SIZE)`.
+pub const PEER_SELECTION_CHIP_FONT_SIZE: f32 = 9.0;
+
+/// Maximum characters (Unicode scalar values) painted in a
+/// peer-selection name chip (T2874): the peer-playhead flag cap
+/// ([`PEER_PLAYHEAD_FLAG_MAX_CHARS`], reused here via
+/// [`peer_selection_chip_text`]) so a long presence name stays a
+/// glanceable tag instead of covering the clips above. Web's
+/// selection chip has no cap (its playhead flag caps at
+/// `max-w-[96px]`); this is a documented native divergence.
+pub const PEER_SELECTION_CHIP_MAX_CHARS: usize = 12;
+
+/// Minimum painted clip-rect width (points) for a peer-selection
+/// name chip to paint (T2874): below it the chip is skipped (the
+/// outline still paints). Occlusion choice: web has no width
+/// gate (its chip sits inside the clip's top-right), but this
+/// chip sits *above* the clip and extends past its right edge,
+/// so on a sliver clip it would dominate the clip and cover its
+/// neighbours. The threshold reuses the clip-label gate
+/// ([`CLIP_LABEL_MIN_WIDTH_PX`], 24.0): below it the clip's own
+/// label does not paint either, so a name chip there would be
+/// the loudest element of an anonymous bar.
+pub const PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX: f32 = CLIP_LABEL_MIN_WIDTH_PX;
+
+/// Painted height of a peer-selection name chip, in points
+/// (T2874): a 9px glyph line plus padding — also web's
+/// `leading-3` (12px) chip line height.
+const PEER_SELECTION_CHIP_HEIGHT_PX: f32 = 12.0;
+
+/// Horizontal padding at each side of a peer-selection chip's
+/// text, in points (T2874): 4.0, web's `px-1` chip padding.
+const PEER_SELECTION_CHIP_PAD_PX: f32 = 4.0;
+
 /// One remote collaborator's clip selection as stored on
 /// [`TimelineState::peer_selections`] (T2850): their (sanitized)
 /// name, their resolved paint colour, and the *slice indices* of
@@ -10034,17 +10098,23 @@ pub const PEER_SELECTION_OUTLINE_STROKE_PX: f32 = 2.0;
 /// Direct field assignment likewise bypasses sanitization — the
 /// paint loop still drops indices with no enumerated clip.
 ///
-/// Painting (v1, outline only): each listed clip's painted rect
-/// gains a [`PEER_SELECTION_OUTLINE_STROKE_PX`] stroke in `color`
-/// just outside its bounds (see [`peer_selection_outline_rect`]),
-/// after the local selection outline. No name tag paints in v1
-/// (web's `RemoteClipSelection` name chip is a follow-up).
+/// Painting (T2850 outlines, T2874 name chips): each listed
+/// clip's painted rect gains a
+/// [`PEER_SELECTION_OUTLINE_STROKE_PX`] stroke in `color` just
+/// outside its bounds (see [`peer_selection_outline_rect`]),
+/// after the local selection outline; the first *named* holder
+/// in feed order additionally paints a name chip above the
+/// outline's top-left (see [`peer_selection_chip_rect`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerSelectionView {
     /// Peer display name (the collab/presence identity name; the
     /// setter sanitizes it via [`sanitize_peer_selection_name`]).
     /// Used as the colour-hash input when no explicit colour was
-    /// fed, and retained for the future name tag.
+    /// fed, and painted as the name chip for the first named
+    /// holder (T2874). An empty/whitespace-only name (only via
+    /// direct construction — the setter maps blank to
+    /// `"Unknown"`) still outlines but paints no chip and does
+    /// not block the next named holder's chip.
     pub name: String,
     /// Resolved paint colour for this peer's outlines: the explicit
     /// presence colour when the caller fed one, else the
@@ -10179,6 +10249,125 @@ pub fn peer_selection_outline_rect(clip_rect: Rect) -> Option<Rect> {
     Some(Rect::from_min_max(
         Pos2::new(clip_rect.min.x - grow, clip_rect.min.y - grow),
         Pos2::new(clip_rect.max.x + grow, clip_rect.max.y + grow),
+    ))
+}
+
+/// The first peer selection (feed order) that may paint a name
+/// chip on the clip at `clip_index` (T2874): the first view in
+/// `selections` whose [`PeerSelectionView::clip_indices`]
+/// contains `index` *and* whose name is non-empty once trimmed.
+/// Web `RemoteClipSelection` (`RemotePresence.tsx:36`) chips
+/// `holders[0]` unconditionally; the native setter
+/// ([`TimelineState::set_peer_selections`]) never admits an
+/// empty name (blank → `"Unknown"`), so the non-empty condition
+/// only bites for directly-constructed views — there an
+/// empty-named holder still outlines (see
+/// [`peer_selections_for_clip`]) but is skipped as a chip
+/// candidate and the next named holder chips instead, rather
+/// than suppressing the chip entirely. `None` when no named
+/// peer holds the clip. Pure.
+pub fn first_named_peer_selection_for_clip<'a>(
+    selections: &'a [PeerSelectionView],
+    clip_index: usize,
+) -> Option<&'a PeerSelectionView> {
+    selections
+        .iter()
+        .find(|view| {
+            view.clip_indices.contains(&clip_index) && !view.name.trim().is_empty()
+        })
+}
+
+/// Name-chip text for a peer name given `avail_width_px` px of
+/// canvas from the chip's left edge to the canvas right edge
+/// (T2874): the name trimmed, capped to
+/// [`PEER_SELECTION_CHIP_MAX_CHARS`] chars (via the peer-flag
+/// char cap [`truncate_peer_playhead_label`]), then width-
+/// truncated ([`truncate_clip_label`]) to the available width
+/// minus [`PEER_SELECTION_CHIP_PAD_PX`] at each side, at the
+/// chip font's fallback per-char width
+/// (`CLIP_LABEL_CHAR_WIDTH_FACTOR *`
+/// [`PEER_SELECTION_CHIP_FONT_SIZE`], 5.4px). Empty for a
+/// blank/whitespace-only name or when no slot fits. Pure.
+pub fn peer_selection_chip_text(name: &str, avail_width_px: f32) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let capped = truncate_peer_playhead_label(trimmed, PEER_SELECTION_CHIP_MAX_CHARS);
+    let char_px = CLIP_LABEL_CHAR_WIDTH_FACTOR * PEER_SELECTION_CHIP_FONT_SIZE;
+    truncate_clip_label(
+        &capped,
+        avail_width_px - 2.0 * PEER_SELECTION_CHIP_PAD_PX,
+        char_px,
+    )
+}
+
+/// Paint rect for a peer-selection name chip on a clip painted
+/// at `clip_rect` within `canvas` (T2874): the chip for `text`
+/// (see [`peer_selection_chip_text`]; the paint site truncates
+/// to the remaining canvas width first, mirroring
+/// [`peer_playhead_flag_text`]/[`peer_playhead_flag_rect`])
+/// sized from the estimated text width (chars × 5.4px plus
+/// [`PEER_SELECTION_CHIP_PAD_PX`] at each side) by
+/// [`PEER_SELECTION_CHIP_HEIGHT_PX`], anchored at the clip's
+/// top-left just *above* the clip ([`peer_selection_outline_rect`]
+/// sits a hair outside the clip edge; the chip's bottom touches
+/// the clip's top edge and paints after the outline, so it
+/// reads as attached to the ring). Placement, in order:
+/// 1. above the clip (`clip_rect.min.y - height`), when that
+///    top is at/inside `canvas.min.y`;
+/// 2. flipped below the clip (`clip_rect.max.y` touching its
+///    bottom edge) when there is no headroom above but the
+///    below position fits inside the canvas;
+/// 3. clamped into the canvas (the final `y` clamp, which also
+///    covers a clip rect lying wholly outside the canvas).
+/// Horizontally the chip starts at `clip_rect.min.x`, clamped
+/// so it never leaves the canvas (`x` in
+/// `canvas.min.x..=canvas.max.x - width`; the width itself is
+/// capped at the canvas width). `None` — no chip paints — for:
+/// empty/whitespace-only `text`; a non-finite or
+/// empty/inverted `clip_rect` or `canvas`; a canvas narrower
+/// than the chip padding or shorter than the chip height; or a
+/// clip narrower than [`PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX`]
+/// (the occlusion gate — the outline still paints there).
+/// Pure.
+pub fn peer_selection_chip_rect(clip_rect: Rect, canvas: Rect, text: &str) -> Option<Rect> {
+    if text.trim().is_empty()
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || !canvas.min.x.is_finite()
+        || !canvas.min.y.is_finite()
+        || !canvas.max.x.is_finite()
+        || !canvas.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+        || canvas.width() <= 2.0 * PEER_SELECTION_CHIP_PAD_PX
+        || canvas.height() < PEER_SELECTION_CHIP_HEIGHT_PX
+        || clip_rect.width() < PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX
+    {
+        return None;
+    }
+    let char_px = CLIP_LABEL_CHAR_WIDTH_FACTOR * PEER_SELECTION_CHIP_FONT_SIZE;
+    let desired_width = text.chars().count() as f32 * char_px + 2.0 * PEER_SELECTION_CHIP_PAD_PX;
+    let width = desired_width.min(canvas.width());
+    let max_x = (canvas.max.x - width).max(canvas.min.x);
+    let x = clip_rect.min.x.clamp(canvas.min.x, max_x);
+    let above_y = clip_rect.min.y - PEER_SELECTION_CHIP_HEIGHT_PX;
+    let below_y = clip_rect.max.y;
+    let preferred_y = if above_y >= canvas.min.y {
+        above_y
+    } else if below_y + PEER_SELECTION_CHIP_HEIGHT_PX <= canvas.max.y {
+        below_y
+    } else {
+        canvas.max.y - PEER_SELECTION_CHIP_HEIGHT_PX
+    };
+    let max_y = (canvas.max.y - PEER_SELECTION_CHIP_HEIGHT_PX).max(canvas.min.y);
+    let y = preferred_y.clamp(canvas.min.y, max_y);
+    Some(Rect::from_min_max(
+        Pos2::new(x, y),
+        Pos2::new(x + width, y + PEER_SELECTION_CHIP_HEIGHT_PX),
     ))
 }
 
@@ -12868,17 +13057,19 @@ pub fn timeline_ui_readonly(
                         Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
                     );
                 }
-                // Peer selections (T2850): outline only v1 — a
-                // `PEER_SELECTION_OUTLINE_STROKE_PX` stroke in each
-                // covering peer's colour just outside this clip's
-                // painted rect (see `peer_selection_outline_rect`),
-                // after the local selection outline above and before
-                // the trim hints below. `rect` is the clip's painted
+                // Peer selections (T2850 outlines, T2874 name
+                // chip): a `PEER_SELECTION_OUTLINE_STROKE_PX`
+                // stroke in each covering peer's colour just
+                // outside this clip's painted rect (see
+                // `peer_selection_outline_rect`), after the local
+                // selection outline above and before the trim
+                // hints below. `rect` is the clip's painted
                 // (drag-preview-aware, viewport-culled) rect, and
-                // `peer_selections_for_clip` only matches enumerated
-                // clips — so unknown indices paint nothing, holders
-                // stack in feed order, and an empty `peer_selections`
-                // (the default) paints exactly as before T2850.
+                // `peer_selections_for_clip` only matches
+                // enumerated clips — so unknown indices paint
+                // nothing, holders stack in feed order, and an
+                // empty `peer_selections` (the default) paints
+                // exactly as before T2850.
                 for peer_selection in peer_selections_for_clip(&state.peer_selections, index) {
                     if let Some(outline_rect) = peer_selection_outline_rect(rect) {
                         painter.rect_stroke(
@@ -12888,6 +13079,50 @@ pub fn timeline_ui_readonly(
                                 PEER_SELECTION_OUTLINE_STROKE_PX,
                                 peer_selection.color,
                             ),
+                        );
+                    }
+                }
+                // Name chip (T2874): web `RemoteClipSelection`
+                // (`RemotePresence.tsx:38-39`) chips `holders[0]`
+                // inside the clip's top-right; here the first
+                // *named* holder (feed order, see
+                // `first_named_peer_selection_for_clip`) chips
+                // above the outline's top-left instead (see
+                // `peer_selection_chip_rect` — flipped below when
+                // there is no headroom, clamped into `canvas`,
+                // skipped below
+                // `PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX` where
+                // the outline above still paints). Filled with
+                // the peer colour verbatim (web parity; identity
+                // matches the ring) and inked with
+                // `text_color_for` — black/white by contrast,
+                // cf. web's always-white text. Text is truncated
+                // to the canvas width remaining from the chip's
+                // clamped left edge (the peer-flag precedent)
+                // so the filled rect always fits its text.
+                if let Some(chip_peer) =
+                    first_named_peer_selection_for_clip(&state.peer_selections, index)
+                {
+                    let chip_x = rect.min.x.clamp(canvas.min.x, canvas.max.x);
+                    let chip_text =
+                        peer_selection_chip_text(&chip_peer.name, canvas.max.x - chip_x);
+                    if let Some(chip_rect) =
+                        peer_selection_chip_rect(rect, canvas, &chip_text)
+                    {
+                        painter.rect_filled(
+                            chip_rect,
+                            Rounding::same(2.0),
+                            chip_peer.color,
+                        );
+                        painter.text(
+                            Pos2::new(
+                                chip_rect.min.x + PEER_SELECTION_CHIP_PAD_PX,
+                                chip_rect.min.y + 1.0,
+                            ),
+                            Align2::LEFT_TOP,
+                            chip_text,
+                            FontId::proportional(PEER_SELECTION_CHIP_FONT_SIZE),
+                            text_color_for(chip_peer.color),
                         );
                     }
                 }
@@ -16205,6 +16440,309 @@ mod tests {
         assert_eq!(state.track_mixer.len(), 2);
         assert_eq!(state.peer_selections.len(), 3);
         assert_eq!(state.peer_selections[0].clip_indices, vec![0, 99]);
+    }
+
+    #[test]
+    fn peer_selection_chip_text_trims_caps_chars_then_width() {
+        // T2874: trim, then the 12-char cap (first cap-1 + `…`),
+        // then width truncation against the canvas width left
+        // from the chip edge minus 4px padding each side, at
+        // 5.4px/char. Web's selection chip has neither cap nor
+        // truncation (`RemotePresence.tsx:39`) — the native
+        // peer-playhead flag precedent is followed instead.
+        assert_eq!(PEER_SELECTION_CHIP_MAX_CHARS, 12);
+        assert_eq!(PEER_SELECTION_CHIP_FONT_SIZE, 9.0);
+        assert_eq!(
+            peer_selection_chip_text("Ada Lovelace", 500.0),
+            "Ada Lovelace",
+            "exactly at the char cap, unchanged"
+        );
+        assert_eq!(peer_selection_chip_text("  Ada  ", 500.0), "Ada");
+        assert_eq!(
+            peer_selection_chip_text("Bartholomew X", 500.0),
+            "Bartholomew…",
+            "13 chars -> 11 + …"
+        );
+        // 32px avail - 8px padding = 24px -> 4 slots of 5.4px.
+        assert_eq!(peer_selection_chip_text("Ada Lovelace", 32.0), "Ada…");
+        // 14 - 8 = 6px -> 1 slot (ellipsis only); 10 - 8 = 2px
+        // -> 0 slots (nothing fits).
+        assert_eq!(peer_selection_chip_text("Ada", 14.0), "…");
+        assert_eq!(peer_selection_chip_text("Ada", 10.0), "");
+        // Empty/blank names and unusable widths paint no chip.
+        assert_eq!(peer_selection_chip_text("", 500.0), "");
+        assert_eq!(peer_selection_chip_text("   ", 500.0), "");
+        assert_eq!(peer_selection_chip_text("Ada", f32::NAN), "");
+        assert_eq!(peer_selection_chip_text("Ada", -10.0), "");
+    }
+
+    #[test]
+    fn peer_selection_chip_rect_placement_table_and_guards() {
+        // T2874 placement table on a 500x200 canvas at the origin.
+        // "Ada" sizes to 3 * 5.4 + 2 * 4 = 24.2px wide, 12px tall.
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 200.0));
+        // Above the clip, touching its top edge at its left edge.
+        let above = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(110.0, 60.0), Pos2::new(210.0, 90.0)),
+            canvas,
+            "Ada",
+        )
+        .expect("above-clip chip");
+        approx(above.min.x, 110.0);
+        approx(above.min.y, 48.0);
+        approx(above.max.x, 134.2);
+        approx(above.max.y, 60.0);
+        approx(above.width(), 24.2);
+        approx(above.height(), PEER_SELECTION_CHIP_HEIGHT_PX);
+        // No headroom above (top would be -2): flip below,
+        // touching the clip's bottom edge.
+        let below = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(110.0, 10.0), Pos2::new(210.0, 40.0)),
+            canvas,
+            "Ada",
+        )
+        .expect("flipped-below chip");
+        approx(below.min.x, 110.0);
+        approx(below.min.y, 40.0);
+        approx(below.max.y, 52.0);
+        // Right edge: x clamps so the rect ends at canvas.max.x.
+        let right = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(490.0, 60.0), Pos2::new(590.0, 90.0)),
+            canvas,
+            "Ada",
+        )
+        .expect("right-clamped chip");
+        approx(right.min.x, 475.8);
+        approx(right.max.x, 500.0);
+        approx(right.min.y, 48.0);
+        // Left of the canvas: x clamps to canvas.min.x.
+        let left = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(-50.0, 60.0), Pos2::new(50.0, 90.0)),
+            canvas,
+            "Ada",
+        )
+        .expect("left-clamped chip");
+        approx(left.min.x, 0.0);
+        approx(left.max.x, 24.2);
+        // Neither above nor below fits a 50px-tall canvas: the
+        // last-resort clamp pins the chip to the canvas bottom.
+        let short_canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 50.0));
+        let squeezed = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(110.0, 5.0), Pos2::new(210.0, 45.0)),
+            short_canvas,
+            "Ada",
+        )
+        .expect("bottom-clamped chip");
+        approx(squeezed.min.y, 38.0);
+        approx(squeezed.max.y, 50.0);
+        // A clip wholly below the canvas still clamps inside it.
+        let offscreen = peer_selection_chip_rect(
+            Rect::from_min_max(Pos2::new(110.0, 300.0), Pos2::new(210.0, 330.0)),
+            canvas,
+            "Ada",
+        )
+        .expect("offscreen clip clamps into canvas");
+        approx(offscreen.min.y, 188.0);
+        approx(offscreen.max.y, 200.0);
+
+        // Guards: nothing paints for empty/blank text, a clip
+        // narrower than the occlusion gate (exactly at it
+        // paints), degenerate/non-finite geometry, or a canvas
+        // too small for the chip.
+        assert_eq!(PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX, CLIP_LABEL_MIN_WIDTH_PX);
+        assert_eq!(PEER_SELECTION_CHIP_MIN_CLIP_WIDTH_PX, 24.0);
+        let wide_clip = Rect::from_min_max(Pos2::new(110.0, 60.0), Pos2::new(210.0, 90.0));
+        assert_eq!(peer_selection_chip_rect(wide_clip, canvas, ""), None);
+        assert_eq!(peer_selection_chip_rect(wide_clip, canvas, "   "), None);
+        assert_eq!(
+            peer_selection_chip_rect(
+                Rect::from_min_max(Pos2::new(110.0, 60.0), Pos2::new(133.9, 90.0)),
+                canvas,
+                "Ada",
+            ),
+            None,
+            "23.9px-wide clip is below the chip gate (outline still paints)"
+        );
+        assert!(
+            peer_selection_chip_rect(
+                Rect::from_min_max(Pos2::new(110.0, 60.0), Pos2::new(134.0, 90.0)),
+                canvas,
+                "Ada",
+            )
+            .is_some(),
+            "exactly 24px wide paints"
+        );
+        assert_eq!(
+            peer_selection_chip_rect(
+                Rect::from_min_max(Pos2::new(110.0, 60.0), Pos2::new(210.0, 60.0)),
+                canvas,
+                "Ada",
+            ),
+            None,
+            "zero-height clip rect"
+        );
+        assert_eq!(
+            peer_selection_chip_rect(
+                Rect::from_min_max(Pos2::new(f32::NAN, 60.0), Pos2::new(210.0, 90.0)),
+                canvas,
+                "Ada",
+            ),
+            None
+        );
+        assert_eq!(
+            peer_selection_chip_rect(
+                wide_clip,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 10.0)),
+                "Ada",
+            ),
+            None,
+            "canvas shorter than the chip"
+        );
+        assert_eq!(
+            peer_selection_chip_rect(
+                wide_clip,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(8.0, 200.0)),
+                "Ada",
+            ),
+            None,
+            "canvas no wider than the chip padding"
+        );
+    }
+
+    #[test]
+    fn peer_selection_chip_paints_for_first_named_holder_only_in_paint_loop_simulation() {
+        // T2874: the paint loop chips the first *named* holder
+        // in feed order per clip (web chips `holders[0]`):
+        // later holders never chip, an empty-named holder still
+        // outlines but is skipped as a chip candidate, and a
+        // clip below the width gate gets no chip at all (no
+        // fallback to the next holder — its outline still
+        // paints, per the T2850 stacking rule).
+        let clips = vec![
+            clip(0, 0.0, 4.0),
+            clip(1, 4.0, 0.1),
+            clip(2, 4.1, 4.0),
+        ];
+        let mut state = TimelineState::default();
+        state.set_peer_selections([
+            ("Ada".to_string(), None, vec![0, 1, 2]),
+            ("Bob".to_string(), None, vec![0, 1, 2]),
+            ("Carol".to_string(), None, vec![2]),
+        ]);
+        // Direct construction bypasses the setter's
+        // blank -> "Unknown" sanitization: an empty-named first
+        // holder for clips 0/2.
+        state.peer_selections.insert(
+            0,
+            PeerSelectionView::new("", vec![0, 2]),
+        );
+        // Outlines are unaffected: the empty view still stacks.
+        let outline_names = |index: usize| {
+            peer_selections_for_clip(&state.peer_selections, index)
+                .iter()
+                .map(|view| view.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            outline_names(0),
+            vec!["".to_string(), "Ada".to_string(), "Bob".to_string()]
+        );
+        // Chip eligibility: first named holder per clip.
+        assert_eq!(
+            first_named_peer_selection_for_clip(&state.peer_selections, 0)
+                .map(|view| view.name.as_str()),
+            Some("Ada"),
+            "empty first holder skipped for the chip, Bob does not chip"
+        );
+        assert_eq!(
+            first_named_peer_selection_for_clip(&state.peer_selections, 1)
+                .map(|view| view.name.as_str()),
+            Some("Ada")
+        );
+        assert_eq!(
+            first_named_peer_selection_for_clip(&state.peer_selections, 99),
+            None,
+            "no holder: no chip (the paint loop never asks anyway)"
+        );
+        // Paint-loop simulation over the real slice, mirroring
+        // the T2850 outline simulation: per-clip row rect (the
+        // `clip_pixel_rect` layout) through the chip text +
+        // chip rect helpers exactly as the paint site calls them.
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 200.0));
+        let mut chips: Vec<(usize, String)> = Vec::new();
+        for (index, clip) in clips.iter().enumerate() {
+            let row_top = track_row_top_y(0.0, clip.track);
+            let rect = Rect::from_min_max(
+                Pos2::new(
+                    x_at_sec(clip.start_sec, 100.0, 10.0),
+                    row_top + 3.0,
+                ),
+                Pos2::new(
+                    x_at_sec(clip.start_sec + clip.duration_sec, 100.0, 10.0),
+                    row_top + 33.0,
+                ),
+            );
+            if let Some(view) = first_named_peer_selection_for_clip(&state.peer_selections, index)
+            {
+                let chip_x = rect.min.x.clamp(canvas.min.x, canvas.max.x);
+                let chip_text =
+                    peer_selection_chip_text(&view.name, canvas.max.x - chip_x);
+                if peer_selection_chip_rect(rect, canvas, &chip_text).is_some() {
+                    chips.push((index, chip_text));
+                }
+            }
+        }
+        assert_eq!(
+            chips,
+            vec![(0, "Ada".to_string()), (2, "Ada".to_string())],
+            "clip 1 is 10px wide (below the 24px gate): no chip, \
+             and no fallback chip from Bob"
+        );
+    }
+
+    #[test]
+    fn timeline_widget_paints_peer_selection_name_chips_without_panic() {
+        // T2874: exercise the real paint pass — an empty-named
+        // direct view ahead of the named holders, overlapping
+        // holders on clip 0 (first named chips), and a narrow
+        // clip 1 whose chip is gated off (outline only). Unknown
+        // index 99 on Ada is skipped by enumeration.
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let clips = vec![
+            clip(0, 0.0, 4.0),
+            clip(1, 4.0, 0.1),
+            clip(2, 4.1, 4.0),
+        ];
+        let mut state = TimelineState::default();
+        state.peer_selections = vec![
+            PeerSelectionView::new("", vec![0]),
+            PeerSelectionView::new("Ada Lovelace", vec![0, 1, 2, 99]),
+            PeerSelectionView::with_color(
+                "Bob",
+                Some(Color32::from_rgb(52, 211, 153)),
+                vec![0],
+            ),
+        ];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert_eq!(state.track_mixer.len(), 3);
+        assert_eq!(state.peer_selections.len(), 3);
+        assert_eq!(state.peer_selections[0].name, "");
+        assert_eq!(state.peer_selections[1].clip_indices, vec![0, 1, 2, 99]);
     }
 
     #[test]
