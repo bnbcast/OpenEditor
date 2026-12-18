@@ -10431,6 +10431,23 @@ pub struct NativeEditorApp {
     mixer_state: crate::mixer::MixerState,
     mixer_bindings: Vec<crate::mixer::TrackMixerBinding>,
     mixer_open: bool,
+    /// Previous frame's [`Self::mixer_open`] (T3105): edge-detected
+    /// at the top of `mixer_window` (reset while closed, mirroring
+    /// `inspector_open_prev`) so the master rack snapshot is seeded
+    /// and its preset list refreshed once per mixer opening, never
+    /// per frame (`refresh_presets` reads the rack-presets file).
+    mixer_open_prev: bool,
+    /// Master rack panel snapshot (T3105, T3041 audit P5): the
+    /// app-held `AudioRackPanelState` hosted in the mixer window's
+    /// master section, seeded from
+    /// `Timeline.master_audio_rack` via
+    /// `crate::audio_rack::rack_panel_state_for_master` (the
+    /// project-file carrier — not Settings) in
+    /// `rebuild_from_project` and on each mixer-opening edge, and
+    /// written back differ-gated in `mixer_window`. Master is a
+    /// single fixed target, so `multi_clip_mode` is always off
+    /// here (unlike the inspector track host).
+    master_audio_fx: crate::audio_rack::AudioRackPanelState,
     /// Held master-bus meter level (T2846): assigned DIRECTLY from
     /// the preview callback tap (`crate::audio_preview`, T2841) on a
     /// fresh playing poll, decayed (mixer tau) on stale/paused polls
@@ -12356,6 +12373,10 @@ impl NativeEditorApp {
             mixer_state: crate::mixer::MixerState::default(),
             mixer_bindings: Vec::new(),
             mixer_open: false,
+            // T3105: prev=false makes the first open mixer frame a
+            // seeding edge (see `mixer_open_prev`).
+            mixer_open_prev: false,
+            master_audio_fx: crate::audio_rack::AudioRackPanelState::default(),
             mixer_master_meter_level: 0.0,
             // T2857: no stream is built at construction, so the
             // tap rate is still 0; `new(0)` falls back to 48 kHz
@@ -15534,6 +15555,97 @@ impl NativeEditorApp {
             .set_master_meter_override(self.mixer_master_meter_level);
     }
 
+    /// T3105 (T3041 audit P5): seed the mixer-window master rack
+    /// snapshot (`master_audio_fx`) from the timeline's master
+    /// rack — the `rack_panel_state_for_master` counterpart of the
+    /// inspector track seed (T2898, `reconcile_inspector`). A
+    /// missing project or absent `Timeline.master_audio_rack`
+    /// carrier seeds the empty default; a differing write-back
+    /// creates the carrier (never the seed alone). Master is a
+    /// single fixed target, so the multi-clip gate is forced off
+    /// (the inspector host syncs it from the selection instead).
+    /// Seeding alone never dirties and deliberately does not
+    /// refresh the preset list — the mixer-opening edge in
+    /// `mixer_window` calls `refresh_presets` right after seeding,
+    /// exactly like the inspector-opening edge (T2391).
+    fn seed_master_audio_fx_from_project(&mut self) {
+        self.master_audio_fx = self
+            .project_file
+            .as_ref()
+            .and_then(|f| crate::audio_rack::rack_panel_state_for_master(f))
+            .unwrap_or_default();
+        self.master_audio_fx.set_multi_clip_mode(false);
+    }
+
+    /// T3105: differ-gated write-back of the master rack snapshot
+    /// into `Timeline.master_audio_rack` (the project-file
+    /// carrier), mirroring the inspector track write-back (T2907):
+    /// diffed via `inspector::audio_fx_differ_from_rack` (which
+    /// canonicalizes through `apply_to_model`, so panel-only
+    /// edits — add-menu, preset names/draft/status — never write
+    /// or dirty) and, on a diff, written with
+    /// `AudioRackPanelState::apply_to_model` (preserving the
+    /// rack/slot `extra` and per-slot automation), creating the
+    /// carrier when absent. On a write it marks the project
+    /// dirty itself (the project save flow — the carrier lives
+    /// in the project file, not Settings; the chain-preset file
+    /// stays panel-only) and returns `true`. No typed project:
+    /// `false`, nothing written.
+    fn write_back_master_audio_fx_if_changed(&mut self) -> bool {
+        // Snapshot the base rack first (borrow ends with the
+        // statement), so the differ/apply below borrow only the
+        // owned base + the panel snapshot — the inspector
+        // precedent's shape — and the write block-scopes the
+        // project borrow so it ends before `mark_dirty`
+        // (whole-`self`) below.
+        let Some(base) = self.project_file.as_ref().map(|f| {
+            f.project
+                .timeline
+                .master_audio_rack
+                .clone()
+                .unwrap_or_else(|| model::AudioRack {
+                    effects: Vec::new(),
+                    volume: None,
+                    pan: None,
+                    extra: BTreeMap::new(),
+                })
+        }) else {
+            return false;
+        };
+        if !inspector::audio_fx_differ_from_rack(&self.master_audio_fx, &base) {
+            return false;
+        }
+        let applied = self.master_audio_fx.apply_to_model(&base);
+        {
+            let Some(f) = self.project_file.as_mut() else {
+                return false;
+            };
+            *f.project
+                .timeline
+                .master_audio_rack
+                .get_or_insert_with(|| model::AudioRack {
+                    effects: Vec::new(),
+                    volume: None,
+                    pan: None,
+                    extra: BTreeMap::new(),
+                }) = applied;
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// T3105: the mixer window's master-rack section body — a
+    /// straight pass-through to `render_audio_rack_panel` (no
+    /// heading here; the window's collapsing header supplies it).
+    /// Factored out of `mixer_window` so the hosted render is
+    /// smoke-testable headless, like the inspector section.
+    fn render_master_rack_section(
+        ui: &mut egui::Ui,
+        state: &mut crate::audio_rack::AudioRackPanelState,
+    ) {
+        crate::audio_rack::render_audio_rack_panel(ui, state);
+    }
+
     /// Mixer panel (T727/T757): toggled window (View menu) hosting
     /// `render_mixer_panel`. Rows were rebuilt from the typed tracks
     /// in `rebuild_from_project`
@@ -15548,9 +15660,29 @@ impl NativeEditorApp {
     /// `rebuild_from_project` (`sync_master_from_timeline`) and
     /// written back in this gated block
     /// (`apply_master_to_timeline`).
+    ///
+    /// T3105 (T3041 audit P5): under the master section the window
+    /// also hosts the master rack panel (`master_audio_fx`,
+    /// seeded on the opening edge + in `rebuild_from_project`)
+    /// in a collapsing "Master rack" section, written back
+    /// differ-gated into `Timeline.master_audio_rack` (see
+    /// `write_back_master_audio_fx_if_changed`) — the master
+    /// counterpart of the inspector track host, with the
+    /// multi-clip gate always off (single fixed target).
     fn mixer_window(&mut self, ctx: &egui::Context) {
         if !self.mixer_open {
+            self.mixer_open_prev = false;
             return;
+        }
+        // T3105: rising-edge seed + preset refresh (once per
+        // opening, never per frame — the inspector T2391 pattern).
+        // Runs before the snapshots below so the refresh itself is
+        // never diffed as a user edit.
+        let just_opened = !self.mixer_open_prev;
+        self.mixer_open_prev = true;
+        if just_opened {
+            self.seed_master_audio_fx_from_project();
+            self.master_audio_fx.refresh_presets();
         }
         // T2284: tick the meters (and sync the stored playhead)
         // BEFORE the snapshot below, so meter motion never reads as
@@ -15559,6 +15691,10 @@ impl NativeEditorApp {
         let dt_sec = ctx.input(|i| i.predicted_dt);
         self.poll_mixer_meters(dt_sec);
         let before = self.mixer_state.clone();
+        // T3105: pre-render master snapshot, used after the window
+        // to tell a panel-owned volume/pan change (a preset load
+        // writes both) from a stale seeded one (see below).
+        let master_before = self.master_audio_fx.clone();
         // T2857: the snapshot was refreshed by the poll above;
         // the panel-local reset latch is consumed right after the
         // window (latched into `loudness_reset_pending`, applied
@@ -15576,15 +15712,26 @@ impl NativeEditorApp {
                     loudness_snapshot,
                     &mut loudness_reset_requested,
                 );
+                // T3105: master rack section directly under the
+                // mixer panel's master section (gain/limiter/
+                // meter/loudness lines in `render_mixer_panel`).
+                ui.separator();
+                let _ = egui::CollapsingHeader::new("Master rack").show(ui, |ui| {
+                    Self::render_master_rack_section(ui, &mut self.master_audio_fx);
+                });
             });
         self.mixer_open = open;
         if loudness_reset_requested {
             self.loudness_reset_pending = true;
         }
+        let mut mixer_changed = false;
         if self.mixer_state != before {
             // T1248 §0.2 / T1250 §5: write back FIRST, `mark_dirty`
             // SECOND — the autosave snapshot inside `mark_dirty` must
-            // already contain this edit.
+            // already contain this edit. (The dirty marking itself
+            // now happens once, after the master-panel write-back
+            // below, for the same reason; that write-back marks
+            // dirty on its own when it is the only change.)
             let state = self.mixer_state.clone();
             let bindings = self.mixer_bindings.clone();
             {
@@ -15597,6 +15744,52 @@ impl NativeEditorApp {
                     state.apply_master_to_timeline(&mut f.project.timeline);
                 }
             }
+            mixer_changed = true;
+        }
+        // T3105: master rack panel write-back. The panel's
+        // volume/pan are read-only labels (a preset load is the
+        // only in-panel writer), while the master fader above
+        // writes the same `master_audio_rack.volume` — so when
+        // the panel itself did not change volume/pan this frame,
+        // re-sync them from the model (post-fader-write) before
+        // diffing, or a stale seeded volume would clobber a fader
+        // move on the next effects edit. A panel-owned change
+        // (preset load) is preserved, applied, and mirrored back
+        // into the fader — the T2929 track-rack sync precedent.
+        let master_volume_edited = self.master_audio_fx.rack.volume
+            != master_before.rack.volume
+            || self.master_audio_fx.rack.pan != master_before.rack.pan;
+        if !master_volume_edited {
+            // Read the model's volume/pan into owned copies first
+            // (borrow ends with the statement), then assign them
+            // into the snapshot — no project borrow spans the
+            // snapshot mutation.
+            let model_volume_pan = self.project_file.as_ref().map(|f| {
+                let master_rack = f.project.timeline.master_audio_rack.as_ref();
+                (
+                    master_rack.and_then(|rack| rack.volume),
+                    master_rack.and_then(|rack| rack.pan),
+                )
+            });
+            if let Some((volume, pan)) = model_volume_pan {
+                self.master_audio_fx.rack.volume = volume;
+                self.master_audio_fx.rack.pan = pan;
+            }
+        }
+        let master_panel_applied = self.write_back_master_audio_fx_if_changed();
+        if master_panel_applied {
+            // Owned timeline copy (edit frames only), so the
+            // fader mirror borrows no project field while
+            // mutating `mixer_state`.
+            let timeline = self
+                .project_file
+                .as_ref()
+                .map(|f| f.project.timeline.clone());
+            if let Some(timeline) = timeline {
+                self.mixer_state.sync_master_from_timeline(&timeline);
+            }
+        }
+        if mixer_changed && !master_panel_applied {
             self.mark_dirty();
         }
     }
@@ -28681,6 +28874,19 @@ impl NativeEditorApp {
                 duration = f.project.timeline.duration;
             }
         }
+        // T3105: seed the mixer-window master rack snapshot
+        // alongside the mixer master gain sync inside the project
+        // borrow above (outside it are `&mut self` calls — E0502);
+        // the mixer-opening edge in `mixer_window` reseeds and
+        // refreshes presets per opening. Seeding never dirties.
+        // Resetting `mixer_open_prev` makes the next open mixer
+        // frame a seeding edge too, so a rebuild that lands while
+        // the mixer is already open still refreshes the preset
+        // list the reseed just cleared (the inspector's
+        // reseed-refresh precedent, T2391) instead of stranding
+        // an empty Presets section until the window is reopened.
+        self.seed_master_audio_fx_from_project();
+        self.mixer_open_prev = false;
         // T2625: seed the markers undo mirror with the seeded panel
         // vec, so a clip-only undo leaves the mirror equal to the
         // panel (the `restore_markers_from_undo_mirror` no-op
@@ -44862,6 +45068,206 @@ mod tests {
         let mut bare = NativeEditorApp::blank(settings::Settings::default());
         bare.sync_inspector_audio_rack_multi_clip_mode();
         assert!(bare.inspector_props.is_none());
+    }
+
+    // --- T3105 master rack panel host (mixer window, P5) ------------------
+    //
+    // Harness mirrors the T2907 inspector audio-FX tests above: the
+    // same fixture rack, seeded through the host seed fn and
+    // written back through the host write-back fn (the egui frame
+    // in `mixer_window` is a thin glue layer over the two).
+
+    /// App whose timeline carries the T2907 fixture rack as its
+    /// MASTER rack (track clip present but rack-less), rebuilt so
+    /// the rebuild seed (`seed_master_audio_fx_from_project`) ran.
+    fn app_with_master_audio_rack() -> NativeEditorApp {
+        let mut app = app_with_inspector_audio_rack_clip(false);
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .master_audio_rack = Some(inspector_audio_fx_fixture_rack());
+        app.rebuild_from_project();
+        app
+    }
+
+    /// The model master rack of a T3105 fixture app.
+    fn master_audio_fx_model_rack(app: &NativeEditorApp) -> Option<model::AudioRack> {
+        app.project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .master_audio_rack
+            .clone()
+    }
+
+    #[test]
+    fn master_audio_fx_seed_assigns_master_rack_single_target() {
+        // T3105: rebuild seeds `master_audio_fx` from
+        // `Timeline.master_audio_rack` (not any track rack) with
+        // the multi-clip gate off, without dirtying.
+        let app = app_with_master_audio_rack();
+        assert_eq!(
+            app.master_audio_fx,
+            crate::audio_rack::rack_panel_state_for_master(
+                app.project_file.as_ref().expect("typed project"),
+            )
+            .expect("master rack panel state"),
+            "seeded master_audio_fx is the master rack panel state"
+        );
+        assert_eq!(app.master_audio_fx.rack.effects.len(), 2);
+        assert_eq!(app.master_audio_fx.rack.effects[0].id, "fx-eq");
+        assert!(app.master_audio_fx.rack.effects[0].enabled);
+        assert!(
+            !app.master_audio_fx.rack.effects[1].enabled,
+            "model bypassed seeds as disabled, never inverted"
+        );
+        assert_eq!(app.master_audio_fx.rack.volume, Some(1.25));
+        assert_eq!(app.master_audio_fx.rack.pan, Some(-0.5));
+        assert!(
+            !app.master_audio_fx.is_multi_clip_mode(),
+            "master is a single target: multi-clip gate stays off"
+        );
+        assert!(!app.dirty, "seeding alone must not dirty");
+        // The rebuild seed rearms the mixer-opening edge (see
+        // `rebuild_from_project`): even if the mixer was already
+        // open, its next frame reseeds + refreshes presets.
+        assert!(
+            !app.mixer_open_prev,
+            "rebuild must rearm the mixer-opening edge"
+        );
+
+        // A stale gate flag on the snapshot is cleared by reseeding.
+        let mut app = app;
+        app.master_audio_fx.set_multi_clip_mode(true);
+        app.seed_master_audio_fx_from_project();
+        assert!(
+            !app.master_audio_fx.is_multi_clip_mode(),
+            "host seed forces the single-target gate off"
+        );
+    }
+
+    #[test]
+    fn master_audio_fx_write_back_applies_preserves_and_dirties() {
+        // T3105: a snapshot edit (toggle slot 0 + volume) persists
+        // to the master rack via `apply_to_model` — toggle and
+        // volume land, slot automation/`extra` and the rack-level
+        // `extra` survive — dirties, and a second pump is
+        // differ-clean.
+        let mut app = app_with_master_audio_rack();
+        let before = master_audio_fx_model_rack(&app).expect("fixture master rack");
+        assert!(app.master_audio_fx.toggle_effect_enabled(0));
+        app.master_audio_fx.rack.volume = Some(2.0);
+        assert!(
+            app.write_back_master_audio_fx_if_changed(),
+            "master snapshot edit must apply"
+        );
+        assert!(app.dirty, "master write-back must dirty (project save flow)");
+        let after = master_audio_fx_model_rack(&app).expect("written master rack");
+        assert!(after.effects[0].bypassed, "toggle landed as bypassed");
+        assert_eq!(after.effects[0].automation, before.effects[0].automation);
+        assert_eq!(after.effects[0].extra, before.effects[0].extra);
+        assert_eq!(after.effects[1], before.effects[1], "untouched slot intact");
+        assert_eq!(after.extra, before.extra, "rack-level extra preserved");
+        assert_eq!(after.volume, Some(2.0), "panel volume landed");
+        assert_eq!(after.pan, before.pan, "seeded pan carried over");
+        // The fader mirror `mixer_window` runs after an applied
+        // write-back (T2929 precedent): the master gain now reads
+        // the written volume (2.0 linear = +6.02 dB).
+        let timeline = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .clone();
+        app.mixer_state.sync_master_from_timeline(&timeline);
+        assert!(
+            (app.mixer_state.master_gain_db - 6.0206).abs() < 0.01,
+            "master fader mirrors written volume: {}",
+            app.mixer_state.master_gain_db
+        );
+        app.dirty = false;
+        assert!(
+            !app.write_back_master_audio_fx_if_changed(),
+            "in-sync snapshot must not re-apply"
+        );
+        assert!(!app.dirty, "differ-clean re-apply must not dirty");
+    }
+
+    #[test]
+    fn master_audio_fx_differ_clean_and_absent_carrier() {
+        // T3105: an untouched seeded snapshot never writes,
+        // dirties, or fabricates a carrier; a differing snapshot
+        // on an absent carrier creates `master_audio_rack` (the
+        // T2907 track precedent).
+        let mut app = app_with_master_audio_rack();
+        let before = master_audio_fx_model_rack(&app).expect("fixture master rack");
+        assert!(
+            !app.write_back_master_audio_fx_if_changed(),
+            "unchanged snapshot must not apply"
+        );
+        assert!(!app.dirty);
+        assert_eq!(
+            master_audio_fx_model_rack(&app),
+            Some(before),
+            "stored master rack untouched"
+        );
+
+        let mut app = app_with_inspector_audio_rack_clip(false);
+        assert!(
+            master_audio_fx_model_rack(&app).is_none(),
+            "fixture timeline starts without a master rack"
+        );
+        assert!(app.master_audio_fx.rack.effects.is_empty(), "absent carrier seeds empty");
+        assert!(
+            !app.write_back_master_audio_fx_if_changed(),
+            "empty snapshot on absent carrier must not apply"
+        );
+        assert!(!app.dirty);
+        assert!(
+            master_audio_fx_model_rack(&app).is_none(),
+            "clean apply must not fabricate a master rack"
+        );
+        app.master_audio_fx.rack.volume = Some(2.0);
+        assert!(app.write_back_master_audio_fx_if_changed(), "carrier create must apply");
+        assert!(app.dirty);
+        let rack = master_audio_fx_model_rack(&app).expect("master rack created");
+        assert_eq!(rack.volume, Some(2.0));
+        assert_eq!(rack.pan, None);
+        assert!(rack.effects.is_empty());
+        app.dirty = false;
+        assert!(!app.write_back_master_audio_fx_if_changed(), "now differ-clean");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn master_rack_section_render_smoke_no_mutation() {
+        // T3105: headless render smoke over the hosted master
+        // section body with a master-seeded snapshot: no panic,
+        // no mutation on a no-click render, gate off, and the
+        // stored master rack untouched (no project dirty).
+        let mut app = app_with_master_audio_rack();
+        let before_state = app.master_audio_fx.clone();
+        let before_rack = master_audio_fx_model_rack(&app);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                NativeEditorApp::render_master_rack_section(
+                    ui,
+                    &mut app.master_audio_fx,
+                );
+            });
+        });
+        assert_eq!(
+            app.master_audio_fx, before_state,
+            "no-click master section render must not mutate state"
+        );
+        assert!(!app.master_audio_fx.is_multi_clip_mode());
+        assert_eq!(master_audio_fx_model_rack(&app), before_rack);
+        assert!(!app.dirty);
     }
 
     /// Styled cue fixture for the T3035 inspector subtitle tests:

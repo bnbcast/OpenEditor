@@ -110,8 +110,9 @@
 //! ```
 //!
 //! The panel itself renders no heading: the host supplies one (the
-//! inspector's "Audio effects" section is the only compiled caller),
-//! so a hosted view shows a single heading, not two.
+//! inspector's "Audio effects" section and the mixer window's
+//! master-rack section are the compiled callers), so a hosted view
+//! shows a single heading, not two.
 //!
 //! Chain presets: the panel's Presets section saves/loads/deletes
 //! named racks via [`save_rack_preset`] / [`load_rack_preset`] /
@@ -161,6 +162,16 @@
 //! [`AudioRackPanelState::multi_clip_mode`], and while set the
 //! chain Presets section is replaced by
 //! [`MULTI_CLIP_PRESETS_REASON`] instead of inert controls.
+//!
+//! Master host (T3105, T3041 audit P5): the mixer window's master
+//! section hosts this panel seeded by
+//! [`rack_panel_state_for_master`] from
+//! `Timeline.master_audio_rack` — the project-file carrier (not
+//! Settings), so edits dirty through the ordinary project save.
+//! Master is a single fixed target, never a multi-selection: the
+//! host keeps `multi_clip_mode` off, so chain presets load/save
+//! onto the master rack exactly as on a track rack (the preset
+//! file itself is unchanged and stays global per-user).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -3674,9 +3685,10 @@ pub fn render_rack_param_control(
 /// module docs).
 ///
 /// No heading is rendered here: the host supplies one (the
-/// inspector's "Audio effects" collapsing section is the only
-/// compiled caller; a standalone host adds its own `ui.heading`
-/// before calling, per the module docs). Volume/pan below are
+/// inspector's "Audio effects" collapsing section and the mixer
+/// window's master-rack collapsing section are the compiled
+/// callers; a standalone host adds its own `ui.heading` before
+/// calling, per the module docs). Volume/pan below are
 /// read-only labels of the rack's stored `volume`/`pan`, distinct
 /// from the inspector Audio section's editable clip volume/pan.
 pub fn render_audio_rack_panel(ui: &mut Ui, state: &mut AudioRackPanelState) {
@@ -6945,5 +6957,77 @@ mod tests {
         assert!(rack_view_for_track(&with_track_rack, "track-1").is_some());
         assert_eq!(rack_view_for_master(&with_track_rack), None);
         assert_eq!(rack_panel_state_for_master(&with_track_rack), None);
+    }
+
+    #[test]
+    fn master_panel_state_round_trips_seed_write_back_single_target() {
+        // T3105 (T3041 audit P5): the mixer-window master host
+        // seeds via `rack_panel_state_for_master` and writes back
+        // via `apply_to_model` — the same snapshot/differ pair the
+        // inspector track host uses. Master is a single fixed
+        // target: the seeded state carries the multi-clip gate
+        // OFF, so the chain Presets section stays live.
+        let mut rack = model_rack();
+        rack.effects[0].automation = Some(BTreeMap::from([(
+            "gainDb".to_string(),
+            vec![automation_point(1.5, 6.0)],
+        )]));
+        rack.effects[0].extra =
+            BTreeMap::from([("note".to_string(), serde_json::json!("keep me"))]);
+        let project = project_with_master_rack(Some(rack.clone()));
+
+        let mut state = rack_panel_state_for_master(&project).expect("master rack");
+        assert!(
+            !state.is_multi_clip_mode(),
+            "master seed is single-target: multi-clip gate stays off"
+        );
+        // Untouched seed is differ-clean through apply_to_model
+        // (the canonicalization the app differ compares with).
+        assert_eq!(state.apply_to_model(&rack), rack);
+
+        // Edit (toggle slot 0) writes back preserving slot
+        // automation/extra and the rack-level extra.
+        assert!(state.toggle_effect_enabled(0));
+        let applied = state.apply_to_model(&rack);
+        assert!(applied.effects[0].bypassed, "toggle landed as bypassed");
+        assert_eq!(applied.effects[0].automation, rack.effects[0].automation);
+        assert_eq!(applied.effects[0].extra, rack.effects[0].extra);
+        assert_eq!(applied.effects[1], rack.effects[1], "untouched slot intact");
+        assert_eq!(applied.extra, rack.extra, "rack-level extra preserved");
+        assert_eq!(applied.volume, rack.volume);
+        assert_eq!(applied.pan, rack.pan);
+
+        // Absent carrier seeds the empty default (the host creates
+        // the rack on a differing write-back, never on seed alone):
+        // applying the untouched empty seed onto an empty base is
+        // the empty rack, gate still off.
+        let empty_state =
+            rack_panel_state_for_master(&project_with_master_rack(None))
+                .unwrap_or_default();
+        assert!(!empty_state.is_multi_clip_mode());
+        assert!(empty_state.rack.is_empty());
+    }
+
+    #[test]
+    fn master_panel_render_smoke_seeded_state_no_mutation_gate_off() {
+        // T3105: headless render smoke over a master-seeded panel
+        // state (the state the mixer window's master section
+        // hosts): no panic, gate off (Presets section live), and a
+        // no-click render mutates nothing.
+        let project = project_with_master_rack(Some(model_rack()));
+        let mut state = rack_panel_state_for_master(&project).expect("master rack");
+        state.preset_names = vec!["My Rack".to_string()];
+        let before = state.clone();
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_audio_rack_panel(ui, &mut state);
+                });
+            });
+        }
+        assert_eq!(state, before, "no-click master render must not mutate state");
+        assert!(!state.is_multi_clip_mode());
     }
 }
