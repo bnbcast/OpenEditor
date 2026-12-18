@@ -9982,6 +9982,12 @@ pub struct NativeEditorApp {
     /// onboarding flow is observed complete, so the tour starts at
     /// most once per app session however it ends (finish/dismiss).
     pub coach_started: bool,
+    /// Pending manual replay request (T3111, tour audit S3/D2=A):
+    /// set by Help > Editor tour, consumed by `coach_overlay_ui` on
+    /// the Editor screen (a request made on Welcome waits for the
+    /// editor instead of being dropped). Replay covers the full
+    /// Welcome roster regardless of seen state.
+    pending_coach_replay: bool,
     pub i18n: i18n::I18n,
     /// Timeline index of the selected clip (`timeline.selected` mirrors it).
     pub selected_clip: Option<usize>,
@@ -12272,6 +12278,7 @@ impl NativeEditorApp {
             active_coach: None,
             coach_marks: Vec::new(),
             coach_started: false,
+            pending_coach_replay: false,
             i18n,
             selected_clip: None,
             inspector_props: None,
@@ -13767,6 +13774,13 @@ impl NativeEditorApp {
                     self.render_window_toggles(ui);
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
+                    // T3111 (tour audit S3/D2=A): replay the coach
+                    // tour on demand — the web Help menu's "Editor
+                    // tour" entry, covering the full Welcome roster
+                    // regardless of what was already seen.
+                    if ui.button(self.i18n.t("Editor tour", &[])).clicked() {
+                        self.pending_coach_replay = true;
+                    }
                     if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
                         self.shortcuts_help_state.open = true;
                     }
@@ -27948,6 +27962,22 @@ impl NativeEditorApp {
     ) -> Option<(egui::Rect, egui::Rect)> {
         if !coach_visible_on_screen(self.screen) {
             return None;
+        }
+        // T3111 (tour audit S3/D2=A): a manual replay (Help >
+        // Editor tour) starts the full Welcome roster even when
+        // every mark is already seen; it never auto-starts the
+        // tour (the request comes only from the menu). The latch is
+        // set so the automatic first-run trigger cannot also fire.
+        if self.pending_coach_replay {
+            self.pending_coach_replay = false;
+            self.coach_started = true;
+            self.coach_marks = crate::onboarding::coach_marks_for_step(
+                crate::onboarding::OnboardingStep::Welcome,
+            )
+            .iter()
+            .map(|mark| mark.id)
+            .collect();
+            self.active_coach = Some(0);
         }
         if !self.coach_started && self.settings.onboarding_state.is_complete() {
             self.coach_started = true;
@@ -75873,6 +75903,73 @@ mod tests {
             "marks beyond the dismissal must not be recorded"
         );
         let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[test]
+    fn editor_tour_replay_starts_on_editor_and_ignores_seen_marks() {
+        // T3111 (tour audit S3/D2=A): Help > Editor tour sets
+        // `pending_coach_replay`; on the Editor screen the coach
+        // overlay starts the full Welcome roster (9 marks) even
+        // when every mark is already seen, and the request waits
+        // (not dropped) if made while still on Welcome.
+        fn run_frame(
+            app: &mut NativeEditorApp,
+            ctx: &egui::Context,
+            time: f64,
+        ) -> Option<(egui::Rect, egui::Rect)> {
+            let mut rects = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    rects = app.coach_overlay_ui(ctx);
+                },
+            );
+            rects
+        }
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        for mark in crate::onboarding::COACH_MARKS {
+            settings.onboarding_state.mark_seen(mark.id);
+        }
+        let mut app = NativeEditorApp::blank(settings);
+        app.screen = crate::welcome::AppScreen::Editor;
+        let ctx = egui::Context::default();
+        // Idle first frame: the one-shot latch fires, all marks
+        // already seen → no automatic tour and no card.
+        assert!(run_frame(&mut app, &ctx, 0.05).is_none());
+        assert_eq!(app.active_coach, None);
+        assert!(app.coach_started);
+        // Replay request from the menu: full Welcome roster.
+        app.pending_coach_replay = true;
+        let rects = run_frame(&mut app, &ctx, 0.10).expect("replay card");
+        assert!(rects.0.width() > 0.0 && rects.1.width() > 0.0);
+        assert_eq!(app.active_coach, Some(0));
+        let welcome = crate::onboarding::coach_marks_for_step(
+            crate::onboarding::OnboardingStep::Welcome,
+        );
+        assert_eq!(app.coach_marks.len(), welcome.len());
+        assert_eq!(app.coach_marks[0], welcome[0].id);
+        assert!(!app.pending_coach_replay, "request consumed on Editor");
+        // A request made while on Welcome waits for the Editor
+        // screen instead of being consumed (screen gate unchanged).
+        app.screen = crate::welcome::AppScreen::Welcome;
+        app.active_coach = None;
+        app.coach_marks.clear();
+        app.pending_coach_replay = true;
+        assert!(run_frame(&mut app, &ctx, 0.15).is_none());
+        assert!(app.pending_coach_replay, "request survives Welcome gate");
+        app.screen = crate::welcome::AppScreen::Editor;
+        let rects = run_frame(&mut app, &ctx, 0.20).expect("replay after entering Editor");
+        assert!(rects.0.width() > 0.0);
+        assert_eq!(app.active_coach, Some(0));
+        assert!(!app.pending_coach_replay);
     }
 
     #[test]

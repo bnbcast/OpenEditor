@@ -300,16 +300,15 @@
 //! number of rows in any [`ShortcutEntryType`] slice (so
 //! `shortcut_count_for(SHORTCUTS) == shortcut_count()`).
 //!
-//! Guided tour (Migration 3.12.5, partial): [`HELP_TOUR_STEPS`] and
-//! [`HelpTourState`] are the pure tour catalog/state (navigation
-//! clamps at both ends; [`HelpTourState::finish`] records the current
-//! step in `seen`). Each step's `anchor` is the real native UI label
-//! a future overlay will highlight — overlay positioning in `app` is
-//! a follow-up, not done here. The stateful window carries the tour
-//! in [`ShortcutsHelpState::tour`] and renders it below the shortcuts
-//! list via [`render_help_tour`]; the `&mut bool` shims pass a
-//! throwaway tour state (same limitation as their missing search
-//! query), so a tour started from a shim does not persist.
+//! Guided tour (Migration 3.12.5, T3111): the duplicate in-panel
+//! Help tour is retired in favor of the coach tour
+//! (`app.rs:coach_overlay_ui`), which is persisted and replayable
+//! via Help > Editor tour. [`HELP_TOUR_STEPS`] and
+//! [`HelpTourState`] remain as the pure catalog/state reference
+//! (navigation clamps at both ends; [`HelpTourState::finish`]
+//! records the current step in `seen`); [`render_help_tour`] is no
+//! longer mounted in the shortcuts window, so a tour started there
+//! cannot diverge from the coach tour.
 
 use egui::{Context, RichText, TextEdit, Ui, Window};
 
@@ -1102,7 +1101,7 @@ fn render_shortcuts_help_inner(
     ctx: &Context,
     open: &mut bool,
     mut query: Option<&mut String>,
-    tour: &mut HelpTourState,
+    _tour: &mut HelpTourState,
     t: &dyn Fn(&str) -> String,
 ) {
     if !*open {
@@ -1160,12 +1159,10 @@ fn render_shortcuts_help_inner(
                 });
 
             ui.separator();
-            // Guided tour (Migration 3.12.5, partial): below the
-            // shortcuts list. While `tour.current` is `Some` this
-            // renders the current step (title/body, "Step n of m"
-            // progress, Back/Next/Finish/Skip buttons); otherwise
-            // the "Take a tour" button that starts the tour.
-            render_help_tour(ui, &mut *tour);
+            // T3111 (tour audit D2=A): the duplicate in-panel Help
+            // tour is retired — Help > Editor tour replays the
+            // persisted coach tour instead (`app.rs:coach_overlay_ui`).
+            // The pure `HelpTourState` catalog stays as data only.
             ui.add_space(4.0);
             // Modifier-exact and gating rules (T754): timeline keys need
             // the canvas hovered/focused (and a selection for
