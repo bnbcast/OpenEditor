@@ -9954,6 +9954,12 @@ pub struct NativeEditorApp {
     /// left dock.
     pool_open: bool,
     pub settings: settings::Settings,
+    /// Explicit destination for Settings saves made by app actions
+    /// (T3110, tour audit S1): `None` in production so saves go
+    /// through [`settings::Settings::save`] (the default
+    /// `settings_path()`); tests set a temp path for deterministic
+    /// disk round-trips without touching the user's config file.
+    settings_save_override: Option<PathBuf>,
     /// Frozen at [`Self::blank`] from
     /// `settings.onboarding_state.should_show_on_startup()` (T1120
     /// §3.1): consulted only in the Welcome arm, never re-evaluated
@@ -9961,11 +9967,17 @@ pub struct NativeEditorApp {
     /// so the normal welcome panel shows same-session.
     show_onboarding: bool,
     /// Active coach-mark tour index (T1968 mount of T1746): index
-    /// into the per-frame `unseen_coach_marks(..., Welcome)`
-    /// snapshot rendered by `coach_overlay_ui`; `None` when no tour
-    /// is showing. The single source of tour position (no separate
-    /// index/dismissed mirrors to keep in sync).
+    /// into [`Self::coach_marks`], the fixed snapshot captured when
+    /// the tour starts and rendered by `coach_overlay_ui`; `None`
+    /// when no tour is showing. The single source of tour position
+    /// (no separate index/dismissed mirrors to keep in sync).
     pub active_coach: Option<usize>,
+    /// Snapshot of the coach-mark ids being toured (T3110, tour
+    /// audit S2), captured once when the tour starts instead of
+    /// recomputing `unseen_coach_marks` per frame — recording a
+    /// traversed mark seen on `Next` must not shrink the list under
+    /// the active index. Empty while no tour is running.
+    coach_marks: Vec<&'static str>,
     /// One-shot tour trigger latch (T1968): set the first frame the
     /// onboarding flow is observed complete, so the tour starts at
     /// most once per app session however it ends (finish/dismiss).
@@ -12255,8 +12267,10 @@ impl NativeEditorApp {
             // always-on behaviour); the rail toggles them.
             pool_open: true,
             settings,
+            settings_save_override: None,
             show_onboarding,
             active_coach: None,
+            coach_marks: Vec::new(),
             coach_started: false,
             i18n,
             selected_clip: None,
@@ -27937,30 +27951,36 @@ impl NativeEditorApp {
         }
         if !self.coach_started && self.settings.onboarding_state.is_complete() {
             self.coach_started = true;
-            if self.active_coach.is_none()
-                && crate::onboarding::next_unseen_coach_mark(
+            if self.active_coach.is_none() {
+                // T3110 (tour audit S2): capture the toured marks
+                // once at start — seen marks grow as the tour is
+                // traversed, and the index must stay over a fixed
+                // snapshot. No unseen marks → the tour stays idle.
+                let unseen = crate::onboarding::unseen_coach_marks(
                     &self.settings.onboarding_state,
                     crate::onboarding::OnboardingStep::Welcome,
-                )
-                .is_some()
-            {
-                self.active_coach = Some(0);
+                );
+                if !unseen.is_empty() {
+                    self.coach_marks = unseen.iter().map(|mark| mark.id).collect();
+                    self.active_coach = Some(0);
+                }
             }
         }
         let Some(active) = self.active_coach else {
             return None;
         };
-        let marks = crate::onboarding::unseen_coach_marks(
-            &self.settings.onboarding_state,
-            crate::onboarding::OnboardingStep::Welcome,
-        );
-        if active >= marks.len() {
+        let total = self.coach_marks.len();
+        let mark_id = match self.coach_marks.get(active) {
+            Some(id) => *id,
+            None => {
+                self.active_coach = None;
+                return None;
+            }
+        };
+        let Some(mark) = crate::onboarding::coach_mark_by_id(mark_id) else {
             self.active_coach = None;
             return None;
-        }
-        let mark = marks[active];
-        let mark_id = mark.id;
-        let total = marks.len();
+        };
         // T2200: render the card app-side in an explicit Area
         // (same content/progress/primary-button semantics as
         // `crate::onboarding::render_coach_mark_overlay`).
@@ -28017,14 +28037,47 @@ impl NativeEditorApp {
                     });
                 });
             });
-        if matches!(
-            action,
+        // T3110 (tour audit S1+S2, D1): record progress as marks
+        // are traversed — Next records the mark left behind,
+        // Finish/Dismiss record every mark up to and including the
+        // current one — and persist through Settings::save on any
+        // recording action. The snapshot keeps the index stable;
+        // Finish/Dismiss clears it for the next (replay) tour.
+        let recorded = match action {
+            crate::onboarding::CoachOverlayAction::Next => {
+                self.settings.onboarding_state.mark_seen(mark_id);
+                true
+            }
             crate::onboarding::CoachOverlayAction::Finish
-                | crate::onboarding::CoachOverlayAction::Dismiss
-        ) {
-            self.settings.onboarding_state.mark_seen(mark_id);
+            | crate::onboarding::CoachOverlayAction::Dismiss => {
+                let ids: Vec<&'static str> = self
+                    .coach_marks
+                    .iter()
+                    .take(active + 1)
+                    .copied()
+                    .collect();
+                for id in ids {
+                    self.settings.onboarding_state.mark_seen(id);
+                }
+                self.coach_marks.clear();
+                true
+            }
+            crate::onboarding::CoachOverlayAction::None => false,
+        };
+        if recorded {
+            let saved = match &self.settings_save_override {
+                Some(path) => self.settings.save_to_path(path),
+                None => self.settings.save(),
+            };
+            let _ = saved;
         }
         self.active_coach = coach_action_advance(Some(active), total, action);
+        if self.active_coach.is_none() {
+            // Any terminal transition (Finish/Dismiss, or Next on
+            // the last mark) drops the snapshot so no stale ids
+            // linger for a later replay.
+            self.coach_marks.clear();
+        }
         Some((primary_rect, dismiss_rect))
     }
 
@@ -75667,11 +75720,27 @@ mod tests {
             rects
         }
 
+        fn unique_coach_save_path(tag: &str) -> std::path::PathBuf {
+            static NEXT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "openeditor-coach-save-{}-{}-{}.json",
+                std::process::id(),
+                tag,
+                seq
+            ))
+        }
+
         fn coach_test_app() -> NativeEditorApp {
             let mut settings = settings::Settings::default();
             settings.onboarding_state.skip();
             let mut app = NativeEditorApp::blank(settings);
             app.screen = crate::welcome::AppScreen::Editor;
+            // T3110: keep coach persistence off the real settings
+            // file (each freshly built app saves to its own temp
+            // path under the test harness).
+            app.settings_save_override = Some(unique_coach_save_path("app"));
             app
         }
 
@@ -75680,14 +75749,14 @@ mod tests {
             ctx: &egui::Context,
             primary: bool,
             covered: bool,
+            time: &mut f64,
         ) {
-            let mut time = 0.0;
             // Settle frames: Area sizing pass + fade-in run their
             // course; button rects are stable from here on.
             let mut rects = None;
             for _ in 0..3 {
-                time += 0.05;
-                rects = run_coach_frame(app, ctx, time, vec![], None);
+                *time += 0.05;
+                rects = run_coach_frame(app, ctx, *time, vec![], None);
             }
             let (primary_rect, dismiss_rect) = rects.expect("coach card rendered");
             let target_rect = if primary { primary_rect } else { dismiss_rect };
@@ -75705,11 +75774,11 @@ mod tests {
             // Hover frames: the tooltip stand-in (when covered)
             // registers in the previous pass the press reads.
             for _ in 0..3 {
-                time += 0.05;
+                *time += 0.05;
                 let _ = run_coach_frame(
                     app,
                     ctx,
-                    time,
+                    *time,
                     vec![egui::Event::PointerMoved(center)],
                     cover,
                 );
@@ -75727,38 +75796,83 @@ mod tests {
                     },
                 ]
             };
-            time += 0.05;
-            let _ = run_coach_frame(app, ctx, time, button(true), cover);
-            time += 0.05;
-            let _ = run_coach_frame(app, ctx, time, button(false), cover);
+            *time += 0.05;
+            let _ = run_coach_frame(app, ctx, *time, button(true), cover);
+            *time += 0.05;
+            let _ = run_coach_frame(app, ctx, *time, button(false), cover);
         }
 
-        // Control: uncovered Next advances mark 0 -> 1 (and, per
-        // the T1968 semantics, records nothing seen).
+        // Control: uncovered Next advances mark 0 -> 1 and
+        // (T3110, tour audit S2) records the mark left behind.
         let mut app = coach_test_app();
         let ctx = egui::Context::default();
-        drive_click(&mut app, &ctx, true, false);
+        let mut time = 0.0;
+        drive_click(&mut app, &ctx, true, false, &mut time);
         assert_eq!(app.active_coach, Some(1), "uncovered Next must land");
-        assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
+        assert!(app.settings.onboarding_state.has_seen("media_pool_intro"));
 
         // Covered Next: a Tooltip-order widget over the button
         // must not eat the click (the T2317 live bug).
         let mut app = coach_test_app();
         let ctx = egui::Context::default();
-        drive_click(&mut app, &ctx, true, true);
+        let mut time = 0.0;
+        drive_click(&mut app, &ctx, true, true, &mut time);
         assert_eq!(
             app.active_coach,
             Some(1),
             "Next under a tooltip layer must land"
         );
-        assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
+        assert!(app.settings.onboarding_state.has_seen("media_pool_intro"));
 
-        // Covered Dismiss: ends the tour and records mark 0 seen.
+        // Covered Dismiss: ends the tour, records mark 0 seen and
+        // (T3110, tour audit S1) persists it to the settings file.
         let mut app = coach_test_app();
+        let save_path = app
+            .settings_save_override
+            .clone()
+            .expect("test save override");
         let ctx = egui::Context::default();
-        drive_click(&mut app, &ctx, false, true);
+        let mut time = 0.0;
+        drive_click(&mut app, &ctx, false, true, &mut time);
         assert_eq!(app.active_coach, None, "covered Dismiss must end the tour");
         assert!(app.settings.onboarding_state.has_seen("media_pool_intro"));
+        let loaded = settings::Settings::load_from_path(&save_path);
+        assert!(
+            loaded.onboarding_state.has_seen("media_pool_intro"),
+            "Dismiss must persist the seen mark to disk"
+        );
+        let _ = std::fs::remove_file(&save_path);
+
+        // T3110 S2: traversed marks persist — Next, Next, Dismiss
+        // records the first three Welcome marks (not only the
+        // dismissed one), loaded back from the settings file.
+        let mut app = coach_test_app();
+        let save_path = app
+            .settings_save_override
+            .clone()
+            .expect("test save override");
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        drive_click(&mut app, &ctx, true, false, &mut time);
+        drive_click(&mut app, &ctx, true, false, &mut time);
+        assert_eq!(app.active_coach, Some(2), "two Next clicks advance two marks");
+        drive_click(&mut app, &ctx, false, false, &mut time);
+        assert_eq!(app.active_coach, None, "Dismiss ends the tour");
+        let welcome =
+            crate::onboarding::coach_marks_for_step(crate::onboarding::OnboardingStep::Welcome);
+        let loaded = settings::Settings::load_from_path(&save_path);
+        for mark in &welcome[..3] {
+            assert!(
+                loaded.onboarding_state.has_seen(mark.id),
+                "traversed mark {} must persist",
+                mark.id
+            );
+        }
+        assert!(
+            !loaded.onboarding_state.has_seen(welcome[3].id),
+            "marks beyond the dismissal must not be recorded"
+        );
+        let _ = std::fs::remove_file(&save_path);
     }
 
     #[test]
