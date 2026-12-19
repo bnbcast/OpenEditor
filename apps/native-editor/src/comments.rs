@@ -829,6 +829,431 @@ pub fn parse_review_csv(text: &str, fps: f64) -> ReviewImportResult {
     result
 }
 
+
+// ---------------------------------------------------------------------------
+// Panel commands (`review-commands.ts:58-141` apply half)
+// ---------------------------------------------------------------------------
+
+/// Current epoch milliseconds for `created_at` (the `epoch_millis_now`
+/// rule in `project_io`).
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// The author used for new comments/replies: the stored name, or web's
+/// `"Me"` default when none is set (`review-commands.ts:35-52`).
+pub fn author_or_default(author: &str) -> &str {
+    let trimmed = author.trim();
+    if trimmed.is_empty() {
+        "Me"
+    } else {
+        trimmed
+    }
+}
+
+/// Add a review-comment marker at `time` (web `addReviewComment`,
+/// `review-commands.ts:63-80`): comment/author/status/createdAt review
+/// fields, amber open colour and a title label. Returns the new marker
+/// id, or `None` for blank text.
+pub fn add_comment(
+    markers: &mut Vec<model::Marker>,
+    time: f64,
+    text: &str,
+    author: &str,
+    id: impl Into<String>,
+    created_at: i64,
+) -> Option<String> {
+    let body = text.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let id = id.into();
+    markers.push(model::Marker {
+        id: id.clone(),
+        time: time.max(0.0),
+        label: comment_title(body),
+        color: OPEN_COMMENT_COLOR.to_string(),
+        duration: None,
+        comment: Some(body.to_string()),
+        kind: Some("comment".to_string()),
+        author: Some(author.trim().to_string()),
+        status: Some(STATUS_OPEN.to_string()),
+        replies: None,
+        created_at: Some(created_at),
+        extra: Default::default(),
+    });
+    Some(id)
+}
+
+/// Append a reply to comment `id` (web `replyToComment`), `false` when
+/// the comment is missing or the text is blank.
+pub fn reply_to_comment(
+    markers: &mut [model::Marker],
+    id: &str,
+    author: &str,
+    text: &str,
+    reply_id: impl Into<String>,
+    created_at: i64,
+) -> bool {
+    let body = text.trim();
+    if body.is_empty() {
+        return false;
+    }
+    let Some(marker) = markers.iter_mut().find(|marker| marker.id == id) else {
+        return false;
+    };
+    let mut replies = marker.replies.clone().unwrap_or_default();
+    replies.push(model::ReviewReply {
+        id: reply_id.into(),
+        author: author.trim().to_string(),
+        text: body.to_string(),
+        created_at,
+        extra: Default::default(),
+    });
+    marker.replies = Some(replies);
+    true
+}
+
+/// Resolve or reopen comment `id` (web `setCommentStatus`): status plus
+/// the ruler colour (green resolved, amber open).
+pub fn set_comment_status(markers: &mut [model::Marker], id: &str, status: &str) -> bool {
+    let resolved = status == STATUS_RESOLVED;
+    let Some(marker) = markers.iter_mut().find(|marker| marker.id == id) else {
+        return false;
+    };
+    marker.status = Some(if resolved {
+        STATUS_RESOLVED
+    } else {
+        STATUS_OPEN
+    }
+    .to_string());
+    marker.color = if resolved {
+        RESOLVED_COMMENT_COLOR
+    } else {
+        OPEN_COMMENT_COLOR
+    }
+    .to_string();
+    true
+}
+
+/// Replace a comment's body and title label (web `editCommentText`),
+/// `false` when missing or blank.
+pub fn edit_comment_text(markers: &mut [model::Marker], id: &str, text: &str) -> bool {
+    let body = text.trim();
+    if body.is_empty() {
+        return false;
+    }
+    let Some(marker) = markers.iter_mut().find(|marker| marker.id == id) else {
+        return false;
+    };
+    marker.comment = Some(body.to_string());
+    marker.label = comment_title(body);
+    true
+}
+
+/// Remove comment `id` (web `deleteComment`), `false` when absent.
+pub fn delete_comment(markers: &mut Vec<model::Marker>, id: &str) -> bool {
+    let len = markers.len();
+    markers.retain(|marker| marker.id != id);
+    markers.len() != len
+}
+
+/// Resolve every open review comment (web `resolveAllComments`),
+/// returning how many changed; the caller records one undo step for
+/// the batch.
+pub fn resolve_all_comments(markers: &mut [model::Marker]) -> usize {
+    let mut changed = 0;
+    for marker in markers.iter_mut() {
+        if !is_review_comment(marker) || comment_status(marker) == STATUS_RESOLVED {
+            continue;
+        }
+        marker.status = Some(STATUS_RESOLVED.to_string());
+        marker.color = RESOLVED_COMMENT_COLOR.to_string();
+        changed += 1;
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Panel UI (`CommentsPanel.tsx`)
+// ---------------------------------------------------------------------------
+
+/// Status filter of the panel list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentFilter {
+    #[default]
+    All,
+    Open,
+    Resolved,
+}
+
+impl CommentFilter {
+    /// Whether `marker` passes this filter.
+    pub fn accepts(self, marker: &model::Marker) -> bool {
+        match self {
+            CommentFilter::All => true,
+            CommentFilter::Open => comment_status(marker) != STATUS_RESOLVED,
+            CommentFilter::Resolved => comment_status(marker) == STATUS_RESOLVED,
+        }
+    }
+}
+
+/// UI state of the Comments panel. The marker list is the model; this
+/// holds only drafts/filters/selection (nothing persisted).
+#[derive(Debug, Clone, Default)]
+pub struct CommentsPanelState {
+    pub search: String,
+    pub filter: CommentFilter,
+    /// Marker id of the highlighted card.
+    pub selected_id: Option<String>,
+    /// Draft for the "add at playhead" field.
+    pub comment_draft: String,
+    /// Card in reply mode and its draft.
+    pub replying_id: Option<String>,
+    pub reply_draft: String,
+    /// Card in edit mode and its draft.
+    pub editing_id: Option<String>,
+    pub edit_draft: String,
+}
+
+/// Outcome of one panel frame.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CommentsPanelOutcome {
+    /// Seek the playhead here (timecode click or next/prev).
+    pub seek: Option<f64>,
+    /// The marker list changed this frame (the caller records one undo
+    /// step by snapshot comparison).
+    pub changed: bool,
+}
+
+/// Render the Comments panel body (web `CommentsPanel.tsx`): summary +
+/// resolve-all, author field, search/status filter, time-ordered cards
+/// with seek/reply/edit/resolve/delete, and the add-at-playhead draft.
+/// Mutates `markers` in place; the caller snapshot-compares for undo.
+pub fn render_comments_panel(
+    ui: &mut egui::Ui,
+    state: &mut CommentsPanelState,
+    markers: &mut Vec<model::Marker>,
+    playhead_sec: f64,
+    fps: f64,
+    author: &mut String,
+) -> CommentsPanelOutcome {
+    let mut outcome = CommentsPanelOutcome::default();
+    let rate = marker_frame_rate(fps, None);
+    let timecode = |time: f64| -> String {
+        frames_to_timecode(seconds_to_frames(time, &rate).max(0), &rate)
+    };
+    let summary = review_summary(markers);
+    ui.horizontal(|ui| {
+        ui.strong("Comments");
+        ui.label(format!(
+            "{} total \u{b7} {} open \u{b7} {} resolved \u{b7} {} replies",
+            summary.total, summary.open, summary.resolved, summary.replies
+        ));
+        if ui
+            .add_enabled(summary.open > 0, egui::Button::new("Resolve all"))
+            .clicked()
+            && resolve_all_comments(markers) > 0
+        {
+            outcome.changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Previous open").clicked() {
+            if let Some(marker) = prev_review_comment(markers, playhead_sec, true) {
+                state.selected_id = Some(marker.id.clone());
+                outcome.seek = Some(marker.time);
+            }
+        }
+        if ui.button("Next open").clicked() {
+            if let Some(marker) = next_review_comment(markers, playhead_sec, true) {
+                state.selected_id = Some(marker.id.clone());
+                outcome.seek = Some(marker.time);
+            }
+        }
+        ui.separator();
+        ui.label("Your name");
+        ui.add(egui::TextEdit::singleline(author).desired_width(120.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Search");
+        ui.add(egui::TextEdit::singleline(&mut state.search).desired_width(140.0));
+        egui::ComboBox::from_id_salt("openeditor.comments.filter")
+            .selected_text(match state.filter {
+                CommentFilter::All => "All",
+                CommentFilter::Open => "Open",
+                CommentFilter::Resolved => "Resolved",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.filter, CommentFilter::All, "All");
+                ui.selectable_value(&mut state.filter, CommentFilter::Open, "Open");
+                ui.selectable_value(&mut state.filter, CommentFilter::Resolved, "Resolved");
+            });
+    });
+    ui.separator();
+    // Cards are addressed by id so in-card mutations never invalidate
+    // the iteration order taken from the sorted review list.
+    let query = state.search.trim().to_lowercase();
+    let card_ids: Vec<String> = review_comments(markers)
+        .into_iter()
+        .filter(|marker| state.filter.accepts(marker))
+        .filter(|marker| {
+            query.is_empty()
+                || marker.label.to_lowercase().contains(&query)
+                || marker
+                    .comment
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+                || marker
+                    .author
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .map(|marker| marker.id.clone())
+        .collect();
+    if card_ids.is_empty() {
+        ui.weak("No comments match.");
+    }
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for id in &card_ids {
+                let Some(marker) = markers
+                    .iter()
+                    .find(|marker| &marker.id == id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let selected = state.selected_id.as_deref() == Some(id.as_str());
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(selected, timecode(marker.time))
+                            .on_hover_text("Go to this comment")
+                            .clicked()
+                        {
+                            state.selected_id = Some(marker.id.clone());
+                            outcome.seek = Some(marker.time);
+                        }
+                        ui.strong(marker.author.clone().unwrap_or_else(|| "Unknown".to_string()));
+                        if let Some(created) = marker.created_at {
+                            ui.weak(iso_utc_millis(created));
+                        }
+                        ui.label(if comment_status(&marker) == STATUS_RESOLVED {
+                            "Resolved"
+                        } else {
+                            "Open"
+                        });
+                    });
+                    if state.editing_id.as_deref() == Some(id.as_str()) {
+                        ui.add(egui::TextEdit::multiline(&mut state.edit_draft).desired_rows(2));
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                if edit_comment_text(markers, id, &state.edit_draft) {
+                                    outcome.changed = true;
+                                }
+                                state.editing_id = None;
+                                state.edit_draft.clear();
+                            }
+                            if ui.button("Cancel").clicked() {
+                                state.editing_id = None;
+                                state.edit_draft.clear();
+                            }
+                        });
+                    } else {
+                        ui.label(marker.comment.as_deref().unwrap_or(&marker.label));
+                    }
+                    if let Some(replies) = &marker.replies {
+                        for reply in replies {
+                            ui.weak(format!("{}: {}", reply.author, reply.text));
+                        }
+                    }
+                    if state.replying_id.as_deref() == Some(id.as_str()) {
+                        ui.add(egui::TextEdit::multiline(&mut state.reply_draft).desired_rows(1));
+                        ui.horizontal(|ui| {
+                            if ui.button("Send reply").clicked() {
+                                let reply_id = crate::project_io::fresh_id("reply");
+                                if reply_to_comment(
+                                    markers,
+                                    id,
+                                    author_or_default(author.as_str()),
+                                    &state.reply_draft,
+                                    reply_id,
+                                    now_millis(),
+                                ) {
+                                    outcome.changed = true;
+                                }
+                                state.replying_id = None;
+                                state.reply_draft.clear();
+                            }
+                            if ui.button("Cancel").clicked() {
+                                state.replying_id = None;
+                                state.reply_draft.clear();
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let resolved = comment_status(&marker) == STATUS_RESOLVED;
+                        if ui.button(if resolved { "Reopen" } else { "Resolve" }).clicked()
+                            && set_comment_status(
+                                markers,
+                                id,
+                                if resolved { STATUS_OPEN } else { STATUS_RESOLVED },
+                            )
+                        {
+                            outcome.changed = true;
+                        }
+                        if ui.button("Reply").clicked() {
+                            state.replying_id = Some(id.clone());
+                            state.reply_draft.clear();
+                        }
+                        if ui.button("Edit").clicked() {
+                            state.editing_id = Some(id.clone());
+                            state.edit_draft =
+                                marker.comment.clone().unwrap_or_else(|| marker.label.clone());
+                        }
+                        if ui.button("Delete").clicked() && delete_comment(markers, id) {
+                            outcome.changed = true;
+                        }
+                    });
+                });
+            }
+        });
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.comment_draft)
+                .hint_text("New comment at the playhead")
+                .desired_width(260.0),
+        );
+        if ui.button("Add comment").clicked() {
+            let id = crate::project_io::fresh_id("comment");
+            if add_comment(
+                markers,
+                playhead_sec.max(0.0),
+                &state.comment_draft,
+                author_or_default(author.as_str()),
+                id,
+                now_millis(),
+            )
+            .is_some()
+            {
+                outcome.changed = true;
+                state.comment_draft.clear();
+            }
+        }
+    });
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1546,75 @@ mod tests {
         assert!((millis - 1.5).abs() < 1e-3);
         assert_eq!(parse_review_time("garbage", 30.0), None);
         assert_eq!(parse_review_time("", 30.0), None);
+    }
+    #[test]
+    fn comment_commands_add_reply_edit_resolve_delete_and_resolve_all() {
+        let mut markers: Vec<model::Marker> = Vec::new();
+        assert_eq!(add_comment(&mut markers, 2.0, "   ", "Ana", "cm-1", 5), None);
+        assert_eq!(
+            add_comment(&mut markers, -1.0, " Fix cut ", " Ana ", "cm-1", 5),
+            Some("cm-1".to_string())
+        );
+        let marker = &markers[0];
+        assert_eq!(marker.time, 0.0);
+        assert_eq!(marker.label, "Fix cut");
+        assert_eq!(marker.comment.as_deref(), Some("Fix cut"));
+        assert_eq!(marker.author.as_deref(), Some("Ana"));
+        assert_eq!(marker.status.as_deref(), Some("open"));
+        assert_eq!(marker.kind.as_deref(), Some("comment"));
+        assert_eq!(marker.created_at, Some(5));
+        assert_eq!(marker.color, OPEN_COMMENT_COLOR);
+        assert_eq!(marker.replies, None);
+
+        assert!(!reply_to_comment(&mut markers, "missing", "B", "x", "r0", 6));
+        assert!(!reply_to_comment(&mut markers, "cm-1", "B", "  ", "r0", 6));
+        assert!(reply_to_comment(&mut markers, "cm-1", "B", "done", "r0", 6));
+        assert_eq!(markers[0].replies, Some(vec![reply("r0", "B", "done", 6)]));
+
+        assert!(!edit_comment_text(&mut markers, "cm-1", " "));
+        assert!(edit_comment_text(&mut markers, "cm-1", "Fix it now"));
+        assert_eq!(markers[0].label, "Fix it now");
+
+        assert!(set_comment_status(&mut markers, "cm-1", STATUS_RESOLVED));
+        assert_eq!(markers[0].status.as_deref(), Some("resolved"));
+        assert_eq!(markers[0].color, RESOLVED_COMMENT_COLOR);
+        assert!(set_comment_status(&mut markers, "cm-1", STATUS_OPEN));
+        assert_eq!(markers[0].color, OPEN_COMMENT_COLOR);
+
+        markers.push(mk(3.0, json!({"author": "C"})));
+        markers.push(mk(4.0, json!({"author": "D", "status": "resolved"})));
+        assert_eq!(resolve_all_comments(&mut markers), 2);
+
+        assert!(delete_comment(&mut markers, "cm-1"));
+        assert!(!delete_comment(&mut markers, "cm-1"));
+        assert_eq!(author_or_default("  "), "Me");
+        assert_eq!(author_or_default(" Ada "), "Ada");
+    }
+
+    #[test]
+    fn render_comments_panel_smoke() {
+        let ctx = egui::Context::default();
+        let mut state = CommentsPanelState::default();
+        let mut markers = vec![mk(
+            1.0,
+            json!({"author": "Ana", "comment": "Fix", "status": "open"}),
+        )];
+        let mut author = "Ada".to_string();
+        let mut outcome = CommentsPanelOutcome::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = render_comments_panel(ui, &mut state, &mut markers, 2.0, 30.0, &mut author);
+            });
+        });
+        // No input: the panel renders but mutates nothing.
+        assert_eq!(outcome, CommentsPanelOutcome::default());
+        assert_eq!(markers.len(), 1);
     }
 }

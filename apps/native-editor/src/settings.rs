@@ -825,6 +825,15 @@ pub struct Settings {
     /// web pre-join name field (no live rename-reconnect: B3-2b).
     #[serde(default)]
     pub collab_display_name: String,
+    /// Review-comment author (T3126, web `openreel.review.author` in
+    /// localStorage, `review-commands.ts:35-52`), edited in the Comments
+    /// panel. Sanitized like the collab display name (trimmed, control
+    /// characters dropped, whitespace collapsed, 40-char cap); blank
+    /// means the web `"Me"` default at read time
+    /// ([`crate::comments::author_or_default`]). Persisted with the
+    /// default serializer so the key is always present.
+    #[serde(default)]
+    pub review_author: String,
 }
 
 impl Default for Settings {
@@ -867,6 +876,7 @@ impl Default for Settings {
             loudness_target_lufs: None,
             split_edit_frames: None,
             collab_display_name: String::new(),
+            review_author: String::new(),
         }
     }
 }
@@ -1124,6 +1134,7 @@ impl Settings {
         self.split_edit_frames = clamp_split_edit_frames(self.split_edit_frames);
         self.collab_display_name =
             sanitize_collab_display_name(&self.collab_display_name);
+        self.review_author = sanitize_collab_display_name(&self.review_author);
     }
 
     /// Set whether the theme follows the OS/system preference
@@ -1348,6 +1359,16 @@ impl Settings {
     /// saves; [`Settings::sanitize_all`] applies the same rule on load.
     pub fn set_collab_display_name(&mut self, name: &str) {
         self.collab_display_name = sanitize_collab_display_name(name);
+    }
+
+    /// Set the persisted review-comment author (T3126), sanitized with
+    /// the same rule as the collab display name
+    /// ([`sanitize_collab_display_name`]); blank becomes `""` (the
+    /// Comments panel then reads web's `"Me"` default). The Comments
+    /// panel's "Your name" field calls this on edit and saves; load
+    /// sanitizes through [`Settings::sanitize_all`].
+    pub fn set_review_author(&mut self, author: &str) {
+        self.review_author = sanitize_collab_display_name(author);
     }
 
     /// Append one MCP allowed root (trimmed) and return whether

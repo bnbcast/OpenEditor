@@ -10688,6 +10688,11 @@ pub struct NativeEditorApp {
     /// `markers_window` snapshot-compares the panel vec against this
     /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
     markers_last_snapshot: Vec<crate::markers::MarkerView>,
+    /// Comments panel UI state (T3126, MIGRATION 3.12.2): drafts,
+    /// filter, search and selection over the typed marker list; the
+    /// markers themselves live in the project (nothing persisted here).
+    comments_panel: crate::comments::CommentsPanelState,
+    comments_open: bool,
     /// Beat-sync preview state (T2801/T2809): the markers-window
     /// beat-sync section's config (web `BeatSyncConfig` mirror,
     /// ephemeral), its selected track ids (multi-select, pruned
@@ -10721,6 +10726,12 @@ pub struct NativeEditorApp {
     /// every write-back, so a clip undo (which never touches this
     /// handle) leaves the panel exactly as it was.
     undo_markers: undo::SharedClips<crate::markers::MarkerView>,
+    /// Comments undo mirror (T3126, the `undo_markers` pattern):
+    /// `comments_window` executes one `undo::SnapshotCommand` over
+    /// this handle per changed frame, and `do_undo`/`do_redo`/history
+    /// jumps copy it back into the typed marker list
+    /// (`restore_comments_from_undo_mirror`).
+    undo_comments: undo::SharedClips<model::Marker>,
     /// Shared-handle mirror of the timeline automation lanes derived
     /// from the typed model (`timeline::automation_lanes_from_model_tracks`;
     /// T2640, the `undo_markers` pattern): one discrete final
@@ -11134,6 +11145,8 @@ enum WindowToggle {
     Shapes,
     Graphics,
     MulticamSource,
+    // T3126: comments panel (MIGRATION 3.12.2).
+    Comments,
 }
 
 /// `(i18n key, toggle)` pairs in the View menu's original order
@@ -11141,7 +11154,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 19] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 20] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -11164,6 +11177,9 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 19] = [
     // T2525: multicam create-source dialog (MIGRATION 3.5.8),
     // appended so the original View-menu order is preserved.
     ("Multicam source", WindowToggle::MulticamSource),
+    // T3126: comments panel, appended so the original View-menu
+    // order is preserved.
+    ("Comments", WindowToggle::Comments),
 ];
 
 /// Pure single source for the window-toggle items shared by the
@@ -12513,6 +12529,8 @@ impl NativeEditorApp {
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
             markers_last_snapshot: Vec::new(),
+            comments_panel: crate::comments::CommentsPanelState::default(),
+            comments_open: false,
             beat_sync_config: crate::markers::BeatSyncConfig::default(),
             beat_sync_selected_track_ids: Vec::new(),
             beat_sync_preview: String::new(),
@@ -12521,6 +12539,7 @@ impl NativeEditorApp {
             // defaults (−12 dB, 0.3 s / 0.3 s, 0.2 s hold).
             ducking_settings: crate::ducking::DuckingSettings::default(),
             undo_markers: Rc::new(RefCell::new(Vec::new())),
+            undo_comments: Rc::new(RefCell::new(Vec::new())),
             undo_automation_lanes: Rc::new(RefCell::new(Vec::new())),
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_track: None,
@@ -13580,6 +13599,7 @@ impl NativeEditorApp {
             WindowToggle::Shapes => &mut self.shapes_open,
             WindowToggle::Graphics => &mut self.graphic_instances_open,
             WindowToggle::MulticamSource => &mut self.multicam_source_open,
+            WindowToggle::Comments => &mut self.comments_open,
         }
     }
 
@@ -16149,6 +16169,8 @@ impl NativeEditorApp {
                 self.timeline_clips = self.undo_clips.borrow().clone();
                 // T2625: same marker-mirror restore as `do_undo`.
                 self.restore_markers_from_undo_mirror();
+                // T3126: same comments-mirror restore as `do_undo`.
+                self.restore_comments_from_undo_mirror();
                 // T2640: same automation-lane-mirror restore.
                 self.restore_automation_lanes_from_undo_mirror();
                 // T2986: same subtitles-mirror restore as `do_undo`.
@@ -17449,6 +17471,82 @@ impl NativeEditorApp {
             crate::markers::apply_markers_to_project(&mut f.project, &current);
         }
         self.sync_active_sequence_to_store();
+        // T3126: keep the comments mirror equal to the restored model
+        // so its own restore no-ops after this markers undo.
+        self.sync_undo_comments_from_model();
+    }
+
+    /// Sync the comments undo mirror from the typed model (T3126,
+    /// the `sync_undo_markers_from_panel` pattern): a no-op without a
+    /// project.
+    fn sync_undo_comments_from_model(&mut self) {
+        if let Some(file) = self.project_file.as_ref() {
+            *self.undo_comments.borrow_mut() = file.project.timeline.markers.clone();
+        }
+    }
+
+    /// Restore the typed marker list from the comments undo mirror
+    /// after an undo/redo/history jump touched it (T3126, the
+    /// `restore_markers_from_undo_mirror` pattern): a no-op when the
+    /// model already equals the mirror. Re-seeds the markers panel and
+    /// its mirror from the restored list so the two panels stay
+    /// coherent, then flushes the active sequence. Dirty is the
+    /// caller's (undo/redo/history jump already mark it).
+    fn restore_comments_from_undo_mirror(&mut self) {
+        let restored = self.undo_comments.borrow().clone();
+        let changed = self
+            .project_file
+            .as_ref()
+            .is_some_and(|file| file.project.timeline.markers != restored);
+        if !changed {
+            return;
+        }
+        if let Some(file) = self.project_file.as_mut() {
+            file.project.timeline.markers = restored;
+        }
+        self.reseed_markers_panel_from_model();
+        self.sync_active_sequence_to_store();
+    }
+
+    /// Re-seed the markers panel + its mirror from the typed marker
+    /// list (T3126): after a comments edit or undo the panel's working
+    /// copy is stale and its next write-back would clobber the change.
+    fn reseed_markers_panel_from_model(&mut self) {
+        if let Some(file) = self.project_file.as_ref() {
+            self.markers_panel =
+                crate::markers::MarkersPanelState::from_model(&file.project.timeline.markers);
+            self.markers_last_snapshot = self.markers_panel.markers.clone();
+            self.sync_undo_markers_from_panel();
+        }
+    }
+
+    /// Snapshot-compare write-back for the comments panel (T3126, the
+    /// `write_back_markers_if_changed` pattern): `before` is the typed
+    /// marker list at the start of the frame. On change, records one
+    /// `undo::SnapshotCommand` over `undo_comments`, re-seeds the
+    /// markers panel, flushes the active sequence and marks dirty.
+    /// Returns whether a change was recorded.
+    fn write_back_comments_if_changed(&mut self, before: &[model::Marker]) -> bool {
+        let Some(after) = self
+            .project_file
+            .as_ref()
+            .map(|file| file.project.timeline.markers.clone())
+        else {
+            return false;
+        };
+        if after == before {
+            return false;
+        }
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_comments.clone(),
+            "Edit comments",
+            before,
+            &after,
+        )));
+        self.reseed_markers_panel_from_model();
+        self.sync_active_sequence_to_store();
+        self.mark_dirty();
+        true
     }
 
     /// Snapshot-compare write-back for the markers panel (T1248 §2.3,
@@ -18460,6 +18558,65 @@ impl NativeEditorApp {
         if beat_detect_requested {
             self.start_beat_detection_for_selected_clip();
         }
+    }
+
+    /// Comments panel (T3126, MIGRATION 3.12.2): toggled window hosting
+    /// `comments::render_comments_panel` over the typed marker list.
+    /// One undo snapshot per frame that changed the list
+    /// (`write_back_comments_if_changed`); the author field writes back
+    /// to Settings and saves only when the sanitized value moves (the
+    /// collab display-name seam). Import/export dialogs are not in this
+    /// slice.
+    fn comments_window(&mut self, ctx: &egui::Context) {
+        if !self.comments_open {
+            return;
+        }
+        let playhead_sec = self.transport.playhead_sec;
+        let fps = self
+            .project_file
+            .as_ref()
+            .map(|file| file.project.settings.frame_rate)
+            .unwrap_or(30.0);
+        let before = self
+            .project_file
+            .as_ref()
+            .map(|file| file.project.timeline.markers.clone())
+            .unwrap_or_default();
+        let stored_author = self.settings.review_author.clone();
+        let mut open = self.comments_open;
+        let mut seek_target: Option<f64> = None;
+        egui::Window::new(self.i18n.t("Comments", &[]))
+            .id(egui::Id::new("openeditor.comments"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(file) = self.project_file.as_mut() {
+                    let outcome = crate::comments::render_comments_panel(
+                        ui,
+                        &mut self.comments_panel,
+                        &mut file.project.timeline.markers,
+                        playhead_sec,
+                        fps,
+                        &mut self.settings.review_author,
+                    );
+                    seek_target = outcome.seek;
+                } else {
+                    ui.weak("Comments need a typed project");
+                }
+            });
+        self.comments_open = open;
+        if let Some(sec) = seek_target {
+            self.apply_marker_seek(sec);
+        }
+        if self.settings.review_author != stored_author {
+            let draft = self.settings.review_author.clone();
+            self.settings.set_review_author(&draft);
+            let saved = match &self.settings_save_override {
+                Some(path) => self.settings.save_to_path(path),
+                None => self.settings.save(),
+            };
+            let _ = saved;
+        }
+        self.write_back_comments_if_changed(&before);
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -28985,6 +29142,7 @@ impl NativeEditorApp {
         self.reframe_token = next_reframe_token(self.reframe_token);
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
+        self.comments_panel = crate::comments::CommentsPanelState::default();
         self.markers_last_snapshot = Vec::new();
         // T2801: beat-sync selection/preview belonged to the replaced
         // project (the config is ephemeral user state and is kept).
@@ -28997,6 +29155,9 @@ impl NativeEditorApp {
         // T2625: the markers undo mirror resets with the panel (the
         // typed seed below re-syncs it in `rebuild_from_project`).
         *self.undo_markers.borrow_mut() = Vec::new();
+        // T3126: the comments undo mirror resets with the panel (the
+        // typed seed re-syncs it in `rebuild_from_project`).
+        *self.undo_comments.borrow_mut() = Vec::new();
         // T2640: the automation undo mirror resets with the timeline
         // state below (the typed seed re-syncs it in
         // `rebuild_from_project`).
@@ -29265,6 +29426,9 @@ impl NativeEditorApp {
         // panel (the `restore_markers_from_undo_mirror` no-op
         // guard). Outside the project borrow above (E0502).
         self.sync_undo_markers_from_panel();
+        // T3126: seed the comments undo mirror from the model the same
+        // way (the `restore_comments_from_undo_mirror` no-op guard).
+        self.sync_undo_comments_from_model();
         // T2640: seed the automation undo mirror from the model the
         // same way, so a clip-only undo leaves the mirror equal to
         // the model (the `restore_automation_lanes_from_undo_mirror`
@@ -36218,6 +36382,8 @@ impl NativeEditorApp {
             // T2625: a marker snapshot restores through its own
             // mirror (no-op for clip-only undos).
             self.restore_markers_from_undo_mirror();
+            // T3126: see `do_undo`.
+            self.restore_comments_from_undo_mirror();
             // T2640: an automation snapshot restores through its
             // own mirror the same way.
             self.restore_automation_lanes_from_undo_mirror();
@@ -36250,6 +36416,8 @@ impl NativeEditorApp {
             self.timeline_clips = self.undo_clips.borrow().clone();
             // T2625: see `do_undo`.
             self.restore_markers_from_undo_mirror();
+            // T3126: see `do_undo`.
+            self.restore_comments_from_undo_mirror();
             // T2640: see `do_undo`.
             self.restore_automation_lanes_from_undo_mirror();
             // T2986: see `do_undo`.
@@ -39372,6 +39540,7 @@ impl NativeEditorApp {
         self.captions_window(ctx);
         self.transcript_window(ctx);
         self.markers_window(ctx);
+        self.comments_window(ctx);
         self.transitions_window(ctx);
         // T2155 per-clip effects write-back: both windows below
         // mutate the shared `effect_state` through `()`-returning
@@ -79228,6 +79397,61 @@ mod tests {
             (app.transport.playhead_sec - 11.5).abs() < 1e-9,
             "canonical playhead preserved: {}",
             app.transport.playhead_sec
+        );
+    }
+
+    #[test]
+    fn comments_edit_is_one_undo_step_and_undo_redo_restore() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("project parses"),
+            extra: BTreeMap::new(),
+        });
+        let before = app
+            .project_file
+            .as_ref()
+            .unwrap()
+            .project
+            .timeline
+            .markers
+            .clone();
+        let markers = &mut app
+            .project_file
+            .as_mut()
+            .unwrap()
+            .project
+            .timeline
+            .markers;
+        assert!(crate::comments::add_comment(markers, 2.0, "Fix cut", "Ana", "cm-test", 5)
+            .is_some());
+        assert!(crate::comments::reply_to_comment(
+            markers, "cm-test", "Ben", "Done", "rp-test", 6,
+        ));
+        assert!(app.write_back_comments_if_changed(&before));
+        assert!(app.undo_stack.can_undo());
+        let after = app
+            .project_file
+            .as_ref()
+            .unwrap()
+            .project
+            .timeline
+            .markers
+            .clone();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].replies.as_ref().unwrap().len(), 1);
+        app.do_undo();
+        assert_eq!(
+            app.project_file.as_ref().unwrap().project.timeline.markers,
+            before
+        );
+        app.do_redo();
+        assert_eq!(
+            app.project_file.as_ref().unwrap().project.timeline.markers,
+            after
         );
     }
 }
