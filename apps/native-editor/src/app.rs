@@ -43752,6 +43752,20 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    /// T3110/T3118: per-test settings save path so coach persistence
+    /// and display-name write-back never touch the user's real file.
+    fn unique_coach_save_path(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "openeditor-coach-save-{}-{}-{}.json",
+            std::process::id(),
+            tag,
+            seq
+        ))
+    }
+
     #[test]
     fn window_toggle_defs_table() {
         // T2440: `window_toggle_defs` is the single source both the
@@ -76289,18 +76303,6 @@ mod tests {
                 },
             );
             rects
-        }
-
-        fn unique_coach_save_path(tag: &str) -> std::path::PathBuf {
-            static NEXT: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
-            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::env::temp_dir().join(format!(
-                "openeditor-coach-save-{}-{}-{}.json",
-                std::process::id(),
-                tag,
-                seq
-            ))
         }
 
         fn coach_test_app() -> NativeEditorApp {
