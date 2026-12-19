@@ -2501,7 +2501,7 @@ mod tests {
             op.touches,
             strings(&["clip:clip-1", "track:track-1"]),
             "ordinary remove touches its baseline track only \
-             (`media:{old}` is added solely for a paired \
+             (`media:{{old}}` is added solely for a paired \
              media-replacement remove — see section docs)",
         );
         let actions = flat_actions(&ops);
