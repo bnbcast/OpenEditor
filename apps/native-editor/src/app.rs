@@ -44168,6 +44168,7 @@ mod tests {
                 WindowToggle::Shapes => assert!(app.shapes_open),
                 WindowToggle::Graphics => assert!(app.graphic_instances_open),
                 WindowToggle::MulticamSource => assert!(app.multicam_source_open),
+                WindowToggle::Comments => assert!(app.comments_open),
             }
         }
     }
