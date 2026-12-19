@@ -621,6 +621,87 @@ impl OnboardingState {
 // (`PreviewPane::ui`'s transport bar in `preview.rs`) — there is
 // no "Program monitor" label in the native UI.
 
+/// Editor surface a coach mark's lesson depends on (T3121, tour
+/// audit S5/G7): the coach tour ensures these are open when the
+/// mark becomes the active step, so the card never highlights a
+/// closed floating window or a hidden dock. Declarative data on
+/// [`CoachMark`] consumed by `app.rs:coach_prep_for` (which
+/// subtracts surfaces already open) and applied once per step by
+/// `app.rs:coach_overlay_ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CoachPrep {
+    /// Ensure the docked Media Pool panel is open.
+    pub media_pool: bool,
+    /// Ensure the docked Inspector panel is open.
+    pub inspector: bool,
+    /// Open the floating Templates window.
+    pub templates_window: bool,
+    /// Open the floating Graphics window.
+    pub graphics_window: bool,
+    /// Open the floating Markers window (Beat sync section).
+    pub markers_window: bool,
+}
+
+impl CoachPrep {
+    /// No precondition: the mark describes always-visible chrome
+    /// (menu bar, preview, timeline) or an on-demand action.
+    pub const NONE: Self = Self {
+        media_pool: false,
+        inspector: false,
+        templates_window: false,
+        graphics_window: false,
+        markers_window: false,
+    };
+    /// Media Pool dock open (`media_pool_intro`).
+    pub const MEDIA_POOL: Self = Self {
+        media_pool: true,
+        inspector: false,
+        templates_window: false,
+        graphics_window: false,
+        markers_window: false,
+    };
+    /// Inspector dock open (`inspector_intro`, `essential_sound_intro`).
+    pub const INSPECTOR: Self = Self {
+        media_pool: false,
+        inspector: true,
+        templates_window: false,
+        graphics_window: false,
+        markers_window: false,
+    };
+    /// Templates window open (`templates_intro`).
+    pub const TEMPLATES_WINDOW: Self = Self {
+        media_pool: false,
+        inspector: false,
+        templates_window: true,
+        graphics_window: false,
+        markers_window: false,
+    };
+    /// Graphics window open (`graphics_intro`).
+    pub const GRAPHICS_WINDOW: Self = Self {
+        media_pool: false,
+        inspector: false,
+        templates_window: false,
+        graphics_window: true,
+        markers_window: false,
+    };
+    /// Markers window open (`beat_sync_intro`).
+    pub const MARKERS_WINDOW: Self = Self {
+        media_pool: false,
+        inspector: false,
+        templates_window: false,
+        graphics_window: false,
+        markers_window: true,
+    };
+    /// True when no surface needs opening.
+    pub fn is_none(&self) -> bool {
+        !self.media_pool
+            && !self.inspector
+            && !self.templates_window
+            && !self.graphics_window
+            && !self.markers_window
+    }
+}
+
 /// One first-run coach-mark lesson (pure data; the live overlay
 /// rendering it is the `app.rs` coach tour).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,6 +717,10 @@ pub struct CoachMark {
     /// displayed label (or, for the preview, its `"Play"` button)
     /// in the native UI — see the section docs above.
     pub target: &'static str,
+    /// Editor surface this lesson names, opened/ensured by the
+    /// coach tour when the mark becomes the active step (T3121,
+    /// tour audit S5/G7). See [`CoachPrep`].
+    pub prep: CoachPrep,
 }
 
 /// All coach-mark lessons, in tour order.
@@ -646,6 +731,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
         body: "The left panel is the Media Pool. Use Import media to add files, \
                then Add to timeline on an item to place it on the Timeline.",
         target: "Media Pool",
+        prep: CoachPrep::MEDIA_POOL,
     },
     CoachMark {
         id: "timeline_intro",
@@ -653,6 +739,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
         body: "The Timeline panel at the bottom holds your clips in order. \
                Select a clip to edit it; the px/s slider zooms the timeline.",
         target: "Timeline",
+        prep: CoachPrep::NONE,
     },
     CoachMark {
         id: "preview_intro",
@@ -661,6 +748,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
                the picture to watch playback; the status line shows Playing \
                or Paused with the time and rate.",
         target: "Play",
+        prep: CoachPrep::NONE,
     },
     CoachMark {
         id: "inspector_intro",
@@ -669,6 +757,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
                as its name, start and duration). Select a clip on the \
                Timeline first: with nothing selected it shows No clip selected.",
         target: "Inspector",
+        prep: CoachPrep::INSPECTOR,
     },
     CoachMark {
         id: "export_intro",
@@ -676,6 +765,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
         body: "Use File > Export MP4... (Ctrl+E) to open the Export window \
                and render the finished edit.",
         target: "Export MP4...",
+        prep: CoachPrep::NONE,
     },
     CoachMark {
         id: "export_cuts_only",
@@ -685,6 +775,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
                and text clips are not supported yet and will be reported, \
                not dropped.",
         target: "Export",
+        prep: CoachPrep::NONE,
     },
     CoachMark {
         id: "templates_intro",
@@ -692,6 +783,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
         body: "View > Templates opens a gallery of ready-made layouts to \
                start from, or stay with a blank project.",
         target: "Templates",
+        prep: CoachPrep::TEMPLATES_WINDOW,
     },
     CoachMark {
         id: "keyboard_shortcuts_intro",
@@ -699,6 +791,11 @@ pub const COACH_MARKS: &[CoachMark] = &[
         body: "Help > Keyboard Shortcuts lists the keymap. Press ? at any \
                time to open it again.",
         target: "Keyboard Shortcuts",
+        // Help > items are on-demand: the card sits below the menu
+        // bar naming the entry; the 81-row shortcuts window is not
+        // force-opened under it (S5 lists Templates/Graphics/Markers
+        // as the floating windows the tour opens).
+        prep: CoachPrep::NONE,
     },
     CoachMark {
         id: "graphics_intro",
@@ -709,6 +806,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
                its members, Ungroup keeps its clips as plain clips, \
                and Open master appears on linked instances.",
         target: "Graphics",
+        prep: CoachPrep::GRAPHICS_WINDOW,
     },
     CoachMark {
         id: "essential_sound_intro",
@@ -719,6 +817,11 @@ pub const COACH_MARKS: &[CoachMark] = &[
                (None leaves it untagged); the section only edits \
                that tag.",
         target: "Essential Sound",
+        // Selecting an audio clip and expanding the collapsed
+        // Essential Sound section are not auto-doable (the copy
+        // already tells the user to select a clip); opening the
+        // Inspector dock is the reachable precondition (S5).
+        prep: CoachPrep::INSPECTOR,
     },
     CoachMark {
         id: "beat_sync_intro",
@@ -729,6 +832,7 @@ pub const COACH_MARKS: &[CoachMark] = &[
                Preserve Duration) build the plan you preview before Apply \
                beat sync.",
         target: "Beat sync",
+        prep: CoachPrep::MARKERS_WINDOW,
     },
 ];
 

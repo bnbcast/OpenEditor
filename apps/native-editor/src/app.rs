@@ -4680,6 +4680,41 @@ fn coach_clamp_axis(desired: f32, low: f32, high: f32) -> f32 {
     }
 }
 
+/// Snapshot of the editor surfaces [`coach_prep_for`] consults
+/// (T3121, tour audit S5/G7), copied from the app's dock and window
+/// flags so the decision function stays pure and table-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CoachPrepState {
+    pub(crate) media_pool_open: bool,
+    pub(crate) inspector_open: bool,
+    pub(crate) templates_window_open: bool,
+    pub(crate) graphics_window_open: bool,
+    pub(crate) markers_window_open: bool,
+}
+
+/// Pending precondition flips for a coach mark (T3121, tour audit
+/// S5/G7): the subset of the mark's declared `prep` surfaces that
+/// are not already open in `state`. Pure; unknown ids declare no
+/// precondition and yield `CoachPrep::NONE`, mirroring
+/// [`coach_anchor_pos`]'s unknown-id fallback. `coach_overlay_ui`
+/// applies the result once per active step.
+pub(crate) fn coach_prep_for(
+    mark_id: &str,
+    state: CoachPrepState,
+) -> crate::onboarding::CoachPrep {
+    use crate::onboarding::CoachPrep;
+    let Some(mark) = crate::onboarding::coach_mark_by_id(mark_id) else {
+        return CoachPrep::NONE;
+    };
+    CoachPrep {
+        media_pool: mark.prep.media_pool && !state.media_pool_open,
+        inspector: mark.prep.inspector && !state.inspector_open,
+        templates_window: mark.prep.templates_window && !state.templates_window_open,
+        graphics_window: mark.prep.graphics_window && !state.graphics_window_open,
+        markers_window: mark.prep.markers_window && !state.markers_window_open,
+    }
+}
+
 /// Coach-card top-left for mark `mark_id` (T2296; fallback anchors
 /// T2388): anchored to the panel it describes instead of floating
 /// centred over the preview (screenshot evidence: "Media Pool —
@@ -9995,6 +10030,13 @@ pub struct NativeEditorApp {
     /// traversed mark seen on `Next` must not shrink the list under
     /// the active index. Empty while no tour is running.
     coach_marks: Vec<&'static str>,
+    /// Snapshot index whose coach preconditions were already applied
+    /// (T3121, tour audit S5/G7): `coach_overlay_ui` applies
+    /// [`coach_prep_for`] once when a mark becomes the active step
+    /// and records the index here, so a user closing an opened
+    /// window mid-step is not overridden on every frame. `None`
+    /// while no tour is running.
+    coach_prep_applied: Option<usize>,
     /// One-shot tour trigger latch (T1968): set the first frame the
     /// onboarding flow is observed complete, so the tour starts at
     /// most once per app session however it ends (finish/dismiss).
@@ -12307,6 +12349,7 @@ impl NativeEditorApp {
             show_onboarding,
             active_coach: None,
             coach_marks: Vec::new(),
+            coach_prep_applied: None,
             coach_started: false,
             pending_coach_replay: false,
             i18n,
@@ -28043,6 +28086,43 @@ impl NativeEditorApp {
         }
     }
 
+    /// Current dock/window flags for [`coach_prep_for`] (T3121,
+    /// tour audit S5/G7): the two rail-toggled docks and the three
+    /// floating windows `window_toggle_flag` maps for the View and
+    /// Window menus.
+    fn coach_prep_state(&self) -> CoachPrepState {
+        CoachPrepState {
+            media_pool_open: self.pool_open,
+            inspector_open: self.inspector_open,
+            templates_window_open: self.templates_open,
+            graphics_window_open: self.graphic_instances_open,
+            markers_window_open: self.markers_open,
+        }
+    }
+
+    /// Apply pending coach preconditions (T3121, tour audit S5/G7):
+    /// opens the docked Media Pool / Inspector panels and the
+    /// floating Templates / Graphics / Markers windows through the
+    /// same [`Self::window_toggle_flag`] field mapping the View and
+    /// Window menus use (open-only, like `render_window_toggles`).
+    fn apply_coach_prep(&mut self, prep: crate::onboarding::CoachPrep) {
+        if prep.media_pool {
+            self.pool_open = true;
+        }
+        if prep.inspector {
+            self.inspector_open = true;
+        }
+        if prep.templates_window {
+            *self.window_toggle_flag(WindowToggle::Templates) = true;
+        }
+        if prep.graphics_window {
+            *self.window_toggle_flag(WindowToggle::Graphics) = true;
+        }
+        if prep.markers_window {
+            *self.window_toggle_flag(WindowToggle::Markers) = true;
+        }
+    }
+
     /// First-run coach-mark tour (T1968 mount of the T1680 data
     /// layer + T1746 overlay): starts once per app session when the
     /// onboarding flow is complete (`coach_started` latch, so a
@@ -28117,6 +28197,7 @@ impl NativeEditorApp {
             .iter()
             .map(|mark| mark.id)
             .collect();
+            self.coach_prep_applied = None;
             self.active_coach = Some(0);
         }
         if !self.coach_started && self.settings.onboarding_state.is_complete() {
@@ -28132,6 +28213,7 @@ impl NativeEditorApp {
                 );
                 if !unseen.is_empty() {
                     self.coach_marks = unseen.iter().map(|mark| mark.id).collect();
+                    self.coach_prep_applied = None;
                     self.active_coach = Some(0);
                 }
             }
@@ -28144,13 +28226,28 @@ impl NativeEditorApp {
             Some(id) => *id,
             None => {
                 self.active_coach = None;
+                self.coach_prep_applied = None;
                 return None;
             }
         };
         let Some(mark) = crate::onboarding::coach_mark_by_id(mark_id) else {
             self.active_coach = None;
+            self.coach_prep_applied = None;
             return None;
         };
+        // T3121 (tour audit S5/G7): honour the mark's declared
+        // preconditions once when it becomes the active step ? open
+        // the docked Media Pool / Inspector panels and the floating
+        // Templates / Graphics / Markers windows the lesson names so
+        // the card never points at a closed surface. Latched by
+        // snapshot index: a window the user closes mid-step stays
+        // closed until the next mark activates.
+        if self.coach_prep_applied != Some(active) {
+            let state = self.coach_prep_state();
+            let prep = coach_prep_for(mark_id, state);
+            self.apply_coach_prep(prep);
+            self.coach_prep_applied = Some(active);
+        }
         // T2200: render the card app-side in an explicit Area
         // (same content/progress/primary-button semantics as the
         // retired onboarding overlay helper, removed in T3111).
@@ -28264,6 +28361,7 @@ impl NativeEditorApp {
             // the last mark) drops the snapshot so no stale ids
             // linger for a later replay.
             self.coach_marks.clear();
+            self.coach_prep_applied = None;
         }
         Some((primary_rect, dismiss_rect))
     }
@@ -76634,6 +76732,198 @@ mod tests {
             texts.iter().any(|text| text == &last_step),
             "zh last-step label {last_step:?} missing from {texts:?}"
         );
+    }
+
+    #[test]
+    fn coach_prep_for_table_and_catalog_coverage() {
+        // T3121 (tour audit S5/G7): every catalog mark declares the
+        // surface its copy names, and the pure decision fn returns
+        // only the flips still pending against the open-state
+        // snapshot (already-open surfaces are no-ops; unknown ids
+        // yield NONE).
+        use crate::onboarding::{CoachPrep, COACH_MARKS};
+        let closed = CoachPrepState::default();
+        for mark in COACH_MARKS {
+            let expected = match mark.id {
+                "media_pool_intro" => CoachPrep::MEDIA_POOL,
+                "inspector_intro" | "essential_sound_intro" => CoachPrep::INSPECTOR,
+                "templates_intro" => CoachPrep::TEMPLATES_WINDOW,
+                "graphics_intro" => CoachPrep::GRAPHICS_WINDOW,
+                "beat_sync_intro" => CoachPrep::MARKERS_WINDOW,
+                "timeline_intro" | "preview_intro" | "export_intro" | "export_cuts_only"
+                | "keyboard_shortcuts_intro" => CoachPrep::NONE,
+                other => panic!("unclassified coach mark {other}"),
+            };
+            assert_eq!(mark.prep, expected, "catalog prep for {}", mark.id);
+            assert_eq!(
+                coach_prep_for(mark.id, closed),
+                expected,
+                "pending prep with all surfaces closed for {}",
+                mark.id
+            );
+        }
+        // Unknown ids: no precondition (placement falls back to the
+        // screen centre; no window is force-opened).
+        assert_eq!(coach_prep_for("not_a_coach_mark", closed), CoachPrep::NONE);
+        assert_eq!(coach_prep_for("", closed), CoachPrep::NONE);
+        // Already-open surfaces are subtracted: once the Media Pool
+        // is open its pending prep is empty, without satisfying the
+        // Inspector dock or any floating window.
+        let pool_open = CoachPrepState {
+            media_pool_open: true,
+            ..closed
+        };
+        assert_eq!(
+            coach_prep_for("media_pool_intro", pool_open),
+            CoachPrep::NONE
+        );
+        assert_eq!(
+            coach_prep_for("inspector_intro", pool_open),
+            CoachPrep::INSPECTOR
+        );
+        let inspector_open = CoachPrepState {
+            inspector_open: true,
+            ..closed
+        };
+        assert_eq!(
+            coach_prep_for("inspector_intro", inspector_open),
+            CoachPrep::NONE
+        );
+        assert_eq!(
+            coach_prep_for("essential_sound_intro", inspector_open),
+            CoachPrep::NONE
+        );
+        let windows_open = CoachPrepState {
+            templates_window_open: true,
+            graphics_window_open: true,
+            markers_window_open: true,
+            ..closed
+        };
+        for id in ["templates_intro", "graphics_intro", "beat_sync_intro"] {
+            assert_eq!(coach_prep_for(id, windows_open), CoachPrep::NONE, "{id}");
+        }
+        // Each window prep is independent: opening Graphics does not
+        // satisfy Beat sync's Markers precondition.
+        let graphics_only = CoachPrepState {
+            graphics_window_open: true,
+            ..closed
+        };
+        assert_eq!(
+            coach_prep_for("graphics_intro", graphics_only),
+            CoachPrep::NONE
+        );
+        assert_eq!(
+            coach_prep_for("beat_sync_intro", graphics_only),
+            CoachPrep::MARKERS_WINDOW
+        );
+        assert!(CoachPrep::NONE.is_none());
+        assert!(!CoachPrep::MARKERS_WINDOW.is_none());
+        assert!(CoachPrep::TEMPLATES_WINDOW.templates_window);
+        assert!(!CoachPrep::TEMPLATES_WINDOW.graphics_window);
+    }
+
+    #[test]
+    fn coach_tour_opens_required_surfaces_when_marks_become_active() {
+        // T3121 (tour audit S5/G7): the live overlay applies the
+        // active mark's preconditions once ? the docked Media Pool /
+        // Inspector open and the floating Graphics / Templates /
+        // Markers windows flip true ? and does not fight a user who
+        // closes an opened window mid-step (the latch is keyed on
+        // the active snapshot index). Replay re-applies them.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        let mut app = NativeEditorApp::blank(settings);
+        app.screen = crate::welcome::AppScreen::Editor;
+        // Fresh profile defaults: docks open, floating windows closed.
+        assert!(app.pool_open && app.inspector_open);
+        assert!(!app.graphic_instances_open && !app.markers_open && !app.templates_open);
+        // A user who closed both docks before the tour runs.
+        app.pool_open = false;
+        app.inspector_open = false;
+        let ctx = egui::Context::default();
+        let run_frame = |app: &mut NativeEditorApp, time: f64| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = app.coach_overlay_ui(ctx);
+                },
+            );
+        };
+        // Mark 0 = media_pool_intro: opens the Media Pool dock only.
+        run_frame(&mut app, 0.05);
+        assert_eq!(app.active_coach, Some(0));
+        assert!(
+            app.pool_open,
+            "media_pool_intro must open the Media Pool dock"
+        );
+        assert!(
+            !app.inspector_open,
+            "mark 0 must not open unrelated surfaces"
+        );
+        assert!(!app.graphic_instances_open && !app.markers_open && !app.templates_open);
+        // Graphics mark (Welcome roster index 6): opens the floating
+        // Graphics window; closing it mid-step is respected on the
+        // next frame (prep is not re-applied every frame).
+        app.active_coach = Some(6);
+        run_frame(&mut app, 0.10);
+        assert_eq!(app.coach_marks[6], "graphics_intro");
+        assert!(
+            app.graphic_instances_open,
+            "graphics_intro opens the Graphics window"
+        );
+        assert!(!app.markers_open);
+        app.graphic_instances_open = false;
+        run_frame(&mut app, 0.15);
+        assert!(
+            !app.graphic_instances_open,
+            "closing the window mid-step must not be overridden next frame"
+        );
+        // Essential Sound mark (index 7): opens the Inspector dock
+        // (selecting an audio clip / expanding the section is not
+        // auto-doable; the copy tells the user to select a clip).
+        app.active_coach = Some(7);
+        run_frame(&mut app, 0.20);
+        assert_eq!(app.coach_marks[7], "essential_sound_intro");
+        assert!(
+            app.inspector_open,
+            "essential_sound_intro opens the Inspector dock"
+        );
+        // Beat sync mark (index 8): opens the Markers window without
+        // touching unrelated docks/windows.
+        app.inspector_open = false;
+        app.active_coach = Some(8);
+        run_frame(&mut app, 0.25);
+        assert_eq!(app.coach_marks[8], "beat_sync_intro");
+        assert!(app.markers_open, "beat_sync_intro opens the Markers window");
+        assert!(!app.inspector_open, "mark 8 must not reopen an unrelated dock");
+        // Templates window arm (catalog mark not in the Welcome
+        // roster today): a one-mark snapshot applies its prep too.
+        app.coach_marks = vec!["templates_intro"];
+        app.active_coach = Some(0);
+        run_frame(&mut app, 0.30);
+        assert_eq!(app.coach_marks[0], "templates_intro");
+        assert!(app.templates_open, "templates_intro opens the Templates window");
+        // Replay after the tour ended: the replay branch resets the
+        // latch and re-applies mark 0's precondition for the new run.
+        app.active_coach = None;
+        app.coach_marks.clear();
+        app.pool_open = false;
+        app.pending_coach_replay = true;
+        run_frame(&mut app, 0.35);
+        assert_eq!(app.active_coach, Some(0));
+        assert_eq!(app.coach_marks[0], "media_pool_intro");
+        assert!(
+            app.pool_open,
+            "replay re-applies the media_pool_intro precondition"
+        );
+        assert!(!app.pending_coach_replay);
     }
 
     #[test]
