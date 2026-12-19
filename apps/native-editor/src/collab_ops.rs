@@ -1,12 +1,14 @@
 //! Inbound collab op application at the typed-model level (slice 1,
 //! `ci-logs/collab-ops-wire-spec.md` §3.2/§4): wire types mirroring
 //! `packages/collab/src/protocol.ts`, a pure applier for
-//! `clip/add|remove|move|trim` replicating the web executor/validator
-//! semantics (`action-executor.ts` clip cases, `action-validator.ts`
-//! clip gates), snapshot decoding, and sequence-contiguity helpers.
-//! (`clip/trim` joined in T2975: the wire spec §1.2 lists it at
-//! `actions.ts:209-211` and the server never interprets actions, so
-//! it sequences like any other clip op.)
+//! `clip/add|remove|move|trim|slip` replicating the web executor/
+//! validator semantics (`action-executor.ts` clip cases,
+//! `action-validator.ts` clip gates, the registered
+//! `handlers/clip-timing.ts` slip handler), snapshot decoding, and
+//! sequence-contiguity helpers. (`clip/trim` joined in T2975 and
+//! `clip/slip` in T3122: the wire spec §1.2 lists them among the clip
+//! actions and the server never interprets actions, so they sequence
+//! like any other clip op.)
 //!
 //! Everything here is pure over [`model::Project`]: no mirror/UI
 //! state is touched (the app rebuilds mirrors after applying, per
@@ -613,15 +615,143 @@ fn apply_clip_trim(project: &mut model::Project, action: &WireAction) -> bool {
     true
 }
 
+/// The compound-clip source duration for `clip`, when its metadata
+/// names a compound present in `project.compound_clips` with a
+/// numeric `content.duration` (web `project.compoundClips?.find(
+/// item => item.id === clip.metadata?.compoundClipId)?.content
+/// .duration`, `clip-timing.ts:84-87`).
+fn compound_source_duration(project: &model::Project, clip: &model::Clip) -> Option<f64> {
+    let compound_id = clip.metadata.as_ref()?.get("compoundClipId")?.as_str()?;
+    project
+        .compound_clips
+        .as_ref()?
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(compound_id))?
+        .get("content")?
+        .get("duration")?
+        .as_f64()
+}
+
+/// The source duration slip/source-bounds consult: compound content
+/// duration first, then the media item's metadata duration
+/// (`clip-timing.ts:83-89`: `compound?.content.duration ??
+/// mediaLibrary...metadata.duration`).
+fn source_duration(project: &model::Project, clip: &model::Clip) -> Option<f64> {
+    compound_source_duration(project, clip).or_else(|| {
+        project
+            .media_library
+            .items
+            .iter()
+            .find(|item| item.id == clip.media_id)
+            .map(|item| item.metadata.duration)
+    })
+}
+
+/// `clip/slip` (handler `clip-timing.ts:74-142`): shift the clip's
+/// source window by `delta`, keeping its span and timeline duration
+/// (the handler patches `inPoint`/`outPoint` only; `duration` and
+/// `startTime` stay). The target window is `inPoint = max(0,
+/// min(maximum, inPoint + delta))`, `outPoint = inPoint + span`, where
+/// `span` and `maximum` come from the FIRST clip carrying the id
+/// (`findClip`) but every clip with the id is patched (`patchClip`
+/// maps all tracks). `maximum` is `max(0, source - span)` when the
+/// source duration is finite and positive, else unbounded. `false`
+/// without mutating when the validator gates fail: `clipId`
+/// missing/not a string, clip absent, containing track locked, source
+/// present but `outPoint` beyond it, `delta` missing/non-finite, or
+/// the clip's own `inPoint`/`outPoint` non-finite / `inPoint < 0` /
+/// `outPoint < inPoint`. Also syncs a matching `nestedInstances`
+/// record from the patched first clip (`patchClip`'s nested-instance
+/// bookkeeping).
+fn apply_clip_slip(project: &mut model::Project, action: &WireAction) -> bool {
+    let Some(params) = params_obj(action) else {
+        return false;
+    };
+    let Some(clip_id) = param_str(params, "clipId") else {
+        return false;
+    };
+    let clip_id = clip_id.to_string();
+    let Some(delta) = param_f64(params, "delta").filter(|delta| delta.is_finite()) else {
+        return false;
+    };
+    let Some((track_idx, clip_idx)) = find_clip_location(project, &clip_id) else {
+        return false;
+    };
+    if project.timeline.tracks[track_idx].locked {
+        return false;
+    }
+    let located = &project.timeline.tracks[track_idx].clips[clip_idx];
+    if !located.in_point.is_finite()
+        || located.in_point < 0.0
+        || !located.out_point.is_finite()
+        || located.out_point < located.in_point
+    {
+        return false;
+    }
+    let source = source_duration(project, located);
+    if source.is_some_and(|source| {
+        source.is_finite() && source > 0.0 && located.out_point > source
+    }) {
+        return false;
+    }
+    let span = located.out_point - located.in_point;
+    let maximum = match source {
+        Some(source) if source.is_finite() && source > 0.0 => (source - span).max(0.0),
+        _ => f64::INFINITY,
+    };
+    let in_point = (located.in_point + delta).min(maximum).max(0.0);
+    let out_point = in_point + span;
+    for track in &mut project.timeline.tracks {
+        for clip in &mut track.clips {
+            if clip.id == clip_id {
+                clip.in_point = in_point;
+                clip.out_point = out_point;
+            }
+        }
+    }
+    // patchClip's nested-instance sync: a record carrying the clip id
+    // adopts the patched first clip's timing fields (other keys kept).
+    let has_nested = project.nested_instances.as_ref().is_some_and(|instances| {
+        instances
+            .iter()
+            .any(|instance| instance.get("id").and_then(Value::as_str) == Some(clip_id.as_str()))
+    });
+    if has_nested {
+        let Some((first_track, first_clip)) = find_clip_location(project, &clip_id) else {
+            return true;
+        };
+        let clip = &project.timeline.tracks[first_track].clips[first_clip];
+        let (start_time, duration, in_point, out_point) =
+            (clip.start_time, clip.duration, clip.in_point, clip.out_point);
+        if let Some(instances) = project.nested_instances.as_mut() {
+            for instance in instances.iter_mut() {
+                if instance.get("id").and_then(Value::as_str) != Some(clip_id.as_str()) {
+                    continue;
+                }
+                let Some(obj) = instance.as_object_mut() else {
+                    continue;
+                };
+                obj.insert("startTime".to_string(), json!(start_time));
+                obj.insert("duration".to_string(), json!(duration));
+                obj.insert("inPoint".to_string(), json!(in_point));
+                obj.insert("outPoint".to_string(), json!(out_point));
+            }
+        }
+    }
+    true
+}
+
 /// Apply one wire action to the model (spec §3.2 signature).
-/// Only `clip/add|remove|move|trim` apply in slice 1; every other type
-/// is an inapplicable no-op (`false`).
+/// Only the ported clip types `clip/add|remove|move|trim|slip` apply;
+/// every other type is an inapplicable no-op (`false`) — including
+/// `timeline/toolEdit`, a later slice.
 pub fn apply_wire_action(project: &mut model::Project, action: &WireAction) -> bool {
     match action.action_type.as_str() {
         "clip/add" => apply_clip_add(project, action),
         "clip/remove" => apply_clip_remove(project, action),
         "clip/move" => apply_clip_move(project, action),
         "clip/trim" => apply_clip_trim(project, action),
+        "clip/slip" => apply_clip_slip(project, action),
         _ => false,
     }
 }
@@ -2123,6 +2253,116 @@ mod tests {
             );
             assert_eq!(project, before, "{label} must not mutate");
         }
+    }
+
+    #[test]
+    fn clip_slip_shifts_source_window_keeping_span_duration_and_start() {
+        let mut project = fixture_project();
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sl1", json!({"clipId": "clip-1", "delta": 2.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!((clip.in_point, clip.out_point), (2.0, 6.0));
+        assert_eq!((clip.start_time, clip.duration), (0.0, 4.0));
+        // Negative delta clamps at the source head (inPoint never < 0).
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sl2", json!({"clipId": "clip-1", "delta": -10.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!((clip.in_point, clip.out_point), (0.0, 4.0));
+    }
+
+    #[test]
+    fn clip_slip_clamps_to_source_and_rejects_out_past_it() {
+        let mut project = fixture_project();
+        project.media_library.items[0].metadata.duration = 8.0;
+        // span 4 -> maximum inPoint 4: delta 100 clamps to outPoint == source.
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sb1", json!({"clipId": "clip-1", "delta": 100.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!((clip.in_point, clip.out_point), (4.0, 8.0));
+        // Validator withinSource: outPoint past the source rejects untouched.
+        project.timeline.tracks[0].clips[0].out_point = 9.0;
+        let before = project.clone();
+        assert!(!apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sb2", json!({"clipId": "clip-1", "delta": 1.0})),
+        ));
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn clip_slip_compound_source_duration_wins_over_media_duration() {
+        let mut project = fixture_project();
+        project.media_library.items[0].metadata.duration = 100.0;
+        project.compound_clips = Some(vec![json!({"id": "comp-1", "content": {"duration": 6.0}})]);
+        project.timeline.tracks[0].clips[0].metadata = Some(json!({"compoundClipId": "comp-1"}));
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sc1", json!({"clipId": "clip-1", "delta": 100.0})),
+        ));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!((clip.in_point, clip.out_point), (2.0, 6.0));
+    }
+
+    #[test]
+    fn clip_slip_rejections_are_no_ops() {
+        let mut project = fixture_project();
+        let mut negative = project.timeline.tracks[0].clips[0].clone();
+        negative.id = "clip-neg".to_string();
+        negative.track_id = "track-3".to_string();
+        negative.in_point = -1.0;
+        project.timeline.tracks[2].clips.push(negative);
+        let before = project.clone();
+        let cases: Vec<(&str, Value)> = vec![
+            ("missing clip", json!({"clipId": "missing", "delta": 1.0})),
+            ("locked track", json!({"clipId": "clip-2", "delta": 1.0})),
+            ("delta not a number", json!({"clipId": "clip-1", "delta": "1"})),
+            ("delta missing", json!({"clipId": "clip-1"})),
+            ("clipId not a string", json!({"clipId": 7, "delta": 1.0})),
+            ("negative inPoint", json!({"clipId": "clip-neg", "delta": 1.0})),
+            ("params not an object", Value::Null),
+        ];
+        for (label, params) in cases {
+            assert!(
+                !apply_wire_action(&mut project, &action("clip/slip", "act-sx", params)),
+                "{label} must reject",
+            );
+            assert_eq!(project, before, "{label} must not mutate");
+        }
+    }
+
+    #[test]
+    fn clip_slip_patches_duplicate_ids_from_first_clip_and_syncs_nested() {
+        let mut project = fixture_project();
+        let mut duplicate = project.timeline.tracks[0].clips[0].clone();
+        duplicate.track_id = "track-3".to_string();
+        duplicate.in_point = 1.0;
+        duplicate.out_point = 3.0; // span 2 differs from clip-1's span 4
+        project.timeline.tracks[2].clips.push(duplicate);
+        project.nested_instances = Some(vec![json!({
+            "id": "clip-1", "startTime": 0.0, "duration": 4.0,
+            "inPoint": 0.0, "outPoint": 4.0, "kept": true,
+        })]);
+        assert!(apply_wire_action(
+            &mut project,
+            &action("clip/slip", "act-sd1", json!({"clipId": "clip-1", "delta": 2.0})),
+        ));
+        // One inPoint/outPoint pair (the first clip's span) for every id match.
+        for track_id in ["track-1", "track-3"] {
+            let clip = &track_clips(&project, track_id)[0];
+            assert_eq!((clip.in_point, clip.out_point), (2.0, 6.0));
+            assert_eq!(clip.duration, 4.0);
+        }
+        let instance = &project.nested_instances.as_ref().unwrap()[0];
+        assert_eq!(instance["inPoint"], 2.0);
+        assert_eq!(instance["outPoint"], 6.0);
+        assert_eq!(instance["duration"], 4.0);
+        assert_eq!(instance["kept"], true);
     }
 
     #[test]
