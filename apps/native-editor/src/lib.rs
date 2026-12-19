@@ -40,6 +40,7 @@ pub mod graphic_instances;
 pub mod i18n;
 pub mod inspector;
 pub mod keyframes;
+pub mod lessons;
 pub mod loudness_meter;
 pub mod markers;
 pub mod mcp_server;
