@@ -44094,7 +44094,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 19] = [
+        let expected: [(&str, WindowToggle); 20] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -44114,6 +44114,7 @@ mod tests {
             ("Shapes", WindowToggle::Shapes),
             ("Graphics", WindowToggle::Graphics),
             ("Multicam source", WindowToggle::MulticamSource),
+            ("Comments", WindowToggle::Comments),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
         // No duplicated label or variant (a duplicate would render
