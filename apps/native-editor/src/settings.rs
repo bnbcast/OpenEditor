@@ -275,6 +275,13 @@ pub const MAX_SPLIT_EDIT_FRAMES: u16 = 300;
 /// itself defaults to `None`.
 pub const DEFAULT_SPLIT_EDIT_FRAMES: u16 = 12;
 
+/// Maximum length (in `char`s) of a sanitized collaboration display
+/// name ([`sanitize_collab_display_name`], T3118/B3-2a). Mirrors the
+/// room server's name cap (`room-core.ts`: names are capped at 40
+/// chars) so the persisted setting never carries a value the server
+/// would truncate differently.
+pub const MAX_COLLAB_DISPLAY_NAME_CHARS: usize = 40;
+
 /// One loudness-target preset offered by the settings window's
 /// loudness combo (T3007): mirrors
 /// `inspector::LoudnessTargetPreset` /
@@ -799,6 +806,25 @@ pub struct Settings {
         deserialize_with = "deserialize_split_edit_frames"
     )]
     pub split_edit_frames: Option<u16>,
+    /// Collaboration display name (T3118 / collab bounds B3-2a): the
+    /// name this user presents to peers in the collab `hello` frame
+    /// and the panel's "Your name" field edits. Empty (the default,
+    /// and the missing-field value for older settings JSON ->
+    /// `#[serde(default)]`) means no name chosen yet: the app seeds
+    /// the self participant with the existing `"Unknown"` fallback.
+    /// Sanitized by [`Settings::sanitize_all`] /
+    /// [`Settings::set_collab_display_name`] via
+    /// [`sanitize_collab_display_name`]: control characters dropped,
+    /// whitespace runs collapsed to one ASCII space, surrounding
+    /// whitespace trimmed, capped at
+    /// [`MAX_COLLAB_DISPLAY_NAME_CHARS`] (40) chars; a blank result
+    /// stays empty (never `"Unknown"` — the fallback is the app's
+    /// read-time choice). Persisted with the default serializer (no
+    /// `skip_serializing_if`), so the key is always present as a
+    /// string. Edits apply at the next collab connect, mirroring the
+    /// web pre-join name field (no live rename-reconnect: B3-2b).
+    #[serde(default)]
+    pub collab_display_name: String,
 }
 
 impl Default for Settings {
@@ -840,6 +866,7 @@ impl Default for Settings {
             snap_to_beats: false,
             loudness_target_lufs: None,
             split_edit_frames: None,
+            collab_display_name: String::new(),
         }
     }
 }
@@ -1095,6 +1122,8 @@ impl Settings {
         self.mcp_allowed_roots = mcp_allowed_roots;
         self.loudness_target_lufs = clamp_loudness_target_lufs(self.loudness_target_lufs);
         self.split_edit_frames = clamp_split_edit_frames(self.split_edit_frames);
+        self.collab_display_name =
+            sanitize_collab_display_name(&self.collab_display_name);
     }
 
     /// Set whether the theme follows the OS/system preference
@@ -1307,6 +1336,18 @@ impl Settings {
     /// `Some(..)` and `None` clears the preference back to unset.
     pub fn set_split_edit_frames(&mut self, frames: Option<u16>) {
         self.split_edit_frames = clamp_split_edit_frames(frames);
+    }
+
+    /// Set the persisted collaboration display name (T3118 / B3-2a),
+    /// sanitized like [`Settings::sanitize_all`] via
+    /// [`sanitize_collab_display_name`]: control characters dropped,
+    /// whitespace runs collapsed to one space, trimmed, capped at
+    /// [`MAX_COLLAB_DISPLAY_NAME_CHARS`] (40) chars; blank becomes
+    /// `""` (no name chosen — the app falls back to `"Unknown"` at
+    /// connect). The panel's "Your name" field calls this on edit and
+    /// saves; [`Settings::sanitize_all`] applies the same rule on load.
+    pub fn set_collab_display_name(&mut self, name: &str) {
+        self.collab_display_name = sanitize_collab_display_name(name);
     }
 
     /// Append one MCP allowed root (trimmed) and return whether
@@ -1756,6 +1797,50 @@ fn clamp_split_edit_frames_f64(value: Option<f64>) -> Option<u16> {
 /// app field.
 pub fn split_edit_frames_effective(settings: &Settings) -> u16 {
     clamp_split_edit_frames(settings.split_edit_frames).unwrap_or(DEFAULT_SPLIT_EDIT_FRAMES)
+}
+
+/// Sanitize a collaboration display name (T3118 / collab bounds
+/// B3-2a): the stored form of [`Settings::collab_display_name`] and
+/// the name `collab_connect` seeds the self participant with.
+///
+/// * every control character is dropped (`char::is_control`, not
+///   kept as a space);
+/// * whitespace (`char::is_whitespace`) runs — leading, trailing,
+///   or internal — collapse to a single ASCII space and the result is
+///   trimmed at both ends;
+/// * the result is truncated to [`MAX_COLLAB_DISPLAY_NAME_CHARS`]
+///   (40) `char`s via `chars().take(..)` (never byte slicing, so
+///   multi-byte names cannot split mid-character), then trimmed
+///   again in case the cut left a trailing space;
+/// * a blank result stays `""` — unlike
+///   [`crate::collab::sanitize_display_name`] this does not
+///   substitute `"Unknown"`: the empty string is the honest "no name
+///   chosen" stored state, and the app applies the `"Unknown"`
+///   fallback only when seeding the session.
+///
+/// Pure and never panics on any `&str` (empty, control-only,
+/// over-long, or multi-byte).
+pub fn sanitize_collab_display_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in name.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    let truncated: String = out.chars().take(MAX_COLLAB_DISPLAY_NAME_CHARS).collect();
+    truncated.trim_end().to_string()
 }
 
 /// Label of the settings window loudness combo's System-default
@@ -3477,6 +3562,9 @@ mod tests {
         // Split-edit default (T3073): `None` = unset, so the
         // effective length keeps its `12` downstream default.
         assert_eq!(settings.split_edit_frames, None);
+        // Collaboration display name default (T3118 / B3-2a): empty
+        // = no name chosen (the app falls back to "Unknown").
+        assert_eq!(settings.collab_display_name, "");
     }
 
     #[test]
@@ -5092,6 +5180,83 @@ mod tests {
         assert_eq!(tab_for_group_title("Editing"), 0);
         assert_eq!(SETTINGS_TABS[tab_for_group_title("Editing")], "General");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collab_display_name_sanitize_setter_and_legacy_default() {
+        // T3118 (B3-2a): 40-char cap mirrored from the room server,
+        // pure sanitizer table, setter, sanitize_all, serde round-trip
+        // and missing-field legacy default.
+        assert_eq!(MAX_COLLAB_DISPLAY_NAME_CHARS, 40);
+
+        assert_eq!(sanitize_collab_display_name(""), "");
+        assert_eq!(sanitize_collab_display_name("   \t\n "), "");
+        assert_eq!(
+            sanitize_collab_display_name("Ada Lovelace"),
+            "Ada Lovelace"
+        );
+        assert_eq!(
+            sanitize_collab_display_name("  Ada   \t  Lovelace  "),
+            "Ada Lovelace",
+            "whitespace runs collapse to one space and ends trim"
+        );
+        assert_eq!(
+            sanitize_collab_display_name("Ada\u{0007}Lovelace"),
+            "AdaLovelace",
+            "control characters are dropped, not turned into spaces"
+        );
+        let long = "é".repeat(60);
+        let capped = sanitize_collab_display_name(&long);
+        assert_eq!(capped.chars().count(), MAX_COLLAB_DISPLAY_NAME_CHARS);
+        assert_eq!(capped, "é".repeat(40), "truncation is char-safe");
+        // A space landing exactly at the 40-char cut is trimmed.
+        let cut_space = format!("{} {}", "a".repeat(39), "bbbb");
+        assert_eq!(
+            sanitize_collab_display_name(&cut_space),
+            "a".repeat(39)
+        );
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.collab_display_name, "");
+        settings.set_collab_display_name("  Ada   Lovelace ");
+        assert_eq!(settings.collab_display_name, "Ada Lovelace");
+        settings.collab_display_name = format!(" {} ", "x".repeat(50));
+        settings.sanitize_all();
+        assert_eq!(settings.collab_display_name, "x".repeat(40));
+        settings.set_collab_display_name("   ");
+        assert_eq!(
+            settings.collab_display_name, "",
+            "blank stays empty (no Unknown baked into Settings)"
+        );
+
+        settings.set_collab_display_name("Ada Lovelace");
+        let text = serde_json::to_string_pretty(&settings).expect("collab name serializes");
+        assert!(
+            text.contains("\"collab_display_name\": \"Ada Lovelace\""),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("collab name JSON parses back");
+        assert_eq!(parsed, settings);
+        let lenient = settings_from_json_lenient(&text).expect("lenient collab name parses");
+        assert_eq!(lenient, settings);
+
+        // Legacy JSON without the field -> empty (no Unknown baked in).
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy name-less JSON parses");
+            assert_eq!(legacy.collab_display_name, "", "json: {json}");
+        }
+
+        // File load sanitizes a dirty stored value.
+        let dir = temp_dir("collab-display-name");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"collab_display_name": "  Grace   Hopper  "}"#)
+            .expect("write name settings file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.collab_display_name, "Grace Hopper");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

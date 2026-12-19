@@ -979,11 +979,7 @@ fn diff_actions_inner(
             continue;
         }
         media_changed.insert(clip_id.clone());
-        if !clip.track_id.is_empty()
-            && !clip.media_id.is_empty()
-            && allowed_media_ids.contains(clip.media_id.as_str())
-            && valid_start_time(Some(clip.start_time)).is_some()
-        {
+        if media_replacement_addable(clip, allowed_media_ids) {
             media_replaced.insert(clip_id.clone());
         }
     }
@@ -1239,6 +1235,55 @@ pub fn diff_projection(
         touches: touches.into_iter().collect(),
         locks: Vec::new(),
     }]
+}
+
+/// Whether a surviving clip's changed media can be carried as the
+/// remove+add replacement pair (T3113/B5): the new media is in the
+/// room's shared library (`allowed_media_ids`, C10) and the
+/// placement is applier-valid (non-blank track and media, valid
+/// start). Shared by [`diff_actions_inner`] (emission gate) and
+/// [`gated_media_replacement_ids`] (notice gate) so the two can
+/// never drift. Pure.
+fn media_replacement_addable(
+    clip: &ProjectionClip,
+    allowed_media_ids: &BTreeSet<String>,
+) -> bool {
+    !clip.track_id.is_empty()
+        && !clip.media_id.is_empty()
+        && allowed_media_ids.contains(clip.media_id.as_str())
+        && valid_start_time(Some(clip.start_time)).is_some()
+}
+
+/// Clip ids the outbound diff silently leaves alone (T3118 / collab
+/// bounds B5): surviving ids present on both sides whose `media_id`
+/// changed, but for which the remove+add replacement pair is NOT
+/// emitted by [`diff_projection`] — the new media is not in
+/// `allowed_media_ids` (not in the room's shared library, C10), or
+/// the placement is invalid (blank track/media, non-finite/negative
+/// start). Sorted by clip id (projection map order), so callers can
+/// count deterministically and notice once on the status line instead
+/// of diverging silently. Pure.
+pub fn gated_media_replacement_ids(
+    baseline: &CollabProjection,
+    current: &CollabProjection,
+    allowed_media_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (clip_id, clip) in &current.clips {
+        if clip_id.is_empty() {
+            continue;
+        }
+        let Some(previous) = baseline.clips.get(clip_id) else {
+            continue;
+        };
+        if clip.media_id == previous.media_id {
+            continue;
+        }
+        if !media_replacement_addable(clip, allowed_media_ids) {
+            ids.push(clip_id.clone());
+        }
+    }
+    ids
 }
 
 /// Advance a stored baseline project clone by applying `ops` to
@@ -2867,6 +2912,111 @@ mod tests {
     }
 
     #[test]
+    fn gated_media_replacement_ids_matches_the_unaddable_diff_gate() {
+        // T3118 (B5): the notice helper reports exactly the surviving
+        // ids whose media changed to an unaddable replacement, in
+        // projection map order; unchanged/added/removed clips never
+        // report, and the same cases the diff leaves silent are
+        // exactly the ones reported.
+        let baseline = projection(&[
+            ("clip-1", pclip("media-1", "track-1", 0.0, 4.0)),
+            ("clip-2", pclip("media-1", "track-1", 0.0, 4.0)),
+            ("clip-3", pclip("media-1", "track-1", 0.0, 4.0)),
+            ("clip-removed", pclip("media-1", "track-1", 0.0, 4.0)),
+        ]);
+        let current = projection(&[
+            ("clip-1", pclip("media-local", "track-1", 0.0, 4.0)),
+            ("clip-2", pclip("media-2", "track-1", 0.0, 4.0)),
+            ("clip-3", pclip("media-1", "track-1", 5.0, 4.0)),
+            ("clip-added", pclip("media-2", "track-1", 0.0, 4.0)),
+        ]);
+        let allowed = allowed_media(&["media-1", "media-2"]);
+        assert_eq!(
+            gated_media_replacement_ids(&baseline, &current, &allowed),
+            vec!["clip-1".to_string()]
+        );
+        // The emitted ops for that diff carry only the addable swap
+        // pair (clip-2), the ordinary add (clip-added) and move
+        // (clip-3): the gated id appears in neither actions nor
+        // touches.
+        let ops = diff_ops(&baseline, &current, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(
+            action_summary(&actions),
+            vec![
+                ("clip/remove", "clip-2"),
+                ("clip/remove", "clip-removed"),
+                ("clip/add", "clip-2"),
+                ("clip/add", "clip-added"),
+                ("clip/move", "clip-3"),
+            ],
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !op.touches.iter().any(|t| t == "clip:clip-1")),
+            "gated clip is not touched"
+        );
+
+        // Every unaddable case from the diff gate is reported.
+        let one = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let cases: Vec<(&str, ProjectionClip, BTreeSet<String>)> = vec![
+            (
+                "new media outside allowed set",
+                pclip("media-local", "track-3", 5.0, 9.0),
+                allowed_media(&["media-1"]),
+            ),
+            (
+                "empty new media",
+                pclip("", "track-3", 5.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but empty track",
+                pclip("media-2", "", 5.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but NaN start",
+                pclip("media-2", "track-3", f64::NAN, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but negative start",
+                pclip("media-2", "track-3", -1.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+        ];
+        for (label, current_clip, allowed) in cases {
+            let current = projection(&[("clip-1", current_clip)]);
+            assert_eq!(
+                gated_media_replacement_ids(&one, &current, &allowed),
+                vec!["clip-1".to_string()],
+                "{label} must be reported"
+            );
+            assert!(
+                diff_ops(&one, &current, &allowed).is_empty(),
+                "{label} must emit nothing"
+            );
+        }
+
+        // Valid addable replacement: reported empty (and the diff
+        // emits the pair).
+        let current = projection(&[("clip-1", pclip("media-2", "track-3", 5.0, 9.0))]);
+        assert!(gated_media_replacement_ids(&one, &current, &allowed).is_empty());
+        assert_eq!(flat_actions(&diff_ops(&one, &current, &allowed)).len(), 2);
+
+        // Identical projections report nothing; an empty clip id is
+        // never reported.
+        assert!(gated_media_replacement_ids(&one, &one, &allowed).is_empty());
+        let empty_id_baseline = projection(&[("", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let empty_id_current = projection(&[("", pclip("media-local", "track-1", 0.0, 4.0))]);
+        assert!(
+            gated_media_replacement_ids(&empty_id_baseline, &empty_id_current, &allowed)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn diff_duration_change_emits_trim() {
         // T2975: duration diffs emit `clip/trim` carrying
         // inPoint/outPoint only (the applier derives duration);
@@ -3117,11 +3267,14 @@ mod tests {
     }
 
     #[test]
-    fn echo_slip_divergence_still_diffs_empty_after_advance() {
-        // Move + slip together: advance applies the move only, so
-        // baseline in/out stay 0/4 while live is 1/5 — yet the
-        // re-diff is empty because the residual difference is a
-        // duration-preserved slip (unexpressible outbound).
+    fn echo_move_plus_slip_emits_move_and_trim_and_converges_after_advance() {
+        // T3113/B4 (updated T2868 echo test): move + slip together
+        // now emit `clip/move` followed by `clip/trim` (the
+        // duration-preserved slip window is expressible). Advancing
+        // the baseline applies both (2 actions), so the rebuilt
+        // projection converges on the live side and the re-diff is
+        // empty because nothing diverges — no slip residual is left
+        // silently unexpressed.
         let mut baseline = fixture_project();
         let mut live = fixture_project();
         {
@@ -3139,18 +3292,26 @@ mod tests {
             14,
             1_700_000_000_000,
         );
-        assert_eq!(flat_actions(&ops).len(), 1, "the move only");
-        assert_eq!(advance_baseline(&mut baseline, &ops), 1);
+        let actions = flat_actions(&ops);
         assert_eq!(
-            track_clips(&baseline, "track-1")[0].in_point, 0.0,
-            "peer-side in-point retained by the move applier",
+            action_summary(&actions),
+            vec![("clip/move", "clip-1"), ("clip/trim", "clip-1")],
+            "move plus the slip trim",
         );
+        assert_eq!(
+            actions[1].params,
+            json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 5.0}),
+        );
+        assert_eq!(advance_baseline(&mut baseline, &ops), 2);
         let advanced = projection_from_project(&baseline);
         let live_proj = projection_from_project(&live);
-        assert_ne!(advanced, live_proj, "in/out fields still diverge");
+        assert_eq!(
+            advanced, live_proj,
+            "advanced baseline converges on the slipped live window",
+        );
         assert!(
             diff_projection(&advanced, &live_proj, &allowed, "c-test:16:op", 15, 0).is_empty(),
-            "slip-only residual must not re-emit",
+            "converged echo must diff to nothing",
         );
     }
 

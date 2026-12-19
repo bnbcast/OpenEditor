@@ -10912,6 +10912,16 @@ pub struct NativeEditorApp {
     /// cleared when a tick sees no shared ids (so the next burst
     /// notices once again), on snapshot apply, and on disconnect.
     collab_shared_id_noticed: bool,
+    /// Gated-media replacement notice latch (T3118 / collab bounds
+    /// B5, cf. `collab_shared_id_noticed`): set when the outbound
+    /// tick has already status-noticed surviving clips whose
+    /// `media_id` changed to a value the diff cannot emit a paired
+    /// remove+add for (new media not in the room's shared library,
+    /// or blank/invalid placement) — left local-only, never silent.
+    /// Cleared when a tick sees no such clip (so a later one notices
+    /// again), on snapshot apply, and on disconnect; preserved
+    /// across remote-apply rebuilds.
+    collab_gated_media_noticed: bool,
     /// Seq up to which `collab_base` has been advanced (T3061):
     /// the app-side twin of the session confirmed seq. It
     /// exists because `pump` already advances the SESSION seq
@@ -12226,6 +12236,9 @@ impl NativeEditorApp {
         let pinned_recent_projects = settings.pinned_recent_projects.clone();
         // Seed persisted Snap-beats toggle (T2882) before move.
         let snap_to_beats = settings.snap_to_beats;
+        // Seed the collab panel's "Your name" draft from the
+        // persisted display name (T3118 / B3-2a) before move.
+        let collab_display_name = settings.collab_display_name.clone();
         Self {
             screen: welcome::AppScreen::default(),
             welcome: {
@@ -12497,7 +12510,11 @@ impl NativeEditorApp {
             ai_panel: crate::ai_settings::AiSettingsPanelState::default(),
             ai_keychain: crate::ai_keychain::OsAiKeychain::default(),
             ai_worker: crate::ai_chat::ChatSendWorker::default(),
-            collab_session: crate::collab::CollabSession::default(),
+            collab_session: {
+                let mut session = crate::collab::CollabSession::default();
+                session.state.display_name = collab_display_name;
+                session
+            },
             collab_open: false,
             collab_active: false,
             collab_client_id: collab_client_id(),
@@ -12508,6 +12525,7 @@ impl NativeEditorApp {
             collab_last_outbound_at: None,
             collab_outbound_resync_needed: false,
             collab_shared_id_noticed: false,
+            collab_gated_media_noticed: false,
             collab_base_seq: None,
             collab_inapplicable_noticed: HashSet::new(),
             peer_playheads: Vec::new(),
@@ -23101,6 +23119,7 @@ impl NativeEditorApp {
         let was_connected = self.collab_session.state.connected;
         let was_url = self.collab_session.state.server_url.clone();
         let was_error = self.collab_session.state.error.clone();
+        let stored_name = self.settings.collab_display_name.clone();
         let mut open = self.collab_open;
         egui::Window::new(self.i18n.t("Collaboration", &[]))
             .id(egui::Id::new("openeditor.collaboration"))
@@ -23110,6 +23129,24 @@ impl NativeEditorApp {
                 self.collab_follow_rows_ui(ui);
             });
         self.collab_open = open;
+        // T3118 (B3-2a): write a "Your name" edit back to Settings
+        // and save only when the SANITIZED draft actually moved.
+        // The raw draft stays in `state.display_name` so typing a
+        // trailing space mid-name is not clobbered; the saved value
+        // applies at the next connect (`collab_connect` re-seeds the
+        // self participant). Same save seam as the coach overlay so
+        // headless tests redirect persistence to a temp path.
+        let clean_name = settings::sanitize_collab_display_name(
+            &self.collab_session.state.display_name,
+        );
+        if clean_name != stored_name {
+            self.settings.set_collab_display_name(&clean_name);
+            let saved = match &self.settings_save_override {
+                Some(path) => self.settings.save_to_path(path),
+                None => self.settings.save(),
+            };
+            let _ = saved;
+        }
         self.collab_after_panel(was_connected, was_url, was_error);
     }
 
@@ -23217,6 +23254,37 @@ impl NativeEditorApp {
         )
     }
 
+    /// Seed (or refresh in place) the session's self participant from
+    /// the persisted collaboration display name (T3118 / collab
+    /// bounds B3-2a): `Settings::collab_display_name` trimmed, blank
+    /// falling back to the existing `"Unknown"` default, colour from
+    /// the palette helper (`Participant::with_default_color` ->
+    /// `default_color_for_name`). Called by `collab_connect` on every
+    /// connect so an edited panel name reaches the hello identity at
+    /// the next connect; an existing self entry is updated, never
+    /// duplicated (`ctx`-free so tests can drive it headlessly).
+    fn collab_seed_self_participant(&mut self) {
+        let display_name = self.settings.collab_display_name.trim();
+        let self_name = if display_name.is_empty() {
+            "Unknown"
+        } else {
+            display_name
+        };
+        let self_participant = crate::collab::Participant::with_default_color(self_name, true);
+        if let Some(existing) = self
+            .collab_session
+            .state
+            .participants
+            .iter_mut()
+            .find(|p| p.is_self)
+        {
+            existing.name = self_participant.name;
+            existing.color = self_participant.color;
+        } else {
+            self.collab_session.state.add_participant(self_participant);
+        }
+    }
+
     /// Start a real WebSocket session to the panel's server URL
     /// (T1263 §A5). Fresh transport per connect with identity preset
     /// pre-connect (dropping the old boxed transport disconnects its
@@ -23262,11 +23330,10 @@ impl NativeEditorApp {
         {
             self.collab_session.state.invite_key = url_key;
         }
-        if self.collab_session.state.self_participant().is_none() {
-            self.collab_session.state.add_participant(
-                crate::collab::Participant::with_default_color("Unknown", true),
-            );
-        }
+        // T3118 (B3-2a): seed the self participant from the persisted
+        // collaboration display name on every connect (see
+        // `collab_seed_self_participant`).
+        self.collab_seed_self_participant();
         let identity = self.collab_identity();
         // T2868/T2865: the session classifies own echoes by this id
         // (its `client_id` setter is the app wiring T2865 deferred
@@ -23308,6 +23375,7 @@ impl NativeEditorApp {
         self.collab_last_outbound_at = None;
         self.collab_outbound_resync_needed = true;
         self.collab_shared_id_noticed = false;
+        self.collab_gated_media_noticed = false;
         self.collab_base_seq = None;
         self.collab_inapplicable_noticed.clear();
         if announce {
@@ -23524,6 +23592,27 @@ impl NativeEditorApp {
             confirmed_seq,
             now_ms(),
         );
+        // T3118 (collab bounds B5): a surviving clip whose media
+        // changed to a value the diff cannot emit a paired
+        // remove+add for (new media outside the room's shared
+        // library, or blank/invalid placement) produces no op at all
+        // from `diff_projection`; notice once on the status line
+        // instead of diverging silently, and re-arm when no such
+        // clip remains (mirrors the shared-id notice above).
+        let gated_media = crate::collab_ops::gated_media_replacement_ids(
+            &baseline,
+            &current,
+            &allowed_media_ids,
+        );
+        if gated_media.is_empty() {
+            self.collab_gated_media_noticed = false;
+        } else if !self.collab_gated_media_noticed {
+            self.collab_gated_media_noticed = true;
+            self.status_line = format!(
+                "Collaboration: {} clip(s) changed to media not shared with the room — left local-only, not synced",
+                gated_media.len()
+            );
+        }
         if ops.is_empty() {
             return;
         }
@@ -23703,6 +23792,7 @@ impl NativeEditorApp {
                                 self.collab_base = Some(project.clone());
                                 self.collab_outbound_resync_needed = false;
                                 self.collab_shared_id_noticed = false;
+                                self.collab_gated_media_noticed = false;
                                 self.collab_last_outbound_at = None;
                                 self.collab_base_seq = Some(snap.seq);
                                 self.collab_inapplicable_noticed.clear();
@@ -24157,6 +24247,7 @@ impl NativeEditorApp {
         let saved_outbound_resync = self.collab_outbound_resync_needed;
         let saved_last_outbound_at = self.collab_last_outbound_at;
         let saved_shared_noticed = self.collab_shared_id_noticed;
+        let saved_gated_media_noticed = self.collab_gated_media_noticed;
         // T3061: same treatment for the base-seq watermark and
         // the inapplicable-notice latch (`collab_disconnect`
         // inside the rebuild clears both).
@@ -24173,6 +24264,7 @@ impl NativeEditorApp {
         self.collab_outbound_resync_needed = saved_outbound_resync;
         self.collab_last_outbound_at = saved_last_outbound_at;
         self.collab_shared_id_noticed = saved_shared_noticed;
+        self.collab_gated_media_noticed = saved_gated_media_noticed;
         self.collab_base_seq = saved_collab_base_seq;
         self.collab_inapplicable_noticed = saved_inapplicable_noticed;
         self.mark_dirty();
@@ -75344,6 +75436,219 @@ mod tests {
 
         app.collab_disconnect(false);
         assert!(app.collab_base.is_none(), "disconnect drops the base");
+    }
+
+    #[test]
+    fn collab_seed_self_participant_uses_display_name_with_unknown_fallback() {
+        // T3118 (B3-2a): self participant + hello identity seeded from
+        // the persisted display name (palette colour), blank falls back
+        // to "Unknown", re-seeding updates in place.
+        let mut settings = settings::Settings::default();
+        settings.set_collab_display_name("  Ada   Lovelace ");
+        assert_eq!(settings.collab_display_name, "Ada Lovelace");
+        let mut app = NativeEditorApp::blank(settings);
+        assert_eq!(
+            app.collab_session.state.display_name, "Ada Lovelace",
+            "panel name draft is seeded from Settings at construction"
+        );
+
+        app.collab_seed_self_participant();
+        let me = app
+            .collab_session
+            .state
+            .self_participant()
+            .expect("self participant seeded")
+            .clone();
+        assert_eq!(me.name, "Ada Lovelace");
+        assert_eq!(
+            me.color,
+            crate::collab::default_color_for_name("Ada Lovelace")
+        );
+        assert!(me.is_self);
+        let identity = app.collab_identity();
+        assert_eq!(identity.name, "Ada Lovelace");
+        assert_eq!(
+            identity.color,
+            crate::collab::default_color_for_name("Ada Lovelace")
+        );
+
+        // Re-seeding with an edited name updates the same entry.
+        app.settings.set_collab_display_name("Grace Hopper");
+        app.collab_seed_self_participant();
+        assert_eq!(app.collab_session.state.participants.len(), 1);
+        let me = app
+            .collab_session
+            .state
+            .self_participant()
+            .expect("self participant updated")
+            .clone();
+        assert_eq!(me.name, "Grace Hopper");
+        assert_eq!(
+            me.color,
+            crate::collab::default_color_for_name("Grace Hopper")
+        );
+
+        // Blank name falls back to the existing "Unknown" default.
+        app.settings.set_collab_display_name("   ");
+        assert_eq!(app.settings.collab_display_name, "");
+        app.collab_seed_self_participant();
+        let me = app
+            .collab_session
+            .state
+            .self_participant()
+            .expect("self participant fallback")
+            .clone();
+        assert_eq!(me.name, "Unknown");
+        assert_eq!(me.color, crate::collab::default_color_for_name("Unknown"));
+    }
+
+    #[test]
+    fn collab_window_persists_sanitized_display_name_edit() {
+        // T3118 (B3-2a): the panel's "Your name" draft is written back
+        // through the sanitizing setter and saved to the override path
+        // only when the sanitized value moved; the raw draft survives
+        // (typing a trailing space mid-name is not clobbered).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let path = unique_coach_save_path("collab-name");
+        app.settings_save_override = Some(path.clone());
+        app.collab_open = true;
+        let ctx = egui::Context::default();
+
+        // First open with no edit: nothing saved, no file created.
+        app.collab_session.state.display_name = String::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.collab_window(ctx);
+        });
+        assert_eq!(app.settings.collab_display_name, "");
+        assert!(!path.exists(), "untouched panel writes nothing");
+
+        // Raw draft with padding/whitespace: sanitized into Settings
+        // and persisted; the raw draft stays in the panel state.
+        app.collab_session.state.display_name = "  Ada   Lovelace  ".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.collab_window(ctx);
+        });
+        assert_eq!(app.settings.collab_display_name, "Ada Lovelace");
+        assert_eq!(
+            app.collab_session.state.display_name, "  Ada   Lovelace  ",
+            "raw draft is not clobbered mid-edit"
+        );
+        let loaded = settings::Settings::load_from_path(&path);
+        assert_eq!(loaded.collab_display_name, "Ada Lovelace");
+        let _ = std::fs::remove_file(&path);
+
+        // A draft that sanitizes to the stored value saves nothing.
+        app.collab_session.state.display_name = "Ada Lovelace ".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.collab_window(ctx);
+        });
+        assert_eq!(app.settings.collab_display_name, "Ada Lovelace");
+        assert_eq!(app.collab_session.state.display_name, "Ada Lovelace ");
+        assert!(
+            !path.exists(),
+            "unchanged sanitized value does not rewrite settings"
+        );
+
+        // Clearing the field saves the empty (fallback) value.
+        app.collab_session.state.display_name = "   ".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.collab_window(ctx);
+        });
+        assert_eq!(app.settings.collab_display_name, "");
+        assert_eq!(settings::Settings::load_from_path(&path).collab_display_name, "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn collab_outbound_tick_notices_gated_media_once_and_emits_shared_swap() {
+        // T3118 (collab bounds B5): a media-only change to a media id
+        // outside the room's shared library emits nothing and notices
+        // once; reverting re-arms; a swap to shared media emits the
+        // clip/remove + clip/add pair through one validated op.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session = crate::collab::CollabSession::loopback_session("t3118-b5-tick");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        app.collab_session.set_role(Some("editor".to_string()));
+        assert!(app.collab_session.is_connected());
+        assert!(app.collab_base.is_some());
+        assert_eq!(app.clip_media.len(), 1);
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-r")
+        );
+        assert_eq!(app.collab_session.pending_op_count(), 0);
+
+        // Media-only change to an unshared media id: no op, one notice.
+        app.clip_media[0].model_media_id = Some("media-gated".to_string());
+        app.collab_outbound_tick();
+        assert_eq!(
+            app.collab_session.pending_op_count(),
+            0,
+            "gated media replacement emits nothing"
+        );
+        assert!(app.collab_gated_media_noticed);
+        assert!(
+            app.status_line.contains("not shared with the room")
+                && app.status_line.contains("1 clip(s)"),
+            "honest notice: {}",
+            app.status_line
+        );
+
+        // Second tick: latched, no repeated notice.
+        app.status_line = "steady".to_string();
+        app.collab_outbound_tick();
+        assert_eq!(app.status_line, "steady", "noticed exactly once");
+
+        // Reverting clears the latch (status untouched) and re-arms.
+        app.clip_media[0].model_media_id = Some("media-r".to_string());
+        app.collab_outbound_tick();
+        assert!(!app.collab_gated_media_noticed);
+        assert_eq!(app.status_line, "steady");
+
+        app.clip_media[0].model_media_id = Some("media-gated".to_string());
+        app.collab_outbound_tick();
+        assert!(app.collab_gated_media_noticed);
+        assert!(app.status_line.contains("not shared with the room"));
+
+        // A swap to media present in the room base emits the pair.
+        let shared_item: model::MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "media-shared",
+            "name": "shared.mp4",
+            "type": "video",
+        }))
+        .expect("minimal media item parses");
+        app.collab_base
+            .as_mut()
+            .expect("confirmed base")
+            .media_library
+            .items
+            .push(shared_item);
+        app.clip_media[0].model_media_id = Some("media-shared".to_string());
+        app.collab_outbound_tick();
+        assert!(!app.collab_gated_media_noticed, "addable swap is not gated");
+        assert_eq!(app.collab_session.pending_op_count(), 1);
+        let pending = app.collab_session.pending_ops()[0].op.clone();
+        assert_eq!(pending.base_seq, 10);
+        assert_eq!(pending.actions.len(), 2, "remove + add pair");
+        assert_eq!(pending.actions[0].action_type, "clip/remove");
+        assert_eq!(pending.actions[0].params["clipId"], serde_json::json!("clip-r"));
+        assert_eq!(pending.actions[1].action_type, "clip/add");
+        assert_eq!(pending.actions[1].params["clipId"], serde_json::json!("clip-r"));
+        assert_eq!(
+            pending.actions[1].params["mediaId"],
+            serde_json::json!("media-shared")
+        );
+        assert_eq!(app.collab_op_counter, 1);
     }
 
     #[test]

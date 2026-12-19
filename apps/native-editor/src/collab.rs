@@ -446,6 +446,18 @@ pub struct PresenceState {
     /// `None`/blank means no server is configured (see
     /// [`PresenceState::set_server_url`]).
     pub server_url: Option<String>,
+    /// Draft text of the panel's "Your name" field (T3118 / collab
+    /// bounds B3-2a). Seeded from the persisted
+    /// `Settings::collab_display_name` when the app starts
+    /// (`NativeEditorApp::blank`), edited raw while typing (so a
+    /// trailing space mid-name is not clobbered), and after each
+    /// panel render the app writes the sanitized value back to
+    /// `Settings` + saves. Not part of the serialized state
+    /// (`#[serde(skip)]`) and carries no wire meaning on its own:
+    /// `collab_connect` reads the saved Settings field when it seeds
+    /// the self participant, so edits apply at the next connect.
+    #[serde(skip)]
+    pub display_name: String,
     /// Invite `key` capability for a keyed room, as typed in the
     /// panel (blank = keyless join). In-memory only: `#[serde(skip)]`
     /// keeps it out of any serialized form (it reaches the server
@@ -477,6 +489,7 @@ impl fmt::Debug for PresenceState {
             .field("participants", &self.participants)
             .field("connected", &self.connected)
             .field("server_url", &self.server_url)
+            .field("display_name", &self.display_name)
             .field("invite_key", &invite_key)
             .field("error", &self.error)
             .finish()
@@ -5598,19 +5611,35 @@ pub fn show_avatar(ui: &mut Ui, participant: &Participant) -> Response {
 // Panel UI
 // ---------------------------------------------------------------------------
 
-/// Draw the presence panel into `ui`: a heading, the server-URL
-/// field, the invite-key field, the Connect/Disconnect toggle with
-/// a connection status label, the recorded error text when there
-/// is one (in red), and the participant list (avatar circle +
-/// name, with `" (you)"` for the local user). Clicking the toggle
-/// applies [`PresenceState::toggle_connect`]; editing the URL
-/// field applies [`PresenceState::set_server_url`]; editing the
-/// invite-key field writes [`PresenceState::invite_key`] directly
-/// (blank = keyless join; a `?key=...` pasted onto the room URL is
-/// recovered at connect time, see
-/// [`PresenceState::effective_invite_key`]).
+/// Draw the presence panel into `ui`: a heading, the "Your name"
+/// field (T3118 / B3-2a — edits [`PresenceState::display_name`],
+/// which the app persists to `Settings` after the render; applies
+/// at the next connect), the server-URL field, the invite-key field,
+/// the Connect/Disconnect toggle with a connection status label, the
+/// recorded error text when there is one (in red), and the
+/// participant list (avatar circle + name, with `" (you)"` for the
+/// local user). Clicking the toggle applies
+/// [`PresenceState::toggle_connect`]; editing the URL field applies
+/// [`PresenceState::set_server_url`]; editing the invite-key field
+/// writes [`PresenceState::invite_key`] directly (blank = keyless
+/// join; a `?key=...` pasted onto the room URL is recovered at
+/// connect time, see [`PresenceState::effective_invite_key`]).
 pub fn show_presence_panel(ui: &mut Ui, state: &mut PresenceState) {
     ui.heading("Collaboration");
+
+    // Display name field (T3118 / B3-2a): the name presented to
+    // peers in the `hello` frame on the next connect (no live
+    // rename-reconnect, matching the web pre-join field). The app
+    // seeds this draft from Settings at startup, writes sanitized
+    // edits back after the render, and `collab_connect` seeds the
+    // self participant from the saved setting.
+    ui.label("Your name");
+    ui.add(
+        TextEdit::singleline(&mut state.display_name)
+            .hint_text("Your name")
+            .desired_width(240.0),
+    );
+    ui.label(egui::RichText::new("Applies at your next connect").small());
 
     // Server URL field: the state's stored URL is the backing text;
     // edits are normalized back into the state as they happen.
@@ -6065,6 +6094,38 @@ mod tests {
                 show_avatar(ui, &blank);
             });
         });
+    }
+
+    #[test]
+    fn display_name_draft_is_panel_only_and_seeded_empty() {
+        // T3118 (B3-2a): the panel's name draft is not part of the
+        // serialized state, defaults empty, and renders without
+        // changing state when untouched.
+        let mut state = PresenceState::default();
+        assert_eq!(state.display_name, "");
+        let mut named = PresenceState::default();
+        named.display_name = "Ada Lovelace".to_string();
+        assert!(
+            format!("{named:?}").contains("display_name"),
+            "Debug shows the non-secret name draft"
+        );
+        let json = serde_json::to_string(&named).expect("presence state serializes");
+        assert!(
+            !json.contains("display_name") && !json.contains("Ada Lovelace"),
+            "name draft is skipped: {json}"
+        );
+        let back: PresenceState =
+            serde_json::from_str(&json).expect("presence state round-trips");
+        assert_eq!(back.display_name, "", "skipped field deserializes empty");
+
+        let ctx = Context::default();
+        let before = named.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_presence_panel(ui, &mut named);
+            });
+        });
+        assert_eq!(named, before, "rendering without edits keeps the draft");
     }
 
     #[test]
