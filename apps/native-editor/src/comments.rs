@@ -415,6 +415,325 @@ pub fn review_comments_csv(markers: &[model::Marker], fps: f64, options: ReviewC
         .join("\n")
 }
 
+
+// ---------------------------------------------------------------------------
+// Marker exporters (`marker-export.ts:105-251`)
+// ---------------------------------------------------------------------------
+
+/// Premiere-style marker CSV columns (`marker-export.ts:111`).
+pub const MARKER_CSV_COLUMNS: [&str; 6] = [
+    "Marker Name",
+    "Description",
+    "In",
+    "Out",
+    "Duration",
+    "Marker Type",
+];
+
+/// Marker-kind display names (`marker-export.ts:113-118`).
+fn marker_type_name(marker: &model::Marker) -> &'static str {
+    match marker.kind.as_deref().unwrap_or("comment") {
+        "chapter" => "Chapter",
+        "segmentation" => "Segmentation",
+        "web" => "WebLink",
+        _ => "Comment",
+    }
+}
+
+/// Premiere-style marker CSV with SMPTE timecodes, ordered by time
+/// (`markersCsv`, `marker-export.ts:148-172`). The optional
+/// source-metadata columns are not ported.
+pub fn markers_csv(
+    markers: &[model::Marker],
+    fps: f64,
+    drop_frame: Option<bool>,
+    delimiter: char,
+) -> String {
+    let rate = marker_frame_rate(fps, drop_frame);
+    let mut sorted: Vec<&model::Marker> = markers.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut rows: Vec<Vec<String>> = vec![MARKER_CSV_COLUMNS
+        .iter()
+        .map(|column| column.to_string())
+        .collect()];
+    for marker in sorted {
+        let in_frame = seconds_to_frames(marker.time, &rate).max(0);
+        let out_frame =
+            seconds_to_frames(marker.time + marker.duration.unwrap_or(0.0), &rate).max(in_frame);
+        rows.push(vec![
+            marker.label.clone(),
+            marker.comment.clone().unwrap_or_default(),
+            frames_to_timecode(in_frame, &rate),
+            frames_to_timecode(out_frame, &rate),
+            frames_to_timecode(out_frame - in_frame, &rate),
+            marker_type_name(marker).to_string(),
+        ]);
+    }
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|field| csv_field(field, delimiter))
+                .collect::<Vec<_>>()
+                .join(&delimiter.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// EDL locator colour names and their RGB (`marker-export.ts:174-183`).
+const EDL_COLORS: [(&str, [u32; 3]); 8] = [
+    ("RED", [239, 68, 68]),
+    ("GREEN", [34, 197, 94]),
+    ("BLUE", [59, 130, 246]),
+    ("CYAN", [34, 211, 238]),
+    ("MAGENTA", [217, 70, 239]),
+    ("YELLOW", [250, 204, 21]),
+    ("BLACK", [0, 0, 0]),
+    ("WHITE", [255, 255, 255]),
+];
+
+/// `#rgb`/`#rrggbb` (optional `#`) to RGB, `None` when unreadable
+/// (`marker-export.ts:185-190`).
+fn parse_hex_color(hex: &str) -> Option<[u32; 3]> {
+    let text = hex.trim();
+    let text = text.strip_prefix('#').unwrap_or(text);
+    if !text.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let expanded: String = match text.len() {
+        3 => text.chars().flat_map(|ch| [ch, ch]).collect(),
+        6 => text.to_string(),
+        _ => return None,
+    };
+    let channel = |range: std::ops::Range<usize>| u32::from_str_radix(&expanded[range], 16).ok();
+    Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
+}
+
+/// Nearest EDL colour name for a marker colour (`RED` when the hex is
+/// unreadable; `marker-export.ts:192-206`).
+pub fn nearest_marker_color_name(hex: &str) -> &'static str {
+    let Some(rgb) = parse_hex_color(hex) else {
+        return "RED";
+    };
+    let mut best = EDL_COLORS[0];
+    let mut best_distance = f64::INFINITY;
+    for candidate in EDL_COLORS {
+        let distance: f64 = candidate
+            .1
+            .iter()
+            .zip(rgb.iter())
+            .map(|(channel, value)| {
+                let diff = f64::from(*channel) - f64::from(*value);
+                diff * diff
+            })
+            .sum();
+        if distance < best_distance {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    best.0
+}
+
+/// Collapse line breaks to one space and trim (`marker-export.ts:226`).
+fn clean_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut pending_break = false;
+    for ch in name.chars() {
+        if ch == '\r' || ch == '\n' {
+            pending_break = true;
+            continue;
+        }
+        if pending_break {
+            out.push(' ');
+            pending_break = false;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// `* LOC: hh:mm:ss:ff COLOR name` locator lines for `markers`
+/// (`markersEdlLocs`, `marker-export.ts:240-251`): sorted by time,
+/// frame-clamped, colour name padded to 8. `start_timecode` defaults to
+/// the EDL writer's `01:00:00:00` (`;00` drop-frame); an unreadable one
+/// yields no lines (web throws).
+pub fn markers_edl_locs(
+    markers: &[model::Marker],
+    fps: f64,
+    drop_frame: Option<bool>,
+    start_timecode: Option<&str>,
+) -> Vec<String> {
+    let rate = marker_frame_rate(fps, drop_frame);
+    let default_start = if rate.drop_frame {
+        "01:00:00;00"
+    } else {
+        "01:00:00:00"
+    };
+    let start = start_timecode.unwrap_or(default_start);
+    let Some(base) = timecode_to_frames(start, &rate) else {
+        return Vec::new();
+    };
+    let mut sorted: Vec<&model::Marker> = markers.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut lines = Vec::with_capacity(sorted.len());
+    for marker in sorted {
+        let frame = seconds_to_frames(marker.time, &rate).max(0);
+        let color = nearest_marker_color_name(&marker.color);
+        lines.push(format!(
+            "* LOC: {} {:<8} {}",
+            frames_to_timecode(base + frame, &rate),
+            color,
+            clean_name(&marker.label)
+        ));
+    }
+    lines
+}
+
+/// Which review export to build (web `ReviewExportKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewExportKind {
+    Csv,
+    Premiere,
+    Edl,
+}
+
+/// One built export (`MarkerExportFile`): the panel writes it to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewExportFile {
+    pub filename: String,
+    pub mime_type: &'static str,
+    pub content: String,
+}
+
+/// `safeName` (`review-commands.ts:145`): non-word runs collapse to one
+/// `_`, empty falls back to `project`.
+fn safe_file_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-' {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    if out.is_empty() {
+        "project".to_string()
+    } else {
+        out
+    }
+}
+
+/// `author: body` label prefix used by the Premiere/EDL exports
+/// (`review-commands.ts:160-176`): the author when set, else the label.
+fn authored_label(marker: &model::Marker) -> String {
+    match marker
+        .author
+        .as_deref()
+        .filter(|author| !author.is_empty())
+    {
+        Some(author) => {
+            let body = marker
+                .comment
+                .as_deref()
+                .map(str::trim)
+                .filter(|body| !body.is_empty())
+                .unwrap_or(&marker.label);
+            format!("{author}: {body}")
+        }
+        None => marker.label.clone(),
+    }
+}
+
+/// Build one comment export (`buildReviewExport`,
+/// `review-commands.ts:151-179`): csv is the Frame.io-style comment file,
+/// premiere the marker CSV with the author prefixed into the label and
+/// resolved flag + replies flattened into the description, edl the marker
+/// locators under a TITLE/FCM header.
+pub fn build_review_export(
+    markers: &[model::Marker],
+    project_name: &str,
+    fps: f64,
+    kind: ReviewExportKind,
+) -> ReviewExportFile {
+    let base = safe_file_name(project_name);
+    match kind {
+        ReviewExportKind::Csv => ReviewExportFile {
+            filename: format!("{base}_comments.csv"),
+            mime_type: "text/csv",
+            content: review_comments_csv(markers, fps, ReviewCsvOptions::default()),
+        },
+        ReviewExportKind::Premiere => {
+            let labelled: Vec<model::Marker> = review_comments(markers)
+                .into_iter()
+                .map(|marker| {
+                    let mut marker = marker.clone();
+                    marker.label = authored_label(&marker);
+                    let mut parts: Vec<String> = Vec::new();
+                    if comment_status(&marker) == STATUS_RESOLVED {
+                        parts.push("[Resolved]".to_string());
+                    }
+                    for reply in marker.replies.as_deref().unwrap_or(&[]) {
+                        parts.push(format!("{}: {}", reply.author, reply.text));
+                    }
+                    marker.comment = Some(parts.join(REPLY_SEPARATOR));
+                    marker
+                })
+                .collect();
+            ReviewExportFile {
+                filename: format!("{base}_comments_markers.csv"),
+                mime_type: "text/csv",
+                content: markers_csv(&labelled, fps, None, ','),
+            }
+        }
+        ReviewExportKind::Edl => {
+            let labelled: Vec<model::Marker> = review_comments(markers)
+                .into_iter()
+                .map(|marker| {
+                    let mut marker = marker.clone();
+                    marker.label = authored_label(&marker);
+                    marker
+                })
+                .collect();
+            let fcm = if marker_frame_rate(fps, None).drop_frame {
+                "DROP FRAME"
+            } else {
+                "NON-DROP FRAME"
+            };
+            let mut lines = vec![
+                format!(
+                    "TITLE: {}",
+                    if project_name.is_empty() {
+                        "SEQUENCE"
+                    } else {
+                        project_name
+                    }
+                ),
+                format!("FCM: {fcm}"),
+                String::new(),
+            ];
+            lines.extend(markers_edl_locs(&labelled, fps, None, None));
+            lines.push(String::new());
+            ReviewExportFile {
+                filename: format!("{base}_comments.edl"),
+                mime_type: "text/plain",
+                content: lines.join("\n"),
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CSV import (`review-comments.ts:116-289`)
 // ---------------------------------------------------------------------------
@@ -836,7 +1155,7 @@ pub fn parse_review_csv(text: &str, fps: f64) -> ReviewImportResult {
 
 /// Current epoch milliseconds for `created_at` (the `epoch_millis_now`
 /// rule in `project_io`).
-fn now_millis() -> i64 {
+pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -977,6 +1296,63 @@ pub fn resolve_all_comments(markers: &mut [model::Marker]) -> usize {
     changed
 }
 
+/// Add every parsed CSV comment as a review marker (web
+/// `addImportedComments`, `review-commands.ts:193-220`): resolved ones
+/// keep the green colour, threaded replies get fresh ids with the
+/// comment author as fallback, and a missing created date uses `now`.
+/// The caller records one undo step for the batch. Returns how many
+/// were added.
+pub fn import_comments(
+    markers: &mut Vec<model::Marker>,
+    parsed: &ReviewImportResult,
+    now: i64,
+) -> usize {
+    let mut added = 0usize;
+    for comment in &parsed.comments {
+        let resolved = comment.status == STATUS_RESOLVED;
+        let replies: Vec<model::ReviewReply> = comment
+            .replies
+            .iter()
+            .map(|reply| model::ReviewReply {
+                id: crate::project_io::fresh_id("reply"),
+                author: if reply.author.is_empty() {
+                    comment.author.clone()
+                } else {
+                    reply.author.clone()
+                },
+                text: reply.text.clone(),
+                created_at: now,
+                extra: Default::default(),
+            })
+            .collect();
+        markers.push(model::Marker {
+            id: crate::project_io::fresh_id("comment"),
+            time: comment.time.max(0.0),
+            label: comment_title(&comment.text),
+            color: if resolved {
+                RESOLVED_COMMENT_COLOR
+            } else {
+                OPEN_COMMENT_COLOR
+            }
+            .to_string(),
+            duration: None,
+            comment: Some(comment.text.clone()),
+            kind: Some("comment".to_string()),
+            author: Some(comment.author.clone()),
+            status: Some(comment.status.clone()),
+            replies: if replies.is_empty() {
+                None
+            } else {
+                Some(replies)
+            },
+            created_at: Some(comment.created_at.unwrap_or(now)),
+            extra: Default::default(),
+        });
+        added += 1;
+    }
+    added
+}
+
 // ---------------------------------------------------------------------------
 // Panel UI (`CommentsPanel.tsx`)
 // ---------------------------------------------------------------------------
@@ -1027,6 +1403,10 @@ pub struct CommentsPanelOutcome {
     /// The marker list changed this frame (the caller records one undo
     /// step by snapshot comparison).
     pub changed: bool,
+    /// Import button pressed (the app opens the file dialog).
+    pub import_requested: bool,
+    /// Export button pressed for this kind (the app opens the save dialog).
+    pub export_requested: Option<ReviewExportKind>,
 }
 
 /// Render the Comments panel body (web `CommentsPanel.tsx`): summary +
@@ -1040,6 +1420,7 @@ pub fn render_comments_panel(
     playhead_sec: f64,
     fps: f64,
     author: &mut String,
+    i18n: &crate::i18n::I18n,
 ) -> CommentsPanelOutcome {
     let mut outcome = CommentsPanelOutcome::default();
     let rate = marker_frame_rate(fps, None);
@@ -1048,13 +1429,22 @@ pub fn render_comments_panel(
     };
     let summary = review_summary(markers);
     ui.horizontal(|ui| {
-        ui.strong("Comments");
+        ui.strong(i18n.t("Comments", &[]));
         ui.label(format!(
-            "{} total \u{b7} {} open \u{b7} {} resolved \u{b7} {} replies",
-            summary.total, summary.open, summary.resolved, summary.replies
+            "{} \u{b7} {} {} \u{b7} {} {} \u{b7} {} {}",
+            summary.total,
+            summary.open,
+            i18n.t("Open", &[]),
+            summary.resolved,
+            i18n.t("Resolved", &[]),
+            summary.replies,
+            i18n.t("Replies", &[])
         ));
         if ui
-            .add_enabled(summary.open > 0, egui::Button::new("Resolve all"))
+            .add_enabled(
+                summary.open > 0,
+                egui::Button::new(i18n.t("Resolve all", &[])),
+            )
             .clicked()
             && resolve_all_comments(markers) > 0
         {
@@ -1062,35 +1452,42 @@ pub fn render_comments_panel(
         }
     });
     ui.horizontal(|ui| {
-        if ui.button("Previous open").clicked() {
+        if ui.button(i18n.t("Previous open comment", &[])).clicked() {
             if let Some(marker) = prev_review_comment(markers, playhead_sec, true) {
                 state.selected_id = Some(marker.id.clone());
                 outcome.seek = Some(marker.time);
             }
         }
-        if ui.button("Next open").clicked() {
+        if ui.button(i18n.t("Next open comment", &[])).clicked() {
             if let Some(marker) = next_review_comment(markers, playhead_sec, true) {
                 state.selected_id = Some(marker.id.clone());
                 outcome.seek = Some(marker.time);
             }
         }
         ui.separator();
-        ui.label("Your name");
+        ui.label(i18n.t("Your name", &[]));
         ui.add(egui::TextEdit::singleline(author).desired_width(120.0));
     });
     ui.horizontal(|ui| {
-        ui.label("Search");
-        ui.add(egui::TextEdit::singleline(&mut state.search).desired_width(140.0));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .hint_text(i18n.t("Search comments", &[]))
+                .desired_width(140.0),
+        );
         egui::ComboBox::from_id_salt("openeditor.comments.filter")
             .selected_text(match state.filter {
-                CommentFilter::All => "All",
-                CommentFilter::Open => "Open",
-                CommentFilter::Resolved => "Resolved",
+                CommentFilter::All => i18n.t("All", &[]),
+                CommentFilter::Open => i18n.t("Open", &[]),
+                CommentFilter::Resolved => i18n.t("Resolved", &[]),
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.filter, CommentFilter::All, "All");
-                ui.selectable_value(&mut state.filter, CommentFilter::Open, "Open");
-                ui.selectable_value(&mut state.filter, CommentFilter::Resolved, "Resolved");
+                ui.selectable_value(&mut state.filter, CommentFilter::All, i18n.t("All", &[]));
+                ui.selectable_value(&mut state.filter, CommentFilter::Open, i18n.t("Open", &[]));
+                ui.selectable_value(
+                    &mut state.filter,
+                    CommentFilter::Resolved,
+                    i18n.t("Resolved", &[]),
+                );
             });
     });
     ui.separator();
@@ -1119,7 +1516,7 @@ pub fn render_comments_panel(
         .map(|marker| marker.id.clone())
         .collect();
     if card_ids.is_empty() {
-        ui.weak("No comments match.");
+        ui.weak(i18n.t("No comments match.", &[]));
     }
     egui::ScrollArea::vertical()
         .max_height(320.0)
@@ -1135,35 +1532,44 @@ pub fn render_comments_panel(
                 let selected = state.selected_id.as_deref() == Some(id.as_str());
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
+                        let label = timecode(marker.time);
                         if ui
-                            .selectable_label(selected, timecode(marker.time))
-                            .on_hover_text("Go to this comment")
+                            .selectable_label(selected, label.clone())
+                            .on_hover_text(i18n.t(
+                                "Go to {frameTimecode}",
+                                &[("frameTimecode", label.as_str())],
+                            ))
                             .clicked()
                         {
                             state.selected_id = Some(marker.id.clone());
                             outcome.seek = Some(marker.time);
                         }
-                        ui.strong(marker.author.clone().unwrap_or_else(|| "Unknown".to_string()));
+                        ui.strong(
+                            marker
+                                .author
+                                .clone()
+                                .unwrap_or_else(|| i18n.t("Unknown", &[])),
+                        );
                         if let Some(created) = marker.created_at {
                             ui.weak(iso_utc_millis(created));
                         }
                         ui.label(if comment_status(&marker) == STATUS_RESOLVED {
-                            "Resolved"
+                            i18n.t("Resolved", &[])
                         } else {
-                            "Open"
+                            i18n.t("Open", &[])
                         });
                     });
                     if state.editing_id.as_deref() == Some(id.as_str()) {
                         ui.add(egui::TextEdit::multiline(&mut state.edit_draft).desired_rows(2));
                         ui.horizontal(|ui| {
-                            if ui.button("Save").clicked() {
+                            if ui.button(i18n.t("Save", &[])).clicked() {
                                 if edit_comment_text(markers, id, &state.edit_draft) {
                                     outcome.changed = true;
                                 }
                                 state.editing_id = None;
                                 state.edit_draft.clear();
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(i18n.t("Cancel", &[])).clicked() {
                                 state.editing_id = None;
                                 state.edit_draft.clear();
                             }
@@ -1179,7 +1585,7 @@ pub fn render_comments_panel(
                     if state.replying_id.as_deref() == Some(id.as_str()) {
                         ui.add(egui::TextEdit::multiline(&mut state.reply_draft).desired_rows(1));
                         ui.horizontal(|ui| {
-                            if ui.button("Send reply").clicked() {
+                            if ui.button(i18n.t("Reply", &[])).clicked() {
                                 let reply_id = crate::project_io::fresh_id("reply");
                                 if reply_to_comment(
                                     markers,
@@ -1194,7 +1600,7 @@ pub fn render_comments_panel(
                                 state.replying_id = None;
                                 state.reply_draft.clear();
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(i18n.t("Cancel", &[])).clicked() {
                                 state.replying_id = None;
                                 state.reply_draft.clear();
                             }
@@ -1202,7 +1608,13 @@ pub fn render_comments_panel(
                     }
                     ui.horizontal(|ui| {
                         let resolved = comment_status(&marker) == STATUS_RESOLVED;
-                        if ui.button(if resolved { "Reopen" } else { "Resolve" }).clicked()
+                        if ui
+                            .button(if resolved {
+                                i18n.t("Reopen", &[])
+                            } else {
+                                i18n.t("Resolve", &[])
+                            })
+                            .clicked()
                             && set_comment_status(
                                 markers,
                                 id,
@@ -1211,16 +1623,18 @@ pub fn render_comments_panel(
                         {
                             outcome.changed = true;
                         }
-                        if ui.button("Reply").clicked() {
+                        if ui.button(i18n.t("Reply", &[])).clicked() {
                             state.replying_id = Some(id.clone());
                             state.reply_draft.clear();
                         }
-                        if ui.button("Edit").clicked() {
+                        if ui.button(i18n.t("Edit", &[])).clicked() {
                             state.editing_id = Some(id.clone());
                             state.edit_draft =
                                 marker.comment.clone().unwrap_or_else(|| marker.label.clone());
                         }
-                        if ui.button("Delete").clicked() && delete_comment(markers, id) {
+                        if ui.button(i18n.t("Delete", &[])).clicked()
+                            && delete_comment(markers, id)
+                        {
                             outcome.changed = true;
                         }
                     });
@@ -1231,10 +1645,10 @@ pub fn render_comments_panel(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.comment_draft)
-                .hint_text("New comment at the playhead")
+                .hint_text(i18n.t("Add a comment at the playhead", &[]))
                 .desired_width(260.0),
         );
-        if ui.button("Add comment").clicked() {
+        if ui.button(i18n.t("Add", &[])).clicked() {
             let id = crate::project_io::fresh_id("comment");
             if add_comment(
                 markers,
@@ -1249,6 +1663,30 @@ pub fn render_comments_panel(
                 outcome.changed = true;
                 state.comment_draft.clear();
             }
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button(i18n.t("Import comments CSV", &[])).clicked() {
+            outcome.import_requested = true;
+        }
+        let can_export = summary.total > 0;
+        if ui
+            .add_enabled(can_export, egui::Button::new(i18n.t("Export", &[])))
+            .clicked()
+        {
+            outcome.export_requested = Some(ReviewExportKind::Csv);
+        }
+        if ui
+            .add_enabled(can_export, egui::Button::new(i18n.t("Premiere", &[])))
+            .clicked()
+        {
+            outcome.export_requested = Some(ReviewExportKind::Premiere);
+        }
+        if ui
+            .add_enabled(can_export, egui::Button::new(i18n.t("EDL", &[])))
+            .clicked()
+        {
+            outcome.export_requested = Some(ReviewExportKind::Edl);
         }
     });
     outcome
@@ -1600,6 +2038,7 @@ mod tests {
             json!({"author": "Ana", "comment": "Fix", "status": "open"}),
         )];
         let mut author = "Ada".to_string();
+        let i18n = crate::i18n::I18n::default();
         let mut outcome = CommentsPanelOutcome::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1610,11 +2049,113 @@ mod tests {
         };
         ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                outcome = render_comments_panel(ui, &mut state, &mut markers, 2.0, 30.0, &mut author);
+                outcome = render_comments_panel(
+                    ui,
+                    &mut state,
+                    &mut markers,
+                    2.0,
+                    30.0,
+                    &mut author,
+                    &i18n,
+                );
             });
         });
         // No input: the panel renders but mutates nothing.
         assert_eq!(outcome, CommentsPanelOutcome::default());
         assert_eq!(markers.len(), 1);
+    }
+    #[test]
+    fn marker_csv_and_edl_exporters_match_web_shapes() {
+        let list = vec![
+            mk(
+                2.0,
+                json!({"label": "B", "comment": "second", "kind": "chapter"}),
+            ),
+            mk(1.0, json!({"label": "A"})),
+        ];
+        let csv = markers_csv(&list, 30.0, None, ',');
+        let rows = parse_delimited(&csv, ',');
+        assert_eq!(rows[0].len(), 6);
+        assert_eq!(
+            rows[1],
+            vec!["A", "", "00:00:01:00", "00:00:01:00", "00:00:00:00", "Comment"]
+        );
+        assert_eq!(rows[2][0], "B");
+        assert_eq!(rows[2][5], "Chapter");
+
+        let locs = markers_edl_locs(&list, 30.0, None, None);
+        assert_eq!(locs.len(), 2);
+        assert!(locs[0].starts_with("* LOC: 01:00:01:00 BLUE"), "{}", locs[0]);
+        assert!(locs[0].ends_with(" A"), "{}", locs[0]);
+        assert_eq!(nearest_marker_color_name("#ef4444"), "RED");
+        assert_eq!(nearest_marker_color_name("nope"), "RED");
+    }
+
+    #[test]
+    fn build_review_export_csv_premiere_and_edl() {
+        let list = review_list();
+        let csv = build_review_export(&list, "My Project!", 30.0, ReviewExportKind::Csv);
+        assert_eq!(csv.filename, "My_Project__comments.csv");
+        assert_eq!(csv.mime_type, "text/csv");
+        assert!(csv.content.starts_with("Timecode,Author,Comment"));
+
+        let premiere = build_review_export(&list, "P", 30.0, ReviewExportKind::Premiere);
+        assert_eq!(premiere.filename, "P_comments_markers.csv");
+        let rows = parse_delimited(&premiere.content, ',');
+        // Header + the two review comments (the plain marker is excluded).
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][0], "Ben: Logo");
+        assert_eq!(rows[2][0], "Ana: Say \"hello\",\nthen cut");
+        assert!(rows[2][1].contains("[Resolved]"), "{}", rows[2][1]);
+
+        let edl = build_review_export(&list, "", 30.0, ReviewExportKind::Edl);
+        assert_eq!(edl.filename, "project_comments.edl");
+        assert_eq!(edl.mime_type, "text/plain");
+        assert!(
+            edl.content.starts_with("TITLE: SEQUENCE\nFCM: NON-DROP FRAME\n\n"),
+            "{}",
+            edl.content
+        );
+        assert!(edl.content.contains("* LOC: 01:00:01:00 BLUE"));
+    }
+
+    #[test]
+    fn import_comments_adds_markers_with_status_replies_and_created_at() {
+        let parsed = ReviewImportResult {
+            comments: vec![
+                ImportedReviewComment {
+                    time: 1.5,
+                    author: "Jo".to_string(),
+                    text: "Fix".to_string(),
+                    status: "resolved".to_string(),
+                    created_at: Some(7),
+                    replies: vec![ImportedReply {
+                        author: String::new(),
+                        text: "ok".to_string(),
+                    }],
+                },
+                ImportedReviewComment {
+                    time: 2.0,
+                    author: "Kim".to_string(),
+                    text: "Again".to_string(),
+                    status: "open".to_string(),
+                    created_at: None,
+                    replies: vec![],
+                },
+            ],
+            skipped: vec![],
+        };
+        let mut markers = Vec::new();
+        assert_eq!(import_comments(&mut markers, &parsed, 99), 2);
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].time, 1.5);
+        assert_eq!(markers[0].label, "Fix");
+        assert_eq!(markers[0].status.as_deref(), Some("resolved"));
+        assert_eq!(markers[0].color, RESOLVED_COMMENT_COLOR);
+        assert_eq!(markers[0].created_at, Some(7));
+        assert_eq!(markers[0].replies.as_ref().unwrap()[0].author, "Jo");
+        assert_eq!(markers[1].status.as_deref(), Some("open"));
+        assert_eq!(markers[1].created_at, Some(99));
+        assert_ne!(markers[0].id, markers[1].id);
     }
 }

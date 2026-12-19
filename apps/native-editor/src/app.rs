@@ -18584,27 +18584,27 @@ impl NativeEditorApp {
             .unwrap_or_default();
         let stored_author = self.settings.review_author.clone();
         let mut open = self.comments_open;
-        let mut seek_target: Option<f64> = None;
+        let mut panel_outcome = crate::comments::CommentsPanelOutcome::default();
         egui::Window::new(self.i18n.t("Comments", &[]))
             .id(egui::Id::new("openeditor.comments"))
             .open(&mut open)
             .show(ctx, |ui| {
                 if let Some(file) = self.project_file.as_mut() {
-                    let outcome = crate::comments::render_comments_panel(
+                    panel_outcome = crate::comments::render_comments_panel(
                         ui,
                         &mut self.comments_panel,
                         &mut file.project.timeline.markers,
                         playhead_sec,
                         fps,
                         &mut self.settings.review_author,
+                        &self.i18n,
                     );
-                    seek_target = outcome.seek;
                 } else {
                     ui.weak("Comments need a typed project");
                 }
             });
         self.comments_open = open;
-        if let Some(sec) = seek_target {
+        if let Some(sec) = panel_outcome.seek {
             self.apply_marker_seek(sec);
         }
         if self.settings.review_author != stored_author {
@@ -18617,6 +18617,143 @@ impl NativeEditorApp {
             let _ = saved;
         }
         self.write_back_comments_if_changed(&before);
+        if panel_outcome.import_requested {
+            self.comments_import_dialog();
+        }
+        if let Some(kind) = panel_outcome.export_requested {
+            self.comments_export_dialog(kind);
+        }
+    }
+
+
+    /// Import comments CSV through the desktop file dialog (T3127);
+    /// Android has no rfd backend and says so instead.
+    #[cfg(not(target_os = "android"))]
+    fn comments_import_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import comments CSV")
+            .add_filter("Comments CSV", &["csv", "tsv", "txt"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.comments_import_from_path(&path);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn comments_import_dialog(&mut self) {
+        self.status_line = "Importing comments needs a desktop file dialog".to_string();
+    }
+
+    /// Read and import a comments CSV at `path` (the headless-testable
+    /// half of the dialog): parsed at the project frame rate, added as
+    /// review markers and recorded as ONE undo step. Returns how many
+    /// comments were added.
+    fn comments_import_from_path(&mut self, path: &std::path::Path) -> usize {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.set_status_error(format!("Comments import failed: {error}"));
+                return 0;
+            }
+        };
+        let Some(file) = self.project_file.as_ref() else {
+            self.status_line = "Comments import needs a typed project".to_string();
+            return 0;
+        };
+        let fps = file.project.settings.frame_rate;
+        let before = file.project.timeline.markers.clone();
+        let parsed = crate::comments::parse_review_csv(&text, fps);
+        let added = match self.project_file.as_mut() {
+            Some(file) => crate::comments::import_comments(
+                &mut file.project.timeline.markers,
+                &parsed,
+                crate::comments::now_millis(),
+            ),
+            None => 0,
+        };
+        if added == 0 {
+            self.status_line = self.i18n.t("No comments imported", &[]);
+            return 0;
+        }
+        self.write_back_comments_if_changed(&before);
+        let count = added.to_string();
+        self.status_line = self.i18n.t(
+            if added == 1 {
+                "Imported {count} comment"
+            } else {
+                "Imported {count} comments"
+            },
+            &[("count", &count)],
+        );
+        added
+    }
+
+    /// Save one comments export through the desktop file dialog
+    /// (T3127); Android says why instead.
+    #[cfg(not(target_os = "android"))]
+    fn comments_export_dialog(&mut self, kind: crate::comments::ReviewExportKind) {
+        let Some(file) = self.comments_export_file(kind) else {
+            return;
+        };
+        let extension = if kind == crate::comments::ReviewExportKind::Edl {
+            "edl"
+        } else {
+            "csv"
+        };
+        let picked = rfd::FileDialog::new()
+            .set_title("Export comments")
+            .set_file_name(&file.filename)
+            .add_filter(extension.to_uppercase(), &[extension])
+            .save_file();
+        if let Some(path) = picked {
+            self.comments_write_export(&file, &path);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn comments_export_dialog(&mut self, _kind: crate::comments::ReviewExportKind) {
+        self.status_line = "Exporting comments needs a desktop file dialog".to_string();
+    }
+
+    /// Build the export for `kind`, or status-notice why not (no typed
+    /// project / no comments).
+    fn comments_export_file(
+        &mut self,
+        kind: crate::comments::ReviewExportKind,
+    ) -> Option<crate::comments::ReviewExportFile> {
+        let Some(file) = self.project_file.as_ref() else {
+            self.status_line = "Comments export needs a typed project".to_string();
+            return None;
+        };
+        if crate::comments::review_comments(&file.project.timeline.markers).is_empty() {
+            self.status_line = self.i18n.t("No comments to export", &[]);
+            return None;
+        }
+        Some(crate::comments::build_review_export(
+            &file.project.timeline.markers,
+            &file.project.name,
+            file.project.settings.frame_rate,
+            kind,
+        ))
+    }
+
+    /// Write a built export to `path` (the headless-testable half of the
+    /// save dialog). Returns whether the write succeeded.
+    fn comments_write_export(
+        &mut self,
+        file: &crate::comments::ReviewExportFile,
+        path: &std::path::Path,
+    ) -> bool {
+        match std::fs::write(path, &file.content) {
+            Ok(()) => {
+                self.status_line = self.i18n.t("Comments exported", &[]);
+                true
+            }
+            Err(error) => {
+                self.set_status_error(format!("Comments export failed: {error}"));
+                false
+            }
+        }
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -79454,6 +79591,78 @@ mod tests {
         assert_eq!(
             app.project_file.as_ref().unwrap().project.timeline.markers,
             after
+        );
+    }
+
+    #[test]
+    fn comments_import_and_export_paths_round_trip_with_one_undo_step() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("project parses"),
+            extra: BTreeMap::new(),
+        });
+        let before = app
+            .project_file
+            .as_ref()
+            .unwrap()
+            .project
+            .timeline
+            .markers
+            .clone();
+        {
+            let markers = &mut app
+                .project_file
+                .as_mut()
+                .unwrap()
+                .project
+                .timeline
+                .markers;
+            crate::comments::add_comment(markers, 1.0, "Fix", "Ana", "cm-x", 5);
+        }
+        assert!(app.write_back_comments_if_changed(&before));
+
+        // Export CSV to a temp path, then import the same file back.
+        let file = app
+            .comments_export_file(crate::comments::ReviewExportKind::Csv)
+            .expect("export built");
+        assert!(file.filename.ends_with("_comments.csv"));
+        let path = std::env::temp_dir().join(format!(
+            "openeditor-comments-{}.csv",
+            crate::project_io::fresh_id("test")
+        ));
+        assert!(app.comments_write_export(&file, &path));
+        let text = std::fs::read_to_string(&path).expect("export written");
+        assert!(text.starts_with("Timecode,Author,Comment"));
+
+        let before = app
+            .project_file
+            .as_ref()
+            .unwrap()
+            .project
+            .timeline
+            .markers
+            .clone();
+        let added = app.comments_import_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(added, 1);
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .unwrap()
+                .project
+                .timeline
+                .markers
+                .len(),
+            2
+        );
+        app.do_undo();
+        assert_eq!(
+            app.project_file.as_ref().unwrap().project.timeline.markers,
+            before
         );
     }
 }
