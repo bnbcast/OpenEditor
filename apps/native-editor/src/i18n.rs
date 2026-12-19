@@ -985,6 +985,57 @@ mod tests {
     }
 
     #[test]
+    fn tour_catalogs_resolve_in_every_embedded_locale() {
+        // T3120 (tour audit S7/G6): both retained tour catalogs — the
+        // live coach marks (`onboarding::COACH_MARKS`) and the
+        // reference Help-tour steps (`shortcuts_help::HELP_TOUR_STEPS`)
+        // — have their title/body copy registered as dictionary keys
+        // in en.json and all five shipped translations, and the
+        // placeholder-bearing step counter substitutes under zh-CN.
+        let mut keys: Vec<&str> = Vec::new();
+        for mark in crate::onboarding::COACH_MARKS {
+            keys.push(mark.title);
+            keys.push(mark.body);
+        }
+        for step in crate::shortcuts_help::HELP_TOUR_STEPS {
+            keys.push(step.title);
+            keys.push(step.body);
+        }
+        let mut zh_cn = None;
+        for &(code, _json) in embedded_locales() {
+            let dictionary =
+                embedded_dictionary(code).unwrap_or_else(|| panic!("embedded {code} must parse"));
+            for &key in &keys {
+                let value = dictionary
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{code}.json is missing tour copy key {key:?}"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "empty {code} translation for tour copy key {key:?}"
+                );
+            }
+            if code == "zh-CN" {
+                zh_cn = Some(dictionary);
+            }
+        }
+        let zh = zh_cn.expect("embedded zh-CN dictionary");
+        let en = embedded_dictionary("en").expect("embedded en must parse");
+        let i18n = I18n::from_dicts("zh-CN", zh, en);
+        let first = crate::onboarding::COACH_MARKS[0];
+        assert_eq!(i18n.t(first.title, &[]), "媒体池");
+        assert_eq!(
+            i18n.t(
+                "Step {current} of {total}",
+                &[("current", "1"), ("total", "9")]
+            ),
+            "第 1 步，共 9 步"
+        );
+        assert_eq!(i18n.t("Next", &[]), "下一个");
+        assert_eq!(i18n.t("Finish", &[]), "完成");
+        assert_eq!(i18n.t("Dismiss", &[]), "关闭");
+    }
+
+    #[test]
     fn normalize_locale_cases() {
         assert_eq!(normalize_locale("en"), "en");
         assert_eq!(normalize_locale("zh-CN"), "zh-CN");

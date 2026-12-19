@@ -28158,6 +28158,24 @@ impl NativeEditorApp {
         // the fn doc above. T2296: placement anchored per mark
         // below.
         let primary_is_finish = total > 0 && active + 1 >= total;
+        // T3120 (tour audit S7/G6): resolve the card copy through the
+        // active locale dictionary (English source keys, English
+        // fallback inside I18n::t) instead of rendering the catalog
+        // literals and hardcoded button/step labels verbatim.
+        let title = self.i18n.t(mark.title, &[]);
+        let body = self.i18n.t(mark.body, &[]);
+        let current_text = (active + 1).to_string();
+        let total_text = total.to_string();
+        let step_label = self.i18n.t(
+            "Step {current} of {total}",
+            &[("current", current_text.as_str()), ("total", total_text.as_str())],
+        );
+        let primary_label = if primary_is_finish {
+            self.i18n.t("Finish", &[])
+        } else {
+            self.i18n.t("Next", &[])
+        };
+        let dismiss_label = self.i18n.t("Dismiss", &[]);
         let screen = ctx.screen_rect();
         let size = egui::vec2(
             crate::onboarding::COACH_TOOLTIP_WIDTH,
@@ -28185,12 +28203,11 @@ impl NativeEditorApp {
             .show(ctx, |ui| {
                 egui::Frame::window(&style).show(ui, |ui| {
                     ui.set_width(crate::onboarding::COACH_TOOLTIP_WIDTH);
-                    ui.label(egui::RichText::new(mark.title).strong());
-                    ui.add(egui::Label::new(mark.body).wrap());
-                    ui.label(format!("Step {} of {}", active + 1, total));
+                    ui.label(egui::RichText::new(title.as_str()).strong());
+                    ui.add(egui::Label::new(body.as_str()).wrap());
+                    ui.label(step_label.as_str());
                     ui.horizontal(|ui| {
-                        let primary_label = if primary_is_finish { "Finish" } else { "Next" };
-                        let primary = ui.button(primary_label);
+                        let primary = ui.button(primary_label.as_str());
                         primary_rect = primary.rect;
                         if primary.clicked() {
                             action = if primary_is_finish {
@@ -28199,7 +28216,7 @@ impl NativeEditorApp {
                                 crate::onboarding::CoachOverlayAction::Next
                             };
                         }
-                        let dismiss = ui.button("Dismiss");
+                        let dismiss = ui.button(dismiss_label.as_str());
                         dismiss_rect = dismiss.rect;
                         if dismiss.clicked() {
                             action = crate::onboarding::CoachOverlayAction::Dismiss;
@@ -76513,6 +76530,110 @@ mod tests {
         assert!(rects.0.width() > 0.0);
         assert_eq!(app.active_coach, Some(0));
         assert!(!app.pending_coach_replay);
+    }
+
+    #[test]
+    fn coach_overlay_renders_translated_copy_under_non_english_locale() {
+        // T3120 (tour audit S7/G6): the live coach card resolves its
+        // title, body, step counter and buttons through `self.i18n.t`
+        // — under zh-CN the rendered text shapes carry the
+        // dictionary strings, not the English catalog literals.
+        fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape_texts(child, texts);
+                    }
+                }
+                egui::Shape::Text(text_shape) => {
+                    texts.push(text_shape.galley.text().to_string());
+                }
+                _ => {}
+            }
+        }
+        let en = crate::i18n::embedded_dictionary("en").expect("embedded en");
+        let zh = crate::i18n::embedded_dictionary("zh-CN").expect("embedded zh-CN");
+        let mark = crate::onboarding::COACH_MARKS_FOR_WELCOME[0];
+        let zh_title = zh.get(mark.title).cloned().expect("zh title key");
+        let zh_body = zh.get(mark.body).cloned().expect("zh body key");
+        assert_ne!(zh_title, mark.title);
+        assert_ne!(zh_body, mark.body);
+        let zh_next = zh.get("Next").cloned().expect("zh Next");
+        let zh_finish = zh.get("Finish").cloned().expect("zh Finish");
+        let zh_dismiss = zh.get("Dismiss").cloned().expect("zh Dismiss");
+        let zh_step = zh
+            .get("Step {current} of {total}")
+            .cloned()
+            .expect("zh step template");
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        let mut app = NativeEditorApp::blank(settings);
+        app.screen = crate::welcome::AppScreen::Editor;
+        app.i18n = crate::i18n::I18n::from_dicts("zh-CN", zh, en);
+        let ctx = egui::Context::default();
+        let run_frame = |app: &mut NativeEditorApp, time: f64| -> Vec<String> {
+            let mut texts = Vec::new();
+            for step in 0..3 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 600.0),
+                        )),
+                        time: Some(time + (step as f64) * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = app.coach_overlay_ui(ctx);
+                    },
+                );
+                texts.clear();
+                for clipped in &output.shapes {
+                    collect_shape_texts(&clipped.shape, &mut texts);
+                }
+            }
+            texts
+        };
+        let texts = run_frame(&mut app, 0.05);
+        assert_eq!(app.active_coach, Some(0));
+        assert!(
+            texts.iter().any(|text| text == &zh_title),
+            "zh title rendered alongside {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == &zh_body),
+            "zh body rendered alongside {texts:?}"
+        );
+        let first_step = zh_step
+            .replace("{current}", "1")
+            .replace("{total}", "9");
+        assert!(
+            texts.iter().any(|text| text == &first_step),
+            "zh step label {first_step:?} missing from {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == &zh_next),
+            "zh Next button missing from {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == &zh_dismiss),
+            "zh Dismiss button missing from {texts:?}"
+        );
+        // Last mark: the primary button swaps to the Finish label and
+        // the step counter names the final position.
+        app.active_coach = Some(app.coach_marks.len() - 1);
+        let texts = run_frame(&mut app, 0.25);
+        assert!(
+            texts.iter().any(|text| text == &zh_finish),
+            "zh Finish button missing from {texts:?}"
+        );
+        let last_step = zh_step
+            .replace("{current}", "9")
+            .replace("{total}", "9");
+        assert!(
+            texts.iter().any(|text| text == &last_step),
+            "zh last-step label {last_step:?} missing from {texts:?}"
+        );
     }
 
     #[test]
