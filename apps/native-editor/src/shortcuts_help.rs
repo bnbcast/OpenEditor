@@ -259,11 +259,10 @@
 //!
 //! Add entries here only together with the handler that implements them.
 //!
-//! Rendering follows the `settings.rs` pattern: the raw-English entry
-//! point [`render_shortcuts_help`] delegates to
-//! [`render_shortcuts_help_with`], which takes a `t` closure mapping
-//! English source strings to translations (e.g. `|key| i18n.t(key, &[])`
-//! from `crate::i18n`). Key labels and action descriptions are passed
+//! Rendering: [`render_shortcuts_help_window_with`] is the entry point
+//! used by `app.rs`; it takes a `t` closure mapping English source
+//! strings to translations (e.g. `|key| i18n.t(key, &[])` from
+//! `crate::i18n`). Key labels and action descriptions are passed
 //! through `t`; dictionary misses fall back to the source string, so
 //! single-letter/symbol keys normally pass through unchanged.
 //!
@@ -272,16 +271,13 @@
 //! `key action` text; a blank query returns every row), and
 //! [`ShortcutsHelpState`] carries the window's `open` flag plus the
 //! search-box `query` between frames. [`render_shortcuts_help_window_with`]
-//! is the stateful entry point rendering the search box; the older
-//! `&mut bool` entries remain as compatibility shims showing the full
-//! unfiltered list, since a bare flag has nowhere to keep typed text.
+//! is the entry point rendering the search box.
 //!
 //! Copy export (T1008): [`shortcuts_to_plain_text`] and
 //! [`shortcuts_to_markdown`] serialise the full [`SHORTCUTS`] list for
-//! pasting elsewhere. The panel's Copy buttons live in the shared
-//! inner render, so both the stateful window and the legacy `&mut bool`
-//! shims offer them; they always copy the full list, even when the
-//! search query filters the rows on screen.
+//! pasting elsewhere. The panel's Copy buttons live in the inner
+//! render; they always copy the full list, even when the search
+//! query filters the rows on screen.
 //!
 //! Duplicate-chord detection (T1800): [`find_shortcut_conflicts`]
 //! groups catalog rows by their trimmed, lowercased chord label
@@ -306,11 +302,11 @@
 //! via Help > Editor tour. [`HELP_TOUR_STEPS`] and
 //! [`HelpTourState`] remain as the pure catalog/state reference
 //! (navigation clamps at both ends; [`HelpTourState::finish`]
-//! records the current step in `seen`); [`render_help_tour`] is no
-//! longer mounted in the shortcuts window, so a tour started there
-//! cannot diverge from the coach tour.
+//! records the current step in `seen`); no renderer for it is
+//! mounted in the shortcuts window, so it cannot diverge from the
+//! coach tour.
 
-use egui::{Context, RichText, TextEdit, Ui, Window};
+use egui::{Context, RichText, TextEdit, Window};
 
 /// `(key, action)` rows shown in the help window, in display order.
 ///
@@ -506,22 +502,18 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
 /// window is open, plus the search-box text filtering the displayed
 /// rows via [`filter_shortcuts`].
 ///
-/// There was previously no local state struct — the app owned a bare
-/// `shortcuts_open: bool` and passed `&mut bool` to
-/// [`render_shortcuts_help_with`]. That entry point remains as a
-/// compatibility shim (full list, no search box: a `&mut bool` cannot
-/// retain a query between frames); the app should hold one of these
-/// and call [`render_shortcuts_help_window_with`] so typed queries
-/// persist.
+/// The app owns one of these and calls
+/// [`render_shortcuts_help_window_with`] so typed queries persist
+/// across frames.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShortcutsHelpState {
     /// Whether the help window is showing (its close box binds here).
     pub open: bool,
     /// Raw search-box text; blank (after trimming) shows every row.
     pub query: String,
-    /// Guided-tour state (Migration 3.12.5, partial): `current` is
-    /// `Some(step)` while the tour section below the shortcuts list
-    /// is showing that step; `None` shows the "Take a tour" button.
+    /// Pure guided-tour catalog state (Migration 3.12.5), carried
+    /// for reference only: no tour section is rendered in the help
+    /// window (see module docs), so rendering leaves it untouched.
     pub tour: HelpTourState,
 }
 
@@ -819,8 +811,8 @@ pub struct HelpTourStep {
     pub title: &'static str,
     /// Explanatory copy shown under the title.
     pub body: &'static str,
-    /// Exact native UI label this step refers to (for a future
-    /// highlight overlay; unused by the in-panel render).
+    /// Exact native UI label this step refers to (pure reference
+    /// data; no renderer is mounted for this catalog).
     pub anchor: &'static str,
 }
 
@@ -980,128 +972,33 @@ pub fn tour_progress(state: &HelpTourState) -> (usize, usize) {
     (current, total)
 }
 
-/// Render the guided tour into `ui` (Migration 3.12.5, partial).
-///
-/// While [`state.current`](HelpTourState::current) is `Some`, this
-/// shows the current step's title and body, a `"Step n of m"`
-/// progress label, and Back / Next / Finish / Skip buttons (Back
-/// disabled on the first step, Next disabled on the last; Finish
-/// records the step as seen via [`HelpTourState::finish`], Skip
-/// hides the tour via [`HelpTourState::skip`]). When the tour is
-/// not showing, this shows a single "Take a tour" button that
-/// starts it at the first step. Overlay highlighting of a step's
-/// `anchor` in the main window is a follow-up; this render is
-/// in-panel only.
-pub fn render_help_tour(ui: &mut Ui, state: &mut HelpTourState) {
-    let Some(step) = state.current_step() else {
-        if ui.button("Take a tour").clicked() {
-            state.start();
-        }
-        return;
-    };
-    let (current, total) = tour_progress(state);
-    ui.label(RichText::new(step.title).strong());
-    ui.label(step.body);
-    ui.label(format!("Step {current} of {total}"));
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!state.is_first(), egui::Button::new("Back"))
-            .clicked()
-        {
-            state.prev();
-        }
-        if ui
-            .add_enabled(!state.is_last(), egui::Button::new("Next"))
-            .clicked()
-        {
-            state.next();
-        }
-        if ui.button("Finish").clicked() {
-            state.finish();
-        }
-        if ui.button("Skip").clicked() {
-            state.skip();
-        }
-    });
-}
-
-/// Show the shortcuts help window with raw English strings.
-///
-/// `open` is bound to the window's close box: while it is `false` this
-/// is a no-op, and closing the window (close box or the Close button)
-/// sets it to `false`.
-///
-/// Compatibility shim (T895): a bare `&mut bool` has nowhere to keep
-/// the search query (or, Migration 3.12.5, the guided-tour state)
-/// between frames, so this entry renders the full unfiltered list
-/// with no search box and a throwaway tour state. Prefer
-/// [`render_shortcuts_help_window`] with a [`ShortcutsHelpState`] so
-/// the filter (and tour) persists.
-pub fn render_shortcuts_help(ctx: &Context, open: &mut bool) {
-    render_shortcuts_help_with(ctx, open, &|key: &str| key.to_owned());
-}
-
-/// Show the shortcuts help window, translating displayed strings with `t`.
-///
-/// `t` maps an English source string to its translation (e.g.
-/// `&|key| i18n.t(key, &[])`); pass `&|key| key.to_owned()` for raw
-/// English. See [`render_shortcuts_help`] for the `open` behaviour —
-/// and for why this `&mut bool` shim has no search box (T895): use
-/// [`render_shortcuts_help_window_with`] with a [`ShortcutsHelpState`]
-/// for the filtered panel.
-pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&str) -> String) {
-    // Throwaway tour state for this frame only (Migration 3.12.5,
-    // partial): same shim limitation as the missing search query —
-    // a tour started here does not persist. Use
-    // [`render_shortcuts_help_window_with`] for a persistent tour.
-    let mut tour = HelpTourState::default();
-    render_shortcuts_help_inner(ctx, open, None, &mut tour, t);
-}
-
-/// Show the shortcuts help window with raw English strings, keeping
-/// the search query in `state` (T895).
-///
-/// `state.open` drives the window's close box exactly like the `open`
-/// flag of [`render_shortcuts_help`]; `state.query` backs the search
-/// box at the top of the panel and filters the rows via
-/// [`filter_shortcuts`] (a blank query shows every row; a query with
-/// no matches shows a "No shortcuts match" label). The caller owns
-/// `state` (e.g. a field on the app struct) so typed text persists
-/// across frames; `state.tour` likewise carries the guided-tour
-/// step/seen history between frames (rendered below the list).
-pub fn render_shortcuts_help_window(ctx: &Context, state: &mut ShortcutsHelpState) {
-    render_shortcuts_help_window_with(ctx, state, &|key: &str| key.to_owned());
-}
-
 /// Show the shortcuts help window, translating displayed strings with
 /// `t`, keeping the search query in `state.query` (T895).
 ///
 /// `t` maps an English source string to its translation (e.g.
 /// `&|key| i18n.t(key, &[])`); pass `&|key| key.to_owned()` for raw
-/// English. See [`render_shortcuts_help_window`] for the state and
-/// query behaviour.
+/// English. `state.open` drives the window's close box and
+/// `state.query` backs the search box (a blank query shows every
+/// row); the caller owns `state` so typed text persists across
+/// frames.
 pub fn render_shortcuts_help_window_with(
     ctx: &Context,
     state: &mut ShortcutsHelpState,
     t: &dyn Fn(&str) -> String,
 ) {
     let ShortcutsHelpState {
-        open,
-        query,
-        tour,
+        open, query, ..
     } = state;
-    render_shortcuts_help_inner(ctx, open, Some(query), tour, t);
+    render_shortcuts_help_inner(ctx, open, query, t);
 }
 
-/// Shared rendering behind the `&mut bool` shims and the stateful
-/// [`render_shortcuts_help_window_with`]; `query` is `Some` only for
-/// the latter, which is the only path showing the search box (a shim
-/// has nowhere persistent to store the typed text).
+/// Rendering behind [`render_shortcuts_help_window_with`]: the
+/// search box edits `query` in place. The pure tour state carried
+/// on `ShortcutsHelpState` is not rendered here.
 fn render_shortcuts_help_inner(
     ctx: &Context,
     open: &mut bool,
-    mut query: Option<&mut String>,
-    _tour: &mut HelpTourState,
+    query: &mut String,
     t: &dyn Fn(&str) -> String,
 ) {
     if !*open {
@@ -1122,22 +1019,19 @@ fn render_shortcuts_help_inner(
             // grid below filters by this frame's text — edits and
             // Clear apply immediately — without holding the
             // `&mut String` borrow across the grid.
-            let mut query_string = String::new();
-            if let Some(query) = &mut query {
-                ui.horizontal(|ui| {
-                    ui.label(t("Search:"));
-                    ui.add(
-                        TextEdit::singleline(&mut **query)
-                            .hint_text(t("Filter shortcuts"))
-                            .desired_width(200.0),
-                    );
-                    if !query.is_empty() && ui.button(t("Clear")).clicked() {
-                        query.clear();
-                    }
-                });
-                ui.add_space(4.0);
-                query_string = (**query).clone();
-            }
+            ui.horizontal(|ui| {
+                ui.label(t("Search:"));
+                ui.add(
+                    TextEdit::singleline(&mut *query)
+                        .hint_text(t("Filter shortcuts"))
+                        .desired_width(200.0),
+                );
+                if !query.is_empty() && ui.button(t("Clear")).clicked() {
+                    query.clear();
+                }
+            });
+            ui.add_space(4.0);
+            let query_string = query.clone();
             let filtered = filter_shortcuts(&query_string);
 
             egui::Grid::new("shortcuts_help_grid")
@@ -1179,10 +1073,8 @@ fn render_shortcuts_help_inner(
             ));
             ui.separator();
             // Copy export (T1008): both buttons copy the full list via
-            // `ctx.copy_text` (the captions/ai_chat panel pattern).
-            // They live in this shared inner render, so the stateful
-            // window and the legacy `&mut bool` shims alike offer
-            // them; the copies always cover every row, even when the
+            // `ctx.copy_text` (the captions/ai_chat panel pattern);
+            // the copies always cover every row, even when the
             // search query filters the grid above.
             ui.horizontal(|ui| {
                 if ui.button(t("Copy as text")).clicked() {
@@ -3401,23 +3293,6 @@ mod tests {
     }
 
     #[test]
-    fn render_closed_window_is_a_noop_and_open_window_renders() {
-        let ctx = Context::default();
-
-        let mut open = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help(ctx, &mut open);
-        });
-        assert!(!open, "closed help window must stay closed");
-
-        let mut open = true;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help_with(ctx, &mut open, &|key: &str| key.to_owned());
-        });
-        assert!(open, "rendering without a close click keeps the window open");
-    }
-
-    #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
         // (`SHORTCUTS` itself is unchanged: still 81 rows, asserted by
@@ -3525,14 +3400,14 @@ mod tests {
             tour: HelpTourState::default(),
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help_window(ctx, &mut no_match);
+            render_shortcuts_help_window_with(ctx, &mut no_match, &|key: &str| key.to_owned());
         });
         assert!(no_match.open);
         assert_eq!(no_match.query, "zzzz-not-a-shortcut");
 
         let mut closed = ShortcutsHelpState::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help_window(ctx, &mut closed);
+            render_shortcuts_help_window_with(ctx, &mut closed, &|key: &str| key.to_owned());
         });
         assert!(!closed.open, "closed help window must stay closed");
         assert_eq!(closed.query, "");
@@ -3790,48 +3665,12 @@ mod tests {
     }
 
     #[test]
-    fn render_help_tour_smoke_idle_and_mid_tour() {
-        let ctx = Context::default();
-
-        // Idle: renders the "Take a tour" branch; with no click
-        // simulated the tour stays idle.
-        let mut idle = HelpTourState::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                render_help_tour(ui, &mut idle);
-            });
-        });
-        assert_eq!(idle.current, None);
-
-        // Mid-tour: renders the current step; no click simulated,
-        // so the position and seen history are unchanged.
-        let mut mid = HelpTourState::default();
-        mid.start();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                render_help_tour(ui, &mut mid);
-            });
-        });
-        assert_eq!(mid.current, Some(0));
-        assert!(mid.seen.is_empty());
-
-        // Last step renders too (Finish branch, Next disabled).
-        mid.current = Some(HELP_TOUR_STEPS.len() - 1);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                render_help_tour(ui, &mut mid);
-            });
-        });
-        assert!(mid.is_last());
-    }
-
-    #[test]
     fn render_help_window_with_tour_keeps_tour_state() {
         let ctx = Context::default();
 
-        // Tour showing a step: the window renders the tour section
-        // below the shortcuts list and leaves the tour untouched
-        // when no button is clicked.
+        // Tour showing a step: no tour section is rendered (the
+        // in-panel tour renderer was removed in T3115), and the
+        // pure tour state is left untouched.
         let mut state = ShortcutsHelpState {
             open: true,
             query: String::new(),
@@ -3841,20 +3680,19 @@ mod tests {
             },
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help_window(ctx, &mut state);
+            render_shortcuts_help_window_with(ctx, &mut state, &|key: &str| key.to_owned());
         });
         assert!(state.open);
         assert_eq!(state.tour.current, Some(1));
         assert!(state.tour.seen.is_empty());
 
-        // Tour idle: the window renders its "Take a tour" branch
-        // and stays idle without a click.
+        // Tour idle: rendering likewise leaves it idle.
         let mut idle_state = ShortcutsHelpState {
             open: true,
             ..ShortcutsHelpState::default()
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            render_shortcuts_help_window(ctx, &mut idle_state);
+            render_shortcuts_help_window_with(ctx, &mut idle_state, &|key: &str| key.to_owned());
         });
         assert!(idle_state.open);
         assert_eq!(idle_state.tour.current, None);

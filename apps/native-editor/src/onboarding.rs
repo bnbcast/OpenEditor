@@ -147,7 +147,7 @@
 //! `seen_coach_marks: Vec::new(),` in that literal. T1846 is
 //! confined to this file and does not edit `settings.rs`.
 //!
-//! # Coach marks (T1680 data layer; T1746 overlay rendering)
+//! # Coach marks (T1680 data layer; live overlay in `app.rs`)
 //!
 //! [`COACH_MARKS`] is a pure catalog of first-run lessons (media
 //! pool, timeline, preview, inspector, export, Graphics,
@@ -191,20 +191,12 @@
 //! clears only the marks. Unknown non-empty ids are recorded as
 //! seen (forward compatibility if the catalog changes).
 //!
-//! Overlay rendering (T1746, lib-side; app mount is a follow-up):
-//! [`show_coach_mark`] / [`render_coach_mark_overlay`] render one
-//! mark as a foreground tooltip window positioned by
-//! [`coach_tooltip_rect`] (below the anchor, flipped above on
-//! overflow, clamped inside the screen with an 8px margin) and
-//! return a [`CoachOverlayAction`] for the caller to apply
-//! (`mark_seen`, advance/end the tour). The caller resolves
-//! [`CoachMark::target`] to an anchor `Rect` (or `None` to centre
-//! on screen); resolving label -> `Rect` and mounting per-frame in
-//! `app.rs` remain integrator follow-ups. Rendering itself does
-//! not mutate [`OnboardingState`].
-//!
-//! `app.rs` owns load/save and rendering (T1120 froze the startup
-//! gate in `blank()`); per frame while shown:
+//! Overlay rendering lives in `app.rs` (the coach tour's
+//! `coach_overlay_ui`, mounted per frame): it reads this catalog
+//! plus [`COACH_TOOLTIP_WIDTH`] / [`COACH_TOOLTIP_ESTIMATED_HEIGHT`]
+//! and applies the [`CoachOverlayAction`] its buttons produce
+//! (record the mark seen, advance, or end the tour). This module
+//! renders nothing and mutates no state while rendering.
 //!
 //! ```ignore
 //! // startup (freeze once, like web App.tsx:85-87):
@@ -622,15 +614,15 @@ impl OnboardingState {
 //
 // Lesson copy targets real native UI labels (verified by grep in
 // `app.rs` + the owning panel module; see module docs). `target`
-// is the anchor string a future overlay will position against:
+// is the anchor string the `app.rs` coach tour positions against:
 // normally the displayed label itself. The preview pane has no
 // heading in `app.rs` (the `CentralPanel` in `editor_ui`), so
 // `preview_intro` anchors on the transport `"Play"` button
 // (`PreviewPane::ui`'s transport bar in `preview.rs`) — there is
 // no "Program monitor" label in the native UI.
 
-/// One first-run coach-mark lesson (pure data; an overlay UI is a
-/// future integrator).
+/// One first-run coach-mark lesson (pure data; the live overlay
+/// rendering it is the `app.rs` coach tour).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoachMark {
     /// Stable lesson id (`"timeline_intro"`, ...), recorded in
@@ -640,7 +632,7 @@ pub struct CoachMark {
     pub title: &'static str,
     /// One- or two-sentence lesson body, naming real UI labels.
     pub body: &'static str,
-    /// UI anchor name for future overlay positioning: a real
+    /// UI anchor name used by the `app.rs` coach tour: a real
     /// displayed label (or, for the preview, its `"Play"` button)
     /// in the native UI — see the section docs above.
     pub target: &'static str,
@@ -833,41 +825,6 @@ pub fn onboarding_coach_progress(state: &OnboardingState) -> (usize, usize) {
     (seen, unique_ids.len())
 }
 
-/// Standalone seen-coach-marks tracker (same semantics as the
-/// [`OnboardingState::seen_coach_marks`] field, which is the
-/// persisted form via `settings.rs`): trim ids, ignore empty /
-/// whitespace-only ones, dedupe, and record unknown non-empty ids.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoachMarksSeen {
-    /// Seen coach-mark ids, first-seen order, no duplicates.
-    #[serde(default, deserialize_with = "deserialize_seen_coach_marks")]
-    pub seen: Vec<String>,
-}
-
-impl CoachMarksSeen {
-    /// Empty tracker.
-    pub fn new() -> Self {
-        Self { seen: Vec::new() }
-    }
-
-    /// Record `id` as seen (trimmed, deduped; empty ignored;
-    /// unknown non-empty ids recorded — see
-    /// [`OnboardingState::mark_seen`]).
-    pub fn mark_seen(&mut self, id: &str) {
-        mark_seen_in(&mut self.seen, id);
-    }
-
-    /// Whether `id` (trimmed) has been recorded seen.
-    pub fn has_seen(&self, id: &str) -> bool {
-        has_seen_in(&self.seen, id)
-    }
-
-    /// Forget every seen mark.
-    pub fn reset_coach_marks(&mut self) {
-        self.seen.clear();
-    }
-}
-
 fn mark_seen_in(seen: &mut Vec<String>, id: &str) {
     let id = id.trim();
     if !id.is_empty() && !seen.iter().any(|s| s == id) {
@@ -906,42 +863,26 @@ where
     Ok(sanitize_seen_coach_marks(seen))
 }
 
-// -- Coach-mark overlay (T1746): rendering, lib-side ------------------
+// -- Coach-mark overlay sizing/action (consumed by `app.rs`) --------
 //
-// One mark at a time, as a tooltip-style foreground window. The
-// container mirrors the crate's proven `egui::Window` pattern (`.id`,
-// `.default_width`, `.collapsible(false)`, `.anchor(...)` — e.g.
-// `templates.rs` preview, `app.rs` unsaved-changes dialog) with
-// bool flags captured in the closure and applied after `show`,
-// like the `app.rs` wizard / `templates.rs` preview button rows;
-// the outcome is the returned [`CoachOverlayAction`] (no callbacks,
-// no state mutation — the app-mount follow-up applies it).
-// `Window::anchor`/`constrain_to`/`title_bar`/`order` are egui
-// 0.29 APIs (verified in the vendored egui 0.29.1 `window.rs`);
-// no `Area::new` / `.fixed_pos` usage exists in this crate yet.
+// The live coach tour renders app-side (`app.rs:coach_overlay_ui`);
+// this module keeps only the sizing constants and the outcome enum
+// that rendering reads/returns, plus the pure catalog above.
 
-/// Width (px) the coach-mark tooltip window is laid out at.
+/// Width (px) the coach-mark tooltip/card is laid out at in the
+/// `app.rs` coach tour.
 pub const COACH_TOOLTIP_WIDTH: f32 = 280.0;
 
-/// Estimated tooltip height (px) used only for the flip/clamp
-/// decision in [`coach_tooltip_rect`]: the rendered window
-/// auto-sizes to its content (title + wrapped body + progress +
-/// buttons), so the estimate just needs to be in the right range.
+/// Estimated tooltip/card height (px) used by the `app.rs` coach
+/// tour's placement math: the rendered card auto-sizes to its
+/// content (title + wrapped body + progress + buttons), so the
+/// estimate just needs to be in the right range.
 pub const COACH_TOOLTIP_ESTIMATED_HEIGHT: f32 = 176.0;
 
-/// Screen margin (px) kept around a placed tooltip: the tooltip
-/// is clamped inside the screen shrunk by this margin on each side.
-pub const COACH_TOOLTIP_MARGIN: f32 = 8.0;
-
-/// Gap (px) between the anchor rect and the tooltip when placed
-/// below it (or above it, after a flip).
-pub const COACH_TOOLTIP_GAP: f32 = 8.0;
-
-/// What the user asked for on a coach-mark overlay frame.
-/// Returned by [`show_coach_mark`] / [`render_coach_mark_overlay`];
-/// the caller applies it (record the mark seen, advance to the
-/// next mark, or end the tour). [`CoachOverlayAction::None`] is
-/// every frame without a button click.
+/// What the user asked for on a coach-mark overlay frame in the
+/// `app.rs` coach tour; the tour applies it (record the mark seen,
+/// advance to the next mark, or end the tour).
+/// [`CoachOverlayAction::None`] is every frame without a button click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoachOverlayAction {
     /// No button clicked this frame.
@@ -952,233 +893,6 @@ pub enum CoachOverlayAction {
     Dismiss,
     /// Primary ("Finish") button on the last mark.
     Finish,
-}
-
-/// Primary-button action for `progress` (`(current, total)`,
-/// 1-based current): `Finish` on the last mark, else `Next`.
-/// A degenerate `(0, 0)` / zero total is never last.
-fn coach_primary_action(progress: (usize, usize)) -> CoachOverlayAction {
-    if progress.1 > 0 && progress.0 >= progress.1 {
-        CoachOverlayAction::Finish
-    } else {
-        CoachOverlayAction::Next
-    }
-}
-
-fn coach_finite_or(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value
-    } else {
-        fallback
-    }
-}
-
-/// Normalize a rect for placement math: non-finite coordinates
-/// fall back to `0.0` (min) / the sanitized min (max), and each
-/// axis is swapped so `min <= max`.
-fn coach_sanitized_rect(rect: egui::Rect) -> egui::Rect {
-    let x0 = coach_finite_or(rect.min.x, 0.0);
-    let y0 = coach_finite_or(rect.min.y, 0.0);
-    let x1 = coach_finite_or(rect.max.x, x0);
-    let y1 = coach_finite_or(rect.max.y, y0);
-    egui::Rect::from_min_max(
-        egui::Pos2::new(x0.min(x1), y0.min(y1)),
-        egui::Pos2::new(x0.max(x1), y0.max(y1)),
-    )
-}
-
-/// Tooltip size for placement: non-finite or negative extents
-/// become `0.0` (a zero-size tooltip still has a position).
-fn coach_sanitized_size(size: egui::Vec2) -> egui::Vec2 {
-    let extent = |value: f32| {
-        if value.is_finite() && value > 0.0 {
-            value
-        } else {
-            0.0
-        }
-    };
-    egui::Vec2::new(extent(size.x), extent(size.y))
-}
-
-/// Screen shrunk by [`COACH_TOOLTIP_MARGIN`] per axis, with the
-/// margin clamped to half the axis size so a tiny screen (smaller
-/// than twice the margin) collapses to a line/point instead of
-/// inverting. `screen` must already be sanitized.
-fn coach_inner_rect(screen: egui::Rect) -> egui::Rect {
-    let margin_x = COACH_TOOLTIP_MARGIN.min(screen.width() * 0.5);
-    let margin_y = COACH_TOOLTIP_MARGIN.min(screen.height() * 0.5);
-    egui::Rect::from_min_max(
-        egui::Pos2::new(screen.min.x + margin_x, screen.min.y + margin_y),
-        egui::Pos2::new(screen.max.x - margin_x, screen.max.y - margin_y),
-    )
-}
-
-/// Clamp `desired` into `low..=high`; when the tooltip is larger
-/// than the inner rect (`high < low`) pin to `low` (the inner
-/// min), so at least its top-left stays on screen.
-fn coach_clamp_axis(desired: f32, low: f32, high: f32) -> f32 {
-    let desired = coach_finite_or(desired, low);
-    if high < low || desired < low {
-        low
-    } else if desired > high {
-        high
-    } else {
-        desired
-    }
-}
-
-/// Clamp a tooltip whose desired top-left is `desired_min` inside
-/// `inner`, preserving `size`.
-fn coach_clamp_tooltip_min(
-    desired_min: egui::Pos2,
-    size: egui::Vec2,
-    inner: egui::Rect,
-) -> egui::Rect {
-    let x = coach_clamp_axis(desired_min.x, inner.min.x, inner.max.x - size.x);
-    let y = coach_clamp_axis(desired_min.y, inner.min.y, inner.max.y - size.y);
-    egui::Rect::from_min_size(egui::Pos2::new(x, y), size)
-}
-
-/// Tooltip rect centred on `screen_rect`, clamped inside the
-/// 8px-margin inner rect (the `anchor: None` placement).
-fn coach_centered_tooltip_rect(tooltip_size: egui::Vec2, screen_rect: egui::Rect) -> egui::Rect {
-    let screen = coach_sanitized_rect(screen_rect);
-    let size = coach_sanitized_size(tooltip_size);
-    let desired = egui::Pos2::new(
-        (screen.min.x + screen.max.x) * 0.5 - size.x * 0.5,
-        (screen.min.y + screen.max.y) * 0.5 - size.y * 0.5,
-    );
-    coach_clamp_tooltip_min(desired, size, coach_inner_rect(screen))
-}
-
-/// Place a tooltip of `tooltip_size` for `anchor` inside
-/// `screen_rect` (pure math; no egui state is touched).
-///
-/// Algorithm, in order:
-///
-/// 1. Sanitize inputs: rects are normalized per axis (non-finite
-///    coordinates fall back to `0.0` / the sanitized min), and
-///    tooltip extents that are non-finite or negative become
-///    `0.0`. The returned rect always has exactly the sanitized
-///    `tooltip_size`, even when it cannot fit.
-/// 2. Inner rect = `screen_rect` shrunk by
-///    [`COACH_TOOLTIP_MARGIN`] (8px) per side, the margin clamped
-///    to half the screen size per axis so a tiny screen collapses
-///    to a line/point instead of inverting.
-/// 3. Preferred vertical placement is below the anchor:
-///    `y = anchor.max.y + GAP`, `x = anchor.min.x` (left-aligned
-///    with the anchor). If the tooltip bottom would pass the
-///    inner rect's bottom, flip above the anchor:
-///    `y = anchor.min.y - GAP - tooltip_size.y` (only when that
-///    `y` is still at/inside the inner top).
-/// 4. If neither side fits (tall anchor or tooltip), fall back
-///    to the below-anchor `y`, clamped into the inner rect.
-/// 5. Clamp `x` (and the fallback `y`) into the inner rect. When
-///    the tooltip is larger than the inner rect on an axis it is
-///    pinned to the inner min on that axis and overflows the far
-///    edge — unavoidable on a screen smaller than the tooltip.
-pub fn coach_tooltip_rect(
-    anchor: egui::Rect,
-    tooltip_size: egui::Vec2,
-    screen_rect: egui::Rect,
-) -> egui::Rect {
-    let screen = coach_sanitized_rect(screen_rect);
-    let anchor = coach_sanitized_rect(anchor);
-    let size = coach_sanitized_size(tooltip_size);
-    let inner = coach_inner_rect(screen);
-
-    let below_y = anchor.max.y + COACH_TOOLTIP_GAP;
-    let above_y = anchor.min.y - COACH_TOOLTIP_GAP - size.y;
-    let desired_y = if below_y + size.y <= inner.max.y {
-        below_y
-    } else if above_y >= inner.min.y {
-        above_y
-    } else {
-        below_y
-    };
-    coach_clamp_tooltip_min(
-        egui::Pos2::new(anchor.min.x, desired_y),
-        size,
-        inner,
-    )
-}
-
-/// Render one coach mark as a foreground tooltip window and
-/// return the [`CoachOverlayAction`] for this frame.
-///
-/// `anchor` is the already-resolved screen rect of
-/// [`CoachMark::target`] (resolving the label to a rect is the
-/// app-mount follow-up's job); `None` centres the tooltip on
-/// `screen_rect`. Placement uses [`coach_tooltip_rect`] with the
-/// estimated tooltip size ([`COACH_TOOLTIP_WIDTH`] x
-/// [`COACH_TOOLTIP_ESTIMATED_HEIGHT`]); the window itself
-/// auto-sizes to its content. `progress` is `(current, total)`
-/// with a 1-based current, shown as `"Step {current} of {total}"`
-/// verbatim; on the last mark the primary button reads "Finish"
-/// and yields [`CoachOverlayAction::Finish`] instead of
-/// [`CoachOverlayAction::Next`]. Nothing is recorded/mutated —
-/// apply the returned action in the caller.
-pub fn render_coach_mark_overlay(
-    ctx: &egui::Context,
-    mark: &CoachMark,
-    anchor: Option<egui::Rect>,
-    screen_rect: egui::Rect,
-    progress: (usize, usize),
-) -> CoachOverlayAction {
-    let screen = coach_sanitized_rect(screen_rect);
-    let tooltip_size = egui::vec2(COACH_TOOLTIP_WIDTH, COACH_TOOLTIP_ESTIMATED_HEIGHT);
-    let rect = match anchor {
-        Some(anchor) => coach_tooltip_rect(anchor, tooltip_size, screen),
-        None => coach_centered_tooltip_rect(tooltip_size, screen),
-    };
-    let primary = coach_primary_action(progress);
-    let primary_label = if primary == CoachOverlayAction::Finish {
-        "Finish"
-    } else {
-        "Next"
-    };
-
-    let mut action = CoachOverlayAction::None;
-    // `Window::anchor(LEFT_TOP, offset)` puts the window's
-    // top-left at the constrain rect's top-left plus `offset`
-    // (and makes it immovable), so offset from our screen's min.
-    let offset = egui::vec2(rect.min.x - screen.min.x, rect.min.y - screen.min.y);
-    egui::Window::new("")
-        .id(egui::Id::new("openeditor.coach-mark"))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .order(egui::Order::Foreground)
-        .default_width(COACH_TOOLTIP_WIDTH)
-        .constrain_to(screen)
-        .anchor(egui::Align2::LEFT_TOP, offset)
-        .show(ctx, |ui| {
-            ui.label(egui::RichText::new(mark.title).strong());
-            ui.add(egui::Label::new(mark.body).wrap());
-            ui.label(format!("Step {} of {}", progress.0, progress.1));
-            ui.horizontal(|ui| {
-                if ui.button(primary_label).clicked() {
-                    action = primary;
-                }
-                if ui.button("Dismiss").clicked() {
-                    action = CoachOverlayAction::Dismiss;
-                }
-            });
-        });
-    action
-}
-
-/// [`render_coach_mark_overlay`] with the screen rect taken from
-/// `ctx` (`ctx.screen_rect()`): the per-frame entry point for the
-/// app-mount follow-up. See that fn for `anchor` / `progress`
-/// semantics and the returned action.
-pub fn show_coach_mark(
-    ctx: &egui::Context,
-    mark: &CoachMark,
-    anchor: Option<egui::Rect>,
-    progress: (usize, usize),
-) -> CoachOverlayAction {
-    render_coach_mark_overlay(ctx, mark, anchor, ctx.screen_rect(), progress)
 }
 
 // -- Wizard UI helpers (T1332) ---------------------------------------
@@ -2495,35 +2209,6 @@ mod tests {
     }
 
     #[test]
-    fn t1680_coach_marks_seen_standalone_tracker() {
-        let mut seen = CoachMarksSeen::new();
-        assert_eq!(seen, CoachMarksSeen::default());
-        assert!(!seen.has_seen("timeline_intro"));
-
-        seen.mark_seen("timeline_intro");
-        seen.mark_seen("timeline_intro");
-        seen.mark_seen(" unknown_future ");
-        seen.mark_seen("");
-        assert!(seen.has_seen("timeline_intro"));
-        assert!(seen.has_seen("unknown_future"));
-        assert_eq!(seen.seen.len(), 2);
-
-        // Serde: legacy {} loads empty; dirty lists sanitize.
-        let legacy: CoachMarksSeen = serde_json::from_str("{}").expect("parses");
-        assert_eq!(legacy, CoachMarksSeen::new());
-        let dirty: CoachMarksSeen =
-            serde_json::from_str(r#"{"seen":[" a ","a",""]}"#).expect("parses");
-        assert_eq!(dirty.seen, vec!["a".to_string()]);
-        let json = serde_json::to_string(&seen).expect("serializes");
-        let back: CoachMarksSeen = serde_json::from_str(&json).expect("parses back");
-        assert_eq!(back, seen);
-
-        seen.reset_coach_marks();
-        assert!(seen.seen.is_empty());
-        assert!(!seen.has_seen("timeline_intro"));
-    }
-
-    #[test]
     fn t1827_unseen_and_next_unseen_fresh_then_first_seen_skipped() {
         let mut state = OnboardingState::new();
 
@@ -2657,175 +2342,6 @@ mod tests {
                 step.id()
             );
         }
-    }
-
-    // -- Coach-mark overlay (T1746) ------------------------------------
-
-    fn t1746_rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
-        egui::Rect::from_min_size(egui::Pos2::new(x, y), egui::vec2(w, h))
-    }
-
-    #[test]
-    fn t1746_coach_tooltip_rect_below_flip_and_clamp_table() {
-        // Screen 800x600 at the origin: inner rect (8,8)-(792,592),
-        // gap 8, tooltip 200x100 unless stated.
-        let screen = t1746_rect(0.0, 0.0, 800.0, 600.0);
-        let tip = egui::vec2(200.0, 100.0);
-        let cases: &[(egui::Rect, egui::Vec2, egui::Rect, &str)] = &[
-            // Below the anchor, left-aligned: y = 140 + 8.
-            (
-                t1746_rect(100.0, 100.0, 100.0, 40.0),
-                tip,
-                t1746_rect(100.0, 148.0, 200.0, 100.0),
-                "below",
-            ),
-            // Below would end at 548 + 100 = 648 > 592: flip above,
-            // y = 500 - 8 - 100.
-            (
-                t1746_rect(100.0, 500.0, 100.0, 40.0),
-                tip,
-                t1746_rect(100.0, 392.0, 200.0, 100.0),
-                "flip above",
-            ),
-            // Right-edge anchor: x clamped to 792 - 200.
-            (
-                t1746_rect(700.0, 100.0, 80.0, 40.0),
-                tip,
-                t1746_rect(592.0, 148.0, 200.0, 100.0),
-                "clamp right",
-            ),
-            // Partly off-screen left: x clamped to the 8px margin.
-            (
-                t1746_rect(-50.0, 100.0, 100.0, 40.0),
-                tip,
-                t1746_rect(8.0, 148.0, 200.0, 100.0),
-                "clamp left",
-            ),
-            // Exact fit at the inner bottom (484 + 8 + 100 = 592)
-            // stays below instead of flipping.
-            (
-                t1746_rect(100.0, 444.0, 100.0, 40.0),
-                tip,
-                t1746_rect(100.0, 492.0, 200.0, 100.0),
-                "exact-fit boundary",
-            ),
-            // Neither side fits a 500px-tall tooltip: fall back to
-            // the below y (408) clamped to 592 - 500 = 92.
-            (
-                t1746_rect(100.0, 200.0, 100.0, 200.0),
-                egui::vec2(200.0, 500.0),
-                t1746_rect(100.0, 92.0, 200.0, 500.0),
-                "neither-side-fits fallback",
-            ),
-            // Negative / zero extents sanitize to a 0x0 tooltip,
-            // still positioned below the anchor.
-            (
-                t1746_rect(100.0, 100.0, 100.0, 40.0),
-                egui::vec2(-10.0, 0.0),
-                t1746_rect(100.0, 148.0, 0.0, 0.0),
-                "degenerate size",
-            ),
-        ];
-        for (anchor, size, expected, label) in cases {
-            assert_eq!(
-                coach_tooltip_rect(*anchor, *size, screen),
-                *expected,
-                "{label}"
-            );
-        }
-
-        // Non-zero screen origin: margins are relative to it.
-        let offset_screen = t1746_rect(1000.0, 500.0, 800.0, 600.0);
-        assert_eq!(
-            coach_tooltip_rect(t1746_rect(1100.0, 600.0, 100.0, 40.0), tip, offset_screen),
-            t1746_rect(1100.0, 648.0, 200.0, 100.0),
-            "offset screen"
-        );
-    }
-
-    #[test]
-    fn t1746_coach_tooltip_rect_tiny_screen_pins_to_inner_min() {
-        // 40x30 screen: margin clamps to (8, 8) per axis, inner
-        // (8,8)-(32,22). A 200x100 tooltip fits neither below nor
-        // above, so it pins to the inner min with size preserved.
-        let tip = egui::vec2(200.0, 100.0);
-        assert_eq!(
-            coach_tooltip_rect(
-                t1746_rect(10.0, 10.0, 10.0, 10.0),
-                tip,
-                t1746_rect(0.0, 0.0, 40.0, 30.0)
-            ),
-            t1746_rect(8.0, 8.0, 200.0, 100.0)
-        );
-        // 10x10 screen: margin clamps to half the axis (5, 5),
-        // inner collapses to the point (5, 5).
-        assert_eq!(
-            coach_tooltip_rect(
-                t1746_rect(2.0, 2.0, 2.0, 2.0),
-                tip,
-                t1746_rect(0.0, 0.0, 10.0, 10.0)
-            ),
-            t1746_rect(5.0, 5.0, 200.0, 100.0)
-        );
-        // Centered (anchor None) placement on the 800x600 screen.
-        assert_eq!(
-            coach_centered_tooltip_rect(tip, t1746_rect(0.0, 0.0, 800.0, 600.0)),
-            t1746_rect(300.0, 250.0, 200.0, 100.0),
-            "centered"
-        );
-    }
-
-    #[test]
-    fn t1746_coach_primary_action_finish_only_on_last_mark() {
-        assert_eq!(coach_primary_action((1, 11)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((10, 11)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((11, 11)), CoachOverlayAction::Finish);
-        // Degenerate progress is never "last".
-        assert_eq!(coach_primary_action((0, 0)), CoachOverlayAction::Next);
-        assert_eq!(coach_primary_action((1, 0)), CoachOverlayAction::Next);
-    }
-
-    #[test]
-    fn t1746_coach_mark_overlay_render_smoke_anchored_and_centered() {
-        // Headless smoke (the `ctx.run` pattern in templates.rs /
-        // app.rs tests): no input events, so no button is clicked
-        // and the action must stay None, with no panic either way.
-        let ctx = egui::Context::default();
-        let mark = coach_mark_by_id("timeline_intro").expect("catalog mark");
-        let screen = t1746_rect(0.0, 0.0, 800.0, 600.0);
-        let raw = |screen: egui::Rect| egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-
-        // Anchored, explicit screen rect.
-        let mut action = CoachOverlayAction::Finish; // sentinel
-        let anchor = t1746_rect(100.0, 100.0, 100.0, 40.0);
-        let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, Some(anchor), screen, (2, 11));
-        });
-        assert_eq!(action, CoachOverlayAction::None, "no click, no action");
-
-        // Unanchored (screen centre), explicit screen rect.
-        let mut action = CoachOverlayAction::Next; // sentinel
-        let _ = ctx.run(raw(screen), |ctx| {
-            action = render_coach_mark_overlay(ctx, mark, None, screen, (1, 11));
-        });
-        assert_eq!(action, CoachOverlayAction::None);
-
-        // `show_coach_mark` derives the screen rect from ctx:
-        // anchored and centred both render without a click.
-        let mut action = CoachOverlayAction::Dismiss; // sentinel
-        let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, Some(anchor), (11, 11));
-        });
-        assert_eq!(action, CoachOverlayAction::None);
-
-        let mut action = CoachOverlayAction::Finish; // sentinel
-        let _ = ctx.run(raw(screen), |ctx| {
-            action = show_coach_mark(ctx, mark, None, (1, 11));
-        });
-        assert_eq!(action, CoachOverlayAction::None);
     }
 
     // -- Personas (T1846) ------------------------------------------

@@ -1698,14 +1698,22 @@ fn collab_outbound_due(
 /// sharing the id (split/duplicate/freeze clones, T2817 §3b) are
 /// skipped and their ids returned (sorted, de-duplicated) as the
 /// second tuple element so the tick can notice exactly once.
-/// Timing rides the mirror verbatim (`start_sec`/`duration_sec`
-/// f32 cast to `f64`; `in_point` 0, `out_point` = duration — the
-/// mirror carries no in/out, and slice-1 ops never diff timing
-/// fields except as `clip/add` params).
+/// Timing rides the mirror verbatim for start/duration
+/// (`start_sec`/`duration_sec` f32 cast to `f64`). `in_point`/`out_point`
+/// come from `typed_windows` (`model clip id -> (in_point, out_point)`,
+/// built from the live project's typed tracks at the tick, T3117 /
+/// collab bounds B6): the mirror carries no in/out, so hard-coding
+/// `(0.0, duration)` would reset a slipped clip's source window on
+/// every emitted `clip/trim`. Ids missing from the typed lookup fall
+/// back to `(0.0, duration)`. Callers cast in/out through `f32` on
+/// both sides via [`collab_projection_cast_times_to_f32`] so the
+/// mirror projection and the typed baseline compare f32-born values
+/// (no phantom slip diffs).
 fn collab_projection_from_mirror(
     clips: &[timeline::TimelineClip],
     clip_media: &[ClipMediaRef],
     track_ids: &[String],
+    typed_windows: &BTreeMap<String, (f64, f64)>,
 ) -> (crate::collab_ops::CollabProjection, Vec<String>) {
     let mut projection = crate::collab_ops::CollabProjection::default();
     let mut skipped_shared: Vec<String> = Vec::new();
@@ -1730,6 +1738,10 @@ fn collab_projection_from_mirror(
             continue;
         }
         let duration = f64::from(clip.duration_sec);
+        let (in_point, out_point) = typed_windows
+            .get(clip_id)
+            .copied()
+            .unwrap_or((0.0, duration));
         projection.clips.insert(
             clip_id.to_string(),
             crate::collab_ops::ProjectionClip {
@@ -1737,8 +1749,8 @@ fn collab_projection_from_mirror(
                 track_id: track_id.clone(),
                 start_time: f64::from(clip.start_sec),
                 duration,
-                in_point: 0.0,
-                out_point: duration,
+                in_point,
+                out_point,
             },
         );
     }
@@ -1746,13 +1758,16 @@ fn collab_projection_from_mirror(
     (projection, skipped_shared)
 }
 
-/// Cast a typed baseline projection's start/duration through `f32`
-/// and back (T2868): the live mirror stores times as `f32` (seeded
-/// from the typed model by cast in `rebuild_from_project`), so a
-/// raw-baseline f64 start/duration that is not f32-exact would
-/// read as a phantom move/trim on the first tick after a snapshot.
-/// Casting the baseline the same way makes the diff compare
-/// mirror-born values against mirror-born values (T2817 §3b).
+/// Cast a typed baseline projection's start/duration/in/out through
+/// `f32` and back (T2868, extended T3117 for B6): the live mirror
+/// stores times as `f32` (seeded from the typed model by cast in
+/// `rebuild_from_project`), so a raw-baseline f64 value that is not
+/// f32-exact would read as a phantom move/trim/slip on the first
+/// tick after a snapshot. Casting the baseline the same way makes
+/// the diff compare mirror-born values against mirror-born values
+/// (T2817 §3b). The mirror-side projection applies the same cast to
+/// its typed-lookup in/out, so a slipped clip's window compares
+/// f32-identically on both sides.
 /// Idempotent for values already f32-born (pending replay).
 fn collab_projection_cast_times_to_f32(
     projection: &mut crate::collab_ops::CollabProjection,
@@ -1760,6 +1775,8 @@ fn collab_projection_cast_times_to_f32(
     for clip in projection.clips.values_mut() {
         clip.start_time = clip.start_time as f32 as f64;
         clip.duration = clip.duration as f32 as f64;
+        clip.in_point = clip.in_point as f32 as f64;
+        clip.out_point = clip.out_point as f32 as f64;
     }
 }
 
@@ -23428,16 +23445,32 @@ impl NativeEditorApp {
         }
         // Mirror indices were seeded from the LIVE project's track
         // order (`rebuild_from_project`), so name them through it.
-        let track_ids: Vec<String> = self
+        // T3117 (collab bounds B6): also gather the typed in/out
+        // window per clip id so the mirror projection preserves a
+        // slipped clip's source window instead of resetting it to
+        // `(0, duration)`.
+        let (track_ids, typed_windows): (Vec<String>, BTreeMap<String, (f64, f64)>) = self
             .project_file
             .as_ref()
             .map(|f| {
-                f.project
+                let track_ids: Vec<String> = f
+                    .project
                     .timeline
                     .tracks
                     .iter()
                     .map(|t| t.id.clone())
-                    .collect()
+                    .collect();
+                let mut typed_windows: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+                for track in &f.project.timeline.tracks {
+                    for clip in &track.clips {
+                        if !clip.id.is_empty() {
+                            typed_windows
+                                .entry(clip.id.clone())
+                                .or_insert((clip.in_point, clip.out_point));
+                        }
+                    }
+                }
+                (track_ids, typed_windows)
             })
             .unwrap_or_default();
         if track_ids.is_empty() {
@@ -23445,11 +23478,13 @@ impl NativeEditorApp {
             // (an empty current projection would mass-remove).
             return;
         }
-        let (current, skipped_shared) = collab_projection_from_mirror(
+        let (mut current, skipped_shared) = collab_projection_from_mirror(
             &self.timeline_clips,
             &self.clip_media,
             &track_ids,
+            &typed_windows,
         );
+        collab_projection_cast_times_to_f32(&mut current);
         if skipped_shared.is_empty() {
             self.collab_shared_id_noticed = false;
         } else if !self.collab_shared_id_noticed {
@@ -23646,6 +23681,13 @@ impl NativeEditorApp {
                             // snapshot actually applies.
                             self.collab_outbound_resync_needed = true;
                             self.collab_session.set_resync_needed(true);
+                            // T3114 (B1-T1(a)): the worker's reconnect
+                            // seq hint already advanced to this refused
+                            // snapshot's seq on forwarding, so forget it
+                            // — the next reconnect hello must carry
+                            // `lastSeq: null` and the server re-offer
+                            // its snapshot instead of an ops-only tail.
+                            self.collab_session.reset_seq_hint();
                             continue;
                         }
                         match crate::collab_ops::project_from_snapshot_value(&snap.project) {
@@ -23698,6 +23740,12 @@ impl NativeEditorApp {
                                     "Collaboration snapshot ignored: unparsable project payload"
                                         .to_string(),
                                 );
+                                // T3114 (B1-T1(a)): same refusal as the
+                                // dirty guard — the snapshot was
+                                // forwarded (worker hint advanced) but
+                                // not applied, so forget the hint before
+                                // any reconnect hello can overclaim it.
+                                self.collab_session.reset_seq_hint();
                                 continue;
                             }
                         }
@@ -27929,8 +27977,8 @@ impl NativeEditorApp {
     /// screen, describing editor panels that do not exist there;
     /// while gated off it does not start at all. (b) The card is
     /// rendered app-side in an explicit [`egui::Area`] instead of
-    /// the `egui::Window` inside
-    /// [`crate::onboarding::show_coach_mark`], so no window
+    /// the `egui::Window` form the retired onboarding overlay
+    /// helper used (removed in T3111), so no window
     /// move/resize widgets compete with the buttons — in the
     /// live app the window form's buttons never fired (clicks on
     /// the centred card changed nothing, same-session panel
@@ -28012,8 +28060,8 @@ impl NativeEditorApp {
             return None;
         };
         // T2200: render the card app-side in an explicit Area
-        // (same content/progress/primary-button semantics as
-        // `crate::onboarding::render_coach_mark_overlay`).
+        // (same content/progress/primary-button semantics as the
+        // retired onboarding overlay helper, removed in T3111).
         // T2317: `Order::Debug` + hover-only Area sense — see
         // the fn doc above. T2296: placement anchored per mark
         // below.
@@ -74405,6 +74453,131 @@ mod tests {
         assert!(app.timeline_clips.is_empty(), "no rebuild on refusal");
     }
 
+    /// T3114 (B1-T1(a)): loopback transport wrapper that counts
+    /// `reset_seq_hint` forwarding (loopback itself has no worker
+    /// hint, so the trait's default method is a no-op).
+    struct ResetCountingTransport {
+        inner: crate::collab::LoopbackTransport,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::collab::CollabTransport for ResetCountingTransport {
+        fn connect(&mut self, url: &str) -> Result<(), crate::collab::CollabError> {
+            self.inner.connect(url)
+        }
+        fn disconnect(&mut self) {
+            self.inner.disconnect();
+        }
+        fn poll_events(&mut self) -> Vec<crate::collab::CollabEvent> {
+            self.inner.poll_events()
+        }
+        fn send_presence(&mut self, p: &crate::collab::PresenceUpdate) {
+            self.inner.send_presence(p);
+        }
+        fn send_op(&mut self, op: &crate::collab_ops::WireOp) {
+            self.inner.send_op(op);
+        }
+        fn request_resync(&mut self, last_seq: Option<u64>) {
+            self.inner.request_resync(last_seq);
+        }
+        fn reset_seq_hint(&mut self) {
+            self.resets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.reset_seq_hint();
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+    }
+
+    #[test]
+    fn collab_refused_snapshot_resets_transport_seq_hint() {
+        // T3114 (B1-T1(a)): both refusal branches (dirty guard and
+        // unparsable payload) forget the worker's reconnect seq hint
+        // so the next hello is `lastSeq: null`; an applied snapshot
+        // leaves the hint alone.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut session = crate::collab::CollabSession::from_transport(ResetCountingTransport {
+            inner: crate::collab::LoopbackTransport::new(),
+            resets: Arc::clone(&resets),
+        });
+        let url = crate::collab::loopback_room_url("t3114-reset-hint");
+        assert_eq!(session.connect(&url), Ok(()));
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session = session;
+        app.collab_active = true;
+        app.project_file = Some(model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("local project parses"),
+            extra: BTreeMap::new(),
+        });
+        app.dirty = true;
+
+        let mut other = remote_snapshot_project_json();
+        other["name"] = serde_json::json!("Other Room");
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: other,
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            1,
+            "dirty refusal resets the seq hint"
+        );
+        assert!(app.collab_outbound_resync_needed);
+        assert!(app.collab_session.resync_needed());
+
+        // Clean project, unparsable snapshot payload: refused the
+        // same way -> reset again.
+        app.dirty = false;
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 11,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 11,
+                project: serde_json::json!({"not": "a project"}),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            2,
+            "unparsable refusal resets the seq hint"
+        );
+        assert_eq!(app.collab_session.remote_confirmed_seq(), None);
+
+        // Applied snapshot: no reset.
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 12,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 12,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            2,
+            "applied snapshot does not reset the hint"
+        );
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(12));
+    }
+
     #[test]
     fn collab_remote_op_gap_and_duplicate_are_dropped() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
@@ -74492,20 +74665,83 @@ mod tests {
             media(Some("clip-3"), Some("media-1"), inspector::ClipKind::Video, None),
             media(Some(""), Some("media-1"), inspector::ClipKind::Video, None),
         ];
-        let (proj, shared) = collab_projection_from_mirror(&clips, &medias, &track_ids);
+        let mut typed_windows: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        typed_windows.insert("clip-1".to_string(), (0.5, 4.5));
+        let (proj, shared) =
+            collab_projection_from_mirror(&clips, &medias, &track_ids, &typed_windows);
         assert_eq!(proj.len(), 2);
         let c1 = proj.get("clip-1").expect("clip-1 projected");
         assert_eq!(c1.track_id, "track-b", "track index mapped via typed order");
         assert_eq!(c1.media_id, "media-1");
         assert_eq!(c1.start_time, 2.5);
         assert_eq!(c1.duration, 4.0);
-        assert_eq!(c1.out_point, 4.0);
+        assert_eq!(c1.in_point, 0.5, "typed in_point threaded (T3117 B6)");
+        assert_eq!(c1.out_point, 4.5, "typed out_point threaded (T3117 B6)");
         let c2 = proj.get("clip-2").expect("first clip-2 wins");
         assert_eq!(c2.track_id, "track-a");
         assert_eq!(c2.start_time, 3.0);
+        assert_eq!(c2.in_point, 0.0, "missing typed id falls back to 0");
+        assert_eq!(c2.out_point, 2.0, "missing typed id falls back to duration");
         assert!(proj.get("text-1").is_none(), "text clips never projected");
         assert!(proj.get("clip-3").is_none(), "unresolvable track skipped");
         assert_eq!(shared, vec!["clip-2".to_string()]);
+    }
+
+    #[test]
+    fn collab_projection_cast_times_to_f32_casts_in_out() {
+        // T3117 (collab bounds B6): the baseline cast now also pins
+        // in/out through f32 so slip window comparisons match the
+        // mirror-side projection, and the cast is idempotent.
+        let mut proj = crate::collab_ops::CollabProjection::default();
+        proj.clips.insert(
+            "clip-1".to_string(),
+            crate::collab_ops::ProjectionClip {
+                media_id: "media-1".to_string(),
+                track_id: "track-a".to_string(),
+                start_time: 0.1,
+                duration: 2.0,
+                in_point: 0.3,
+                out_point: 2.3,
+            },
+        );
+        collab_projection_cast_times_to_f32(&mut proj);
+        let c = proj.get("clip-1").expect("clip-1");
+        assert_eq!(c.start_time, 0.1f32 as f64);
+        assert_eq!(c.in_point, 0.3f32 as f64);
+        assert_eq!(c.out_point, 2.3f32 as f64);
+        let once = (*c).clone();
+        collab_projection_cast_times_to_f32(&mut proj);
+        assert_eq!(proj.get("clip-1"), Some(&once), "cast is idempotent");
+    }
+
+    #[test]
+    fn collab_mirror_projection_slipped_window_survives_f32_cast() {
+        // T3117 (B6): a locally slipped clip keeps its typed in/out in
+        // the mirror projection; after the shared f32 cast the mirror
+        // projection's window equals the typed window cast (so B4's
+        // slip-aware trim diff sees no phantom change on an untouched
+        // slipped clip).
+        let track_ids = vec!["track-a".to_string()];
+        let clip = timeline::TimelineClip::new(0, 1.0, 2.0, "c", egui::Color32::RED);
+        let media = ClipMediaRef {
+            model_clip_id: Some("clip-1".to_string()),
+            model_media_id: Some("media-1".to_string()),
+            path: None,
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        };
+        let mut typed_windows: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        typed_windows.insert("clip-1".to_string(), (0.3, 2.3));
+        let (mut proj, shared) =
+            collab_projection_from_mirror(&[clip], &[media], &track_ids, &typed_windows);
+        assert!(shared.is_empty());
+        collab_projection_cast_times_to_f32(&mut proj);
+        let c = proj.get("clip-1").expect("clip-1 projected");
+        assert_eq!(c.in_point, 0.3f32 as f64);
+        assert_eq!(c.out_point, 2.3f32 as f64);
+        // Mirror start/duration: 2.0 is f32-exact and untouched.
+        assert_eq!(c.start_time, 1.0);
+        assert_eq!(c.duration, 2.0);
     }
 
     #[test]

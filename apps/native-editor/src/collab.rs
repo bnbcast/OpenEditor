@@ -1058,6 +1058,22 @@ pub trait CollabTransport: Send {
     fn request_resync(&mut self, last_seq: Option<u64>) {
         let _ = last_seq; // default: no-op (see docs)
     }
+    /// Forget the transport's reconnect sequence hint (T3114,
+    /// B1-T1(a)): the next (re)connect `hello` then carries
+    /// `lastSeq: null`, so the server re-offers its snapshot
+    /// instead of an ops-only tail after a hint the app never
+    /// applied (e.g. a snapshot refused because the local project
+    /// is dirty -- the worker's hint advances on *forwarding*,
+    /// before the app decides). The default is a no-op (stub /
+    /// loopback have no worker hint to forget).
+    /// [`WebSocketTransport`] posts `WsCmd::ResetSeqHint`; the
+    /// worker applies it in its poll loop and during reconnect
+    /// backoff waits, preserving the order of the commands
+    /// around it. Session callers use
+    /// [`CollabSession::reset_seq_hint`].
+    fn reset_seq_hint(&mut self) {
+        // default: no-op (see docs)
+    }
     fn is_connected(&self) -> bool;
 }
 
@@ -1645,6 +1661,16 @@ enum WsCmd {
     /// backoff (the (re)connect hello carries the worker's
     /// applied hint instead).
     Hello { last_seq: Option<u64> },
+    /// Forget the applied-sequence hint (T3114, B1-T1(a)): the
+    /// worker sets `applied_seq = None`, so the next (re)connect
+    /// `hello` carries `lastSeq: null` and the server re-offers
+    /// its snapshot. Posted when the app refuses a forwarded
+    /// snapshot (spec D2 dirty guard) -- the hint had already
+    /// advanced on forwarding, before the app decided, and would
+    /// otherwise overclaim forever (ops-only welcomes, no base).
+    /// Drained like the other commands (poll loop / backoff wait),
+    /// in posting order relative to them.
+    ResetSeqHint,
     /// Stop: worker sends close 1000 `"left"` (best effort) and exits.
     Disconnect,
 }
@@ -1734,7 +1760,10 @@ struct WebSocketInner {
 /// replaced the T1086 keep-null rule once snapshot/ops forwarding
 /// landed -- see `ws_worker`; a bare `welcome.seq` is never
 /// claimed as a resume point). The same identity is always
-/// re-sent.
+/// re-sent. If the app refuses a forwarded snapshot, it forgets
+/// the hint via [`CollabTransport::reset_seq_hint`] (T3114), so
+/// the next reconnect `hello` is `null` again and the server
+/// re-offers the snapshot instead of an ops-only tail.
 ///
 /// Presence: [`Self::send_presence`] sanitizes and posts to the
 /// worker, which keeps only the latest (coalescing bursts,
@@ -2236,14 +2265,17 @@ fn queue_retained_op(queue: &mut VecDeque<WireOp>, op: WireOp) {
 /// `retained_ops` (not lost, not coalesced -- T2817 C5; an op
 /// submitted in backoff must survive to the next join), and
 /// `Hello` resync requests are dropped (the reconnect hello
-/// supersedes them). Returns `true` when the delay elapsed,
-/// `false` when aborted (disconnect command, or the command
-/// channel closed because the transport is gone).
+/// supersedes them). A `ResetSeqHint` arriving during the wait
+/// clears `applied_seq` (T3114) so the reconnect `hello` that
+/// ends the wait carries `lastSeq: null`. Returns `true` when
+/// the delay elapsed, `false` when aborted (disconnect command,
+/// or the command channel closed because the transport is gone).
 fn ws_wait_reconnect_backoff(
     cmd_rx: &mpsc::Receiver<WsCmd>,
     delay: Duration,
     latest_presence: &mut Option<PresenceUpdate>,
     retained_ops: &mut VecDeque<WireOp>,
+    applied_seq: &mut Option<u64>,
 ) -> bool {
     let deadline = Instant::now() + delay;
     loop {
@@ -2258,6 +2290,7 @@ fn ws_wait_reconnect_backoff(
             }
             Ok(WsCmd::Op(op)) => queue_retained_op(retained_ops, op),
             Ok(WsCmd::Hello { .. }) => {} // reconnect hello supersedes
+            Ok(WsCmd::ResetSeqHint) => reset_seq_hint(applied_seq),
             Ok(WsCmd::Disconnect) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
@@ -2278,6 +2311,18 @@ fn note_seq_hint(hint: &mut Option<u64>, seq: u64) {
             *hint = Some(seq);
         }
     }
+}
+
+/// Forget the worker's applied-sequence hint (T3114, B1-T1(a)):
+/// the next reconnect `hello` serializes `lastSeq: null` (see
+/// [`hello_frame_with_last_seq`]), so the server re-offers its
+/// snapshot instead of an ops-only tail after a sequence this
+/// client never actually applied (e.g. a snapshot the app
+/// refused under the spec D2 dirty guard -- the hint advanced
+/// on forwarding, before the app decided). Idempotent: a hint
+/// already `None` stays `None`. Pure.
+fn reset_seq_hint(hint: &mut Option<u64>) {
+    *hint = None;
 }
 
 /// One established [`WebSocketTransport`] session: the poll loop
@@ -2338,6 +2383,7 @@ fn ws_poll_loop(
                 Ok(WsCmd::Presence(update)) => *latest_presence = Some(update.sanitized()),
                 Ok(WsCmd::Op(op)) => queue_retained_op(retained_ops, op),
                 Ok(WsCmd::Hello { last_seq }) => hello_resync = Some(last_seq),
+                Ok(WsCmd::ResetSeqHint) => reset_seq_hint(applied_seq),
                 Ok(WsCmd::Disconnect) => {
                     stop = true;
                     break;
@@ -2592,10 +2638,14 @@ fn ws_poll_loop(
 /// forwarded sequence (`applied_seq`, snapshot seq + contiguous
 /// ops only — never a bare welcome head seq) and reconnect
 /// hellos carry it, so the server replays only the tail after
-/// it. Known slice-1 limitation: the hint advances on
-/// *forwarding*, so if the app refuses a snapshot (spec D2
-/// dirty guard) the hint overclaims until the next snapshot
-/// re-bases it.
+/// it. The hint advances on *forwarding*, before the app
+/// decides, so a snapshot the app refuses (spec D2 dirty
+/// guard) would overclaim until the next snapshot re-bases
+/// it -- the app therefore forgets the hint on refusal via
+/// [`CollabTransport::reset_seq_hint`] (`WsCmd::ResetSeqHint`,
+/// T3114 B1-T1(a); drained in `ws_poll_loop` and in the backoff
+/// wait), and the next reconnect `hello` carries
+/// `lastSeq: null` so the server re-offers the snapshot.
 ///
 /// Failure handling: a failed session emits `ParticipantLeft`
 /// for peers known on the dead socket (peers-diff state resets
@@ -2709,7 +2759,13 @@ fn ws_worker(
 
         let delay = reconnect_backoff_delay_with_base(reconnects_used, reconnect_base);
         reconnects_used = reconnects_used.saturating_add(1);
-        if !ws_wait_reconnect_backoff(&cmd_rx, delay, &mut latest_presence, &mut retained_ops) {
+        if !ws_wait_reconnect_backoff(
+            &cmd_rx,
+            delay,
+            &mut latest_presence,
+            &mut retained_ops,
+            &mut applied_seq,
+        ) {
             // Disconnect during backoff: abort promptly, no
             // further attempt, no `Error` (a local disconnect).
             live.store(false, Ordering::SeqCst);
@@ -2824,6 +2880,13 @@ impl CollabTransport for WebSocketTransport {
             return; // never connected: the connect hello supersedes
         };
         let _ = inner.cmd_tx.send(WsCmd::Hello { last_seq });
+    }
+
+    fn reset_seq_hint(&mut self) {
+        let Some(inner) = &self.inner else {
+            return; // never connected: no worker hint to forget
+        };
+        let _ = inner.cmd_tx.send(WsCmd::ResetSeqHint);
     }
 
     fn is_connected(&self) -> bool {
@@ -3378,6 +3441,22 @@ impl CollabSession {
         self.resync_needed = true;
         self.transport.request_resync(self.remote_confirmed_seq);
         true
+    }
+
+    /// Forget the transport's reconnect sequence hint (T3114,
+    /// B1-T1(a); see [`CollabTransport::reset_seq_hint`]). Call
+    /// when the app refuses a forwarded snapshot (spec D2 dirty
+    /// guard): the worker had already advanced its hint on
+    /// forwarding, so without this the next reconnect `hello`
+    /// would carry `lastSeq` for a base we never applied and the
+    /// server would replay only an ops tail instead of
+    /// re-offering the snapshot. Forwarded unconditionally -- the
+    /// transport decides whether it has a worker hint (posting
+    /// stays queued through backoff/pre-join, so calling it while
+    /// disconnected is safe and ordered with the commands around
+    /// it); the default transport method is a no-op.
+    pub fn reset_seq_hint(&mut self) {
+        self.transport.reset_seq_hint();
     }
 
     /// The pending (submitted, unacked) ops queue, FIFO.
@@ -8972,6 +9051,17 @@ mod tests {
         assert_eq!(hint, Some(11));
         note_seq_hint(&mut hint, 12);
         assert_eq!(hint, Some(12));
+        // T3114 (B1-T1(a)): forgetting the hint makes the next
+        // reconnect hello `lastSeq: null` again; idempotent and a
+        // no-op when already unset.
+        reset_seq_hint(&mut hint);
+        assert_eq!(hint, None, "reset forgets the applied seq");
+        reset_seq_hint(&mut hint);
+        assert_eq!(hint, None, "reset is idempotent");
+        // A fresh snapshot base after the reset re-bases normally.
+        hint = Some(20);
+        note_seq_hint(&mut hint, 21);
+        assert_eq!(hint, Some(21));
     }
 
     #[test]
@@ -9592,6 +9682,7 @@ mod tests {
         events: VecDeque<CollabEvent>,
         sent_ops: Vec<WireOp>,
         resync_requests: Vec<Option<u64>>,
+        reset_seq_hint_calls: usize,
     }
 
     struct RecordingTransport {
@@ -9629,6 +9720,9 @@ mod tests {
             lock_unpoisoned(&self.state)
                 .resync_requests
                 .push(last_seq);
+        }
+        fn reset_seq_hint(&mut self) {
+            lock_unpoisoned(&self.state).reset_seq_hint_calls += 1;
         }
         fn is_connected(&self) -> bool {
             lock_unpoisoned(&self.state).connected
@@ -9862,6 +9956,23 @@ mod tests {
         // carries the seq instead).
         lock_unpoisoned(&state).connected = false;
         assert!(!session.request_resync());
+    }
+
+    #[test]
+    fn session_reset_seq_hint_forwards_even_when_disconnected() {
+        // T3114 (B1-T1(a)): the session forwards unconditionally;
+        // the transport posts to its worker even mid-backoff (the
+        // hint must be cleared before the reconnect hello is built).
+        let (mut session, state) = recording_session();
+        session.reset_seq_hint();
+        assert_eq!(lock_unpoisoned(&state).reset_seq_hint_calls, 1);
+        lock_unpoisoned(&state).connected = false;
+        session.reset_seq_hint();
+        assert_eq!(
+            lock_unpoisoned(&state).reset_seq_hint_calls,
+            2,
+            "posting does not gate on is_connected (worker drains in backoff)"
+        );
     }
 
     /// Linked-room fixture for the two-session convergence tests:

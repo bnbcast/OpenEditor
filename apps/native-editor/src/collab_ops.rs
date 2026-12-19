@@ -760,40 +760,49 @@ pub fn apply_snapshot_value(project: &mut model::Project, value: &Value) -> bool
 //   applier reads nothing else and retains duration/in/out/media.
 //   `clip/move` has no `duration` param on the wire
 //   (`actions.ts:192-195`; the web executor ignores one), so
-//   timing changes ride `clip/trim` instead (T2975): it carries
-//   `clipId/inPoint/outPoint` and every applier derives
-//   `duration = outPoint - inPoint`. The diff emits a trim iff
-//   `duration` changed (exact f64 inequality), with
+//   timing changes ride `clip/trim` instead (T2975, extended
+//   T3113/B4): it carries `clipId/inPoint/outPoint` and every
+//   applier derives `duration = outPoint - inPoint`. The diff
+//   emits a trim iff `duration`, `in_point`, or `out_point`
+//   changed (exact f64 inequality each), with
 //   `inPoint = current.in_point` and
 //   `outPoint = inPoint + current.duration` — identical to the
 //   current `out_point` for a consistent projection, and a
-//   consistent window for a duration-only typed change. (For
-//   the app's mirror current side that in-point is 0: the
-//   mirror carries no in/out, so a locally trimmed slipped
-//   clip converges in duration with its source window reset
-//   to mirror fidelity — same documented bound class as
-//   slice-1 adds.) Duration
-//   is the trigger, not in/out alone, because the app emitter's
-//   current side is the *mirror* projection (`in_point` 0,
-//   `out_point = duration`, `app.rs` `collab_projection_from_mirror`)
-//   while its baseline side is typed: diffing in/out would
-//   phantom-trim every untouched slipped clip (baseline
-//   `in=1, out=5` vs mirror `in=0, out=4`, same duration) on the
-//   first tick. Residual divergences, documented: a pure slip
-//   (in/out shift with duration preserved) and a media-only
-//   change emit nothing outbound (inbound `clip/trim` still
-//   applies a peer's slip fully), and a trim whose source window
-//   exits a restricted media subclip is rejected by peer
-//   appliers (the diff carries no media library to pre-check,
-//   same as track existence/locks — `advance_baseline`'s applied
-//   count exposes it).
+//   consistent window otherwise. A pure slip (in/out shift with
+//   duration preserved) therefore emits `clip/trim` carrying the
+//   shifted window, and `clip/move` still never carries timing.
+//   This relies on the caller supplying true in/out on *both*
+//   sides (the app-side B6 typed join): the pure diff cannot
+//   distinguish a real slip from a mirror-encoded
+//   `in_point = 0, out_point = duration` current side, which
+//   would phantom-trim an untouched slipped clip (baseline
+//   `in=1, out=5` vs mirror `in=0, out=4`, same duration).
+//   Identical slipped projections on both sides emit nothing.
+//   Residual, documented: a trim whose source window exits a
+//   restricted media subclip is rejected by peer appliers
+//   (the diff carries no media library to pre-check, same as
+//   track existence/locks — `advance_baseline`'s applied count
+//   exposes it).
+// * A surviving clip id whose `media_id` changed (T3113/B5)
+//   emits `clip/remove` + `clip/add` — there is no set-media
+//   wire op — when the current clip is addable under the same
+//   gates as ordinary adds (non-empty track/media, new media
+//   in `allowed_media_ids`, valid start). The add carries the
+//   new media, placement, and timing (subject to the D-c
+//   re-add fidelity bound above), and `clip/move`/`clip/trim`
+//   are skipped for that id. When the new media/placement is
+//   *not* addable the clip is left completely untouched (no
+//   remove without its paired add, and no move/trim either);
+//   the caller surfaces a notice for such gated-out changes.
 // * `clip/add` is gated on media-library membership (C10): the
 //   caller passes the *baseline* project's media ids (see
 //   [`shared_media_ids`] — the confirmed library, not the live
 //   local one, whose pool imports are unknown to the room).
-//   Moves/removes/trims are not media-gated: they carry no
-//   `mediaId` and the applier never consults the library for them
-//   (a trim's restricted-subclip bound is the peer applier's check).
+//   Ordinary moves/removes/trims are not media-gated: they carry
+//   no `mediaId` and the applier never consults the library for
+//   them (a trim's restricted-subclip bound is the peer
+//   applier's check). A media-*replacement* pair is gated via
+//   its add half, as above.
 // * Adds/moves with an empty track id or a non-finite/negative
 //   start, and trims with an invalid window, are dropped (the
 //   applier would reject them); the caller
@@ -814,14 +823,24 @@ pub fn apply_snapshot_value(project: &mut model::Project, value: &Value) -> bool
 // `track:{id}`s — for a trim, its containing track, mirroring
 // web `computeTouches`' generic clip->track scan,
 // `touches.ts:138-141` — plus `media:{id}` on adds; `locks`
-// empty — the projection carries no bin ids). An empty diff
-// yields an empty `Vec` (no empty op is ever produced).
+// empty — the projection carries no bin ids). Chosen rule for
+// the media-replacement pair (T3113/B5): the paired remove
+// additionally touches `media:{old}` (the add half already
+// touches `media:{new}` and `track:{new}`), because the pair
+// semantically replaces the clip's media even though the
+// remove's params carry only `clipId`. Ordinary removes keep
+// the existing `clip:`+`track:` touches only — the minimal
+// extension, matching web's params scan (`clip/remove` names
+// no media), rather than broadening every removal's conflict
+// surface. An empty diff yields an empty `Vec` (no empty op
+// is ever produced).
 
 /// Placement of one clip in a [`CollabProjection`]: exactly the
 /// fields the slice-1 wire ops can carry (see module section).
 /// `duration/in_point/out_point` ride along so adds can emit them
-/// and a duration change can trigger a `clip/trim`; in/out alone
-/// (a slip) never trigger an op outbound (see section docs).
+/// and a change to any of them can trigger a `clip/trim` (a pure
+/// slip included); a `media_id` change on a surviving id triggers
+/// a `clip/remove` + `clip/add` pair (see section docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionClip {
     pub media_id: String,
@@ -940,9 +959,42 @@ fn diff_actions_inner(
 ) -> Vec<WireAction> {
     let mut actions = Vec::new();
 
-    // Removes: in baseline, absent from current.
+    // Media replacements (T3113/B5): a surviving id whose
+    // `media_id` changed. `media_changed` covers every such id
+    // (the move/trim passes skip all of them); `media_replaced`
+    // is the addable subset that actually emits the
+    // remove+add pair. A gated-out media change therefore
+    // leaves the clip completely untouched — never a remove
+    // without its paired add.
+    let mut media_changed: BTreeSet<String> = BTreeSet::new();
+    let mut media_replaced: BTreeSet<String> = BTreeSet::new();
+    for (clip_id, clip) in &current.clips {
+        if clip_id.is_empty() {
+            continue;
+        }
+        let Some(previous) = baseline.clips.get(clip_id) else {
+            continue;
+        };
+        if clip.media_id == previous.media_id {
+            continue;
+        }
+        media_changed.insert(clip_id.clone());
+        if !clip.track_id.is_empty()
+            && !clip.media_id.is_empty()
+            && allowed_media_ids.contains(clip.media_id.as_str())
+            && valid_start_time(Some(clip.start_time)).is_some()
+        {
+            media_replaced.insert(clip_id.clone());
+        }
+    }
+
+    // Removes: in baseline, absent from current — plus the
+    // remove half of an addable media-replacement pair, whose
+    // id survives in `current` on the new media.
     for clip_id in baseline.clips.keys() {
-        if clip_id.is_empty() || current.clips.contains_key(clip_id) {
+        if clip_id.is_empty()
+            || (current.clips.contains_key(clip_id) && !media_replaced.contains(clip_id))
+        {
             continue;
         }
         actions.push(WireAction::new(
@@ -953,11 +1005,13 @@ fn diff_actions_inner(
         ));
     }
 
-    // Adds: in current, absent from baseline. Media-gated (C10)
-    // plus applier-validity gates (track/start).
+    // Adds: in current, absent from baseline — plus the add
+    // half of an addable media-replacement pair (carrying the
+    // new media and timing). Media-gated (C10) plus
+    // applier-validity gates (track/start).
     for (clip_id, clip) in &current.clips {
         if clip_id.is_empty()
-            || baseline.clips.contains_key(clip_id)
+            || (baseline.clips.contains_key(clip_id) && !media_replaced.contains(clip_id))
             || clip.track_id.is_empty()
             || clip.media_id.is_empty()
             || !allowed_media_ids.contains(clip.media_id.as_str())
@@ -994,14 +1048,15 @@ fn diff_actions_inner(
     // Exact f64 equality: both sides derive from typed clips
     // (mirror f32 casts land identically), so no epsilon. A NaN
     // start compares unequal but then fails the validity gate,
-    // yielding no op. Duration changes are carried by the trim
-    // pass below, media changes by nothing — `clip/move` cannot
-    // carry either.
+    // yielding no op. Timing changes are carried by the trim
+    // pass below and media changes by the remove+add pair (or,
+    // when gated out, by nothing) — `clip/move` cannot carry
+    // either, so media-changed ids are skipped here entirely.
     for (clip_id, clip) in &current.clips {
         let Some(previous) = baseline.clips.get(clip_id) else {
             continue;
         };
-        if clip_id.is_empty() || clip.track_id.is_empty() {
+        if clip_id.is_empty() || media_changed.contains(clip_id) || clip.track_id.is_empty() {
             continue;
         }
         let track_changed = clip.track_id != previous.track_id;
@@ -1024,27 +1079,35 @@ fn diff_actions_inner(
         ));
     }
 
-    // Trims: same id in both, `duration` changed (exact f64
-    // inequality, same rationale as moves; a NaN duration compares
-    // unequal but fails the validity gates below). `clip/trim`
-    // carries in/out only — every applier derives
+    // Trims: same id in both, `duration`, `in_point`, or
+    // `out_point` changed (exact f64 inequality each, same
+    // rationale as moves; a NaN in any of them compares unequal
+    // but fails the validity gates below). `clip/trim` carries
+    // in/out only — every applier derives
     // `duration = out - in` — so `outPoint` is recomputed as
     // `inPoint + duration` rather than copied from
     // `current.out_point`: for a consistent projection the two
     // agree, and for a duration-only typed change (in/out stale,
     // duration written by mirror sync) the recomputation is what
-    // makes the peer's derived duration equal the current one
-    // (echo suppression still holds: the advanced baseline's
-    // duration becomes this duration). In/out-only changes (a
-    // slip) deliberately emit nothing — see the section docs.
-    // Invalid windows (non-finite/negative in, non-positive or
-    // non-finite duration, overflowing out) are dropped exactly
-    // like invalid starts above: the applier would reject them.
+    // makes the peer's derived duration equal the current one.
+    // An in/out-only change (a pure slip, T3113/B4) emits the
+    // shifted window the same way — see the section docs for
+    // the caller's true-in/out precondition. Media-changed ids
+    // are skipped (the pair carries the new timing, or a gated
+    // change emits nothing). Invalid windows (non-finite/
+    // negative in, non-positive or non-finite duration,
+    // overflowing out) are dropped exactly like invalid starts
+    // above: the applier would reject them.
     for (clip_id, clip) in &current.clips {
         let Some(previous) = baseline.clips.get(clip_id) else {
             continue;
         };
-        if clip_id.is_empty() || clip.duration == previous.duration {
+        if clip_id.is_empty()
+            || media_changed.contains(clip_id)
+            || (clip.duration == previous.duration
+                && clip.in_point == previous.in_point
+                && clip.out_point == previous.out_point)
+        {
             continue;
         }
         if !clip.duration.is_finite() || clip.duration <= 0.0 {
@@ -1083,8 +1146,11 @@ fn diff_actions_inner(
 /// `op_id` as `` `{op_id}:{index}` `` (unique because `op_id`
 /// is), minted in emission order. `allowed_media_ids` gates adds
 /// only (C10 — pass [`shared_media_ids`] of the baseline
-/// project). See the section docs for ordering, touches, and the
-/// trim (duration-change) / slip-and-media-only no-op semantics.
+/// project; a media replacement's paired add is gated the same
+/// way, and a gated replacement emits nothing for that clip).
+/// See the section docs for ordering, touches, and the
+/// trim (duration/in/out-change, slips included) and
+/// media-replacement remove+add semantics.
 pub fn diff_projection(
     baseline: &CollabProjection,
     current: &CollabProjection,
@@ -1126,6 +1192,20 @@ pub fn diff_projection(
             "clip/remove" => {
                 if let Some(clip) = baseline.clips.get(clip_id) {
                     touches.insert(format!("track:{}", clip.track_id));
+                    // Media-replacement pair only (T3113/B5,
+                    // chosen rule in the section docs): the
+                    // paired add touches `media:{new}`; this
+                    // remove also touches `media:{old}` so the
+                    // swap conflicts with concurrent edits to
+                    // either media. Ordinary removes (clip
+                    // absent from `current`) are unchanged.
+                    let paired_media_change = current
+                        .clips
+                        .get(clip_id)
+                        .is_some_and(|live| live.media_id != clip.media_id);
+                    if paired_media_change && !clip.media_id.is_empty() {
+                        touches.insert(format!("media:{}", clip.media_id));
+                    }
                 }
             }
             "clip/move" => {
@@ -1173,10 +1253,13 @@ pub fn diff_projection(
 /// Echo suppression by construction: after emitting a diff and
 /// advancing the baseline with it, re-diffing the advanced
 /// baseline against the same current projection yields no ops for
-/// every expressible change (add/remove/move/trim), including when
-/// the only residual divergence is a slip (in/out shifted with
-/// duration preserved) or a media-only change, which no slice-1
-/// op carries.
+/// every expressible change (add/remove/move/trim) — including a
+/// pure slip (in/out shifted with duration preserved, carried by
+/// `clip/trim`) and an addable media replacement (carried by the
+/// remove+add pair), both of which now converge exactly for
+/// consistent projections. A gated-out media replacement emits
+/// nothing, so it likewise re-diffs empty (the caller notices it
+/// separately).
 pub fn advance_baseline(baseline_project: &mut model::Project, ops: &[WireOp]) -> usize {
     ops.iter()
         .map(|op| apply_wire_op(baseline_project, op))
@@ -2417,7 +2500,9 @@ mod tests {
         assert_eq!(
             op.touches,
             strings(&["clip:clip-1", "track:track-1"]),
-            "remove touches its baseline track",
+            "ordinary remove touches its baseline track only \
+             (`media:{old}` is added solely for a paired \
+             media-replacement remove — see section docs)",
         );
         let actions = flat_actions(&ops);
         assert_eq!(action_summary(&actions), vec![("clip/remove", "clip-1")]);
@@ -2567,35 +2652,218 @@ mod tests {
     }
 
     #[test]
-    fn diff_slip_and_media_only_changes_are_no_ops() {
-        // T2975 semantics: a duration change emits `clip/trim`
-        // (see `diff_duration_change_emits_trim` below), but a
-        // pure slip (in/out shift, duration preserved) and a
-        // media-only change still have no expressible slice-1 op.
-        // The slip case also guards the app mirror encoding: its
-        // current side always carries `in=0, out=duration`, so
-        // in/out-only diffs against a typed baseline are encoding
-        // artifacts for untouched clips, never edits.
+    fn diff_slip_emits_trim_and_identical_slipped_projection_is_no_op() {
+        // T3113/B4: a pure slip (in/out shift, duration preserved)
+        // now emits `clip/trim` with the shifted window, like a
+        // duration change. The no-phantom guard that remains at
+        // this layer is identity: a slipped baseline clip against
+        // an identical current side emits nothing (supplying true
+        // in/out on both sides is the caller-side B6 contract —
+        // see the section docs).
         let allowed = allowed_media(&["media-1", "media-2"]);
+
+        // No phantom trim: slipped baseline vs identical current.
+        let mut slipped = pclip("media-1", "track-1", 0.0, 4.0);
+        slipped.in_point = 1.0;
+        slipped.out_point = 5.0;
+        let baseline = projection(&[("clip-1", slipped.clone())]);
+        let current = projection(&[("clip-1", slipped)]);
+        assert!(
+            diff_ops(&baseline, &current, &allowed).is_empty(),
+            "identical slipped projections must emit no phantom trim",
+        );
+
+        // Pure slip: in/out shift with duration kept.
         let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
         let mut slip = pclip("media-1", "track-1", 0.0, 4.0);
         slip.in_point = 1.0;
         slip.out_point = 5.0;
-        let mut window_shift = pclip("media-1", "track-1", 0.0, 4.0);
-        window_shift.in_point = 1.0;
-        window_shift.out_point = 2.0;
-        let cases: Vec<(&str, ProjectionClip)> = vec![
-            ("slip (in/out shift, duration kept)", slip),
-            ("window shrink, duration field kept", window_shift),
-            ("media only", pclip("media-2", "track-1", 0.0, 4.0)),
+        let current = projection(&[("clip-1", slip)]);
+        let ops = diff_ops(&baseline, &current, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(
+            actions[0].params,
+            json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 5.0}),
+        );
+        assert_eq!(
+            ops[0].touches,
+            strings(&["clip:clip-1", "track:track-1"]),
+            "slip trim touches its clip + containing track",
+        );
+
+        // Changing only `in_point` (out/duration kept) still emits,
+        // with `outPoint` recomputed as `in + duration`.
+        let mut baseline_slip = pclip("media-1", "track-1", 0.0, 4.0);
+        baseline_slip.in_point = 1.0;
+        baseline_slip.out_point = 5.0;
+        let baseline = projection(&[("clip-1", baseline_slip)]);
+        let mut only_in = pclip("media-1", "track-1", 0.0, 4.0);
+        only_in.in_point = 2.0;
+        only_in.out_point = 5.0;
+        let current = projection(&[("clip-1", only_in)]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(actions[0].params["inPoint"], json!(2.0));
+        assert_eq!(actions[0].params["outPoint"], json!(6.0));
+
+        // Changing only `out_point` (in/duration kept) also emits,
+        // again with `outPoint` recomputed as `in + duration`.
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let mut only_out = pclip("media-1", "track-1", 0.0, 4.0);
+        only_out.out_point = 2.0;
+        let current = projection(&[("clip-1", only_out)]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(actions[0].params["inPoint"], json!(0.0));
+        assert_eq!(actions[0].params["outPoint"], json!(4.0));
+
+        // Duration change on a slipped clip emits the slipped
+        // inPoint (not 0).
+        let mut base_slipped = pclip("media-1", "track-1", 0.0, 4.0);
+        base_slipped.in_point = 1.0;
+        base_slipped.out_point = 5.0;
+        let baseline = projection(&[("clip-1", base_slipped)]);
+        let mut shrunk = pclip("media-1", "track-1", 0.0, 2.0);
+        shrunk.in_point = 1.0;
+        shrunk.out_point = 3.0;
+        let current = projection(&[("clip-1", shrunk)]);
+        let actions = flat_actions(&diff_ops(&baseline, &current, &allowed));
+        assert_eq!(action_summary(&actions), vec![("clip/trim", "clip-1")]);
+        assert_eq!(
+            actions[0].params,
+            json!({"clipId": "clip-1", "inPoint": 1.0, "outPoint": 3.0}),
+        );
+    }
+
+    #[test]
+    fn diff_media_only_change_emits_remove_add_pair() {
+        // T3113/B5: a surviving id whose media changed emits
+        // `clip/remove` + `clip/add` (no set-media wire op); the
+        // add carries the new media and timing, and no move/trim
+        // is emitted for that id even when placement/timing also
+        // changed. Touches: clip + track:{old} + media:{old} for
+        // the remove, track:{new} + media:{new} for the add.
+        let allowed = allowed_media(&["media-1", "media-2"]);
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+
+        // Media-only change, placement/timing untouched.
+        let current = projection(&[("clip-1", pclip("media-2", "track-1", 0.0, 4.0))]);
+        let ops = diff_ops(&baseline, &current, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(
+            action_summary(&actions),
+            vec![("clip/remove", "clip-1"), ("clip/add", "clip-1")],
+        );
+        assert_eq!(actions[0].params, json!({"clipId": "clip-1"}));
+        assert_eq!(actions[1].params["trackId"], json!("track-1"));
+        assert_eq!(actions[1].params["mediaId"], json!("media-2"));
+        assert_eq!(actions[1].params["startTime"], json!(0.0));
+        assert_eq!(actions[1].params["duration"], json!(4.0));
+        assert_eq!(actions[1].params["inPoint"], json!(0.0));
+        assert_eq!(actions[1].params["outPoint"], json!(4.0));
+        assert_eq!(
+            ops[0].touches,
+            strings(&[
+                "clip:clip-1",
+                "media:media-1",
+                "media:media-2",
+                "track:track-1",
+            ]),
+        );
+
+        // Media change that also moves and retimes the clip: still
+        // only the pair — no `clip/move`, no `clip/trim` — and the
+        // add carries the new placement/timing.
+        let mut replaced = pclip("media-2", "track-3", 2.5, 3.0);
+        replaced.in_point = 0.5;
+        replaced.out_point = 3.5;
+        let current = projection(&[("clip-1", replaced)]);
+        let ops = diff_ops(&baseline, &current, &allowed);
+        let actions = flat_actions(&ops);
+        assert_eq!(
+            action_summary(&actions),
+            vec![("clip/remove", "clip-1"), ("clip/add", "clip-1")],
+            "remove+add only, in emission order",
+        );
+        assert_eq!(actions[1].params["trackId"], json!("track-3"));
+        assert_eq!(actions[1].params["mediaId"], json!("media-2"));
+        assert_eq!(actions[1].params["startTime"], json!(2.5));
+        assert_eq!(actions[1].params["duration"], json!(3.0));
+        assert_eq!(actions[1].params["inPoint"], json!(0.5));
+        assert_eq!(actions[1].params["outPoint"], json!(3.5));
+        assert_eq!(
+            ops[0].touches,
+            strings(&[
+                "clip:clip-1",
+                "media:media-1",
+                "media:media-2",
+                "track:track-1",
+                "track:track-3",
+            ]),
+            "pair touches old+new track and old+new media",
+        );
+    }
+
+    #[test]
+    fn diff_media_change_to_gated_media_emits_nothing_for_that_clip() {
+        // T3113/B5: when the new media/placement is not addable
+        // (media outside the allowed set, empty media/track, or
+        // invalid start), the clip is left completely untouched —
+        // no remove without its paired add, and no move/trim
+        // either. Every case also changes timing/track so a
+        // stray move/trim would be visible.
+        let baseline = projection(&[("clip-1", pclip("media-1", "track-1", 0.0, 4.0))]);
+        let cases: Vec<(&str, ProjectionClip, BTreeSet<String>)> = vec![
+            (
+                "new media outside allowed set",
+                pclip("media-local", "track-3", 5.0, 9.0),
+                allowed_media(&["media-1"]),
+            ),
+            (
+                "empty new media",
+                pclip("", "track-3", 5.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but empty track",
+                pclip("media-2", "", 5.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but NaN start",
+                pclip("media-2", "track-3", f64::NAN, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
+            (
+                "allowed media but negative start",
+                pclip("media-2", "track-3", -1.0, 9.0),
+                allowed_media(&["media-1", "media-2"]),
+            ),
         ];
-        for (label, current_clip) in cases {
+        for (label, current_clip, allowed) in cases {
             let current = projection(&[("clip-1", current_clip)]);
             assert!(
                 diff_ops(&baseline, &current, &allowed).is_empty(),
-                "{label} must emit no slice-1 op",
+                "{label} must emit nothing for that clip",
             );
         }
+
+        // A gated replacement neither emits nor consumes an action
+        // id: an unrelated ordinary move in the same tick is the
+        // only (first) action.
+        let baseline = projection(&[
+            ("clip-1", pclip("media-1", "track-1", 0.0, 4.0)),
+            ("clip-2", pclip("media-1", "track-1", 0.0, 1.0)),
+        ]);
+        let current = projection(&[
+            ("clip-1", pclip("media-local", "track-3", 5.0, 9.0)),
+            ("clip-2", pclip("media-1", "track-1", 5.0, 1.0)),
+        ]);
+        let ops = diff_ops(&baseline, &current, &allowed_media(&["media-1"]));
+        let actions = flat_actions(&ops);
+        assert_eq!(action_summary(&actions), vec![("clip/move", "clip-2")]);
+        assert_eq!(actions[0].id, "c-test:1:op:0");
     }
 
     #[test]
