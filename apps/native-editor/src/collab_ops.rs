@@ -1,14 +1,16 @@
 //! Inbound collab op application at the typed-model level (slice 1,
 //! `ci-logs/collab-ops-wire-spec.md` §3.2/§4): wire types mirroring
 //! `packages/collab/src/protocol.ts`, a pure applier for
-//! `clip/add|remove|move|trim|slip` replicating the web executor/
-//! validator semantics (`action-executor.ts` clip cases,
-//! `action-validator.ts` clip gates, the registered
-//! `handlers/clip-timing.ts` slip handler), snapshot decoding, and
-//! sequence-contiguity helpers. (`clip/trim` joined in T2975 and
-//! `clip/slip` in T3122: the wire spec §1.2 lists them among the clip
-//! actions and the server never interprets actions, so they sequence
-//! like any other clip op.)
+//! `clip/add|remove|move|trim|slip` and `timeline/toolEdit`
+//! replicating the web executor/validator semantics
+//! (`action-executor.ts` clip cases, `action-validator.ts` clip gates,
+//! the registered `handlers/clip-timing.ts` slip handler and
+//! `handlers/timeline-tool-edit.ts` + `editing/timeline-tool-edit.ts`
+//! edit-list semantics), snapshot decoding, and sequence-contiguity
+//! helpers. (`clip/trim` joined in T2975, `clip/slip` in T3122 and
+//! `timeline/toolEdit` in T3123: the wire spec §1.2 lists them among
+//! the action families and the server never interprets actions, so
+//! they sequence like any other op.)
 //!
 //! Everything here is pure over [`model::Project`]: no mirror/UI
 //! state is touched (the app rebuilds mirrors after applying, per
@@ -615,13 +617,13 @@ fn apply_clip_trim(project: &mut model::Project, action: &WireAction) -> bool {
     true
 }
 
-/// The compound-clip source duration for `clip`, when its metadata
-/// names a compound present in `project.compound_clips` with a
-/// numeric `content.duration` (web `project.compoundClips?.find(
-/// item => item.id === clip.metadata?.compoundClipId)?.content
-/// .duration`, `clip-timing.ts:84-87`).
-fn compound_source_duration(project: &model::Project, clip: &model::Clip) -> Option<f64> {
-    let compound_id = clip.metadata.as_ref()?.get("compoundClipId")?.as_str()?;
+/// The compound-clip source duration for `metadata`, when it names
+/// a compound present in `project.compound_clips` with a numeric
+/// `content.duration` (web `project.compoundClips?.find(item =>
+/// item.id === clip.metadata?.compoundClipId)?.content.duration`,
+/// `clip-timing.ts:84-87`).
+fn compound_source_duration(project: &model::Project, metadata: Option<&Value>) -> Option<f64> {
+    let compound_id = metadata?.get("compoundClipId")?.as_str()?;
     project
         .compound_clips
         .as_ref()?
@@ -637,7 +639,7 @@ fn compound_source_duration(project: &model::Project, clip: &model::Clip) -> Opt
 /// (`clip-timing.ts:83-89`: `compound?.content.duration ??
 /// mediaLibrary...metadata.duration`).
 fn source_duration(project: &model::Project, clip: &model::Clip) -> Option<f64> {
-    compound_source_duration(project, clip).or_else(|| {
+    compound_source_duration(project, clip.metadata.as_ref()).or_else(|| {
         project
             .media_library
             .items
@@ -741,10 +743,967 @@ fn apply_clip_slip(project: &mut model::Project, action: &WireAction) -> bool {
     true
 }
 
+
+// ---------------------------------------------------------------------
+// `timeline/toolEdit` (T3123)
+// ---------------------------------------------------------------------
+//
+// Generic timeline edit list (`TimelineToolItemEdit[]`,
+// `timeline-tool-edit.ts:41-56`): each entry replaces, removes or
+// inserts one item of a named collection from `before`/`after`
+// snapshots. The web validator/apply pair
+// (`timeline-tool-edit.ts:676-875`) is the semantic source; this
+// applier validates the whole list first and commits on success, so a
+// failing gate never leaves a half-edited project. Deliberate native
+// divergences, all on the lenient side:
+// * `before` comparison is structural JSON equality with numbers
+//   compared as f64, a null field equal to an absent one, and extra
+//   fields on the current item ignored (web compares
+//   `JSON.stringify` after an identity fast path native cannot have);
+// * the graphic-instance reconcile and `modifiedAt` stamp of the web
+//   apply stay app side (the caller rebuilds mirrors and marks dirty);
+// * an unknown edit kind rejects the action instead of validating as
+//   an empty collection and applying nothing.
+
+/// Web `EPS` (`timeline-tool-edit.ts:90`).
+const TOOL_EDIT_EPS: f64 = 1e-7;
+
+/// One parsed `timeline/toolEdit` item edit
+/// (`TimelineToolItemEdit`, `timeline-tool-edit.ts:41-56`).
+#[derive(Debug, Clone, PartialEq)]
+struct ToolEdit {
+    kind: String,
+    id: String,
+    /// Declared target track (`""` when absent: timeline-level edits do
+    /// not need one).
+    track_id: String,
+    index: usize,
+    before: Option<Value>,
+    after: Option<Value>,
+}
+
+impl ToolEdit {
+    fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let kind = obj.get("kind")?.as_str()?.to_string();
+        if !tool_edit_kind_known(&kind) {
+            return None;
+        }
+        Some(Self {
+            kind,
+            id: obj.get("id")?.as_str()?.to_string(),
+            track_id: obj
+                .get("trackId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            index: obj
+                .get("index")
+                .and_then(Value::as_f64)
+                .filter(|index| index.is_finite())
+                .map(|index| index.max(0.0) as usize)
+                .unwrap_or(0),
+            before: obj.get("before").filter(|value| !value.is_null()).cloned(),
+            after: obj.get("after").filter(|value| !value.is_null()).cloned(),
+        })
+    }
+}
+
+/// The `kind` union this applier understands (`TimelineItemKind` plus
+/// transition/nested/mask/particle/marker/subtitle/track).
+fn tool_edit_kind_known(kind: &str) -> bool {
+    matches!(
+        kind,
+        "media"
+            | "transition"
+            | "track"
+            | "marker"
+            | "subtitle"
+            | "text"
+            | "shape"
+            | "svg"
+            | "sticker"
+            | "adjustment"
+            | "motion"
+            | "nested"
+            | "mask"
+            | "particle"
+    )
+}
+
+/// `kind in collections` (`timeline-tool-edit.ts:81-88`).
+fn is_tool_collection_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text" | "shape" | "svg" | "sticker" | "adjustment" | "motion"
+    )
+}
+
+/// Serialized JSON of a typed model item (the model structs are serde
+/// mirrors of the web objects).
+fn value_of<T: Serialize>(item: &T) -> Value {
+    serde_json::to_value(item).unwrap_or(Value::Null)
+}
+
+/// Id of an untyped collection item (`Value` objects carry `id`).
+fn item_id(item: &Value) -> Option<&str> {
+    item.get("id").and_then(Value::as_str)
+}
+
+/// Project-`extra` array collection (`adjustmentLayers`,
+/// `particleEffects`): absent or non-array reads as empty.
+fn extra_array<'a>(project: &'a model::Project, key: &str) -> &'a [Value] {
+    project
+        .extra
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// JS truthiness of a JSON value (web reads `clip.metadata?.motionClip`
+/// as a condition).
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number
+            .as_f64()
+            .is_some_and(|number| number != 0.0 && !number.is_nan()),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// `before` snapshot comparison: structural JSON equality with numbers
+/// compared as f64 (JS has one number type), object key order
+/// ignored, and a key the current item lacks equal to a null in
+/// `before` (native typed serialization omits absent optionals the web
+/// object may carry as null). Keys present on the current item but not
+/// in `before` are ignored: `before` may predate fields web dropped as
+/// `undefined` on the wire.
+fn json_matches(current: &Value, before: &Value) -> bool {
+    match (current, before) {
+        (Value::Number(current), Value::Number(before)) => {
+            match (current.as_f64(), before.as_f64()) {
+                (Some(current), Some(before)) => current == before,
+                _ => false,
+            }
+        }
+        (Value::Array(current), Value::Array(before)) => {
+            current.len() == before.len()
+                && current
+                    .iter()
+                    .zip(before)
+                    .all(|(current, before)| json_matches(current, before))
+        }
+        (Value::Object(current), Value::Object(before)) => before.iter().all(|(key, before)| {
+            current
+                .get(key)
+                .map_or(before.is_null(), |current| json_matches(current, before))
+        }),
+        _ => current == before,
+    }
+}
+
+/// `entries(project)` owner index for mask/particle attachment
+/// validation (`timeline-tool-edit.ts:682-685`): item id -> track id
+/// for media clips then the collection kinds, later duplicates
+/// winning.
+fn tool_owner_entries(project: &model::Project) -> BTreeMap<String, String> {
+    let mut owners = BTreeMap::new();
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            owners.insert(clip.id.clone(), clip.track_id.clone());
+        }
+    }
+    for clip in project.text_clips.as_deref().unwrap_or(&[]) {
+        owners.insert(clip.id.clone(), clip.track_id.clone());
+    }
+    for clip in project.shape_clips.as_deref().unwrap_or(&[]) {
+        owners.insert(clip.id.clone(), clip.track_id.clone());
+    }
+    for clip in project.svg_clips.as_deref().unwrap_or(&[]) {
+        owners.insert(clip.id.clone(), clip.track_id.clone());
+    }
+    for clip in project.sticker_clips.as_deref().unwrap_or(&[]) {
+        owners.insert(clip.id.clone(), clip.track_id.clone());
+    }
+    for item in extra_array(project, "adjustmentLayers") {
+        if let (Some(id), Some(track_id)) = (item_id(item), item.get("trackId").and_then(Value::as_str))
+        {
+            owners.insert(id.to_string(), track_id.to_string());
+        }
+    }
+    for item in project.motion_instances.as_deref().unwrap_or(&[]) {
+        if let (Some(id), Some(track_id)) = (item_id(item), item.get("trackId").and_then(Value::as_str))
+        {
+            owners.insert(id.to_string(), track_id.to_string());
+        }
+    }
+    owners
+}
+
+/// Current value of the item an edit addresses (`collection(project,
+/// edit)` + first-id-wins lookup, `timeline-tool-edit.ts:657-698`),
+/// `None` when absent.
+fn tool_edit_current(project: &model::Project, edit: &ToolEdit) -> Option<Value> {
+    let track = project
+        .timeline
+        .tracks
+        .iter()
+        .find(|track| track.id == edit.track_id);
+    match edit.kind.as_str() {
+        "track" => project
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| track.id == edit.id)
+            .map(value_of),
+        "marker" => project
+            .timeline
+            .markers
+            .iter()
+            .find(|marker| marker.id == edit.id)
+            .map(value_of),
+        "subtitle" => project
+            .timeline
+            .subtitles
+            .iter()
+            .find(|subtitle| subtitle.id == edit.id)
+            .map(value_of),
+        "media" => track?
+            .clips
+            .iter()
+            .find(|clip| clip.id == edit.id)
+            .map(value_of),
+        "transition" => track?
+            .transitions
+            .iter()
+            .find(|transition| transition.id == edit.id)
+            .map(value_of),
+        "text" => project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == edit.id)
+            .map(value_of),
+        "shape" => project
+            .shape_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == edit.id)
+            .map(value_of),
+        "svg" => project
+            .svg_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == edit.id)
+            .map(value_of),
+        "sticker" => project
+            .sticker_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == edit.id)
+            .map(value_of),
+        "adjustment" => extra_array(project, "adjustmentLayers")
+            .iter()
+            .find(|item| item_id(item) == Some(edit.id.as_str()))
+            .cloned(),
+        "motion" => project
+            .motion_instances
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|item| item_id(item) == Some(edit.id.as_str()))
+            .cloned(),
+        "nested" => project
+            .nested_instances
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|item| item_id(item) == Some(edit.id.as_str()))
+            .cloned(),
+        "mask" => project
+            .masks
+            .iter()
+            .find(|mask| mask.id == edit.id)
+            .map(value_of),
+        "particle" => extra_array(project, "particleEffects")
+            .iter()
+            .find(|item| item_id(item) == Some(edit.id.as_str()))
+            .cloned(),
+        _ => None,
+    }
+}
+
+/// The web `validateTimelineToolEdits` gates plus the edit-list
+/// envelope (`timeline-tool-edit.ts:676-771`), `true` when the whole
+/// list may apply.
+fn validate_tool_edits(project: &model::Project, edits: &[ToolEdit]) -> bool {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let needs_owners = edits
+        .iter()
+        .any(|edit| edit.after.is_some() && (edit.kind == "mask" || edit.kind == "particle"));
+    let mut owners = if needs_owners {
+        Some(tool_owner_entries(project))
+    } else {
+        None
+    };
+    if let Some(owners) = owners.as_mut() {
+        for edit in edits {
+            if edit.kind == "media" || is_tool_collection_kind(&edit.kind) {
+                match &edit.after {
+                    Some(after) => {
+                        if let Some(track_id) = after.get("trackId").and_then(Value::as_str) {
+                            owners.insert(edit.id.clone(), track_id.to_string());
+                        }
+                    }
+                    None => {
+                        owners.remove(&edit.id);
+                    }
+                }
+            }
+        }
+    }
+    let mut known_tracks: Vec<(String, bool)> = project
+        .timeline
+        .tracks
+        .iter()
+        .map(|track| (track.id.clone(), track.locked))
+        .collect();
+    for edit in edits {
+        if edit.kind == "track" && edit.before.is_none() {
+            if let Some(after) = &edit.after {
+                known_tracks.push((
+                    after
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    after.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                ));
+            }
+        }
+    }
+    for edit in edits {
+        if !seen.insert((edit.kind.clone(), edit.id.clone())) {
+            return false;
+        }
+        if edit.kind == "track" {
+            let exists = project
+                .timeline
+                .tracks
+                .iter()
+                .any(|track| track.id == edit.id);
+            if exists != edit.before.is_some() {
+                return false;
+            }
+            if edit.after.as_ref().is_some_and(|after| {
+                after.get("id").and_then(Value::as_str) != Some(edit.id.as_str())
+            }) {
+                return false;
+            }
+            continue;
+        }
+        let timeline_level = edit.kind == "marker" || edit.kind == "subtitle";
+        if !timeline_level
+            && !known_tracks
+                .iter()
+                .find(|(id, _)| id == &edit.track_id)
+                .is_some_and(|(_, locked)| !locked)
+        {
+            return false;
+        }
+        let current = tool_edit_current(project, edit);
+        let unchanged = match (&current, &edit.before) {
+            (None, None) => true,
+            (Some(current), Some(before)) => json_matches(current, before),
+            _ => false,
+        };
+        if !unchanged {
+            return false;
+        }
+        if edit.after.as_ref().is_some_and(|after| {
+            after.get("id").and_then(Value::as_str) != Some(edit.id.as_str())
+        }) {
+            return false;
+        }
+        if timeline_level {
+            continue;
+        }
+        let Some(after) = &edit.after else {
+            continue;
+        };
+        if edit.kind == "mask" || edit.kind == "particle" {
+            let owner = after
+                .get("clipId")
+                .and_then(Value::as_str)
+                .and_then(|clip_id| owners.as_ref()?.get(clip_id));
+            if owner != Some(&edit.track_id) {
+                return false;
+            }
+        } else if edit.kind != "transition" {
+            if after.get("trackId").and_then(Value::as_str) != Some(edit.track_id.as_str()) {
+                return false;
+            }
+            let start = after.get("startTime").and_then(Value::as_f64);
+            let duration = after.get("duration").and_then(Value::as_f64);
+            if !start.is_some_and(|start| start.is_finite() && start >= 0.0)
+                || !duration.is_some_and(|duration| duration.is_finite() && duration > 0.0)
+            {
+                return false;
+            }
+            if edit.kind == "media" && !media_clip_edit_within_source(project, edit, after) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The `media` branch of the tool-edit bounds check
+/// (`timeline-tool-edit.ts:748-768`): finite source window and
+/// `outPoint` within the source limit (image/motion clips exempt).
+fn media_clip_edit_within_source(
+    project: &model::Project,
+    edit: &ToolEdit,
+    after: &Value,
+) -> bool {
+    let Ok(clip) = serde_json::from_value::<model::Clip>(after.clone()) else {
+        return false;
+    };
+    if !clip.in_point.is_finite()
+        || !clip.out_point.is_finite()
+        || clip.in_point < -TOOL_EDIT_EPS
+        || clip.out_point < clip.in_point
+    {
+        return false;
+    }
+    let is_image = project
+        .media_library
+        .items
+        .iter()
+        .find(|item| item.id == clip.media_id)
+        .is_some_and(|item| item.media_type == model::MediaType::Image);
+    let motion_clip = clip
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("motionClip"))
+        .is_some_and(js_truthy);
+    if is_image || motion_clip {
+        return true;
+    }
+    // A Replace edit swaps the footage: bound by the NEW media, but
+    // keep the before clip when the media id is unchanged
+    // (`timeline-tool-edit.ts:760-765`).
+    let (metadata, fallback) = match &edit.before {
+        Some(before)
+            if before.get("mediaId").and_then(Value::as_str) == Some(clip.media_id.as_str()) =>
+        {
+            (
+                before.get("metadata"),
+                before
+                    .get("outPoint")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::INFINITY),
+            )
+        }
+        _ => (clip.metadata.as_ref(), clip.out_point),
+    };
+    clip.out_point
+        <= source_limit_value(project, &clip.media_id, metadata, fallback) + TOOL_EDIT_EPS
+}
+
+/// The web `sourceLimit` (`timeline-tool-edit.ts:116-130`): compound
+/// duration, else media metadata duration when finite and positive,
+/// else `fallback` (the consulted clip's own `outPoint`, `+inf` when the
+/// web value would be `undefined`).
+fn source_limit_value(
+    project: &model::Project,
+    media_id: &str,
+    metadata: Option<&Value>,
+    fallback: f64,
+) -> f64 {
+    let source = compound_source_duration(project, metadata).or_else(|| {
+        project
+            .media_library
+            .items
+            .iter()
+            .find(|item| item.id == media_id)
+            .map(|item| item.metadata.duration)
+    });
+    match source {
+        Some(duration) if duration.is_finite() && duration > 0.0 => duration,
+        _ => fallback,
+    }
+}
+
+/// `replace` from `timeline-tool-edit.ts:776-793` over typed items:
+/// swap/remove by id (`after: null`), then insert brand-new items at
+/// their `index` in ascending order. `None` when an `after` fails to
+/// deserialize as `T` (the validation pass rejects such a list first,
+/// so a failure here only happens on unvalidated input).
+fn tool_replace<T>(
+    items: &[T],
+    changes: &[&ToolEdit],
+    id_of: impl Fn(&T) -> &str,
+) -> Option<Vec<T>>
+where
+    T: Clone + serde::de::DeserializeOwned,
+{
+    let mut by_id: BTreeMap<&str, Option<&Value>> = BTreeMap::new();
+    for edit in changes {
+        by_id.insert(edit.id.as_str(), edit.after.as_ref());
+    }
+    let mut result: Vec<T> = Vec::with_capacity(items.len() + changes.len());
+    for item in items {
+        match by_id.get(id_of(item)) {
+            Some(Some(after)) => result.push(serde_json::from_value(Value::clone(after)).ok()?),
+            Some(None) => {}
+            None => result.push(item.clone()),
+        }
+    }
+    let mut inserts: Vec<&ToolEdit> = changes
+        .iter()
+        .copied()
+        .filter(|edit| edit.before.is_none() && edit.after.is_some())
+        .collect();
+    inserts.sort_by_key(|edit| edit.index);
+    for edit in inserts {
+        let after = edit.after.as_ref()?;
+        result.insert(
+            result.len().min(edit.index),
+            serde_json::from_value(Value::clone(after)).ok()?,
+        );
+    }
+    Some(result)
+}
+
+/// [`tool_replace`] for untyped collection items (`Value` objects with
+/// an `id`): a re-inserted `after` is used verbatim.
+fn tool_replace_values(items: &[Value], changes: &[&ToolEdit]) -> Vec<Value> {
+    let mut by_id: BTreeMap<&str, Option<&Value>> = BTreeMap::new();
+    for edit in changes {
+        by_id.insert(edit.id.as_str(), edit.after.as_ref());
+    }
+    let mut result: Vec<Value> = Vec::with_capacity(items.len() + changes.len());
+    for item in items {
+        match item_id(item).and_then(|id| by_id.get(id)) {
+            Some(Some(after)) => result.push(Value::clone(after)),
+            Some(None) => {}
+            None => result.push(item.clone()),
+        }
+    }
+    let mut inserts: Vec<&ToolEdit> = changes
+        .iter()
+        .copied()
+        .filter(|edit| edit.before.is_none() && edit.after.is_some())
+        .collect();
+    inserts.sort_by_key(|edit| edit.index);
+    for edit in inserts {
+        if let Some(after) = &edit.after {
+            result.insert(result.len().min(edit.index), after.clone());
+        }
+    }
+    result
+}
+
+/// Every edit of one `kind`, in authored order.
+fn tool_changes<'a>(edits: &'a [ToolEdit], kind: &str) -> Vec<&'a ToolEdit> {
+    edits.iter().filter(|edit| edit.kind == kind).collect()
+}
+
+/// Apply a tool-edit group to one optional typed collection:
+/// untouched when the group is empty, otherwise the web `replace`
+/// result becomes a present collection (even when it empties).
+fn apply_typed_collection<T>(
+    target: &mut Option<Vec<T>>,
+    changes: &[&ToolEdit],
+    id_of: impl Fn(&T) -> &str,
+) -> bool
+where
+    T: Clone + serde::de::DeserializeOwned,
+{
+    if changes.is_empty() {
+        return true;
+    }
+    match tool_replace(target.as_deref().unwrap_or(&[]), changes, id_of) {
+        Some(replaced) => {
+            *target = Some(replaced);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `timedEnd` (`project-duration.ts:6-10`): finite-clamped start plus
+/// duration, both floored at zero.
+fn timed_end(start: f64, duration: f64) -> f64 {
+    let start = if start.is_finite() { start } else { 0.0 };
+    let duration = if duration.is_finite() { duration } else { 0.0 };
+    start.max(0.0) + duration.max(0.0)
+}
+
+/// Live-timeline scoping of [`calculate_project_duration`]
+/// (`project-duration.ts:16-23`): with several sequences the overlay and
+/// nest-instance collections are shared, so only live items count.
+struct DurationScope<'a> {
+    scoped: bool,
+    track_ids: &'a BTreeSet<&'a str>,
+    clip_ids: &'a BTreeSet<&'a str>,
+}
+
+impl DurationScope<'_> {
+    fn include(
+        &self,
+        max_end: &mut f64,
+        start: f64,
+        duration: f64,
+        track_id: Option<&str>,
+        id: Option<&str>,
+        by_clip: bool,
+    ) {
+        if self.scoped {
+            if by_clip {
+                if !self.clip_ids.contains(id.unwrap_or_default()) {
+                    return;
+                }
+            } else if let Some(track_id) = track_id {
+                if !self.track_ids.contains(track_id) {
+                    return;
+                }
+            }
+        }
+        *max_end = max_end.max(timed_end(start, duration));
+    }
+
+    fn include_value(&self, max_end: &mut f64, item: &Value, by_clip: bool) {
+        self.include(
+            max_end,
+            item.get("startTime").and_then(Value::as_f64).unwrap_or(0.0),
+            item.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+            item.get("trackId").and_then(Value::as_str),
+            item.get("id").and_then(Value::as_str),
+            by_clip,
+        );
+    }
+}
+
+/// `calculateProjectDuration` (`project-duration.ts:14-43`): the last
+/// authored frame across every timeline surface, scoped to the live
+/// timeline when the project holds several sequences.
+fn calculate_project_duration(project: &model::Project) -> f64 {
+    let scoped = project
+        .sequences
+        .as_ref()
+        .is_some_and(|sequences| sequences.len() > 1);
+    let track_ids: BTreeSet<&str> = project
+        .timeline
+        .tracks
+        .iter()
+        .map(|track| track.id.as_str())
+        .collect();
+    let clip_ids: BTreeSet<&str> = project
+        .timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter().map(|clip| clip.id.as_str()))
+        .collect();
+    let scope = DurationScope {
+        scoped,
+        track_ids: &track_ids,
+        clip_ids: &clip_ids,
+    };
+    let mut max_end = 0.0f64;
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            scope.include(
+                &mut max_end,
+                clip.start_time,
+                clip.duration,
+                Some(&clip.track_id),
+                Some(&clip.id),
+                false,
+            );
+        }
+    }
+    for clip in project.text_clips.as_deref().unwrap_or(&[]) {
+        scope.include(
+            &mut max_end,
+            clip.start_time,
+            clip.duration,
+            Some(&clip.track_id),
+            Some(&clip.id),
+            false,
+        );
+    }
+    for clip in project.shape_clips.as_deref().unwrap_or(&[]) {
+        scope.include(
+            &mut max_end,
+            clip.start_time,
+            clip.duration,
+            Some(&clip.track_id),
+            Some(&clip.id),
+            false,
+        );
+    }
+    for clip in project.svg_clips.as_deref().unwrap_or(&[]) {
+        scope.include(
+            &mut max_end,
+            clip.start_time,
+            clip.duration,
+            Some(&clip.track_id),
+            Some(&clip.id),
+            false,
+        );
+    }
+    for clip in project.sticker_clips.as_deref().unwrap_or(&[]) {
+        scope.include(
+            &mut max_end,
+            clip.start_time,
+            clip.duration,
+            Some(&clip.track_id),
+            Some(&clip.id),
+            false,
+        );
+    }
+    for item in extra_array(project, "adjustmentLayers") {
+        scope.include_value(&mut max_end, item, false);
+    }
+    for item in project.nested_instances.as_deref().unwrap_or(&[]) {
+        scope.include_value(&mut max_end, item, true);
+    }
+    for item in project.motion_instances.as_deref().unwrap_or(&[]) {
+        scope.include_value(&mut max_end, item, false);
+    }
+    for subtitle in &project.timeline.subtitles {
+        let end_time = if subtitle.end_time.is_finite() {
+            subtitle.end_time
+        } else {
+            0.0
+        };
+        max_end = max_end.max(end_time.max(0.0));
+    }
+    max_end
+}
+
+/// Post-apply bookkeeping for nested sequences
+/// (`timeline-tool-edit.ts:847-869`): instances without an explicit
+/// `nested` edit adopt the timing of their media clip when that clip
+/// was edited.
+fn sync_nested_instances_after_tool_edit(project: &mut model::Project, edits: &[ToolEdit]) {
+    let explicit: BTreeSet<&str> = edits
+        .iter()
+        .filter(|edit| edit.kind == "nested")
+        .map(|edit| edit.id.as_str())
+        .collect();
+    let mut clips: BTreeMap<&str, model::Clip> = BTreeMap::new();
+    for edit in edits.iter().filter(|edit| edit.kind == "media") {
+        if let Some(after) = &edit.after {
+            if let Ok(clip) = serde_json::from_value::<model::Clip>(after.clone()) {
+                clips.insert(edit.id.as_str(), clip);
+            }
+        }
+    }
+    let Some(instances) = project.nested_instances.as_mut() else {
+        return;
+    };
+    for instance in instances.iter_mut() {
+        let Some(id) = instance
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if explicit.contains(id.as_str()) {
+            continue;
+        }
+        let Some(clip) = clips.get(id.as_str()) else {
+            continue;
+        };
+        let Some(obj) = instance.as_object_mut() else {
+            continue;
+        };
+        obj.insert("startTime".to_string(), json!(clip.start_time));
+        obj.insert("duration".to_string(), json!(clip.duration));
+        obj.insert("inPoint".to_string(), json!(clip.in_point));
+        obj.insert("outPoint".to_string(), json!(clip.out_point));
+    }
+}
+
+/// Mutating half of the web apply (`applyTimelineToolEdits`,
+/// `timeline-tool-edit.ts:772-875`) on an already-validated list.
+/// `false` only when an `after` fails to deserialize into its typed
+/// collection (the caller runs this on a clone, so nothing commits).
+fn apply_tool_edits(project: &mut model::Project, edits: &[ToolEdit]) -> bool {
+    let track_edits = tool_changes(edits, "track");
+    if !track_edits.is_empty() {
+        match tool_replace(&project.timeline.tracks, &track_edits, |track: &model::Track| {
+            track.id.as_str()
+        }) {
+            Some(tracks) => project.timeline.tracks = tracks,
+            None => return false,
+        }
+    }
+    let media = tool_changes(edits, "media");
+    let transitions = tool_changes(edits, "transition");
+    for track in &mut project.timeline.tracks {
+        let targeted: Vec<&ToolEdit> = media
+            .iter()
+            .copied()
+            .filter(|edit| edit.track_id == track.id)
+            .collect();
+        if !targeted.is_empty() {
+            match tool_replace(&track.clips, &targeted, |clip: &model::Clip| clip.id.as_str()) {
+                Some(clips) => track.clips = clips,
+                None => return false,
+            }
+        }
+        let targeted: Vec<&ToolEdit> = transitions
+            .iter()
+            .copied()
+            .filter(|edit| edit.track_id == track.id)
+            .collect();
+        if !targeted.is_empty() {
+            match tool_replace(
+                &track.transitions,
+                &targeted,
+                |transition: &model::Transition| transition.id.as_str(),
+            ) {
+                Some(transitions) => track.transitions = transitions,
+                None => return false,
+            }
+        }
+    }
+    if !apply_typed_collection(
+        &mut project.text_clips,
+        &tool_changes(edits, "text"),
+        |clip: &model::TextClip| clip.id.as_str(),
+    ) {
+        return false;
+    }
+    if !apply_typed_collection(
+        &mut project.shape_clips,
+        &tool_changes(edits, "shape"),
+        |clip: &model::ShapeClip| clip.id.as_str(),
+    ) {
+        return false;
+    }
+    if !apply_typed_collection(
+        &mut project.svg_clips,
+        &tool_changes(edits, "svg"),
+        |clip: &model::SVGClip| clip.id.as_str(),
+    ) {
+        return false;
+    }
+    if !apply_typed_collection(
+        &mut project.sticker_clips,
+        &tool_changes(edits, "sticker"),
+        |clip: &model::StickerClip| clip.id.as_str(),
+    ) {
+        return false;
+    }
+    let adjustment = tool_changes(edits, "adjustment");
+    if !adjustment.is_empty() {
+        let replaced = tool_replace_values(extra_array(project, "adjustmentLayers"), &adjustment);
+        project
+            .extra
+            .insert("adjustmentLayers".to_string(), Value::Array(replaced));
+    }
+    let motion = tool_changes(edits, "motion");
+    if !motion.is_empty() {
+        let replaced =
+            tool_replace_values(project.motion_instances.as_deref().unwrap_or(&[]), &motion);
+        project.motion_instances = Some(replaced);
+    }
+    let markers = tool_changes(edits, "marker");
+    if !markers.is_empty() {
+        match tool_replace(&project.timeline.markers, &markers, |marker: &model::Marker| {
+            marker.id.as_str()
+        }) {
+            Some(markers) => project.timeline.markers = markers,
+            None => return false,
+        }
+    }
+    let subtitles = tool_changes(edits, "subtitle");
+    if !subtitles.is_empty() {
+        match tool_replace(
+            &project.timeline.subtitles,
+            &subtitles,
+            |subtitle: &model::Subtitle| subtitle.id.as_str(),
+        ) {
+            Some(subtitles) => project.timeline.subtitles = subtitles,
+            None => return false,
+        }
+    }
+    let nested = tool_changes(edits, "nested");
+    if !nested.is_empty() {
+        let replaced =
+            tool_replace_values(project.nested_instances.as_deref().unwrap_or(&[]), &nested);
+        project.nested_instances = Some(replaced);
+    }
+    let masks = tool_changes(edits, "mask");
+    if !masks.is_empty() {
+        match tool_replace(&project.masks, &masks, |mask: &model::ProjectMask| mask.id.as_str()) {
+            Some(masks) => project.masks = masks,
+            None => return false,
+        }
+    }
+    let particle = tool_changes(edits, "particle");
+    if !particle.is_empty() {
+        let replaced = tool_replace_values(extra_array(project, "particleEffects"), &particle);
+        project
+            .extra
+            .insert("particleEffects".to_string(), Value::Array(replaced));
+    }
+    sync_nested_instances_after_tool_edit(project, edits);
+    project.timeline.duration = calculate_project_duration(project);
+    true
+}
+
+/// Parse `params.edits` (`TimelineToolItemEdit[]`); any malformed entry
+/// rejects the whole action.
+fn parse_tool_edits(params: &Map<String, Value>) -> Option<Vec<ToolEdit>> {
+    params
+        .get("edits")?
+        .as_array()?
+        .iter()
+        .map(ToolEdit::from_value)
+        .collect()
+}
+
+/// `timeline/toolEdit` (`handlers/timeline-tool-edit.ts:8-48`):
+/// validate the whole edit list against the project, then apply it.
+/// The apply runs on a clone and commits only on success, so a
+/// mid-list failure can never leave a half-edited project.
+fn apply_timeline_tool_edit(project: &mut model::Project, action: &WireAction) -> bool {
+    let Some(params) = params_obj(action) else {
+        return false;
+    };
+    let Some(edits) = parse_tool_edits(params) else {
+        return false;
+    };
+    if !validate_tool_edits(project, &edits) {
+        return false;
+    }
+    let mut next = project.clone();
+    if !apply_tool_edits(&mut next, &edits) {
+        return false;
+    }
+    *project = next;
+    true
+}
+
 /// Apply one wire action to the model (spec §3.2 signature).
-/// Only the ported clip types `clip/add|remove|move|trim|slip` apply;
-/// every other type is an inapplicable no-op (`false`) — including
-/// `timeline/toolEdit`, a later slice.
+/// Only the ported types apply (`clip/add|remove|move|trim|slip`,
+/// `timeline/toolEdit`); every other type is an inapplicable no-op
+/// (`false`).
 pub fn apply_wire_action(project: &mut model::Project, action: &WireAction) -> bool {
     match action.action_type.as_str() {
         "clip/add" => apply_clip_add(project, action),
@@ -752,6 +1711,7 @@ pub fn apply_wire_action(project: &mut model::Project, action: &WireAction) -> b
         "clip/move" => apply_clip_move(project, action),
         "clip/trim" => apply_clip_trim(project, action),
         "clip/slip" => apply_clip_slip(project, action),
+        "timeline/toolEdit" => apply_timeline_tool_edit(project, action),
         _ => false,
     }
 }
@@ -2363,6 +3323,260 @@ mod tests {
         assert_eq!(instance["outPoint"], 6.0);
         assert_eq!(instance["duration"], 4.0);
         assert_eq!(instance["kept"], true);
+    }
+
+    #[test]
+    fn tool_edit_media_replace_insert_duration_and_nested_sync() {
+        let mut project = fixture_project();
+        project.media_library.items[0].metadata.duration = 20.0;
+        project.nested_instances = Some(vec![json!({
+            "id": "clip-1", "startTime": 0.0, "duration": 4.0,
+            "inPoint": 0.0, "outPoint": 4.0,
+        })]);
+        let before = value_of(&project.timeline.tracks[0].clips[0]);
+        let mut after = before.clone();
+        after["startTime"] = json!(2.0);
+        after["duration"] = json!(6.0);
+        after["outPoint"] = json!(6.0);
+        let inserted = clip_json("clip-new", "media-1", "track-3", 10.0, 2.0);
+        let action = action(
+            "timeline/toolEdit",
+            "act-te1",
+            json!({"edits": [
+                {"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before, "after": after},
+                {"kind": "media", "id": "clip-new", "trackId": "track-3", "index": 0, "before": null, "after": inserted},
+            ]}),
+        );
+        assert!(apply_wire_action(&mut project, &action));
+        let clip = &track_clips(&project, "track-1")[0];
+        assert_eq!(
+            (clip.start_time, clip.duration, clip.out_point),
+            (2.0, 6.0, 6.0)
+        );
+        assert_eq!(track_clips(&project, "track-3")[0].id, "clip-new");
+        // Last authored end: the inserted clip ends at 12.
+        assert_eq!(project.timeline.duration, 12.0);
+        let instance = &project.nested_instances.as_ref().unwrap()[0];
+        assert_eq!(
+            (
+                instance["startTime"].as_f64(),
+                instance["duration"].as_f64(),
+                instance["outPoint"].as_f64()
+            ),
+            (Some(2.0), Some(6.0), Some(6.0))
+        );
+    }
+
+    #[test]
+    fn tool_edit_track_create_and_marker_update() {
+        let mut project = fixture_project();
+        let marker_before = json!({"id": "mk-1", "time": 1.0, "label": "a", "color": "#fff"});
+        project
+            .timeline
+            .markers
+            .push(serde_json::from_value(marker_before.clone()).expect("marker parses"));
+        let marker_after = json!({"id": "mk-1", "time": 1.0, "label": "b", "color": "#fff"});
+        let new_track =
+            json!({"id": "track-4", "type": "video", "name": "V3", "clips": [], "transitions": []});
+        let action = action(
+            "timeline/toolEdit",
+            "act-te2",
+            json!({"edits": [
+                {"kind": "track", "id": "track-4", "trackId": "", "index": 3, "before": null, "after": new_track},
+                {"kind": "marker", "id": "mk-1", "trackId": "", "index": 0, "before": marker_before, "after": marker_after},
+            ]}),
+        );
+        assert!(apply_wire_action(&mut project, &action));
+        assert_eq!(project.timeline.tracks.len(), 4);
+        assert_eq!(project.timeline.tracks[3].id, "track-4");
+        assert_eq!(project.timeline.markers[0].label, "b");
+    }
+
+    #[test]
+    fn tool_edit_validation_rejections_are_no_ops() {
+        let mut project = fixture_project();
+        project.media_library.items[0].metadata.duration = 20.0;
+        let before = value_of(&project.timeline.tracks[0].clips[0]);
+        let locked_before = value_of(&project.timeline.tracks[1].clips[0]);
+        let mut stale = before.clone();
+        stale["duration"] = json!(99.0);
+        let mut wrong_id = before.clone();
+        wrong_id["id"] = json!("other");
+        let mut zero_duration = before.clone();
+        zero_duration["duration"] = json!(0.0);
+        let mut past_source = before.clone();
+        past_source["outPoint"] = json!(30.0);
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "before mismatch",
+                json!({"edits": [{"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": stale, "after": before.clone()}]}),
+            ),
+            (
+                "locked track",
+                json!({"edits": [{"kind": "media", "id": "clip-2", "trackId": "track-2", "index": 0, "before": locked_before.clone(), "after": locked_before}]}),
+            ),
+            (
+                "after id mismatch",
+                json!({"edits": [{"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before.clone(), "after": wrong_id}]}),
+            ),
+            (
+                "zero duration",
+                json!({"edits": [{"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before.clone(), "after": zero_duration}]}),
+            ),
+            (
+                "out past source",
+                json!({"edits": [{"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before.clone(), "after": past_source}]}),
+            ),
+            (
+                "duplicate kind:id",
+                json!({"edits": [
+                    {"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before.clone(), "after": before.clone()},
+                    {"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before.clone(), "after": before.clone()},
+                ]}),
+            ),
+            (
+                "unknown kind",
+                json!({"edits": [{"kind": "bogus", "id": "x", "trackId": "track-1", "index": 0, "before": null, "after": null}]}),
+            ),
+            ("edits not an array", json!({"edits": 4})),
+        ];
+        for (label, params) in cases {
+            let snapshot = project.clone();
+            assert!(
+                !apply_wire_action(&mut project, &action("timeline/toolEdit", "act-bad", params)),
+                "{label} must reject",
+            );
+            assert_eq!(project, snapshot, "{label} must not mutate");
+        }
+    }
+
+    #[test]
+    fn tool_edit_before_leniency_and_apply_failure_is_atomic() {
+        let mut project = fixture_project();
+        // A `before` carrying a null optional or omitting a field still
+        // matches the current typed item (JSON.stringify would not, but
+        // native cannot have web's identity fast path).
+        let mut before = value_of(&project.timeline.tracks[0].clips[0]);
+        before["blendMode"] = Value::Null;
+        let _ = before.as_object_mut().unwrap().remove("volume");
+        let mut after = before.clone();
+        after["startTime"] = json!(1.0);
+        let _ = after.as_object_mut().unwrap().remove("blendMode");
+        after["volume"] = json!(1.0);
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-len",
+                json!({"edits": [{"kind": "media", "id": "clip-1", "trackId": "track-1", "index": 0, "before": before, "after": after}]}),
+            ),
+        ));
+        assert_eq!(track_clips(&project, "track-1")[0].start_time, 1.0);
+        // Validation passes (bounds fields present) but the `after` is not
+        // a TextClip: the clone-and-commit apply fails without mutating.
+        let snapshot = project.clone();
+        assert!(!apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-atomic",
+                json!({"edits": [{"kind": "text", "id": "text-x", "trackId": "track-1", "index": 0, "before": null, "after": {"id": "text-x", "trackId": "track-1", "startTime": 0.0, "duration": 1.0}}]}),
+            ),
+        ));
+        assert_eq!(project, snapshot);
+    }
+
+    #[test]
+    fn tool_edit_text_collection_insert_update_remove() {
+        let mut project = fixture_project();
+        let text = json!({"id": "text-1", "trackId": "track-1", "startTime": 0.0, "duration": 2.0, "text": "hi"});
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-tx1",
+                json!({"edits": [{"kind": "text", "id": "text-1", "trackId": "track-1", "index": 0, "before": null, "after": text}]}),
+            ),
+        ));
+        assert_eq!(project.text_clips.as_ref().unwrap()[0].text, "hi");
+        let before = value_of(&project.text_clips.as_ref().unwrap()[0]);
+        let mut after = before.clone();
+        after["text"] = json!("bye");
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-tx2",
+                json!({"edits": [{"kind": "text", "id": "text-1", "trackId": "track-1", "index": 0, "before": before, "after": after}]}),
+            ),
+        ));
+        assert_eq!(project.text_clips.as_ref().unwrap()[0].text, "bye");
+        let before = value_of(&project.text_clips.as_ref().unwrap()[0]);
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-tx3",
+                json!({"edits": [{"kind": "text", "id": "text-1", "trackId": "track-1", "index": 0, "before": before, "after": null}]}),
+            ),
+        ));
+        assert!(project.text_clips.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tool_edit_transition_replaces_by_id() {
+        let mut project = fixture_project();
+        let transition =
+            json!({"id": "tr-1", "clipAId": "clip-1", "type": "crossfade", "duration": 1.0});
+        project.timeline.tracks[0]
+            .transitions
+            .push(serde_json::from_value(transition.clone()).expect("transition parses"));
+        let mut after = transition.clone();
+        after["duration"] = json!(0.5);
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-tr1",
+                json!({"edits": [{"kind": "transition", "id": "tr-1", "trackId": "track-1", "index": 0, "before": transition, "after": after}]}),
+            ),
+        ));
+        assert_eq!(project.timeline.tracks[0].transitions[0].duration, 0.5);
+    }
+
+    #[test]
+    fn tool_edit_particle_owner_must_match_track_and_values_apply() {
+        let mut project = fixture_project();
+        let particle =
+            json!({"id": "pt-1", "clipId": "clip-1", "trackId": "track-1", "startTime": 0.0, "duration": 1.0});
+        assert!(apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-pt1",
+                json!({"edits": [{"kind": "particle", "id": "pt-1", "trackId": "track-1", "index": 0, "before": null, "after": particle}]}),
+            ),
+        ));
+        let particles = project
+            .extra
+            .get("particleEffects")
+            .and_then(Value::as_array)
+            .expect("particleEffects written");
+        assert_eq!(particles[0]["id"], "pt-1");
+        // The owner clip lives on track-1, so a track-3 attachment rejects.
+        let before = particles[0].clone();
+        let mut after = before.clone();
+        after["trackId"] = json!("track-3");
+        let snapshot = project.clone();
+        assert!(!apply_wire_action(
+            &mut project,
+            &action(
+                "timeline/toolEdit",
+                "act-pt2",
+                json!({"edits": [{"kind": "particle", "id": "pt-1", "trackId": "track-3", "index": 0, "before": before, "after": after}]}),
+            ),
+        ));
+        assert_eq!(project, snapshot);
     }
 
     #[test]
