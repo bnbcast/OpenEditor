@@ -10948,6 +10948,14 @@ pub struct NativeEditorApp {
     /// rejected edit forever. (Distinct from the session's own
     /// `resync_needed`, which drives transport resync plumbing.)
     collab_outbound_resync_needed: bool,
+    /// Mid-session resync request latch (T3124, C4): set when a gap
+    /// posted `hello{lastSeq}` via `CollabSession::request_resync`
+    /// (one hello per gap episode, not one per gapped op); cleared
+    /// when a snapshot re-bases us and on disconnect (the reconnect
+    /// hello carries the seq hint instead), preserved across the
+    /// remote-apply rebuild like the other collab latches. While set,
+    /// further gaps stay silent so a stale op flood cannot hello-spam.
+    collab_resync_requested: bool,
     /// Shared-id skip-notice latch (T2868, §3b): set when the tick
     /// has already status-noticed mirror clips that share a
     /// `model_clip_id` (split/duplicate clones, left local-only);
@@ -12567,6 +12575,7 @@ impl NativeEditorApp {
             collab_op_counter: 0,
             collab_last_outbound_at: None,
             collab_outbound_resync_needed: false,
+            collab_resync_requested: false,
             collab_shared_id_noticed: false,
             collab_gated_media_noticed: false,
             collab_base_seq: None,
@@ -23417,6 +23426,7 @@ impl NativeEditorApp {
         self.collab_base = None;
         self.collab_last_outbound_at = None;
         self.collab_outbound_resync_needed = true;
+        self.collab_resync_requested = false;
         self.collab_shared_id_noticed = false;
         self.collab_gated_media_noticed = false;
         self.collab_base_seq = None;
@@ -23834,6 +23844,7 @@ impl NativeEditorApp {
                                 // via `rebuild_after_remote_apply`.
                                 self.collab_base = Some(project.clone());
                                 self.collab_outbound_resync_needed = false;
+                                self.collab_resync_requested = false;
                                 self.collab_shared_id_noticed = false;
                                 self.collab_gated_media_noticed = false;
                                 self.collab_last_outbound_at = None;
@@ -23987,6 +23998,7 @@ impl NativeEditorApp {
                             crate::collab_ops::SeqDecision::Gap
                             | crate::collab_ops::SeqDecision::NoBase => {
                                 self.collab_outbound_resync_needed = true;
+                                self.request_collab_resync();
                             }
                         }
                     }
@@ -24051,6 +24063,25 @@ impl NativeEditorApp {
         }
     }
 
+    /// Ask the room to replay from our confirmed seq (C4 mid-session
+    /// `hello{lastSeq}`) once per gap episode: the session flags
+    /// `resync_needed` on a gap but only an explicit request posts the
+    /// hello. Latched by `collab_resync_requested` until a snapshot
+    /// re-bases us or the session disconnects, so a burst of gapped ops
+    /// posts one hello, not one per op. Returns whether a hello was
+    /// posted (the transport's own `is_connected` gate applies).
+    fn request_collab_resync(&mut self) -> bool {
+        if self.collab_resync_requested {
+            return false;
+        }
+        if self.collab_session.request_resync() {
+            self.collab_resync_requested = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Apply a slice of sequenced ops (a welcome tail or a single
     /// live op) PER OP under the confirmed seq held in the collab
     /// session, splitting by origin (T2868, T2817 C1):
@@ -24104,6 +24135,7 @@ impl NativeEditorApp {
                         "Collaboration: sequence gap — {context} dropped until resync (confirmed seq {confirmed:?})"
                     ));
                     outcome.stopped = Some(crate::collab_ops::SeqDecision::Gap);
+                    self.request_collab_resync();
                     return outcome;
                 }
                 crate::collab_ops::SeqDecision::NoBase => {
@@ -24112,6 +24144,7 @@ impl NativeEditorApp {
                             .to_string(),
                     );
                     outcome.stopped = Some(crate::collab_ops::SeqDecision::NoBase);
+                    self.request_collab_resync();
                     return outcome;
                 }
                 crate::collab_ops::SeqDecision::Apply => {
@@ -24288,6 +24321,7 @@ impl NativeEditorApp {
         // save: disconnect deliberately never resets it.)
         let saved_collab_base = self.collab_base.clone();
         let saved_outbound_resync = self.collab_outbound_resync_needed;
+        let saved_resync_requested = self.collab_resync_requested;
         let saved_last_outbound_at = self.collab_last_outbound_at;
         let saved_shared_noticed = self.collab_shared_id_noticed;
         let saved_gated_media_noticed = self.collab_gated_media_noticed;
@@ -24305,6 +24339,7 @@ impl NativeEditorApp {
         self.collab_last_presence_at = saved_presence_at;
         self.collab_base = saved_collab_base;
         self.collab_outbound_resync_needed = saved_outbound_resync;
+        self.collab_resync_requested = saved_resync_requested;
         self.collab_last_outbound_at = saved_last_outbound_at;
         self.collab_shared_id_noticed = saved_shared_noticed;
         self.collab_gated_media_noticed = saved_gated_media_noticed;
@@ -74573,6 +74608,84 @@ mod tests {
             .iter()
             .map(|pending| pending.op.clone())
             .collect()
+    }
+
+    /// T3124 (C4): loopback transport wrapper that counts
+    /// `request_resync` forwarding (loopback itself has no worker
+    /// hint, so the trait's default method is a no-op).
+    struct ResyncCountingTransport {
+        inner: crate::collab::LoopbackTransport,
+        resyncs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::collab::CollabTransport for ResyncCountingTransport {
+        fn connect(&mut self, url: &str) -> Result<(), crate::collab::CollabError> {
+            self.inner.connect(url)
+        }
+        fn disconnect(&mut self) {
+            self.inner.disconnect();
+        }
+        fn poll_events(&mut self) -> Vec<crate::collab::CollabEvent> {
+            self.inner.poll_events()
+        }
+        fn send_presence(&mut self, p: &crate::collab::PresenceUpdate) {
+            self.inner.send_presence(p);
+        }
+        fn send_op(&mut self, op: &crate::collab_ops::WireOp) {
+            self.inner.send_op(op);
+        }
+        fn request_resync(&mut self, last_seq: Option<u64>) {
+            self.resyncs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.request_resync(last_seq);
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+    }
+
+    #[test]
+    fn collab_gap_requests_resync_once_until_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let resyncs = Arc::new(AtomicUsize::new(0));
+        let mut session = crate::collab::CollabSession::from_transport(ResyncCountingTransport {
+            inner: crate::collab::LoopbackTransport::new(),
+            resyncs: Arc::clone(&resyncs),
+        });
+        let url = crate::collab::loopback_room_url("t3124-gap-resync");
+        assert_eq!(session.connect(&url), Ok(()));
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session = session;
+        app.collab_active = true;
+        // Pretend a snapshot at seq 10 was applied.
+        app.collab_session.set_remote_confirmed_seq(Some(10));
+        app.collab_base_seq = Some(10);
+
+        let gap_op = |seq: u64| {
+            crate::collab::CollabEvent::RemoteOp(remote_sequenced_op(
+                seq,
+                remote_wire_action(
+                    "clip/move",
+                    "act-gap",
+                    serde_json::json!({"clipId": "clip-r", "startTime": 1.0}),
+                ),
+            ))
+        };
+        app.apply_collab_remote_events(&[gap_op(12)]);
+        assert_eq!(resyncs.load(Ordering::SeqCst), 1, "gap posts one hello");
+        assert!(app.collab_resync_requested);
+        // A second gapped op stays latched: one hello per episode.
+        app.apply_collab_remote_events(&[gap_op(13)]);
+        assert_eq!(resyncs.load(Ordering::SeqCst), 1, "no hello spam");
+        // A snapshot re-bases us and clears the latch.
+        app.apply_collab_remote_events(&[collab_snapshot_welcome(20)]);
+        assert!(!app.collab_resync_requested);
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(20));
+        // The next gap requests again.
+        app.apply_collab_remote_events(&[gap_op(22)]);
+        assert_eq!(resyncs.load(Ordering::SeqCst), 2);
     }
 
     #[test]
