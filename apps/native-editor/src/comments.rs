@@ -11,7 +11,7 @@
 
 use crate::captions::{
     drop_labels_per_minute, frames_to_seconds, frames_to_timecode, is_dropped_label,
-    seconds_to_frames, CaptionFrameRate,
+    seconds_to_frames, timecode_to_frames, CaptionFrameRate,
 };
 use crate::model;
 
