@@ -414,56 +414,231 @@ pub fn lesson_text_to_string(template: &str, keys: &LessonKeys) -> String {
 
 
 // ---------------------------------------------------------------------
-// Learn sheet host state (T3128, MIGRATION 2.9)
+// Learn sheet host state (T3128/T3130, MIGRATION 2.9)
 // ---------------------------------------------------------------------
+//
+// Port of the web lesson-session runtime (`lesson-session.ts`) and its
+// progress view (`useLessonProgress.ts`) without the zustand store:
+// per-lesson states live in one struct, the baseline is captured when a
+// lesson activates, and the success flash waits for an explicit
+// "Next lesson" instead of a 1.6 s timer (a headless applier has no
+// timer to honour; `CELEBRATE_MS` is the web value if one is added).
 
-/// UI state of the Learn sheet: the active lesson, its baseline
-/// snapshot (taken when it started) and the completed lessons.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Number of Learn lessons (`LESSON_IDS.len()`, kept as a const for the
+/// fixed-size state array).
+pub const LESSON_COUNT: usize = 6;
+
+/// Per-lesson progress (`OnboardingLessonState`): `todo`, `done` or
+/// `skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LessonState {
+    #[default]
+    Todo,
+    Done,
+    Skipped,
+}
+
+/// Progress summary for the sheet header / hub (`useLessonProgress`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonProgress {
+    /// The current lesson's definition, when a run is on one.
+    pub current: Option<&'static LessonDef>,
+    /// 1-based position of the current lesson (`0` when none).
+    pub position: usize,
+    pub total: usize,
+    /// Lessons marked done (skipped ones do not count).
+    pub done: usize,
+    /// Lessons done or skipped.
+    pub settled: usize,
+    pub finished: bool,
+    pub active: bool,
+}
+
+/// Runtime of one Learn run (`LessonSessionState` + the persisted lesson
+/// map): per-lesson states, the active lesson, its baseline snapshot,
+/// the success flash and the finished flag.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LearnSheetState {
-    pub active: Option<LessonId>,
+    states: [LessonState; LESSON_COUNT],
+    pub current: Option<LessonId>,
+    /// Snapshot taken when the current lesson became active.
     pub baseline: LessonSnapshot,
-    pub completed: Vec<LessonId>,
-    /// Most recently completed lesson (its success line shows).
-    pub just_completed: Option<LessonId>,
+    /// Lesson showing its success line before the next one starts.
+    pub celebrating: Option<LessonId>,
+    /// Every lesson is settled: the "You made a video." card is up.
+    pub finished: bool,
+    /// A run is up (the Lesson Bar is showing).
+    pub active: bool,
+    /// Baseline for the next lesson, taken the moment the previous one
+    /// completed (web `pendingBaseline`).
+    pending_baseline: Option<LessonSnapshot>,
 }
 
 impl LearnSheetState {
-    /// Make `id` the active lesson with `now` as its baseline; a
-    /// re-start of the already-active lesson is a no-op (use
-    /// [`Self::restart`]).
-    pub fn start(&mut self, id: LessonId, now: &LessonSnapshot) {
-        if self.active == Some(id) {
-            return;
-        }
-        self.restart(id, now);
+    fn index(id: LessonId) -> usize {
+        LESSON_IDS
+            .iter()
+            .position(|lesson| *lesson == id)
+            .unwrap_or(0)
     }
 
-    /// Re-baseline `id` even when it is already active.
-    pub fn restart(&mut self, id: LessonId, now: &LessonSnapshot) {
-        self.active = Some(id);
-        self.baseline = now.clone();
-        self.just_completed = None;
+    /// State of one lesson.
+    pub fn state_of(&self, id: LessonId) -> LessonState {
+        self.states[Self::index(id)]
     }
 
-    /// Whether `id` is in the completed set.
-    pub fn is_completed(&self, id: LessonId) -> bool {
-        self.completed.contains(&id)
+    fn set_state(&mut self, id: LessonId, state: LessonState) {
+        self.states[Self::index(id)] = state;
     }
 
-    /// Check the active lesson against `now`; on completion record it
-    /// (once), clear the active slot and return it.
-    pub fn check(&mut self, now: &LessonSnapshot) -> Option<LessonId> {
-        let id = self.active?;
-        if !is_lesson_complete(id, now, &self.baseline) {
-            return None;
+    /// The next lesson still todo, searching forward from `after` and
+    /// wrapping (`nextTodo`).
+    pub fn next_todo(&self, after: Option<LessonId>) -> Option<LessonId> {
+        let start = after
+            .and_then(|after| LESSON_IDS.iter().position(|lesson| *lesson == after))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        LESSON_IDS[start..]
+            .iter()
+            .chain(LESSON_IDS[..start].iter())
+            .copied()
+            .find(|id| self.state_of(*id) == LessonState::Todo)
+    }
+
+    fn activate(&mut self, id: LessonId, baseline: LessonSnapshot) {
+        self.current = Some(id);
+        self.baseline = baseline;
+        self.celebrating = None;
+        self.finished = false;
+    }
+
+    /// Start (or resume) a run (`beginLessons`): resume the stored
+    /// current lesson while still todo, else the first todo; `from`
+    /// jumps to a specific lesson (re-opening it when settled).
+    /// Returns the lesson id, `None` when every lesson is settled.
+    pub fn begin(&mut self, from: Option<LessonId>, now: &LessonSnapshot) -> Option<LessonId> {
+        let id = from
+            .or(self
+                .current
+                .filter(|id| self.state_of(*id) == LessonState::Todo))
+            .or_else(|| self.next_todo(None))?;
+        if from.is_some() {
+            self.set_state(id, LessonState::Todo);
         }
-        if !self.is_completed(id) {
-            self.completed.push(id);
-        }
-        self.active = None;
-        self.just_completed = Some(id);
+        self.active = true;
+        self.pending_baseline = None;
+        self.activate(id, now.clone());
         Some(id)
+    }
+
+    /// Forget lesson progress (`resetLessons`).
+    pub fn reset(&mut self) {
+        self.states = [LessonState::Todo; LESSON_COUNT];
+        self.current = None;
+        self.celebrating = None;
+        self.finished = false;
+        self.pending_baseline = None;
+    }
+
+    fn finish_run(&mut self) {
+        self.current = None;
+        self.celebrating = None;
+        self.finished = true;
+    }
+
+    fn proceed(&mut self, id: LessonId, now: &LessonSnapshot) {
+        let baseline = self
+            .pending_baseline
+            .take()
+            .unwrap_or_else(|| now.clone());
+        match self.next_todo(Some(id)) {
+            Some(next) => {
+                self.activate(next, baseline);
+                // Work done during the success flash may already
+                // satisfy the next lesson (web `proceedFrom`).
+                self.evaluate(now);
+            }
+            None => self.finish_run(),
+        }
+    }
+
+    /// Settle `id` (`completeLesson`): `Done` shows the success line
+    /// until [`Self::advance`], `Skipped` moves on immediately, and an
+    /// already-settled lesson keeps its first result. Returns whether
+    /// it settled.
+    pub fn complete(&mut self, id: LessonId, how: LessonState, now: &LessonSnapshot) -> bool {
+        if how == LessonState::Todo || self.state_of(id) != LessonState::Todo {
+            return false;
+        }
+        self.set_state(id, how);
+        if how == LessonState::Skipped {
+            self.proceed(id, now);
+            return true;
+        }
+        self.pending_baseline = Some(now.clone());
+        self.celebrating = Some(id);
+        true
+    }
+
+    /// Leave the success flash and activate the next lesson (the web
+    /// timer's `proceedFrom`).
+    pub fn advance(&mut self, now: &LessonSnapshot) {
+        if let Some(celebrating) = self.celebrating.take() {
+            self.proceed(celebrating, now);
+        }
+    }
+
+    /// Leave the lessons; progress stays (`exitLessons`).
+    pub fn exit(&mut self, now: &LessonSnapshot) {
+        if let Some(celebrating) = self.celebrating.take() {
+            self.proceed(celebrating, now);
+        }
+        self.active = false;
+    }
+
+    /// Re-check the current lesson against `now`
+    /// (`evaluateCurrentLesson`): true when it just completed.
+    pub fn evaluate(&mut self, now: &LessonSnapshot) -> bool {
+        if !self.active || self.celebrating.is_some() || self.finished {
+            return false;
+        }
+        let Some(id) = self.current else {
+            return false;
+        };
+        if self.state_of(id) != LessonState::Todo || !is_lesson_complete(id, now, &self.baseline) {
+            return false;
+        }
+        self.complete(id, LessonState::Done, now)
+    }
+
+    /// Header/hub summary (`useLessonProgress`).
+    pub fn progress(&self) -> LessonProgress {
+        let current = self.current.and_then(|id| get_lesson(id.id()));
+        LessonProgress {
+            current,
+            position: current
+                .map(|def| {
+                    LESSON_IDS
+                        .iter()
+                        .position(|id| *id == def.id)
+                        .unwrap_or(0)
+                        + 1
+                })
+                .unwrap_or(0),
+            total: LESSON_IDS.len(),
+            done: self
+                .states
+                .iter()
+                .filter(|state| **state == LessonState::Done)
+                .count(),
+            settled: self
+                .states
+                .iter()
+                .filter(|state| **state != LessonState::Todo)
+                .count(),
+            finished: self.finished,
+            active: self.active,
+        }
     }
 }
 
@@ -479,11 +654,10 @@ pub struct LearnSheetOutcome {
     pub practice_requested: bool,
 }
 
-/// Render the Learn sheet: a per-lesson card with title, instruction
-/// (live key labels), start/replay/restart, and the success line for the
-/// just-completed lesson. Completion is state-based
-/// ([`is_lesson_complete`]), never click-based. The AI explain /
-/// do-for-me actions are not hosted yet.
+/// Render the Learn sheet: the active lesson bar (instruction, mark
+/// done/skip/exit, success line + next) or the lesson hub, plus the
+/// practice-project entry. Completion is state-based
+/// ([`is_lesson_complete`]), never click-based.
 pub fn render_learn_sheet(
     ui: &mut egui::Ui,
     state: &mut LearnSheetState,
@@ -491,47 +665,83 @@ pub fn render_learn_sheet(
     keys: &LessonKeys,
 ) -> LearnSheetOutcome {
     let mut outcome = LearnSheetOutcome::default();
-    if let Some(completed) = state.check(now) {
-        outcome.completed = Some(completed);
+    if state.evaluate(now) {
+        outcome.completed = state.celebrating;
     }
+    let progress = state.progress();
     ui.strong("Lessons");
-    ui.label(format!(
-        "{} of {} done",
-        state.completed.len(),
-        LESSONS.len()
-    ));
+    ui.label(format!("{} of {} done", progress.done, progress.total));
     ui.separator();
-    for lesson in LESSONS {
-        let done = state.is_completed(lesson.id);
-        let active = state.active == Some(lesson.id);
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.strong(lesson.title);
-                if done {
-                    ui.weak("Done");
-                } else if active {
-                    ui.weak("In progress");
-                }
-            });
-            ui.label(lesson_text_to_string(lesson.instruction, keys));
-            if state.just_completed == Some(lesson.id) {
-                ui.label(lesson.success);
+    if state.finished {
+        ui.label("You made a video.");
+        if ui.button("Start over").clicked() {
+            state.reset();
+            if let Some(id) = state.begin(None, now) {
+                outcome.started = Some(id);
             }
+        }
+    } else if let Some(current) = progress.current {
+        ui.horizontal(|ui| {
+            ui.strong(current.title);
+            ui.weak(format!("{} of {}", progress.position, progress.total));
+        });
+        ui.label(lesson_text_to_string(current.instruction, keys));
+        if state.celebrating == Some(current.id) {
+            ui.label(current.success);
+            if ui.button("Next lesson").clicked() {
+                state.advance(now);
+                if let Some(id) = state.current {
+                    outcome.started = Some(id);
+                }
+            }
+        } else {
             ui.horizontal(|ui| {
-                if active {
-                    if ui.small_button("Restart").clicked() {
-                        state.restart(lesson.id, now);
-                        outcome.started = Some(lesson.id);
-                    }
-                } else if ui
-                    .small_button(if done { "Replay" } else { "Start lesson" })
-                    .clicked()
+                if ui.button("Mark as done").clicked()
+                    && state.complete(current.id, LessonState::Done, now)
                 {
-                    state.start(lesson.id, now);
-                    outcome.started = Some(lesson.id);
+                    outcome.completed = Some(current.id);
+                }
+                if ui.button("Skip").clicked() {
+                    state.complete(current.id, LessonState::Skipped, now);
+                    if let Some(id) = state.current {
+                        outcome.started = Some(id);
+                    }
+                }
+                if ui.button("Exit").clicked() {
+                    state.exit(now);
                 }
             });
-        });
+        }
+    } else {
+        for lesson in LESSONS {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(lesson.title);
+                    match state.state_of(lesson.id) {
+                        LessonState::Done => {
+                            ui.weak("Done");
+                        }
+                        LessonState::Skipped => {
+                            ui.weak("Skipped");
+                        }
+                        LessonState::Todo => {
+                            if ui.small_button("Start lesson").clicked() {
+                                if let Some(id) = state.begin(Some(lesson.id), now) {
+                                    outcome.started = Some(id);
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.label(lesson_text_to_string(lesson.instruction, keys));
+                if state.state_of(lesson.id) != LessonState::Todo && ui.small_button("Replay").clicked()
+                {
+                    if let Some(id) = state.begin(Some(lesson.id), now) {
+                        outcome.started = Some(id);
+                    }
+                }
+            });
+        }
     }
     ui.separator();
     if ui
@@ -871,39 +1081,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn learn_sheet_state_completes_once_and_replays() {
-        let mut state = LearnSheetState::default();
-        let empty = LessonSnapshot::default();
-        state.start(LessonId::PlaceClip, &empty);
-        assert_eq!(state.active, Some(LessonId::PlaceClip));
-        assert_eq!(state.check(&empty), None);
-        let placed = sheet_snapshot(1, 0, 0);
-        assert_eq!(state.check(&placed), Some(LessonId::PlaceClip));
-        assert!(state.is_completed(LessonId::PlaceClip));
-        assert_eq!(state.active, None);
-        assert_eq!(state.just_completed, Some(LessonId::PlaceClip));
-        // No double completion.
-        assert_eq!(state.check(&placed), None);
-        // Replay re-baselines against the current state, so the old
-        // progress no longer counts.
-        state.start(LessonId::Split, &placed);
-        let split = sheet_snapshot(2, 0, 0);
-        assert_eq!(state.check(&split), Some(LessonId::Split));
-        state.start(LessonId::Split, &split);
-        assert_eq!(state.check(&split), None);
-        // Restart re-baselines an active lesson.
-        state.restart(LessonId::Split, &split);
-        assert_eq!(state.check(&split), None);
-    }
-
-    #[test]
-    fn render_learn_sheet_smoke() {
-        let ctx = egui::Context::default();
-        let mut state = LearnSheetState::default();
-        state.start(LessonId::Title, &LessonSnapshot::default());
-        let now = sheet_snapshot(0, 1, 0);
-        let keys = resolve_lesson_keys();
+    fn run_learn_frame(
+        ctx: &egui::Context,
+        state: &mut LearnSheetState,
+        now: &LessonSnapshot,
+        keys: &LessonKeys,
+    ) -> LearnSheetOutcome {
         let mut outcome = LearnSheetOutcome::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -914,11 +1097,67 @@ mod tests {
         };
         ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                outcome = render_learn_sheet(ui, &mut state, &now, &keys);
+                outcome = render_learn_sheet(ui, state, now, keys);
             });
         });
+        outcome
+    }
+
+    #[test]
+    fn lesson_session_rotates_skips_finishes_and_resets() {
+        assert_eq!(LESSON_COUNT, LESSON_IDS.len());
+        let empty = LessonSnapshot::default();
+        let mut state = LearnSheetState::default();
+        assert_eq!(state.begin(None, &empty), Some(LessonId::PlaceClip));
+        assert!(state.active);
+        assert_eq!(state.progress().position, 1);
+        // Completing shows the success flash; advance activates the next
+        // lesson with the baseline taken at completion time.
+        let placed = sheet_snapshot(1, 0, 0);
+        assert!(state.evaluate(&placed));
+        assert_eq!(state.celebrating, Some(LessonId::PlaceClip));
+        assert_eq!(state.state_of(LessonId::PlaceClip), LessonState::Done);
+        state.advance(&placed);
+        assert_eq!(state.current, Some(LessonId::Split));
+        // Skip settles immediately and moves on.
+        assert!(state.complete(LessonId::Split, LessonState::Skipped, &placed));
+        assert_eq!(state.state_of(LessonId::Split), LessonState::Skipped);
+        assert_eq!(state.current, Some(LessonId::Delete));
+        // A double trigger keeps the first result.
+        assert!(!state.complete(LessonId::Split, LessonState::Done, &empty));
+        // Settle the rest: the run finishes.
+        for id in [
+            LessonId::Delete,
+            LessonId::Title,
+            LessonId::Music,
+            LessonId::Export,
+        ] {
+            state.complete(id, LessonState::Skipped, &empty);
+        }
+        assert!(state.finished);
+        assert_eq!(state.current, None);
+        let progress = state.progress();
+        assert_eq!((progress.done, progress.settled, progress.total), (1, 6, 6));
+        // Reset returns to the hub.
+        state.reset();
+        assert_eq!(state.progress().settled, 0);
+        assert!(!state.finished);
+    }
+
+    #[test]
+    fn render_learn_sheet_smoke_hub_and_active() {
+        let ctx = egui::Context::default();
+        let keys = resolve_lesson_keys();
+        let mut state = LearnSheetState::default();
+        // Hub frame, no input: renders but mutates nothing.
+        let hub = run_learn_frame(&ctx, &mut state, &LessonSnapshot::default(), &keys);
+        assert_eq!(hub, LearnSheetOutcome::default());
+        assert!(!state.active);
+        // Active title lesson completes from state on the next frame.
+        state.begin(Some(LessonId::Title), &LessonSnapshot::default());
+        let outcome = run_learn_frame(&ctx, &mut state, &sheet_snapshot(0, 1, 0), &keys);
         assert_eq!(outcome.completed, Some(LessonId::Title));
-        assert!(state.is_completed(LessonId::Title));
+        assert_eq!(state.celebrating, Some(LessonId::Title));
     }
 
     #[test]
