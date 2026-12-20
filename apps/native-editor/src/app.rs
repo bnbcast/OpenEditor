@@ -10693,6 +10693,10 @@ pub struct NativeEditorApp {
     /// markers themselves live in the project (nothing persisted here).
     comments_panel: crate::comments::CommentsPanelState,
     comments_open: bool,
+    /// Learn sheet UI state (T3128, MIGRATION 2.9): active lesson,
+    /// baseline snapshot and completed set over the `lessons.rs` core.
+    learn_sheet: crate::lessons::LearnSheetState,
+    learn_open: bool,
     /// Beat-sync preview state (T2801/T2809): the markers-window
     /// beat-sync section's config (web `BeatSyncConfig` mirror,
     /// ephemeral), its selected track ids (multi-select, pruned
@@ -11147,6 +11151,8 @@ enum WindowToggle {
     MulticamSource,
     // T3126: comments panel (MIGRATION 3.12.2).
     Comments,
+    // T3128: Learn sheet (MIGRATION 2.9).
+    Learn,
 }
 
 /// `(i18n key, toggle)` pairs in the View menu's original order
@@ -11154,7 +11160,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 20] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 21] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -11180,6 +11186,9 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 20] = [
     // T3126: comments panel, appended so the original View-menu
     // order is preserved.
     ("Comments", WindowToggle::Comments),
+    // T3128: Learn sheet, appended so the original View-menu order
+    // is preserved.
+    ("Learn", WindowToggle::Learn),
 ];
 
 /// Pure single source for the window-toggle items shared by the
@@ -12531,6 +12540,8 @@ impl NativeEditorApp {
             markers_last_snapshot: Vec::new(),
             comments_panel: crate::comments::CommentsPanelState::default(),
             comments_open: false,
+            learn_sheet: crate::lessons::LearnSheetState::default(),
+            learn_open: false,
             beat_sync_config: crate::markers::BeatSyncConfig::default(),
             beat_sync_selected_track_ids: Vec::new(),
             beat_sync_preview: String::new(),
@@ -13600,6 +13611,7 @@ impl NativeEditorApp {
             WindowToggle::Graphics => &mut self.graphic_instances_open,
             WindowToggle::MulticamSource => &mut self.multicam_source_open,
             WindowToggle::Comments => &mut self.comments_open,
+            WindowToggle::Learn => &mut self.learn_open,
         }
     }
 
@@ -18754,6 +18766,57 @@ impl NativeEditorApp {
                 false
             }
         }
+    }
+
+
+    /// Learn sheet (T3128, MIGRATION 2.9): toggled window hosting
+    /// `lessons::render_learn_sheet` over a project snapshot. Completion
+    /// is state-based (`lessons::is_lesson_complete`), never
+    /// click-based; the snapshot is recomputed every frame so edits
+    /// anywhere in the app count.
+    fn learn_window(&mut self, ctx: &egui::Context) {
+        if !self.learn_open {
+            return;
+        }
+        let keys = crate::lessons::resolve_lesson_keys();
+        let now = self.lesson_snapshot();
+        let mut open = self.learn_open;
+        egui::Window::new(self.i18n.t("Learn", &[]))
+            .id(egui::Id::new("openeditor.learn"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let outcome =
+                    crate::lessons::render_learn_sheet(ui, &mut self.learn_sheet, &now, &keys);
+                if let Some(id) = outcome.started {
+                    self.status_line = format!("Lesson started: {}", id.id());
+                }
+                if let Some(id) = outcome.completed {
+                    self.status_line = format!("Lesson complete: {}", id.id());
+                }
+            });
+        self.learn_open = open;
+    }
+
+    /// Current Learn snapshot: the typed project (empty when none) plus
+    /// this app's export activity.
+    fn lesson_snapshot(&self) -> crate::lessons::LessonSnapshot {
+        match self.project_file.as_ref() {
+            Some(file) => {
+                crate::lessons::snapshot_project(&file.project, self.lesson_export_activity())
+            }
+            None => crate::lessons::LessonSnapshot::default(),
+        }
+    }
+
+    /// Export activity for the export lesson: queued/running jobs plus an
+    /// in-flight direct export.
+    fn lesson_export_activity(&self) -> usize {
+        let queued = self
+            .export_queue
+            .lock()
+            .map(|queue| queue.len())
+            .unwrap_or(0);
+        queued + usize::from(self.export_handle.is_some())
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -39678,6 +39741,7 @@ impl NativeEditorApp {
         self.transcript_window(ctx);
         self.markers_window(ctx);
         self.comments_window(ctx);
+        self.learn_window(ctx);
         self.transitions_window(ctx);
         // T2155 per-clip effects write-back: both windows below
         // mutate the shared `effect_state` through `()`-returning
@@ -44231,7 +44295,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 20] = [
+        let expected: [(&str, WindowToggle); 21] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -44252,6 +44316,7 @@ mod tests {
             ("Graphics", WindowToggle::Graphics),
             ("Multicam source", WindowToggle::MulticamSource),
             ("Comments", WindowToggle::Comments),
+            ("Learn", WindowToggle::Learn),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
         // No duplicated label or variant (a duplicate would render
@@ -44307,6 +44372,7 @@ mod tests {
                 WindowToggle::Graphics => assert!(app.graphic_instances_open),
                 WindowToggle::MulticamSource => assert!(app.multicam_source_open),
                 WindowToggle::Comments => assert!(app.comments_open),
+                WindowToggle::Learn => assert!(app.learn_open),
             }
         }
     }
@@ -79664,5 +79730,43 @@ mod tests {
             app.project_file.as_ref().unwrap().project.timeline.markers,
             before
         );
+    }
+
+    #[test]
+    fn lesson_snapshot_reads_typed_project_and_defaults_empty() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.lesson_snapshot(),
+            crate::lessons::LessonSnapshot::default()
+        );
+        app.project_file = Some(model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("project parses"),
+            extra: BTreeMap::new(),
+        });
+        let snapshot = app.lesson_snapshot();
+        assert_eq!(snapshot.clips.len(), 1);
+        assert_eq!(
+            snapshot.clips[0].kind,
+            crate::lessons::LessonClipKind::Video
+        );
+        assert_eq!(snapshot.text_clip_count, 0);
+        assert_eq!(snapshot.export_activity, 0);
+        // A typed text clip feeds the title lesson.
+        app.project_file
+            .as_mut()
+            .unwrap()
+            .project
+            .text_clips
+            .get_or_insert_with(Vec::new)
+            .push(serde_json::from_value(serde_json::json!({
+                "id": "text-1", "trackId": "track-r", "startTime": 0.0,
+                "duration": 1.0, "text": "hi",
+            }))
+            .expect("text clip parses"));
+        assert_eq!(app.lesson_snapshot().text_clip_count, 1);
     }
 }
