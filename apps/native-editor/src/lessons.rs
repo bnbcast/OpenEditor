@@ -140,6 +140,15 @@ pub const LESSON_IDS: &[LessonId] = &[
     LessonId::Export,
 ];
 
+/// Practice project for the Learn path (web
+/// `services/onboarding/practice-project.ts`): its name plus the
+/// 1080p30 settings most people export at, so the export lesson is
+/// realistic (`PRACTICE_PROJECT_NAME`/`PRACTICE_SETTINGS`).
+pub const PRACTICE_PROJECT_NAME: &str = "Practice project";
+pub const PRACTICE_WIDTH: u32 = 1920;
+pub const PRACTICE_HEIGHT: u32 = 1080;
+pub const PRACTICE_FRAME_RATE: f64 = 30.0;
+
 /// Look a lesson up by id (`getLesson`); unknown ids return `None`.
 pub fn get_lesson(id: &str) -> Option<&'static LessonDef> {
     LESSONS.iter().find(|lesson| lesson.id.id() == id)
@@ -465,6 +474,9 @@ pub struct LearnSheetOutcome {
     pub started: Option<LessonId>,
     /// A lesson completed this frame.
     pub completed: Option<LessonId>,
+    /// The practice-project button was pressed (the app builds and opens
+    /// the scratch project).
+    pub practice_requested: bool,
 }
 
 /// Render the Learn sheet: a per-lesson card with title, instruction
@@ -520,6 +532,14 @@ pub fn render_learn_sheet(
                 }
             });
         });
+    }
+    ui.separator();
+    if ui
+        .button("Practice project")
+        .on_hover_text("Start a scratch 1080p30 project with your media for the lessons")
+        .clicked()
+    {
+        outcome.practice_requested = true;
     }
     outcome
 }
@@ -899,5 +919,12 @@ mod tests {
         });
         assert_eq!(outcome.completed, Some(LessonId::Title));
         assert!(state.is_completed(LessonId::Title));
+    }
+
+    #[test]
+    fn practice_project_constants_match_web() {
+        assert_eq!(PRACTICE_PROJECT_NAME, "Practice project");
+        assert_eq!((PRACTICE_WIDTH, PRACTICE_HEIGHT), (1920, 1080));
+        assert_eq!(PRACTICE_FRAME_RATE, 30.0);
     }
 }

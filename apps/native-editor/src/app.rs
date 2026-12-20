@@ -18780,6 +18780,7 @@ impl NativeEditorApp {
         }
         let keys = crate::lessons::resolve_lesson_keys();
         let now = self.lesson_snapshot();
+        let mut practice_requested = false;
         let mut open = self.learn_open;
         egui::Window::new(self.i18n.t("Learn", &[]))
             .id(egui::Id::new("openeditor.learn"))
@@ -18793,8 +18794,14 @@ impl NativeEditorApp {
                 if let Some(id) = outcome.completed {
                     self.status_line = format!("Lesson complete: {}", id.id());
                 }
+                if outcome.practice_requested {
+                    practice_requested = true;
+                }
             });
         self.learn_open = open;
+        if practice_requested {
+            self.start_practice_project();
+        }
     }
 
     /// Current Learn snapshot: the typed project (empty when none) plus
@@ -18817,6 +18824,63 @@ impl NativeEditorApp {
             .map(|queue| queue.len())
             .unwrap_or(0);
         queued + usize::from(self.export_handle.is_some())
+    }
+
+
+    /// Practice-project shell (T3129, MIGRATION 2.10): a fresh
+    /// "Practice project" at 1080p30 with one video + one audio track and
+    /// `source`'s media library imported (never the timeline: placing a
+    /// clip is lesson 1). Mirrors web `startLearnProject`
+    /// (`practice-project.ts:95-121`): create the project, import media,
+    /// open it.
+    fn practice_project_file(&self, source: Option<&model::ProjectFile>) -> model::ProjectFile {
+        let state = welcome::DefaultProjectState {
+            spec: welcome::NewProjectSpec {
+                name: crate::lessons::PRACTICE_PROJECT_NAME.to_string(),
+                width: crate::lessons::PRACTICE_WIDTH,
+                height: crate::lessons::PRACTICE_HEIGHT,
+                fps: crate::lessons::PRACTICE_FRAME_RATE,
+            },
+            tracks: vec![
+                welcome::DefaultTrack {
+                    kind: welcome::TrackKind::Video,
+                    name: "Video 1".to_string(),
+                    clips: Vec::new(),
+                },
+                welcome::DefaultTrack {
+                    kind: welcome::TrackKind::Audio,
+                    name: "Audio 1".to_string(),
+                    clips: Vec::new(),
+                },
+            ],
+            template_id: None,
+        };
+        let mut file = minimal_project_file(&state);
+        if let Some(source) = source {
+            file.project.media_library = source.project.media_library.clone();
+        }
+        file
+    }
+
+    /// Open the practice project and show the Learn sheet (T3129): the
+    /// same install path as `new_project_from_welcome` (pathless project,
+    /// named versions dropped, dirty); no screen change because the Learn
+    /// sheet lives in the editor.
+    fn start_practice_project(&mut self) {
+        let file = self.practice_project_file(self.project_file.as_ref());
+        let value = serde_json::to_value(&file).unwrap_or(Value::Null);
+        self.project_file = Some(file);
+        self.project = Some(project_io::ProjectModel::from_value(PathBuf::new(), value));
+        self.rebuild_from_project();
+        self.named_versions = undo::NamedVersions::default();
+        self.mark_dirty();
+        self.learn_open = true;
+        self.status_line = format!(
+            "Practice project ({}x{} @{} fps) ? unsaved",
+            crate::lessons::PRACTICE_WIDTH,
+            crate::lessons::PRACTICE_HEIGHT,
+            crate::lessons::PRACTICE_FRAME_RATE
+        );
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -79768,5 +79832,52 @@ mod tests {
             }))
             .expect("text clip parses"));
         assert_eq!(app.lesson_snapshot().text_clip_count, 1);
+    }
+
+    #[test]
+    fn practice_project_file_is_1080p30_with_media_and_empty_timeline() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        let source = model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("project parses"),
+            extra: BTreeMap::new(),
+        };
+        let file = app.practice_project_file(Some(&source));
+        assert_eq!(file.project.name, "Practice project");
+        assert_eq!(
+            (
+                file.project.settings.width,
+                file.project.settings.height,
+                file.project.settings.frame_rate
+            ),
+            (1920, 1080, 30.0)
+        );
+        assert_eq!(file.project.timeline.tracks.len(), 2);
+        assert!(file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .all(|track| track.clips.is_empty()));
+        assert_eq!(
+            file.project.media_library.items.len(),
+            source.project.media_library.items.len()
+        );
+        assert!(file.project.timeline.markers.is_empty());
+    }
+
+    #[test]
+    fn start_practice_project_installs_shell_and_opens_learn() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.start_practice_project();
+        assert_eq!(
+            app.project_file.as_ref().unwrap().project.name,
+            "Practice project"
+        );
+        assert!(app.learn_open);
+        assert!(app.dirty);
     }
 }
