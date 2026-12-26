@@ -8138,12 +8138,13 @@ mod tests {
         assert!(!stop_native_mcp(&mut state));
         assert!(!state.shutdown.load(Ordering::Relaxed));
 
-        // Running state on a just-released port: the wakeup dial
-        // gets an immediate refusal (nothing listening), which
+        // Running state on a closed non-ephemeral port: the wakeup
+        // dial gets an immediate refusal (nothing listening), which
         // stop ignores; the state transitions are what is asserted.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
-        let port = listener.local_addr().expect("listener port").port();
-        drop(listener);
+        // A bound-then-dropped ephemeral port raced with parallel tests
+        // that bind 0 (the wakeup dial could hit a fake GUI listener
+        // and steal one of its accepts; Native Check #364).
+        let port = closed_loopback_port();
         state.running = true;
         state.port = Some(port);
         state.endpoint_path = Some(PathBuf::from("mcp-endpoint.json"));
@@ -8557,13 +8558,22 @@ mod tests {
         dir.join("mcp-endpoint.json")
     }
 
-    /// A loopback port with nothing listening (bind then drop): the
-    /// connect-refused fixture.
-    fn free_loopback_port() -> u16 {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe listener");
-        let port = listener.local_addr().expect("probe port").port();
-        drop(listener);
-        port
+    /// A loopback port that is closed and will stay closed for this
+    /// test process: low ports sit below the OS ephemeral range, so no
+    /// parallel test's `bind(("127.0.0.1", 0))` can be handed the same
+    /// port. (The earlier bind-0-then-drop helper raced parallel tests:
+    /// a fake GUI listener could reuse the freed port, turning the
+    /// connect-refused test into a forwarded request that stole one of
+    /// its accepts; Native Check #364.) Probes a few low ports in case
+    /// something on the runner legitimately listens on one.
+    fn closed_loopback_port() -> u16 {
+        for port in 1..=64u16 {
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
+                return port;
+            }
+        }
+        panic!("no closed low loopback port available");
     }
 
     /// Loopback fake-GUI thread (the `exchange_one` / accept-loop
@@ -8752,7 +8762,7 @@ mod tests {
         // fails too — the seek is then served from the LOCAL snapshot
         // (honest queued:false from snapshot-only dispatch) with the
         // proxyFallback/proxyDetail note, never a fabricated queue.
-        let port = free_loopback_port();
+        let port = closed_loopback_port();
         let endpoint_path = unique_temp_endpoint_path("refused");
         write_endpoint_file_to(&endpoint_path, port, &"a".repeat(64));
         let (_endpoint, transport) = proxy_transport_for(&endpoint_path);
@@ -8831,7 +8841,7 @@ mod tests {
         // connections, so a forward attempt would end as an annotated
         // snapshot fallback — the gate denials below carry NO
         // proxyFallback, proving nothing was sent.
-        let port = free_loopback_port();
+        let port = closed_loopback_port();
         let endpoint_path = unique_temp_endpoint_path("gates");
         let token = "a".repeat(64);
         write_endpoint_file_to(&endpoint_path, port, &token);
