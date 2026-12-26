@@ -153,54 +153,68 @@ pub fn render_pick_footage_tracked(
     });
     ui.add_space(8.0);
     ui.label(egui::RichText::new(FOOTAGE_CHOICES_LABEL).weak());
-    ui.horizontal_wrapped(|ui| {
+    // T3137 fix: the two cards stack vertically, each inside an explicit
+    // `ui.vertical` block. A `horizontal_wrapped` row put the second card
+    // (and its button rect) past the right edge of an 800px panel, so the
+    // own-clip card was clipped and its synthetic click missed; the explicit
+    // vertical blocks also keep button / blurb / clip-strip order fixed
+    // regardless of the parent layout (a group inherits its parent's
+    // layout, which reflowed the card into a single wrapped row).
+    ui.vertical(|ui| {
         if practice_ready {
             ui.group(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(250.0);
+                    ui.horizontal(|ui| {
+                        let response =
+                            ui.add_enabled(!busy, egui::Button::new(PRACTICE_CARD_TITLE));
+                        practice_rect = Some(response.rect);
+                        if response.clicked() {
+                            outcome.practice_requested = true;
+                        }
+                        ui.weak(RECOMMENDED_BADGE);
+                        if state.busy == Some(PickChoice::Practice) {
+                            ui.spinner();
+                        }
+                    });
+                    ui.label(PRACTICE_CARD_BLURB);
+                    let strip = clip_strip_entries(clips);
+                    if !strip.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for (clip, length) in strip {
+                                ui.group(|ui| {
+                                    ui.strong(clip.name.as_str());
+                                    ui.weak(length.as_str());
+                                    if let (Some(width), Some(height)) = (clip.width, clip.height)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!("{width}x{height}"))
+                                                .small(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        ui.group(|ui| {
+            ui.vertical(|ui| {
                 ui.set_min_width(250.0);
                 ui.horizontal(|ui| {
-                    let response =
-                        ui.add_enabled(!busy, egui::Button::new(PRACTICE_CARD_TITLE));
-                    practice_rect = Some(response.rect);
+                    let response = ui.add_enabled(!busy, egui::Button::new(OWN_CARD_TITLE));
+                    own_rect = Some(response.rect);
                     if response.clicked() {
-                        outcome.practice_requested = true;
+                        outcome.own_requested = true;
                     }
-                    ui.weak(RECOMMENDED_BADGE);
-                    if state.busy == Some(PickChoice::Practice) {
+                    if state.busy == Some(PickChoice::Own) {
                         ui.spinner();
                     }
                 });
-                ui.label(PRACTICE_CARD_BLURB);
-                let strip = clip_strip_entries(clips);
-                if !strip.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for (clip, length) in strip {
-                            ui.group(|ui| {
-                                ui.strong(clip.name.as_str());
-                                ui.weak(length.as_str());
-                                if let (Some(width), Some(height)) = (clip.width, clip.height) {
-                                    ui.label(
-                                        egui::RichText::new(format!("{width}x{height}")).small(),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                }
+                ui.label(OWN_CARD_BLURB);
             });
-        }
-        ui.group(|ui| {
-            ui.set_min_width(250.0);
-            ui.horizontal(|ui| {
-                let response = ui.add_enabled(!busy, egui::Button::new(OWN_CARD_TITLE));
-                own_rect = Some(response.rect);
-                if response.clicked() {
-                    outcome.own_requested = true;
-                }
-                if state.busy == Some(PickChoice::Own) {
-                    ui.spinner();
-                }
-            });
-            ui.label(OWN_CARD_BLURB);
         });
     });
 
@@ -295,6 +309,13 @@ mod tests {
         }
         let rect = target.expect("button rect settled");
         assert!(rect.width() > 0.0 && rect.height() > 0.0, "rect {rect:?}");
+        assert!(
+            rect.min.x >= 0.0
+                && rect.min.y >= 0.0
+                && rect.max.x <= 800.0
+                && rect.max.y <= 600.0,
+            "button rect {rect:?} must sit inside the 800x600 test screen"
+        );
         let center = rect.center();
         for _ in 0..2 {
             *time += 0.05;
