@@ -2293,13 +2293,25 @@ pub fn loopback_tools_count(port: u16, token: &str) -> Result<usize, String> {
 /// `mcp_test_connection`): not running / no bound port is the error
 /// "MCP server is not running"; otherwise a real authenticated
 /// `tools/list` round trip on `127.0.0.1:<port>`.
-pub fn test_mcp_connection(state: &NativeMcpState) -> Result<usize, String> {
-    let status = mcp_server_status(state);
-    let port = match status.port {
-        Some(port) if status.running && port != 0 => port,
-        _ => return Err("MCP server is not running".to_string()),
+///
+/// `state` is locked only briefly to read the running flag, port and
+/// token; the lock is released BEFORE the socket round trip. This is
+/// required, not just tidy: the accept-loop handler (`handle_connection`)
+/// takes the same lock to serve the request, so holding it across the
+/// probe would deadlock the in-process server until the read timeout.
+pub fn test_mcp_connection(state: &Arc<Mutex<NativeMcpState>>) -> Result<usize, String> {
+    let target = {
+        let guard = lock(state);
+        let status = mcp_server_status(&guard);
+        match status.port {
+            Some(port) if status.running && port != 0 => Some((port, guard.token.clone())),
+            _ => None,
+        }
     };
-    loopback_tools_count(port, &state.token)
+    let Some((port, token)) = target else {
+        return Err("MCP server is not running".to_string());
+    };
+    loopback_tools_count(port, &token)
 }
 
 /// Bind `127.0.0.1:0`, publish the endpoint file, and spawn the accept
@@ -8863,10 +8875,10 @@ mod tests {
         });
 
         // Running server + real token: a genuine tools/list round trip.
-        {
-            let guard = lock(&live);
-            assert_eq!(test_mcp_connection(&guard), Ok(expected_tools));
-        }
+        // The probe must not hold the state lock while connecting (the
+        // handler takes it); this call would hang to the read timeout if
+        // it did.
+        assert_eq!(test_mcp_connection(&live), Ok(expected_tools));
         // Wrong bearer token: the handler's 401 reaches the probe.
         assert_eq!(
             loopback_tools_count(port, "wrong-token"),
@@ -8875,7 +8887,7 @@ mod tests {
         server.join().expect("probe server thread");
 
         // Stopped state is refused before touching the socket.
-        let stopped = NativeMcpState::default();
+        let stopped = Arc::new(Mutex::new(NativeMcpState::default()));
         assert_eq!(
             test_mcp_connection(&stopped),
             Err("MCP server is not running".to_string())

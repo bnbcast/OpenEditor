@@ -19020,7 +19020,9 @@ impl NativeEditorApp {
     }
 
     /// Start one background loopback test (`mcp_server::test_mcp_connection`,
-    /// T3133). Without a live state the probe is answered immediately
+    /// T3133; the probe locks the state only briefly and never holds the
+    /// lock across the socket round trip). Without a live state it is
+    /// answered immediately
     /// ("MCP server is not running"); otherwise the result arrives on
     /// `mcp_test_rx` and is consumed by `poll_mcp_test_connection`.
     fn start_mcp_test_connection(&mut self) {
@@ -19037,12 +19039,7 @@ impl NativeEditorApp {
         let spawned = std::thread::Builder::new()
             .name("mcp-test-connection".to_string())
             .spawn(move || {
-                let result = {
-                    let guard = state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    mcp_server::test_mcp_connection(&guard)
-                };
+                let result = mcp_server::test_mcp_connection(&state);
                 let _ = tx.send(result);
             });
         match spawned {
