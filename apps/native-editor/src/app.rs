@@ -10697,6 +10697,10 @@ pub struct NativeEditorApp {
     /// baseline snapshot and completed set over the `lessons.rs` core.
     learn_sheet: crate::lessons::LearnSheetState,
     learn_open: bool,
+    /// Agent Connect sheet state (T3132, MIGRATION 2.9 / 3.13.4): the
+    /// selected connection-method tab and the copy confirmation flash.
+    agent_sheet: crate::agent_sheet::AgentSheetState,
+    agent_open: bool,
     /// Beat-sync preview state (T2801/T2809): the markers-window
     /// beat-sync section's config (web `BeatSyncConfig` mirror,
     /// ephemeral), its selected track ids (multi-select, pruned
@@ -11153,6 +11157,8 @@ enum WindowToggle {
     Comments,
     // T3128: Learn sheet (MIGRATION 2.9).
     Learn,
+    // T3132: Agent Connect sheet (MIGRATION 2.9 / 3.13.4).
+    AgentConnect,
 }
 
 /// `(i18n key, toggle)` pairs in the View menu's original order
@@ -11160,7 +11166,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 21] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 22] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -11189,6 +11195,9 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 21] = [
     // T3128: Learn sheet, appended so the original View-menu order
     // is preserved.
     ("Learn", WindowToggle::Learn),
+    // T3132: Agent Connect sheet, appended so the original View-menu
+    // order is preserved.
+    ("Connect an agent", WindowToggle::AgentConnect),
 ];
 
 /// Pure single source for the window-toggle items shared by the
@@ -12542,6 +12551,8 @@ impl NativeEditorApp {
             comments_open: false,
             learn_sheet: crate::lessons::LearnSheetState::default(),
             learn_open: false,
+            agent_sheet: crate::agent_sheet::AgentSheetState::default(),
+            agent_open: false,
             beat_sync_config: crate::markers::BeatSyncConfig::default(),
             beat_sync_selected_track_ids: Vec::new(),
             beat_sync_preview: String::new(),
@@ -13612,6 +13623,7 @@ impl NativeEditorApp {
             WindowToggle::MulticamSource => &mut self.multicam_source_open,
             WindowToggle::Comments => &mut self.comments_open,
             WindowToggle::Learn => &mut self.learn_open,
+            WindowToggle::AgentConnect => &mut self.agent_open,
         }
     }
 
@@ -18802,6 +18814,75 @@ impl NativeEditorApp {
         if practice_requested {
             self.start_practice_project();
         }
+    }
+
+    /// Agent Connect sheet (T3132, MIGRATION 2.9 / 3.13.4): toggleable
+    /// window hosting `agent_sheet::render_agent_sheet` over the live MCP
+    /// status (`mcp_sheet_status`). The auto-allow switch maps to the
+    /// inverse of `settings.mcp_require_confirmation` (the MCP settings
+    /// policy); a flip saves Settings and pushes the policy into the live
+    /// server (`apply_mcp_confirmation_policy`). Copy writes go through
+    /// `ctx.copy_text` inside the sheet.
+    fn agent_window(&mut self, ctx: &egui::Context) {
+        if !self.agent_open {
+            return;
+        }
+        let status = self.mcp_sheet_status();
+        let now_secs = ctx.input(|input| input.time);
+        let stored_require = self.settings.mcp_require_confirmation;
+        let mut auto_allow = !stored_require;
+        let mut retry_requested = false;
+        let mut open = self.agent_open;
+        egui::Window::new(self.i18n.t("Connect an agent", &[]))
+            .id(egui::Id::new("openeditor.agent"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let outcome = crate::agent_sheet::render_agent_sheet(
+                    ui,
+                    &mut self.agent_sheet,
+                    status.as_ref(),
+                    &mut auto_allow,
+                    now_secs,
+                    &self.i18n,
+                );
+                if let Some(tab) = outcome.copied {
+                    self.status_line = format!("{} copied", tab.label());
+                }
+                if outcome.retry_requested {
+                    retry_requested = true;
+                }
+            });
+        self.agent_open = open;
+        if auto_allow != !stored_require {
+            self.settings.set_mcp_require_confirmation(!auto_allow);
+            let saved = match &self.settings_save_override {
+                Some(path) => self.settings.save_to_path(path),
+                None => self.settings.save(),
+            };
+            let _ = saved;
+            self.apply_mcp_confirmation_policy();
+        }
+        if retry_requested {
+            self.status_line = "MCP status refreshed.".to_string();
+        }
+    }
+
+    /// Live MCP status for the Agent Connect sheet (T3132): projects the
+    /// running server's status (`mcp_server::mcp_server_status`) into
+    /// `agent_sheet::McpSheetStatus`. `None` before `start_mcp`.
+    fn mcp_sheet_status(&self) -> Option<crate::agent_sheet::McpSheetStatus> {
+        let state = self.mcp_state.as_ref()?;
+        let guard = state.lock().ok()?;
+        let live = mcp_server::mcp_server_status(&guard);
+        Some(crate::agent_sheet::status_from_live(
+            live.running,
+            live.port,
+            &guard.token,
+            live.tool_count,
+            None,
+            None,
+            None,
+        ))
     }
 
     /// Current Learn snapshot: the typed project (empty when none) plus
@@ -39806,6 +39887,7 @@ impl NativeEditorApp {
         self.markers_window(ctx);
         self.comments_window(ctx);
         self.learn_window(ctx);
+        self.agent_window(ctx);
         self.transitions_window(ctx);
         // T2155 per-clip effects write-back: both windows below
         // mutate the shared `effect_state` through `()`-returning
@@ -44359,7 +44441,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 21] = [
+        let expected: [(&str, WindowToggle); 22] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -44381,6 +44463,7 @@ mod tests {
             ("Multicam source", WindowToggle::MulticamSource),
             ("Comments", WindowToggle::Comments),
             ("Learn", WindowToggle::Learn),
+            ("Connect an agent", WindowToggle::AgentConnect),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
         // No duplicated label or variant (a duplicate would render
@@ -44437,8 +44520,48 @@ mod tests {
                 WindowToggle::MulticamSource => assert!(app.multicam_source_open),
                 WindowToggle::Comments => assert!(app.comments_open),
                 WindowToggle::Learn => assert!(app.learn_open),
+                WindowToggle::AgentConnect => assert!(app.agent_open),
             }
         }
+    }
+
+    #[test]
+    fn agent_sheet_status_reads_live_mcp_state() {
+        // T3132: `mcp_sheet_status` projects the live MCP state into the
+        // sheet status: URL/token/tool count only while running; `None`
+        // before `start_mcp`. Pinned against `status_chip` wording.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.mcp_sheet_status().is_none());
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        let base_tools = {
+            let mut guard = state.lock().expect("mcp state lock");
+            guard.token = "tok-abc".to_string();
+            guard.tools.len()
+        };
+        app.mcp_state = Some(Arc::clone(&state));
+        let stopped = app.mcp_sheet_status().expect("status");
+        assert!(!stopped.running);
+        assert!(stopped.url.is_none());
+        assert!(stopped.token.is_none());
+        assert_eq!(stopped.tool_count, None);
+        assert_eq!(
+            crate::agent_sheet::status_chip(Some(&stopped)),
+            "Server not running"
+        );
+        {
+            let mut guard = state.lock().expect("mcp state lock");
+            guard.running = true;
+            guard.port = Some(4400);
+        }
+        let live = app.mcp_sheet_status().expect("status");
+        assert!(live.running);
+        assert_eq!(live.url.as_deref(), Some("http://127.0.0.1:4400/mcp"));
+        assert_eq!(live.token.as_deref(), Some("tok-abc"));
+        assert_eq!(live.tool_count, Some(base_tools));
+        assert_eq!(
+            crate::agent_sheet::status_chip(Some(&live)),
+            format!("Server running \u{00b7} {base_tools} tools")
+        );
     }
 
     #[test]

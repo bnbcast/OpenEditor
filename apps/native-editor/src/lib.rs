@@ -12,6 +12,7 @@
 
 pub mod about;
 pub mod agent_connect;
+pub mod agent_sheet;
 pub mod ai_chat;
 pub mod ai_http;
 pub mod ai_keychain;
