@@ -304,51 +304,19 @@ pub struct AgentSheetOutcome {
     pub retry_requested: bool,
 }
 
-/// Render the Agent Connect sheet (`AgentConnectCard` + `ConnectSnippets`).
-/// `status` is `None` while the server status is being read; `auto_allow`
-/// is the card's auto-allow switch (the caller maps it to the settings
-/// toggle and applies/saves the change).
-pub fn render_agent_sheet(
+/// Render the `ConnectSnippets` block (connection-method tabs + the
+/// selected tab's help, snippet, copy button and doctor hint, or the
+/// missing-shim retry state). Shared by the Agent Connect sheet and the
+/// MCP settings panel (`mcp_panel.rs`).
+pub fn render_connect_snippets(
     ui: &mut egui::Ui,
     state: &mut AgentSheetState,
     status: Option<&McpSheetStatus>,
-    auto_allow: &mut bool,
     now_secs: f64,
     i18n: &crate::i18n::I18n,
 ) -> AgentSheetOutcome {
     state.tick(now_secs);
     let mut outcome = AgentSheetOutcome::default();
-
-    ui.heading(i18n.t("Let your agent drive OpenReel.", &[]));
-    ui.label(i18n.t(
-        "Claude Code, Claude Desktop, Cursor and Cline can create projects, import media, edit and export through the same tools as the built-in chat.",
-        &[],
-    ));
-    ui.add_space(4.0);
-
-    // Status chips: server chip (live tools/list count) + the client
-    // indicator from the main-side initialize tracker.
-    ui.horizontal_wrapped(|ui| {
-        ui.label(status_chip(status));
-        let (_, text) = connection_label(status.and_then(|status| status.clients.as_ref()));
-        ui.label(text);
-    });
-
-    if let Some(error) = status
-        .and_then(|status| status.start_error.as_deref())
-        .filter(|error| !error.is_empty())
-    {
-        ui.label(format!(
-            "{} {error}. {}",
-            i18n.t("The MCP server could not start:", &[]),
-            i18n.t(
-                "Quit and reopen OpenReel, or set a different port with OPENREEL_MCP_PORT.",
-                &[],
-            ),
-        ));
-    }
-
-    ui.separator();
 
     // Connection-method tabs.
     ui.horizontal_wrapped(|ui| {
@@ -403,6 +371,56 @@ pub fn render_agent_sheet(
             }
         }
     }
+
+    outcome
+}
+
+/// Render the Agent Connect sheet (`AgentConnectCard` + `ConnectSnippets`).
+/// `status` is `None` while the server status is being read; `auto_allow`
+/// is the card's auto-allow switch (the caller maps it to the settings
+/// toggle and applies/saves the change).
+pub fn render_agent_sheet(
+    ui: &mut egui::Ui,
+    state: &mut AgentSheetState,
+    status: Option<&McpSheetStatus>,
+    auto_allow: &mut bool,
+    now_secs: f64,
+    i18n: &crate::i18n::I18n,
+) -> AgentSheetOutcome {
+    state.tick(now_secs);
+
+    ui.heading(i18n.t("Let your agent drive OpenReel.", &[]));
+    ui.label(i18n.t(
+        "Claude Code, Claude Desktop, Cursor and Cline can create projects, import media, edit and export through the same tools as the built-in chat.",
+        &[],
+    ));
+    ui.add_space(4.0);
+
+    // Status chips: server chip (live tools/list count) + the client
+    // indicator from the main-side initialize tracker.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(status_chip(status));
+        let (_, text) = connection_label(status.and_then(|status| status.clients.as_ref()));
+        ui.label(text);
+    });
+
+    if let Some(error) = status
+        .and_then(|status| status.start_error.as_deref())
+        .filter(|error| !error.is_empty())
+    {
+        ui.label(format!(
+            "{} {error}. {}",
+            i18n.t("The MCP server could not start:", &[]),
+            i18n.t(
+                "Quit and reopen OpenReel, or set a different port with OPENREEL_MCP_PORT.",
+                &[],
+            ),
+        ));
+    }
+
+    ui.separator();
+
+    let outcome = render_connect_snippets(ui, state, status, now_secs, i18n);
 
     ui.separator();
 

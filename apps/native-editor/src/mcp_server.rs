@@ -2225,6 +2225,83 @@ pub fn rotate_mcp_token(state: &mut NativeMcpState) -> String {
     fresh
 }
 
+/// Parse the raw HTTP/1.1 response of the loopback `tools/list` probe
+/// (T3133; Tauri `mcp_test_connection` / Electron `testMcpConnection`)
+/// into the reported tool count: non-200 -> `HTTP {status}: {body}`, a
+/// JSON-RPC error object -> its `message`, otherwise the length of
+/// `result.tools` (0 when absent or not an array).
+pub fn parse_loopback_tools_response(text: &str) -> Result<usize, String> {
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some((head, body)) => (head, body),
+        None => (text, ""),
+    };
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .and_then(|token| token.parse().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("HTTP {status}: {body}"));
+    }
+    let value: Value = serde_json::from_str(body).map_err(|err| err.to_string())?;
+    if let Some(message) = value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+    {
+        return Err(message.to_string());
+    }
+    Ok(value
+        .get("result")
+        .and_then(|result| result.get("tools"))
+        .and_then(Value::as_array)
+        .map(|tools| tools.len())
+        .unwrap_or(0))
+}
+
+/// Run one real authenticated loopback `POST /mcp` `tools/list` probe
+/// against `127.0.0.1:port` (T3133; Electron `loopbackRpc`). Proves the
+/// socket accepts, the bearer token matches and the dispatch answers,
+/// then counts the tools. Every failure is the message string.
+pub fn loopback_tools_count(port: u16, token: &str) -> Result<usize, String> {
+    use std::io::{Read as _, Write as _};
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|err| err.to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n{}",
+        MCP_PROTOCOL_PATH,
+        body.len(),
+        body
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let mut text = String::new();
+    stream
+        .read_to_string(&mut text)
+        .map_err(|err| err.to_string())?;
+    parse_loopback_tools_response(&text)
+}
+
+/// Probe the loopback server described by `state` (T3133,
+/// `mcp_test_connection`): not running / no bound port is the error
+/// "MCP server is not running"; otherwise a real authenticated
+/// `tools/list` round trip on `127.0.0.1:<port>`.
+pub fn test_mcp_connection(state: &NativeMcpState) -> Result<usize, String> {
+    let status = mcp_server_status(state);
+    let port = match status.port {
+        Some(port) if status.running && port != 0 => port,
+        _ => return Err("MCP server is not running".to_string()),
+    };
+    loopback_tools_count(port, &state.token)
+}
+
 /// Bind `127.0.0.1:0`, publish the endpoint file, and spawn the accept
 /// thread (bounded thread-per-connection: at most
 /// [`MAX_MCP_CONNECTIONS`] concurrent connection threads, excess
@@ -8738,4 +8815,71 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
     }
+
+    #[test]
+    fn parse_loopback_tools_response_handles_ok_errors_and_bad_status() {
+        // 200 with two tools -> 2.
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\"},{\"name\":\"b\"}]}}";
+        assert_eq!(parse_loopback_tools_response(ok), Ok(2));
+        // 200 with an empty registry -> 0; missing tools array -> 0.
+        let empty = "HTTP/1.1 200 OK\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}";
+        assert_eq!(parse_loopback_tools_response(empty), Ok(0));
+        let absent = "HTTP/1.1 200 OK\r\n\r\n{\"result\":{}}";
+        assert_eq!(parse_loopback_tools_response(absent), Ok(0));
+        // JSON-RPC error object -> its message.
+        let rpc_error = "HTTP/1.1 200 OK\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"Nope\"}}";
+        assert_eq!(parse_loopback_tools_response(rpc_error), Err("Nope".to_string()));
+        // Non-200 -> HTTP status + body.
+        let unauthorized = "HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"Unauthorized\"}";
+        assert_eq!(
+            parse_loopback_tools_response(unauthorized),
+            Err("HTTP 401: {\"error\":\"Unauthorized\"}".to_string())
+        );
+        // Not HTTP at all / malformed JSON.
+        assert_eq!(
+            parse_loopback_tools_response("garbage"),
+            Err("HTTP 0: ".to_string())
+        );
+        assert!(parse_loopback_tools_response("HTTP/1.1 200 OK\r\n\r\nnot json").is_err());
+    }
+
+    #[test]
+    fn test_mcp_connection_probes_a_real_running_handler() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let mut initial = sample_state();
+        initial.token = "probe-token".to_string();
+        initial.running = true;
+        initial.port = Some(port);
+        let expected_tools = initial.tools.len();
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _peer)) = listener.accept() {
+                    handle_connection(stream, Arc::clone(&server_live));
+                }
+            }
+        });
+
+        // Running server + real token: a genuine tools/list round trip.
+        {
+            let guard = lock(&live);
+            assert_eq!(test_mcp_connection(&guard), Ok(expected_tools));
+        }
+        // Wrong bearer token: the handler's 401 reaches the probe.
+        assert_eq!(
+            loopback_tools_count(port, "wrong-token"),
+            Err("HTTP 401: {\"error\":\"Unauthorized\"}".to_string())
+        );
+        server.join().expect("probe server thread");
+
+        // Stopped state is refused before touching the socket.
+        let stopped = NativeMcpState::default();
+        assert_eq!(
+            test_mcp_connection(&stopped),
+            Err("MCP server is not running".to_string())
+        );
+    }
+
 }

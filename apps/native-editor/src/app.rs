@@ -10701,6 +10701,14 @@ pub struct NativeEditorApp {
     /// selected connection-method tab and the copy confirmation flash.
     agent_sheet: crate::agent_sheet::AgentSheetState,
     agent_open: bool,
+    /// MCP Server settings panel state (T3133, MIGRATION 3.13.4):
+    /// token reveal, allowed-root draft/error, embedded snippet tabs.
+    mcp_panel: crate::mcp_panel::McpPanelState,
+    mcp_panel_open: bool,
+    /// In-flight background loopback connection probe (T3133).
+    mcp_test_rx: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    /// Last finished probe result, shown inline by the panel.
+    mcp_test_result: Option<Result<usize, String>>,
     /// Beat-sync preview state (T2801/T2809): the markers-window
     /// beat-sync section's config (web `BeatSyncConfig` mirror,
     /// ephemeral), its selected track ids (multi-select, pruned
@@ -11159,6 +11167,8 @@ enum WindowToggle {
     Learn,
     // T3132: Agent Connect sheet (MIGRATION 2.9 / 3.13.4).
     AgentConnect,
+    // T3133: MCP Server settings panel (MIGRATION 3.13.4).
+    McpServer,
 }
 
 /// `(i18n key, toggle)` pairs in the View menu's original order
@@ -11166,7 +11176,7 @@ enum WindowToggle {
 /// separators), then the remaining windows. The Collaboration key
 /// is the bare label; its `  Ctrl+J` suffix (T2190) is appended at
 /// render time in `render_window_toggles`.
-const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 22] = [
+const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 23] = [
     ("Voiceover", WindowToggle::Voiceover),
     ("Keyframes", WindowToggle::Keyframes),
     ("Mixer", WindowToggle::Mixer),
@@ -11198,6 +11208,9 @@ const WINDOW_TOGGLE_DEFS: [(&'static str, WindowToggle); 22] = [
     // T3132: Agent Connect sheet, appended so the original View-menu
     // order is preserved.
     ("Connect an agent", WindowToggle::AgentConnect),
+    // T3133: MCP Server settings panel, appended so the original
+    // View-menu order is preserved.
+    ("MCP Server", WindowToggle::McpServer),
 ];
 
 /// Pure single source for the window-toggle items shared by the
@@ -12553,6 +12566,10 @@ impl NativeEditorApp {
             learn_open: false,
             agent_sheet: crate::agent_sheet::AgentSheetState::default(),
             agent_open: false,
+            mcp_panel: crate::mcp_panel::McpPanelState::default(),
+            mcp_panel_open: false,
+            mcp_test_rx: None,
+            mcp_test_result: None,
             beat_sync_config: crate::markers::BeatSyncConfig::default(),
             beat_sync_selected_track_ids: Vec::new(),
             beat_sync_preview: String::new(),
@@ -13624,6 +13641,7 @@ impl NativeEditorApp {
             WindowToggle::Comments => &mut self.comments_open,
             WindowToggle::Learn => &mut self.learn_open,
             WindowToggle::AgentConnect => &mut self.agent_open,
+            WindowToggle::McpServer => &mut self.mcp_panel_open,
         }
     }
 
@@ -18883,6 +18901,206 @@ impl NativeEditorApp {
             None,
             None,
         ))
+    }
+
+    /// MCP Server settings panel (T3133, MIGRATION 3.13.4): toggleable
+    /// window hosting `mcp_panel::render_mcp_panel` over the live MCP
+    /// status (`mcp_sheet_status`), `Settings::mcp_allowed_roots` and the
+    /// auto-allow switch (inverse of `Settings::mcp_require_confirmation`).
+    /// Side effects run after the window closure: copy -> status line,
+    /// rotate -> `rotate_mcp_token_live`, test -> `start_mcp_test_connection`
+    /// (polled by `poll_mcp_test_connection`), roots/auto-allow ->
+    /// `save_mcp_panel_settings` (Settings save + live twin-sync).
+    fn mcp_window(&mut self, ctx: &egui::Context) {
+        if !self.mcp_panel_open {
+            return;
+        }
+        // Poll a finished background probe before rendering so its
+        // result shows in the same frame.
+        if self.poll_mcp_test_connection() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        let status = self.mcp_sheet_status();
+        let now_secs = ctx.input(|input| input.time);
+        let stored_require = self.settings.mcp_require_confirmation;
+        let mut auto_allow = !stored_require;
+        let mut open = self.mcp_panel_open;
+        let testing = self.mcp_test_rx.is_some();
+        let mut outcome = crate::mcp_panel::McpPanelOutcome::default();
+        {
+            let view = crate::mcp_panel::McpPanelView {
+                status: status.as_ref(),
+                roots: &self.settings.mcp_allowed_roots,
+                testing,
+                test_result: self.mcp_test_result.as_ref(),
+            };
+            egui::Window::new(self.i18n.t("MCP Server", &[]))
+                .id(egui::Id::new("openeditor.mcp"))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    outcome = crate::mcp_panel::render_mcp_panel(
+                        ui,
+                        &mut self.mcp_panel,
+                        &view,
+                        &mut auto_allow,
+                        now_secs,
+                        &self.i18n,
+                    );
+                });
+        }
+        self.mcp_panel_open = open;
+        if let Some(noun) = outcome.copied.as_deref() {
+            self.status_line = format!("{noun} copied");
+        }
+        if outcome.rotate_requested {
+            let _ = self.rotate_mcp_token_live();
+        }
+        if outcome.test_requested {
+            self.start_mcp_test_connection();
+        }
+        if outcome.retry_requested {
+            self.status_line = "MCP status refreshed.".to_string();
+        }
+        let require_confirmation = (auto_allow != !stored_require).then_some(!auto_allow);
+        if outcome.roots_changed.is_some() || require_confirmation.is_some() {
+            self.save_mcp_panel_settings(outcome.roots_changed, require_confirmation);
+        }
+    }
+
+    /// Rotate the live MCP bearer token from the panel (T3133): returns
+    /// `false` without a live state; otherwise swaps the token through
+    /// `mcp_server::rotate_mcp_token` (which also rewrites the endpoint
+    /// file while running), clears any stale connection-test result and
+    /// writes the status line.
+    fn rotate_mcp_token_live(&mut self) -> bool {
+        let Some(state) = self.mcp_state.as_ref() else {
+            return false;
+        };
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = mcp_server::rotate_mcp_token(&mut guard);
+        }
+        self.mcp_test_result = None;
+        self.status_line =
+            "Token rotated. Update your MCP clients with the new token.".to_string();
+        true
+    }
+
+    /// Apply the MCP panel's settings edits (T3133): `next_roots` replaces
+    /// `Settings::mcp_allowed_roots` (empty = deny-all default),
+    /// `require_confirmation` sets `Settings::mcp_require_confirmation`
+    /// (the inverse of the panel's auto-allow switch). Persists through
+    /// `settings_save_override` when set and mirrors both into the live
+    /// MCP state (`apply_mcp_allowed_roots` / `apply_mcp_confirmation_policy`).
+    fn save_mcp_panel_settings(
+        &mut self,
+        next_roots: Option<Vec<String>>,
+        require_confirmation: Option<bool>,
+    ) {
+        let roots_changed = next_roots.is_some();
+        if let Some(roots) = next_roots {
+            self.settings.set_mcp_allowed_roots(roots);
+        }
+        if let Some(require) = require_confirmation {
+            self.settings.set_mcp_require_confirmation(require);
+        }
+        let saved = match &self.settings_save_override {
+            Some(path) => self.settings.save_to_path(path),
+            None => self.settings.save(),
+        };
+        let _ = saved;
+        if roots_changed {
+            self.apply_mcp_allowed_roots();
+        }
+        if require_confirmation.is_some() {
+            self.apply_mcp_confirmation_policy();
+        }
+    }
+
+    /// Start one background loopback test (`mcp_server::test_mcp_connection`,
+    /// T3133). Without a live state the probe is answered immediately
+    /// ("MCP server is not running"); otherwise the result arrives on
+    /// `mcp_test_rx` and is consumed by `poll_mcp_test_connection`.
+    fn start_mcp_test_connection(&mut self) {
+        if self.mcp_test_rx.is_some() {
+            return;
+        }
+        let Some(state) = self.mcp_state.clone() else {
+            let result = Err("MCP server is not running".to_string());
+            self.status_line = Self::mcp_test_status_line(&result, &self.i18n);
+            self.mcp_test_result = Some(result);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-test-connection".to_string())
+            .spawn(move || {
+                let result = {
+                    let guard = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mcp_server::test_mcp_connection(&guard)
+                };
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_handle) => self.mcp_test_rx = Some(rx),
+            Err(error) => {
+                let result = Err(format!("could not start MCP test thread: {error}"));
+                self.status_line = Self::mcp_test_status_line(&result, &self.i18n);
+                self.mcp_test_result = Some(result);
+            }
+        }
+    }
+
+    /// Poll the in-flight connection probe (T3133): stores a finished
+    /// result in `mcp_test_result`, writes the status line and returns
+    /// `true` while the probe is still running (the caller schedules a
+    /// repaint); returns `false` when idle/finished. A dropped sender is
+    /// reported as "No response" (web `normalizeTestConnectionResult`).
+    fn poll_mcp_test_connection(&mut self) -> bool {
+        let Some(rx) = self.mcp_test_rx.as_ref() else {
+            return false;
+        };
+        let finished = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("No response".to_string()))
+            }
+        };
+        match finished {
+            Some(result) => {
+                self.mcp_test_rx = None;
+                self.status_line = Self::mcp_test_status_line(&result, &self.i18n);
+                self.mcp_test_result = Some(result);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Status-line wording for a connection-test result (T3133): the web
+    /// toasts "Connection OK / Server responded with {value} tools." on
+    /// success and "Connection failed / <message>" (or "No response")
+    /// on failure.
+    fn mcp_test_status_line(result: &Result<usize, String>, i18n: &crate::i18n::I18n) -> String {
+        match result {
+            Ok(count) => {
+                let count_text = count.to_string();
+                format!(
+                    "{} {}",
+                    i18n.t("Connection OK", &[]),
+                    i18n.t(
+                        "Server responded with {value} tools.",
+                        &[("value", count_text.as_str())],
+                    ),
+                )
+            }
+            Err(message) => format!("{}: {message}", i18n.t("Connection failed", &[])),
+        }
     }
 
     /// Current Learn snapshot: the typed project (empty when none) plus
@@ -39888,6 +40106,7 @@ impl NativeEditorApp {
         self.comments_window(ctx);
         self.learn_window(ctx);
         self.agent_window(ctx);
+        self.mcp_window(ctx);
         self.transitions_window(ctx);
         // T2155 per-clip effects write-back: both windows below
         // mutate the shared `effect_state` through `()`-returning
@@ -44441,7 +44660,7 @@ mod tests {
         // menu hand-wrote before this factoring. No menu_bar UI
         // harness exists (T2289), so the shared list is the
         // testable surface.
-        let expected: [(&str, WindowToggle); 22] = [
+        let expected: [(&str, WindowToggle); 23] = [
             ("Voiceover", WindowToggle::Voiceover),
             ("Keyframes", WindowToggle::Keyframes),
             ("Mixer", WindowToggle::Mixer),
@@ -44464,6 +44683,7 @@ mod tests {
             ("Comments", WindowToggle::Comments),
             ("Learn", WindowToggle::Learn),
             ("Connect an agent", WindowToggle::AgentConnect),
+            ("MCP Server", WindowToggle::McpServer),
         ];
         assert_eq!(window_toggle_defs(), &expected[..]);
         // No duplicated label or variant (a duplicate would render
@@ -44521,6 +44741,7 @@ mod tests {
                 WindowToggle::Comments => assert!(app.comments_open),
                 WindowToggle::Learn => assert!(app.learn_open),
                 WindowToggle::AgentConnect => assert!(app.agent_open),
+                WindowToggle::McpServer => assert!(app.mcp_panel_open),
             }
         }
     }
@@ -44562,6 +44783,134 @@ mod tests {
             crate::agent_sheet::status_chip(Some(&live)),
             format!("Server running \u{00b7} {base_tools} tools")
         );
+    }
+
+    #[test]
+    fn mcp_panel_rotate_roots_policy_and_probe_wire_into_live_state() {
+        // T3133: host effects for the MCP Server panel: rotate swaps the
+        // live token and clears a stale test result; roots + auto-allow
+        // persist through the settings override and mirror into the live
+        // guard/policy; the connection probe runs off-thread against a
+        // loopback listener and lands in `mcp_test_result`/status line.
+        use std::io::{Read as _, Write as _};
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let path = unique_coach_save_path("mcp-panel");
+        app.settings_save_override = Some(path.clone());
+
+        // No live state: probe answers "not running" synchronously and
+        // rotation is a no-op.
+        assert!(!app.rotate_mcp_token_live());
+        app.start_mcp_test_connection();
+        assert_eq!(
+            app.mcp_test_result,
+            Some(Err("MCP server is not running".to_string()))
+        );
+        assert!(app.status_line.starts_with("Connection failed"));
+        assert!(!app.poll_mcp_test_connection());
+
+        // Live state backed by a loopback listener standing in for the
+        // MCP endpoint (one tools/list response with two tools).
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _peer)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{},{}]}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let endpoint_path = unique_coach_save_path("mcp-endpoint");
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        {
+            let mut guard = state.lock().expect("mcp state lock");
+            guard.running = true;
+            guard.port = Some(port);
+            guard.token = "tok-before".to_string();
+            guard.endpoint_path = Some(endpoint_path.clone());
+        }
+        app.mcp_state = Some(Arc::clone(&state));
+
+        // Rotate: token changes, stale result cleared, status line set.
+        app.mcp_test_result = Some(Ok(99));
+        assert!(app.rotate_mcp_token_live());
+        let rotated_token = {
+            let guard = state.lock().expect("mcp state lock");
+            assert_ne!(guard.token, "tok-before");
+            assert!(!guard.token.is_empty());
+            guard.token.clone()
+        };
+        let endpoint_body =
+            std::fs::read_to_string(&endpoint_path).expect("rotated endpoint file");
+        assert!(
+            endpoint_body.contains(&rotated_token),
+            "rotation rewrites the endpoint file with the fresh token"
+        );
+        assert!(app.mcp_test_result.is_none());
+        assert!(app.status_line.starts_with("Token rotated"));
+
+        // Roots + auto-allow save to Settings, mirror into the live guard
+        // and policy, and persist through the override path.
+        app.save_mcp_panel_settings(Some(vec!["/tmp/Media".to_string()]), Some(true));
+        assert_eq!(app.settings.mcp_allowed_roots, vec!["/tmp/Media".to_string()]);
+        assert!(app.settings.mcp_require_confirmation);
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert_eq!(
+                guard.path_guard.allowed_roots,
+                vec![PathBuf::from("/tmp/Media")]
+            );
+            assert_eq!(
+                guard.confirmation_policy,
+                mcp_server::McpConfirmationPolicy::ConfirmMutations
+            );
+        }
+        let loaded = settings::Settings::load_from_path(&path);
+        assert_eq!(loaded.mcp_allowed_roots, vec!["/tmp/Media".to_string()]);
+        assert!(loaded.mcp_require_confirmation);
+
+        // Background probe: real loopback round trip, polled to completion.
+        app.start_mcp_test_connection();
+        let mut still_testing = true;
+        for _ in 0..500 {
+            still_testing = app.poll_mcp_test_connection();
+            if !still_testing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!still_testing, "probe must finish");
+        assert_eq!(app.mcp_test_result, Some(Ok(2)));
+        assert!(
+            app.status_line.starts_with("Connection OK"),
+            "status: {}",
+            app.status_line
+        );
+        server.join().expect("probe listener thread");
+
+        // Clearing the roots (Reset to defaults) restores the deny-all
+        // live guard and persists the empty list.
+        app.save_mcp_panel_settings(Some(Vec::new()), Some(false));
+        assert!(app.settings.mcp_allowed_roots.is_empty());
+        assert!(!app.settings.mcp_require_confirmation);
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert!(guard.path_guard.allowed_roots.is_empty());
+            assert_eq!(
+                guard.confirmation_policy,
+                mcp_server::McpConfirmationPolicy::AllowAll
+            );
+        }
+        let loaded = settings::Settings::load_from_path(&path);
+        assert!(loaded.mcp_allowed_roots.is_empty());
+        assert!(!loaded.mcp_require_confirmation);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&endpoint_path);
     }
 
     #[test]
