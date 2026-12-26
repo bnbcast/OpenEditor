@@ -514,6 +514,39 @@ pub fn load_practice_files(root: &Path) -> Result<Vec<PracticeFile>, PracticeErr
     Ok(files)
 }
 
+/// Wrap a file picked for "Use my own clip" as a [`PracticeFile`]: the
+/// display name is the file name and the MIME type comes from the
+/// extension (the host only needs the path; the name feeds the
+/// `Adding <name>` progress stage and failure list).
+pub fn practice_file_from_path(path: &Path) -> PracticeFile {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let mime_type = match extension.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    };
+    PracticeFile {
+        path: path.to_path_buf(),
+        name,
+        mime_type: mime_type.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Learn project start (web `startLearnProject` / `startPracticeProject`
 // / `startOwnClipProject`)
@@ -842,6 +875,19 @@ mod tests {
         assert_eq!(format_clip_length(125.2), "2:05");
         assert_eq!(format_clip_length(-3.0), "0:00");
         assert_eq!(format_clip_length(f64::NAN), "0:00");
+    }
+
+    #[test]
+    fn practice_file_from_path_uses_the_file_name_and_extension_mime() {
+        let video = practice_file_from_path(Path::new("/tmp/My Clip.MP4"));
+        assert_eq!(video.path, PathBuf::from("/tmp/My Clip.MP4"));
+        assert_eq!(video.name, "My Clip.MP4");
+        assert_eq!(video.mime_type, "video/mp4");
+        let audio = practice_file_from_path(Path::new("beat.wav"));
+        assert_eq!(audio.name, "beat.wav");
+        assert_eq!(audio.mime_type, "audio/wav");
+        let unknown = practice_file_from_path(Path::new("notes.xyz"));
+        assert_eq!(unknown.mime_type, "application/octet-stream");
     }
 
     #[test]

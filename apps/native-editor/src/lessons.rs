@@ -746,7 +746,7 @@ pub fn render_learn_sheet(
     ui.separator();
     if ui
         .button("Practice project")
-        .on_hover_text("Start a scratch 1080p30 project with your media for the lessons")
+        .on_hover_text("Pick the practice clips or your own clip to start the lessons")
         .clicked()
     {
         outcome.practice_requested = true;

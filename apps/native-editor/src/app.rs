@@ -10697,6 +10697,22 @@ pub struct NativeEditorApp {
     /// baseline snapshot and completed set over the `lessons.rs` core.
     learn_sheet: crate::lessons::LearnSheetState,
     learn_open: bool,
+    /// Learn sheet L1 "Pick your practice footage" stage (T3137,
+    /// MIGRATION 2.10): card busy choice, runner progress, error line
+    /// and the lesson to launch (`from_lesson`).
+    learn_pick: crate::practice_sheet::PracticePickState,
+    /// True while the Learn window shows the pick stage instead of the
+    /// hub/active lesson bar.
+    learn_pick_open: bool,
+    /// Cached pack listing for the pick stage's clip strip/availability,
+    /// loaded from `learn_practice_root` when the stage opens.
+    learn_practice_clips: Option<Vec<crate::practice::SampleClipInfo>>,
+    /// Samples folder the cached listing came from (same folder runs
+    /// "Use the practice clips").
+    learn_practice_root: Option<PathBuf>,
+    /// Project id whose format was chosen through the Learn path (web
+    /// `formatChosenProjectId`); set by `PracticeHost::commit`.
+    learn_path_project_id: Option<String>,
     /// Agent Connect sheet state (T3132, MIGRATION 2.9 / 3.13.4): the
     /// selected connection-method tab and the copy confirmation flash.
     agent_sheet: crate::agent_sheet::AgentSheetState,
@@ -12564,6 +12580,11 @@ impl NativeEditorApp {
             comments_open: false,
             learn_sheet: crate::lessons::LearnSheetState::default(),
             learn_open: false,
+            learn_pick: crate::practice_sheet::PracticePickState::default(),
+            learn_pick_open: false,
+            learn_practice_clips: None,
+            learn_practice_root: None,
+            learn_path_project_id: None,
             agent_sheet: crate::agent_sheet::AgentSheetState::default(),
             agent_open: false,
             mcp_panel: crate::mcp_panel::McpPanelState::default(),
@@ -18799,11 +18820,15 @@ impl NativeEditorApp {
     }
 
 
-    /// Learn sheet (T3128, MIGRATION 2.9): toggled window hosting
-    /// `lessons::render_learn_sheet` over a project snapshot. Completion
-    /// is state-based (`lessons::is_lesson_complete`), never
-    /// click-based; the snapshot is recomputed every frame so edits
-    /// anywhere in the app count.
+    /// Learn sheet (T3128, MIGRATION 2.9; T3137 pick stage): toggled
+    /// window hosting `lessons::render_learn_sheet` over a project
+    /// snapshot, or `practice_sheet::render_pick_footage` while the L1
+    /// "Pick your practice footage" stage is up. The hub's "Practice
+    /// project" button opens the pick stage (web `LearnSheet` L1); the
+    /// pick stage's "Lesson list" button returns to the hub. Completion
+    /// is state-based (`lessons::is_lesson_complete`), never click-based;
+    /// the snapshot is recomputed every frame so edits anywhere in the
+    /// app count.
     fn learn_window(&mut self, ctx: &egui::Context) {
         if !self.learn_open {
             return;
@@ -18811,11 +18836,30 @@ impl NativeEditorApp {
         let keys = crate::lessons::resolve_lesson_keys();
         let now = self.lesson_snapshot();
         let mut practice_requested = false;
+        let mut pick_practice = false;
+        let mut pick_own = false;
+        let mut pick_back = false;
         let mut open = self.learn_open;
         egui::Window::new(self.i18n.t("Learn", &[]))
             .id(egui::Id::new("openeditor.learn"))
             .open(&mut open)
             .show(ctx, |ui| {
+                if self.learn_pick_open {
+                    let clips = self.learn_practice_clips.as_deref().unwrap_or(&[]);
+                    let ready = clips
+                        .iter()
+                        .any(|clip| clip.kind == crate::practice::SampleKind::Video);
+                    let outcome = crate::practice_sheet::render_pick_footage(
+                        ui,
+                        &mut self.learn_pick,
+                        ready,
+                        clips,
+                    );
+                    pick_practice = outcome.practice_requested;
+                    pick_own = outcome.own_requested;
+                    pick_back = outcome.back_requested;
+                    return;
+                }
                 let outcome =
                     crate::lessons::render_learn_sheet(ui, &mut self.learn_sheet, &now, &keys);
                 if let Some(id) = outcome.started {
@@ -18829,8 +18873,25 @@ impl NativeEditorApp {
                 }
             });
         self.learn_open = open;
+        if !self.learn_open {
+            // Closing the window drops the pick stage so the next open
+            // lands on the hub.
+            self.learn_pick_open = false;
+            self.learn_pick.reset();
+            return;
+        }
         if practice_requested {
-            self.start_practice_project();
+            self.open_learn_pick();
+        }
+        if pick_back {
+            self.learn_pick_open = false;
+            self.learn_pick.cancel();
+        }
+        if pick_practice {
+            self.run_practice_clips();
+        }
+        if pick_own {
+            self.run_own_clip_pick();
         }
     }
 
@@ -19141,9 +19202,21 @@ impl NativeEditorApp {
     /// (`practice-project.ts:95-121`): create the project, import media,
     /// open it.
     fn practice_project_file(&self, source: Option<&model::ProjectFile>) -> model::ProjectFile {
+        self.practice_project_file_named(crate::lessons::PRACTICE_PROJECT_NAME, source)
+    }
+
+    /// [`Self::practice_project_file`] under an explicit project name
+    /// (T3137: "Practice project" for the shipped pack, "My first edit"
+    /// for the user's own clip) and with an empty media library unless
+    /// `source` is given.
+    fn practice_project_file_named(
+        &self,
+        name: &str,
+        source: Option<&model::ProjectFile>,
+    ) -> model::ProjectFile {
         let state = welcome::DefaultProjectState {
             spec: welcome::NewProjectSpec {
-                name: crate::lessons::PRACTICE_PROJECT_NAME.to_string(),
+                name: name.to_string(),
                 width: crate::lessons::PRACTICE_WIDTH,
                 height: crate::lessons::PRACTICE_HEIGHT,
                 fps: crate::lessons::PRACTICE_FRAME_RATE,
@@ -19169,18 +19242,37 @@ impl NativeEditorApp {
         file
     }
 
-    /// Open the practice project and show the Learn sheet (T3129): the
-    /// same install path as `new_project_from_welcome` (pathless project,
-    /// named versions dropped, dirty); no screen change because the Learn
-    /// sheet lives in the editor.
-    fn start_practice_project(&mut self) {
-        let file = self.practice_project_file(self.project_file.as_ref());
+    /// Install a fresh practice shell named `name` like
+    /// `new_project_from_welcome` (pathless, named versions dropped,
+    /// dirty), optionally copying the current project's media library.
+    /// Returns the new project's id.
+    fn install_practice_project_shell(&mut self, name: &str, copy_current_media: bool) -> String {
+        let file = self.practice_project_file_named(
+            name,
+            if copy_current_media {
+                self.project_file.as_ref()
+            } else {
+                None
+            },
+        );
+        let id = file.project.id.clone();
         let value = serde_json::to_value(&file).unwrap_or(Value::Null);
         self.project_file = Some(file);
         self.project = Some(project_io::ProjectModel::from_value(PathBuf::new(), value));
         self.rebuild_from_project();
         self.named_versions = undo::NamedVersions::default();
         self.mark_dirty();
+        id
+    }
+
+    /// Open the practice project and show the Learn sheet (T3129): the
+    /// same install path as `new_project_from_welcome` (pathless project,
+    /// named versions dropped, dirty); no screen change because the Learn
+    /// sheet lives in the editor. Kept as the direct T3129 entry; the
+    /// Learn window's production path goes through the T3137 pick stage.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn start_practice_project(&mut self) {
+        self.install_practice_project_shell(crate::lessons::PRACTICE_PROJECT_NAME, true);
         self.learn_open = true;
         self.status_line = format!(
             "Practice project ({}x{} @{} fps) ? unsaved",
@@ -19188,6 +19280,173 @@ impl NativeEditorApp {
             crate::lessons::PRACTICE_HEIGHT,
             crate::lessons::PRACTICE_FRAME_RATE
         );
+    }
+
+    /// Open the Learn window's L1 "Pick your practice footage" stage
+    /// (T3137) and load the shipped pack listing from the resolved
+    /// samples folder (`practice::samples_resource_root`).
+    fn open_learn_pick(&mut self) {
+        let root = crate::practice::samples_resource_root();
+        self.open_learn_pick_with_root(root);
+    }
+
+    /// [`Self::open_learn_pick`] with an explicit samples folder (tests
+    /// point this at the repo's shipped pack instead of the exe dir).
+    fn open_learn_pick_with_root(&mut self, root: PathBuf) {
+        let clips = crate::practice::list_samples(&root);
+        self.learn_open = true;
+        self.learn_pick_open = true;
+        self.learn_pick.reset();
+        self.learn_practice_clips = Some(clips);
+        self.learn_practice_root = Some(root);
+    }
+
+    /// "Use the practice clips" from the pick stage: run the T3136
+    /// learn-project runner against this app over the cached pack folder
+    /// and fold the result into the stage (`finish_practice_pick`).
+    fn run_practice_clips(&mut self) {
+        self.learn_pick.begin(crate::practice_sheet::PickChoice::Practice);
+        let root = self
+            .learn_practice_root
+            .clone()
+            .unwrap_or_else(crate::practice::samples_resource_root);
+        let result = crate::practice::start_practice_project(
+            self,
+            &root,
+            &mut |_progress: &crate::practice::PracticeProgress| {},
+        );
+        self.finish_practice_pick(result);
+    }
+
+    /// "Use my own clip" (T3137): native file picker filtered to video
+    /// and audio. Cancel leaves the stage untouched (no error, web
+    /// `if (picked.length > 0)`); Android keeps the stub error line.
+    fn run_own_clip_pick(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(paths) = rfd::FileDialog::new()
+                .set_title("Choose practice clips")
+                .add_filter(
+                    "Video and audio",
+                    &[
+                        "mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "wav", "ogg", "oga",
+                        "flac",
+                    ],
+                )
+                .pick_files()
+            else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let files: Vec<crate::practice::PracticeFile> = paths
+                .iter()
+                .map(|path| crate::practice::practice_file_from_path(path))
+                .collect();
+            self.run_own_clip_files(files);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let message = "File picker not available on Android yet";
+            self.status_line = message.to_string();
+            self.learn_pick.fail(message);
+        }
+    }
+
+    /// Run "Use my own clip" for already-picked files (web
+    /// `startOwnClipProject`): keeps `busy = Own` while the runner works
+    /// and reports the final state through `finish_practice_pick`.
+    #[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+    fn run_own_clip_files(&mut self, files: Vec<crate::practice::PracticeFile>) {
+        self.learn_pick.begin(crate::practice_sheet::PickChoice::Own);
+        let result = crate::practice::start_own_clip_project(
+            self,
+            &files,
+            &mut |_progress: &crate::practice::PracticeProgress| {},
+        );
+        self.finish_practice_pick(result);
+    }
+
+    /// Fold the runner result into the pick stage (web `PickFootage.finish`
+    /// / `catch`): success starts the lesson run at `from_lesson` with the
+    /// Learn window showing the active lesson bar (the pick stage closes);
+    /// failure keeps the stage open with the error line and idle cards.
+    fn finish_practice_pick(
+        &mut self,
+        result: Result<crate::practice::PracticeResult, crate::practice::PracticeError>,
+    ) {
+        match result {
+            Ok(done) => {
+                let from = self.learn_pick.from_lesson;
+                let now = self.lesson_snapshot();
+                self.learn_pick.finish_ok();
+                self.learn_pick_open = false;
+                self.learn_open = true;
+                let started = self.learn_sheet.begin(from, &now);
+                let mut status = match started {
+                    Some(id) => format!(
+                        "Lesson started: {} ({} clip(s) imported)",
+                        id.id(),
+                        done.imported
+                    ),
+                    None => format!("Learn project ready ({} clip(s) imported)", done.imported),
+                };
+                if !done.failed.is_empty() {
+                    status.push_str(&format!("; could not import: {}", done.failed.join(", ")));
+                }
+                self.status_line = status;
+            }
+            Err(error) => {
+                self.learn_pick.fail(error.message());
+            }
+        }
+    }
+
+    /// Import one file for the Learn project (T3137, `PracticeHost::
+    /// import_file`): the path must exist and be supported media, it is
+    /// added to the media pool (never the timeline) with duration probes
+    /// requested, and a typed `model::MediaItem` is appended to the
+    /// current project's media library. Duplicate paths keep the existing
+    /// pool/typed entry (still a successful import).
+    fn import_practice_file(&mut self, file: &crate::practice::PracticeFile) -> bool {
+        let path = file.path.as_path();
+        if !path.is_file() || !crate::media_pool::is_supported_media_path(path) {
+            return false;
+        }
+        let pool_id = self.media_pool.add_path(path);
+        let Some(pool_item) = self.media_pool.get(pool_id).cloned() else {
+            return false;
+        };
+        let Some(project_file) = self.project_file.as_mut() else {
+            return false;
+        };
+        let model_id = format!("{pool_id}");
+        if !project_file
+            .project
+            .media_library
+            .items
+            .iter()
+            .any(|item| item.id == model_id)
+        {
+            let width = project_file.project.settings.width.max(0) as u32;
+            let height = project_file.project.settings.height.max(0) as u32;
+            let dims = if width > 0 && height > 0 {
+                (width, height)
+            } else {
+                (1920, 1080)
+            };
+            let item = model_media_item_with_channel_preset(
+                &pool_item,
+                model_id,
+                dims,
+                self.settings.default_audio_channels.as_deref(),
+            );
+            project_file.project.media_library.items.push(item);
+        }
+        self.media_pool.request_probes();
+        self.mark_dirty();
+        true
     }
 
     /// Transitions panel (T757): toggled window hosting
@@ -44639,6 +44898,28 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
         options,
         Box::new(move |_cc| Ok(Box::new(app))),
     )
+}
+
+/// T3137: the app as the T3136 learn-project host. `create_project`
+/// installs the fresh 1080p30 shell named by the runner ("Practice
+/// project" / "My first edit"), `import_file` adds the file to the pool
+/// and the typed project media library (never the timeline), and
+/// `commit` records the chosen-format project id and the learn persona
+/// (web `markFormatChosen(project.id)` + `onboarding.start("learn",
+/// "learn")`).
+impl crate::practice::PracticeHost for NativeEditorApp {
+    fn create_project(&mut self, name: &str) -> Option<String> {
+        Some(self.install_practice_project_shell(name, false))
+    }
+
+    fn import_file(&mut self, file: &crate::practice::PracticeFile) -> bool {
+        self.import_practice_file(file)
+    }
+
+    fn commit(&mut self, project_id: &str) {
+        self.learn_path_project_id = Some(project_id.to_string());
+        let _ = self.settings.onboarding_state.set_persona("learn");
+    }
 }
 
 #[cfg(test)]
@@ -80414,5 +80695,218 @@ mod tests {
         );
         assert!(app.learn_open);
         assert!(app.dirty);
+    }
+
+    const T3137_SHIPPED_SAMPLES_DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../desktop/resources/samples"
+    );
+
+    fn t3137_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t3137-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn practice_pick_loads_pack_clips_and_exposes_readiness() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let shipped = std::path::PathBuf::from(T3137_SHIPPED_SAMPLES_DIR);
+        app.open_learn_pick_with_root(shipped.clone());
+        assert!(app.learn_open);
+        assert!(app.learn_pick_open);
+        let clips = app
+            .learn_practice_clips
+            .as_deref()
+            .expect("pack listing loaded");
+        assert_eq!(clips.len(), 4);
+        assert!(clips
+            .iter()
+            .any(|clip| clip.kind == crate::practice::SampleKind::Video));
+        assert_eq!(app.learn_practice_root, Some(shipped));
+        assert_eq!(app.learn_pick, crate::practice_sheet::PracticePickState::default());
+
+        // A missing pack folder opens the stage with no clips (the
+        // practice card is hidden; the own-clip card is still offered).
+        let empty = t3137_temp_dir("empty-pack");
+        let mut missing = NativeEditorApp::blank(settings::Settings::default());
+        missing.open_learn_pick_with_root(empty.clone());
+        assert!(missing
+            .learn_practice_clips
+            .as_deref()
+            .is_some_and(|clips| clips.is_empty()));
+        assert!(missing.learn_open);
+        assert!(missing.learn_pick_open);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn practice_pick_practice_clips_runs_pack_and_starts_lessons() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.open_learn_pick_with_root(std::path::PathBuf::from(T3137_SHIPPED_SAMPLES_DIR));
+        app.run_practice_clips();
+        let file = app
+            .project_file
+            .as_ref()
+            .expect("practice project installed");
+        assert_eq!(file.project.name, "Practice project");
+        assert_eq!(
+            (
+                file.project.settings.width,
+                file.project.settings.height,
+                file.project.settings.frame_rate
+            ),
+            (1920, 1080, 30.0)
+        );
+        assert_eq!(file.project.timeline.tracks.len(), 2);
+        assert!(file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .all(|track| track.clips.is_empty()));
+        assert_eq!(file.project.media_library.items.len(), 4);
+        assert!(file
+            .project
+            .media_library
+            .items
+            .iter()
+            .all(|item| item.native_source.is_some()));
+        assert_eq!(app.media_pool.items().len(), 4);
+        assert_eq!(
+            app.learn_path_project_id.as_deref(),
+            Some(file.project.id.as_str())
+        );
+        assert_eq!(
+            app.settings.onboarding_state.persona.as_deref(),
+            Some("learn")
+        );
+        assert!(app.dirty);
+        assert!(app.learn_open);
+        assert!(!app.learn_pick_open);
+        assert_eq!(
+            app.learn_pick,
+            crate::practice_sheet::PracticePickState::default()
+        );
+        assert!(app.learn_sheet.active);
+        assert_eq!(
+            app.learn_sheet.current,
+            Some(crate::lessons::LessonId::PlaceClip)
+        );
+        assert!(app.status_line.starts_with("Lesson started: place-clip"));
+        assert!(app.status_line.contains("4 clip(s) imported"));
+    }
+
+    #[test]
+    fn practice_pick_own_clip_imports_into_my_first_edit_and_starts_lessons() {
+        let dir = t3137_temp_dir("own");
+        let clip = dir.join("My Holiday Clip.MP4");
+        std::fs::write(&clip, b"not a real video").expect("write clip");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.learn_open = true;
+        app.learn_pick_open = true;
+        app.run_own_clip_files(vec![crate::practice::practice_file_from_path(&clip)]);
+        let file = app.project_file.as_ref().expect("own project installed");
+        assert_eq!(file.project.name, "My first edit");
+        assert_eq!(file.project.media_library.items.len(), 1);
+        assert_eq!(
+            file.project.media_library.items[0].name,
+            "My Holiday Clip.MP4"
+        );
+        let source_path = file.project.media_library.items[0]
+            .native_source
+            .as_ref()
+            .map(|source| source.path.clone())
+            .expect("native source recorded");
+        assert_eq!(
+            std::path::Path::new(&source_path),
+            clip.as_path(),
+            "typed media points at the picked file"
+        );
+        assert!(file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .all(|track| track.clips.is_empty()));
+        assert_eq!(app.media_pool.items().len(), 1);
+        assert_eq!(
+            app.learn_path_project_id.as_deref(),
+            Some(file.project.id.as_str())
+        );
+        assert_eq!(
+            app.settings.onboarding_state.persona.as_deref(),
+            Some("learn")
+        );
+        assert!(app.learn_open);
+        assert!(!app.learn_pick_open);
+        assert!(app.learn_sheet.active);
+        assert_eq!(
+            app.learn_sheet.current,
+            Some(crate::lessons::LessonId::PlaceClip)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn practice_pick_own_clip_failure_shows_error_and_keeps_pick_stage() {
+        let dir = t3137_temp_dir("bad");
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"not media").expect("write notes");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.learn_open = true;
+        app.learn_pick_open = true;
+        app.run_own_clip_files(vec![crate::practice::practice_file_from_path(&notes)]);
+        assert_eq!(
+            app.learn_pick.error.as_deref(),
+            Some("None of those files could be imported. Try a different clip.")
+        );
+        assert_eq!(app.learn_pick.busy, None);
+        assert_eq!(app.learn_pick.percent(), 0);
+        assert!(app.learn_pick_open);
+        assert!(app.learn_open);
+        assert!(!app.learn_sheet.active);
+        assert_eq!(app.learn_path_project_id, None);
+        assert_eq!(app.settings.onboarding_state.persona, None);
+        // The shell was created before the first import failed with an
+        // empty library (web createEditorProject runs before imports).
+        let file = app.project_file.as_ref().expect("shell installed");
+        assert_eq!(file.project.name, "My first edit");
+        assert!(file.project.media_library.items.is_empty());
+        assert!(app.media_pool.items().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn practice_pick_empty_and_unavailable_errors_leave_no_project() {
+        let dir = t3137_temp_dir("no-pack");
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.open_learn_pick_with_root(dir.clone());
+        app.run_practice_clips();
+        assert_eq!(
+            app.learn_pick.error.as_deref(),
+            Some("Practice clips are not available in this build.")
+        );
+        assert!(app.learn_pick_open);
+        assert!(app.project_file.is_none());
+        assert!(!app.learn_sheet.active);
+        assert_eq!(app.learn_path_project_id, None);
+
+        app.run_own_clip_files(Vec::new());
+        assert_eq!(
+            app.learn_pick.error.as_deref(),
+            Some("Pick a clip to practise with.")
+        );
+        assert!(app.learn_pick_open);
+        assert!(app.project_file.is_none());
+        assert!(!app.learn_sheet.active);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
