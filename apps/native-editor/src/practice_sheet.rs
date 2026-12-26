@@ -178,7 +178,9 @@ pub fn render_pick_footage_tracked(
                                 ui.strong(clip.name.as_str());
                                 ui.weak(length.as_str());
                                 if let (Some(width), Some(height)) = (clip.width, clip.height) {
-                                    ui.small(format!("{width}x{height}"));
+                                    ui.label(
+                                        egui::RichText::new(format!("{width}x{height}")).small(),
+                                    );
                                 }
                             });
                         }
@@ -508,11 +510,11 @@ mod tests {
             done: 1,
             total: 4,
         });
+        type PickFn = fn(&PickFootageRects) -> Option<egui::Rect>;
         for pick in [
-            (|rects: &PickFootageRects| rects.practice)
-                as fn(&PickFootageRects) -> Option<egui::Rect>,
-            |rects| rects.own,
-            |rects| rects.back,
+            (|rects: &PickFootageRects| rects.practice) as PickFn,
+            (|rects: &PickFootageRects| rects.own) as PickFn,
+            (|rects: &PickFootageRects| rects.back) as PickFn,
         ] {
             let outcome = click_button(
                 &busy_ctx,
