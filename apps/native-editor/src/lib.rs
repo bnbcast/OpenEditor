@@ -48,6 +48,7 @@ pub mod markers;
 pub mod mcp_clients;
 pub mod mcp_panel;
 pub mod mcp_server;
+pub mod mcp_shim;
 pub mod media_pool;
 pub mod mixer;
 pub mod model;

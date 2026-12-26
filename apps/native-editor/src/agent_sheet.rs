@@ -10,11 +10,13 @@
 //! [`AgentSheetOutcome`]. The clipboard write itself goes through
 //! `ui.ctx().copy_text`, matching the other panels.
 //!
-//! The native app has no bundled Node shim, so the Claude Code and
-//! Claude Desktop tabs show the web's "not available yet" retry state
-//! (never a copyable placeholder command), while the Direct HTTP tab
-//! shows the live loopback URL and bearer token with the token masked
-//! in the shown text and real on copy.
+//! The native binary is its own stdio shim (T3135):
+//! `app.rs:mcp_sheet_status` surfaces the running executable as the
+//! shim path, so the Claude Code and Claude Desktop tabs copy real
+//! commands (`<exe> --mcp-stdio`) and the Direct HTTP tab shows the live
+//! loopback URL and bearer token with the token masked in the shown
+//! text and real on copy. The web's "not available yet" retry state
+//! remains only as the fallback when no shim path / status is known yet.
 
 use crate::agent_connect::{
     claude_code_command, client_config_json, connection_label, direct_http_snippet, doctor_command,
@@ -102,8 +104,10 @@ pub struct McpSheetStatus {
     /// Live count from a real `tools/list`; `None` when unknown or not
     /// running.
     pub tool_count: Option<usize>,
-    /// Path to the stdio shim; the native app has none, so `None` and
-    /// the Claude Code / Desktop tabs offer the retry state.
+    /// Path to the stdio shim: the running native executable (the
+    /// binary self-hosts the shim via `--mcp-stdio`, T3135); `None` only
+    /// when the path is unknown, in which case the Claude Code / Desktop
+    /// tabs offer the retry state.
     pub shim_path: Option<String>,
     /// Loopback MCP URL (`http://127.0.0.1:<port>/mcp`) while running.
     pub url: Option<String>,
@@ -520,10 +524,13 @@ mod tests {
 
     #[test]
     fn snippets_use_live_shim_path_and_mask_the_http_token_on_screen() {
-        let live = status(true, Some(412), Some("/opt/shim.js"));
+        let live = status(true, Some(412), Some("/opt/openeditor-native"));
         let command = snippet_for(Some(&live), AgentTab::ClaudeCode);
         assert_eq!(command.label, "Command");
-        assert_eq!(command.copy, "claude mcp add openreel -- node /opt/shim.js");
+        assert_eq!(
+            command.copy,
+            "claude mcp add openreel -- /opt/openeditor-native --mcp-stdio"
+        );
         assert_eq!(command.shown, command.copy);
 
         let config = snippet_for(Some(&live), AgentTab::Desktop);
@@ -531,11 +538,15 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&config.copy).expect("valid JSON");
         assert_eq!(
             parsed["mcpServers"]["openreel"]["command"].as_str(),
-            Some("node")
+            Some("/opt/openeditor-native")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["openreel"]["args"].as_array().map(Vec::len),
+            Some(1)
         );
         assert_eq!(
             parsed["mcpServers"]["openreel"]["args"][0].as_str(),
-            Some("/opt/shim.js")
+            Some("--mcp-stdio")
         );
 
         let http = snippet_for(Some(&live), AgentTab::Http);
@@ -555,7 +566,7 @@ mod tests {
         assert!(none_http.copy.contains("<token from Settings > MCP>"));
         assert_eq!(
             snippet_for(None, AgentTab::ClaudeCode).copy,
-            "claude mcp add openreel -- node '<path to openreel-mcp shim>'"
+            "claude mcp add openreel -- '<path to openeditor-native>' --mcp-stdio"
         );
         // A status with an empty token shows (and copies) the placeholder.
         let no_token = McpSheetStatus {

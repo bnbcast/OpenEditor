@@ -89,6 +89,7 @@ use main::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
 use main::mcp_server::{run_stdio_reader, McpConfirmationPolicy, NativeMcpState};
+use main::mcp_shim::{format_doctor_report, native_doctor_report};
 use main::settings::{settings_path, Settings};
 use std::env;
 use std::ffi::OsString;
@@ -321,6 +322,25 @@ fn has_mcp_stdio_flag(args: &[OsString]) -> bool {
             return false;
         }
         if lossy == "--mcp-stdio" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `args` (argv0 included) carries an exact `--doctor` token
+/// anywhere after argv0, stopping at a `--` separator like
+/// [`has_mcp_stdio_flag`]. `main` only consults this inside the
+/// `--mcp-stdio` branch (T3135): there it selects the native shim
+/// self-check instead of serving stdio. Pure: no I/O, no panics;
+/// matching is on a lossy view so non-UTF-8 tokens never match.
+fn has_mcp_doctor_flag(args: &[OsString]) -> bool {
+    for arg in args.iter().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--" {
+            return false;
+        }
+        if lossy == "--doctor" {
             return true;
         }
     }
@@ -709,6 +729,7 @@ fn main() -> eframe::Result<()> {
         println!("  -h, --help       Print help and exit");
         println!("  -V, --version    Print version and exit");
         println!("      --mcp-stdio    MCP stdio transport: JSON-RPC over stdin/stdout, no GUI (wins over preview/editor; --version/--help still exit first)");
+        println!("      --doctor       With --mcp-stdio: run the MCP shim self-check (endpoint file, token, initialize, tools/list), print a report and exit 0/1 (no GUI)");
         println!("      --project <path>  Project file to open at startup (also --project=<path>)");
         println!("  --preview <media>  Preview spike launch; <media> follows --preview (requires --width and --height)");
         println!("      --width <n>    Preview width, > 0 (required with --preview)");
@@ -740,6 +761,16 @@ fn main() -> eframe::Result<()> {
     // cleanly; on an I/O error report it on stderr and exit 1
     // (stdout carries only JSON-RPC lines in this mode).
     if matches!(mode, CliLaunchMode::McpStdio) {
+        // T3135: `--mcp-stdio --doctor` runs the native shim self-check
+        // (web `mcp-shim/index.ts --doctor`) instead of serving stdio:
+        // prints the report on stdout and exits 0 when every link is
+        // healthy, 1 otherwise. No GUI and no state setup on this path.
+        if has_mcp_doctor_flag(&raw_args) {
+            let report = native_doctor_report();
+            print!("{}", format_doctor_report(&report));
+            let _ = std::io::stdout().flush();
+            std::process::exit(if report.ok { 0 } else { 1 });
+        }
         // T2321: seed the path guard from the persisted settings
         // roots before serving, mirroring the HTTP host's
         // `start_mcp` seed (`app.rs`). Startup-only by necessity:
@@ -1847,6 +1878,50 @@ mod tests {
         // (and the classifier) let help/version win.
         let cli = parse_strs(&["openeditor-native", "--mcp-stdio", "--help"]);
         assert!(cli.mcp_stdio && cli.show_help);
+    }
+
+    #[test]
+    fn mcp_doctor_flag_is_exact_and_keeps_stdio_classification() {
+        // T3135: `--doctor` is recognised exactly after argv0 and before
+        // a `--` separator; `--mcp-stdio --doctor` still classifies as
+        // McpStdio (main checks the doctor flag inside that branch).
+        assert!(has_mcp_doctor_flag(&os_args(&[
+            "openeditor-native",
+            "--mcp-stdio",
+            "--doctor"
+        ])));
+        assert!(has_mcp_doctor_flag(&os_args(&[
+            "openeditor-native",
+            "--doctor",
+            "--mcp-stdio"
+        ])));
+        assert!(!has_mcp_doctor_flag(&os_args(&["openeditor-native", "--mcp-stdio"])));
+        assert!(!has_mcp_doctor_flag(&os_args(&["--doctor", "--mcp-stdio"])));
+        assert!(!has_mcp_doctor_flag(&os_args(&[
+            "openeditor-native",
+            "--mcp-stdio",
+            "--",
+            "--doctor"
+        ])));
+        for flag in ["--doctor=1", "--doctors", "--DOCTOR"] {
+            assert!(
+                !has_mcp_doctor_flag(&os_args(&["openeditor-native", "--mcp-stdio", flag])),
+                "{flag} must not match --doctor"
+            );
+        }
+        let cli = parse_strs(&["openeditor-native", "--mcp-stdio", "--doctor"]);
+        assert!(cli.mcp_stdio);
+        assert_eq!(cli.project_path, None);
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--mcp-stdio", "--doctor"]),
+            CliLaunchMode::McpStdio
+        );
+        // The parser treats the unknown `--doctor` flag as inert (the
+        // next token is not consumed): a trailing project path still
+        // parses normally when `--mcp-stdio` is absent.
+        let cli = parse_strs(&["openeditor-native", "--doctor", "proj.oreel"]);
+        assert!(!cli.mcp_stdio);
+        assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
     }
 
     #[test]

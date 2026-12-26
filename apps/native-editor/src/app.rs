@@ -18898,12 +18898,17 @@ impl NativeEditorApp {
         // panel show "Connected: <client>" / the start error alert.
         let clients = mcp_server::mcp_client_status(&guard);
         let start_error = clients.start_error.clone();
+        // T3135: the native binary is its own stdio shim, so surface the
+        // running executable as the shim path: the Claude Code / Desktop
+        // tabs copy real `<exe> --mcp-stdio` commands (and the doctor
+        // hint) instead of showing the missing-shim retry state.
+        let shim_path = crate::mcp_shim::current_exe_display();
         Some(crate::agent_sheet::status_from_live(
             live.running,
             live.port,
             &guard.token,
             live.tool_count,
-            None,
+            shim_path.as_deref(),
             Some(clients),
             start_error,
         ))
@@ -44773,6 +44778,25 @@ mod tests {
             Some(crate::agent_connect::McpClientStatus::default())
         );
         assert_eq!(stopped.start_error, None);
+        // T3135: the running executable is surfaced as the shim path, so
+        // the Claude Code / Desktop tabs leave the missing-shim retry
+        // state and copy a real `<exe> --mcp-stdio` command.
+        let expected_shim =
+            crate::mcp_shim::current_exe_display().expect("test executable path");
+        assert_eq!(stopped.shim_path.as_deref(), Some(expected_shim.as_str()));
+        assert!(!crate::agent_sheet::needs_shim_retry(
+            Some(&stopped),
+            crate::agent_sheet::AgentTab::ClaudeCode
+        ));
+        assert!(!crate::agent_sheet::needs_shim_retry(
+            Some(&stopped),
+            crate::agent_sheet::AgentTab::Desktop
+        ));
+        assert_eq!(
+            crate::agent_sheet::snippet_for(Some(&stopped), crate::agent_sheet::AgentTab::ClaudeCode)
+                .copy,
+            crate::agent_connect::claude_code_command(&expected_shim)
+        );
         assert_eq!(
             crate::agent_sheet::status_chip(Some(&stopped)),
             "Server not running"

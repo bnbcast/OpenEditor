@@ -1576,7 +1576,7 @@ fn generate_token() -> String {
 // Endpoint file (`~/.openreel/mcp-endpoint.json`)
 // ---------------------------------------------------------------------------
 
-fn endpoint_file_path() -> PathBuf {
+pub(crate) fn endpoint_file_path() -> PathBuf {
     // Env override mirrors the settings `config_dir` precedent
     // (`crate::settings::config_dir`): the trimmed value verbatim when
     // non-blank, otherwise fall through. The default location stays
@@ -3010,7 +3010,7 @@ enum ProxyAttempt {
 
 /// HTTP path component of a validated endpoint `base_url` (`/mcp` for
 /// the writer's shape; `/mcp` when the URL carries no path).
-fn endpoint_http_path(base_url: &str) -> String {
+pub(crate) fn endpoint_http_path(base_url: &str) -> String {
     let Some(scheme_end) = base_url.find("://") else {
         return MCP_PROTOCOL_PATH.to_string();
     };
@@ -9119,6 +9119,65 @@ mod tests {
         assert!(!status.connected);
         lock(&tracker).record_start_error(None);
         assert_eq!(mcp_client_status(&lock(&live)).start_error, None);
+    }
+
+    #[test]
+    fn native_doctor_round_trip_passes_and_stays_out_of_the_client_tracker() {
+        // T3135: the real doctor POST path against the real HTTP
+        // handler: two authenticated probe requests (`initialize` with
+        // the doctor clientInfo, then `tools/list`) produce the web
+        // doctor's all-ok report, and neither the probe header nor the
+        // doctor name leaves anything in the connected-client tracker.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind doctor listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let token = "d".repeat(64);
+        let mut initial = sample_state();
+        initial.token = token.clone();
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _peer) = listener.accept().expect("accept doctor client");
+                handle_connection(stream, Arc::clone(&server_live));
+            }
+        });
+        let endpoint = McpEndpoint {
+            base_url: endpoint_url(port),
+            port,
+            token: Some(token),
+        };
+        let expected_tools = lock(&live).tools.len();
+        let read = || Ok(endpoint.clone());
+        let post: fn(
+            &McpEndpoint,
+            &Value,
+        ) -> Result<Value, crate::mcp_shim::DoctorPostError> = crate::mcp_shim::doctor_post;
+        let deps = crate::mcp_shim::DoctorDeps {
+            endpoint_file: "test-endpoint.json".to_string(),
+            read_endpoint: &read,
+            post: &post,
+            runtime_version: "2.0.2",
+        };
+        let report = crate::mcp_shim::run_doctor(&deps);
+        server.join().expect("doctor server thread");
+        assert!(report.ok, "doctor failed: {:?}", report.lines);
+        assert_eq!(
+            report.lines,
+            vec![
+                "ok    openeditor-native 2.0.2".to_string(),
+                "ok    Endpoint file test-endpoint.json".to_string(),
+                format!("ok    Server address {}", endpoint.base_url),
+                format!(
+                    "ok    initialize OK (protocol {}, app {})",
+                    MCP_PROTOCOL_VERSION, SERVER_VERSION
+                ),
+                format!("ok    tools/list OK ({expected_tools} tools)"),
+            ]
+        );
+        let status = mcp_client_status(&lock(&live));
+        assert!(!status.connected);
+        assert!(status.clients.is_empty());
+        assert_eq!(status.initialize_count, 0);
     }
 
 }

@@ -1,15 +1,19 @@
-//! Agent-connect snippets (T3131, MIGRATION 2.9 agent sheet /
+//! Agent-connect snippets (T3131/T3135, MIGRATION 2.9 agent sheet /
 //! 3.13.4): the pure text builders external MCP clients need to reach
 //! this app's MCP server, plus the connection-status label and the
 //! cross-bridge result normaliser. Ports web
-//! `components/onboarding/agent/mcp-connect.ts`.
+//! `components/onboarding/agent/mcp-connect.ts`, adapted for the native
+//! self-hosted stdio shim (T3135): the running executable itself is the
+//! shim (`<exe> --mcp-stdio`), so commands no longer invoke `node
+//! <shim.js>`.
 //!
-//! Everything here is pure (no MCP state, no UI); the MCP settings panel
-//! hosts it.
+//! Everything here is pure (no MCP state, no UI); the Agent Connect
+//! sheet and the MCP settings panel host it.
 
-/// Placeholder shown when no shim path is configured
-/// (`mcp-connect.ts:4`).
-pub const MCP_SHIM_PLACEHOLDER: &str = "<path to openreel-mcp shim>";
+/// Placeholder shown when no shim path is known. The native binary is
+/// its own stdio shim (T3135), so the placeholder names the native
+/// executable instead of the web's Node shim script.
+pub const MCP_SHIM_PLACEHOLDER: &str = "<path to openeditor-native>";
 
 /// Fallback URL in the direct-HTTP snippet.
 const MCP_URL_PLACEHOLDER: &str = "http://127.0.0.1:<port>/mcp";
@@ -41,23 +45,27 @@ pub fn shell_quote(value: &str) -> String {
 }
 
 /// Claude Code's MCP-add command (`claudeCodeCommand`,
-/// `mcp-connect.ts:12-14`).
+/// `mcp-connect.ts:12-14`), adapted for the native self-hosted shim
+/// (T3135): the shell-quoted executable path followed by `--mcp-stdio`
+/// instead of `node <shim script>`.
 pub fn claude_code_command(shim_path: &str) -> String {
     format!(
-        "claude mcp add openreel -- node {}",
+        "claude mcp add openreel -- {} --mcp-stdio",
         shell_quote(shim_or_placeholder(shim_path))
     )
 }
 
 /// The `mcpServers` config block for a JSON-configured client
-/// (`clientConfigJson`, `mcp-connect.ts:16-28`). Built by hand so key
-/// order matches the web snippet (`command` before `args`; the project's
-/// `serde_json` has no `preserve_order`).
+/// (`clientConfigJson`, `mcp-connect.ts:16-28`), adapted for the native
+/// self-hosted shim (T3135): `command` is the executable path and
+/// `args` is `["--mcp-stdio"]`. Built by hand so key order stays
+/// `command` before `args` (the project's `serde_json` has no
+/// `preserve_order`).
 pub fn client_config_json(shim_path: &str) -> String {
     let shim = serde_json::to_string(shim_or_placeholder(shim_path))
         .unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"openreel\": {{\n      \"command\": \"node\",\n      \"args\": [\n        {shim}\n      ]\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"openreel\": {{\n      \"command\": {shim},\n      \"args\": [\n        \"--mcp-stdio\"\n      ]\n    }}\n  }}\n}}"
     )
 }
 
@@ -72,10 +80,12 @@ pub fn direct_http_snippet(url: Option<&str>, token: Option<&str>) -> String {
     format!("URL: {url}\nAuthorization: Bearer {token}")
 }
 
-/// Shim self-check command (`doctorCommand`, `mcp-connect.ts:37-39`).
+/// Shim self-check command (`doctorCommand`, `mcp-connect.ts:37-39`),
+/// adapted for the native self-hosted shim (T3135): the executable runs
+/// its own doctor via `--mcp-stdio --doctor`.
 pub fn doctor_command(shim_path: &str) -> String {
     format!(
-        "node {} --doctor",
+        "{} --mcp-stdio --doctor",
         shell_quote(shim_or_placeholder(shim_path))
     )
 }
@@ -187,28 +197,36 @@ mod tests {
     fn claude_code_command_and_doctor_use_placeholder_or_path() {
         assert_eq!(
             claude_code_command(""),
-            "claude mcp add openreel -- node '<path to openreel-mcp shim>'"
+            "claude mcp add openreel -- '<path to openeditor-native>' --mcp-stdio"
         );
         assert_eq!(
-            claude_code_command("/opt/shim.js"),
-            "claude mcp add openreel -- node /opt/shim.js"
+            claude_code_command("/opt/openeditor-native"),
+            "claude mcp add openreel -- /opt/openeditor-native --mcp-stdio"
         );
         assert_eq!(
             doctor_command(""),
-            "node '<path to openreel-mcp shim>' --doctor"
+            "'<path to openeditor-native>' --mcp-stdio --doctor"
         );
-        assert_eq!(doctor_command("/opt/shim.js"), "node /opt/shim.js --doctor");
+        assert_eq!(
+            doctor_command("/opt/openeditor-native"),
+            "/opt/openeditor-native --mcp-stdio --doctor"
+        );
+        // A Windows executable path with spaces is POSIX-quoted like the web helper.
+        assert_eq!(
+            claude_code_command("C:\\Program Files\\OpenReel\\openeditor-native.exe"),
+            "claude mcp add openreel -- 'C:\\Program Files\\OpenReel\\openeditor-native.exe' --mcp-stdio"
+        );
     }
 
     #[test]
-    fn client_config_json_matches_the_web_snippet() {
+    fn client_config_json_uses_the_native_executable_and_mcp_stdio_arg() {
         assert_eq!(
-            client_config_json("shim.js"),
-            "{\n  \"mcpServers\": {\n    \"openreel\": {\n      \"command\": \"node\",\n      \"args\": [\n        \"shim.js\"\n      ]\n    }\n  }\n}"
+            client_config_json("openeditor-native.exe"),
+            "{\n  \"mcpServers\": {\n    \"openreel\": {\n      \"command\": \"openeditor-native.exe\",\n      \"args\": [\n        \"--mcp-stdio\"\n      ]\n    }\n  }\n}"
         );
-        assert!(client_config_json("").contains("<path to openreel-mcp shim>"));
+        assert!(client_config_json("").contains("<path to openeditor-native>"));
         // Windows paths are JSON-escaped like JSON.stringify.
-        assert!(client_config_json("C:\\a\\b.js").contains("\"C:\\\\a\\\\b.js\""));
+        assert!(client_config_json("C:\\a\\b.exe").contains("\"C:\\\\a\\\\b.exe\""));
     }
 
     #[test]
