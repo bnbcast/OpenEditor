@@ -1207,6 +1207,13 @@ pub struct NativeMcpState {
     /// parsed, just before JSON-RPC dispatch; unauthenticated or
     /// malformed requests are not counted). Shared across clones.
     pub connections_served: Arc<AtomicU64>,
+    /// Connected-client tracker (T3134, port of Electron
+    /// `main/mcp/client-tracker.ts`): `initialize` handshakes and
+    /// authorized-request activity recorded by `handle_connection`,
+    /// start failures recorded by `start_native_mcp`. Shared across
+    /// clones like `shutdown` / `connections_served`; ignored by
+    /// `PartialEq`.
+    pub client_tracker: Arc<Mutex<crate::mcp_clients::McpClientTracker>>,
 }
 
 impl PartialEq for NativeMcpState {
@@ -1253,6 +1260,7 @@ impl NativeMcpState {
             endpoint_path: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             connections_served: Arc::new(AtomicU64::new(0)),
+            client_tracker: Arc::new(Mutex::new(crate::mcp_clients::McpClientTracker::default())),
         }
     }
 
@@ -1478,6 +1486,7 @@ impl Default for NativeMcpState {
             endpoint_path: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             connections_served: Arc::new(AtomicU64::new(0)),
+            client_tracker: Arc::new(Mutex::new(crate::mcp_clients::McpClientTracker::default())),
         }
     }
 }
@@ -2147,6 +2156,16 @@ pub fn mcp_server_status(state: &NativeMcpState) -> McpServerStatus {
     }
 }
 
+/// Connected-client status snapshot (T3134, Electron
+/// `getMcpClientStatus` in `main/mcp/client-tracker.ts`): the tracked
+/// `initialize` handshakes, the activity-refreshed `connected` flag,
+/// the initialize count and the server start error. Locks only the
+/// tracker (never the main state), so it is safe to call while holding
+/// the state lock.
+pub fn mcp_client_status(state: &NativeMcpState) -> crate::agent_connect::McpClientStatus {
+    lock(&state.client_tracker).status()
+}
+
 /// Number of tools in `state`'s `tools/list` registry
 /// ([`NativeMcpState::tools`]). Delegates straight to `state.tools.len()`
 /// — the same value [`mcp_server_status`] reports as
@@ -2274,9 +2293,11 @@ pub fn loopback_tools_count(port: u16, token: &str) -> Result<usize, String> {
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
     let request = format!(
-        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {token}\r\n{}: {}\r\nConnection: close\r\n\r\n{}",
         MCP_PROTOCOL_PATH,
         body.len(),
+        crate::mcp_clients::MCP_PROBE_HEADER,
+        crate::mcp_clients::MCP_PROBE_HEADER_VALUE,
         body
     );
     stream
@@ -2337,6 +2358,12 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("mcp: cannot bind 127.0.0.1:0: {error}");
+            // T3134: surface the bind failure through the client tracker
+            // (`recordStartError` in Electron `main/mcp/server.ts`), which
+            // the MCP panel / Agent Connect sheet render as the start
+            // error alert.
+            let tracker = lock(&state).client_tracker.clone();
+            lock(&tracker).record_start_error(Some(format!("cannot bind 127.0.0.1:0: {error}")));
             return None;
         }
     };
@@ -2344,6 +2371,10 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
         Ok(addr) => addr.port(),
         Err(error) => {
             eprintln!("mcp: cannot get local_addr after bind 127.0.0.1:0: {error}");
+            let tracker = lock(&state).client_tracker.clone();
+            lock(&tracker).record_start_error(Some(format!(
+                "cannot get local_addr after bind 127.0.0.1:0: {error}"
+            )));
             return None;
         }
     };
@@ -2356,6 +2387,9 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
         guard.port = Some(port);
         guard.running = true;
         guard.endpoint_path = Some(endpoint_path.clone());
+        // T3134: a successful start clears any previous start error
+        // (`recordStartError(null)` after the server is up).
+        lock(&guard.client_tracker).record_start_error(None);
     }
     write_endpoint_file_to(&endpoint_path, port, &token);
     let slots = Arc::new(ConnectionSlots::new());
@@ -2769,6 +2803,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>) {
         return;
     }
 
+    // T3134: connected-client tracker hooks (Electron `http-server.ts`
+    // `onActivity` / `onInitialize`). Probe requests (the "Test
+    // connection" round trip and the doctor) carry the probe header and
+    // are ignored. Activity is recorded for every authorized non-probe
+    // request before the body is read, exactly like the web server; the
+    // `initialize` handshake identity is recorded once the body parses.
+    let is_probe = headers
+        .headers
+        .get(crate::mcp_clients::MCP_PROBE_HEADER)
+        .is_some_and(|value| value == crate::mcp_clients::MCP_PROBE_HEADER_VALUE);
+    let client_tracker = lock(&state).client_tracker.clone();
+    if !is_probe {
+        lock(&client_tracker).record_activity();
+    }
+
     // Framing checks that need only headers, still before the body
     // read. Precedence change vs the old combined reader (documented):
     // chunked/oversize used to win over 405/401/404; for authenticated
@@ -2821,6 +2870,18 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<NativeMcpState>>) {
             return;
         }
     };
+
+    // T3134: record every `initialize` handshake in this payload
+    // (single object or batch) with its `params.clientInfo` identity.
+    if !is_probe {
+        let handshakes = crate::mcp_clients::initialize_client_infos(&parsed);
+        if !handshakes.is_empty() {
+            let mut tracker = lock(&client_tracker);
+            for (name, version) in handshakes {
+                tracker.record_initialize(&name, version.as_deref());
+            }
+        }
+    }
 
     // Snapshot under the lock for read-only dispatch, then pass the
     // live Mutex as the mutation sink so `seek` can queue a
@@ -4781,6 +4842,7 @@ mod tests {
             endpoint_path: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             connections_served: Arc::new(AtomicU64::new(0)),
+            client_tracker: Arc::new(Mutex::new(crate::mcp_clients::McpClientTracker::default())),
             tools: vec![
                 // Annotations addition: the fixture's read-only getter
                 // declares READ_ONLY, like `default_tools()`; the
@@ -8892,6 +8954,171 @@ mod tests {
             test_mcp_connection(&stopped),
             Err("MCP server is not running".to_string())
         );
+    }
+
+    #[test]
+    fn loopback_initialize_handshakes_and_activity_feed_the_client_tracker() {
+        // T3134: real `handle_connection` threads over a loopback
+        // listener: unauthenticated and probe requests are ignored,
+        // authenticated `initialize` handshakes are tracked (missing
+        // clientInfo -> "Unknown client", doctor -> ignored), and an
+        // authenticated tools/list counts as activity for the latest
+        // client.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let token = "c".repeat(64);
+        let mut initial = sample_state();
+        initial.token = token.clone();
+        let live = Arc::new(Mutex::new(initial));
+        let server_live = Arc::clone(&live);
+        let server = thread::spawn(move || {
+            for _ in 0..6 {
+                let (stream, _peer) = listener.accept().expect("accept test client");
+                handle_connection(stream, Arc::clone(&server_live));
+            }
+        });
+
+        let post = |body: Value, bearer: Option<&str>, probe: bool| -> String {
+            let body = body.to_string();
+            let auth = bearer
+                .map(|token| format!("Authorization: Bearer {token}\r\n"))
+                .unwrap_or_default();
+            let probe_header = if probe {
+                format!(
+                    "{}: {}\r\n",
+                    crate::mcp_clients::MCP_PROBE_HEADER,
+                    crate::mcp_clients::MCP_PROBE_HEADER_VALUE
+                )
+            } else {
+                String::new()
+            };
+            let request = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}{probe_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client =
+                TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("client read timeout");
+            client.write_all(request.as_bytes()).expect("send request");
+            client.flush().expect("flush request");
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).expect("read response");
+            String::from_utf8_lossy(&response).into_owned()
+        };
+
+        // 1. Unauthenticated initialize: 401, nothing tracked.
+        let unauthorized = post(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "intruder", "version": "1"}}}),
+            None,
+            false,
+        );
+        assert!(
+            unauthorized.starts_with("HTTP/1.1 401"),
+            "unauthorized: {unauthorized}"
+        );
+        {
+            let status = mcp_client_status(&lock(&live));
+            assert!(!status.connected);
+            assert!(status.clients.is_empty());
+            assert_eq!(status.initialize_count, 0);
+        }
+
+        // 2. Authenticated initialize with clientInfo: tracked.
+        let ok = post(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "cursor", "version": "0.9"}}}),
+            Some(&token),
+            false,
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "initialize: {ok}");
+        {
+            let status = mcp_client_status(&lock(&live));
+            assert!(status.connected);
+            assert_eq!(status.initialize_count, 1);
+            assert_eq!(status.clients.len(), 1);
+            assert_eq!(status.clients[0].name, "cursor");
+            assert_eq!(status.clients[0].version.as_deref(), Some("0.9"));
+            assert!(status.clients[0].last_seen_at_ms >= status.clients[0].connected_at_ms);
+        }
+
+        // 3. Authenticated initialize without clientInfo: Unknown client.
+        let unknown = post(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}),
+            Some(&token),
+            false,
+        );
+        assert!(
+            unknown.starts_with("HTTP/1.1 200"),
+            "unknown initialize: {unknown}"
+        );
+
+        // 4. Doctor initialize: ignored entirely.
+        let doctor = post(
+            json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"clientInfo": {"name": crate::mcp_clients::DOCTOR_CLIENT_NAME, "version": "1"}}}),
+            Some(&token),
+            false,
+        );
+        assert!(
+            doctor.starts_with("HTTP/1.1 200"),
+            "doctor initialize: {doctor}"
+        );
+
+        // 5. Probe-header initialize: ignored entirely.
+        let probe = post(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {"clientInfo": {"name": "probe-client", "version": "1"}}}),
+            Some(&token),
+            true,
+        );
+        assert!(
+            probe.starts_with("HTTP/1.1 200"),
+            "probe initialize: {probe}"
+        );
+
+        // 6. Authenticated tools/list: activity for the latest client.
+        let listed = post(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+            Some(&token),
+            false,
+        );
+        assert!(listed.starts_with("HTTP/1.1 200"), "tools/list: {listed}");
+
+        server.join().expect("server thread");
+        let status = mcp_client_status(&lock(&live));
+        assert!(status.connected);
+        assert_eq!(status.initialize_count, 2);
+        let names: Vec<&str> = status.clients.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"cursor"));
+        assert!(names.contains(&crate::mcp_clients::UNKNOWN_CLIENT_NAME));
+        assert!(!names.contains(&"intruder"));
+        assert!(!names.contains(&"probe-client"));
+        assert!(!names.contains(&crate::mcp_clients::DOCTOR_CLIENT_NAME));
+        // The unknown client initialized last, so activity refreshed it.
+        assert_eq!(status.clients[0].name, crate::mcp_clients::UNKNOWN_CLIENT_NAME);
+        assert!(status.clients[0].last_seen_at_ms >= status.clients[1].last_seen_at_ms);
+        assert_eq!(mcp_server_status(&lock(&live)).connections_served, 5);
+    }
+
+    #[test]
+    fn mcp_client_status_reports_start_error_and_clears_it() {
+        // T3134: the tracker's start error is surfaced through
+        // `mcp_client_status` (the same snapshot the app projects into
+        // `McpSheetStatus::start_error`).
+        let live = Arc::new(Mutex::new(sample_state()));
+        assert_eq!(mcp_client_status(&lock(&live)).start_error, None);
+        let tracker = lock(&live).client_tracker.clone();
+        lock(&tracker).record_start_error(Some(
+            "cannot bind 127.0.0.1:0: address in use".to_string(),
+        ));
+        let status = mcp_client_status(&lock(&live));
+        assert_eq!(
+            status.start_error.as_deref(),
+            Some("cannot bind 127.0.0.1:0: address in use")
+        );
+        assert!(!status.connected);
+        lock(&tracker).record_start_error(None);
+        assert_eq!(mcp_client_status(&lock(&live)).start_error, None);
     }
 
 }

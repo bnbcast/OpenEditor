@@ -45,6 +45,7 @@ pub mod keyframes;
 pub mod lessons;
 pub mod loudness_meter;
 pub mod markers;
+pub mod mcp_clients;
 pub mod mcp_panel;
 pub mod mcp_server;
 pub mod media_pool;

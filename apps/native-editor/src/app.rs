@@ -18892,14 +18892,20 @@ impl NativeEditorApp {
         let state = self.mcp_state.as_ref()?;
         let guard = state.lock().ok()?;
         let live = mcp_server::mcp_server_status(&guard);
+        // T3134: project the connected-client tracker (initialize
+        // handshakes, activity-refreshed `connected`, start error) into
+        // the sheet status so the Agent Connect sheet and the MCP Server
+        // panel show "Connected: <client>" / the start error alert.
+        let clients = mcp_server::mcp_client_status(&guard);
+        let start_error = clients.start_error.clone();
         Some(crate::agent_sheet::status_from_live(
             live.running,
             live.port,
             &guard.token,
             live.tool_count,
             None,
-            None,
-            None,
+            Some(clients),
+            start_error,
         ))
     }
 
@@ -44763,6 +44769,11 @@ mod tests {
         assert!(stopped.token.is_none());
         assert_eq!(stopped.tool_count, None);
         assert_eq!(
+            stopped.clients,
+            Some(crate::agent_connect::McpClientStatus::default())
+        );
+        assert_eq!(stopped.start_error, None);
+        assert_eq!(
             crate::agent_sheet::status_chip(Some(&stopped)),
             "Server not running"
         );
@@ -44779,6 +44790,37 @@ mod tests {
         assert_eq!(
             crate::agent_sheet::status_chip(Some(&live)),
             format!("Server running \u{00b7} {base_tools} tools")
+        );
+        assert_eq!(
+            crate::agent_connect::connection_label(live.clients.as_ref()),
+            (false, "Waiting for a client\u{2026}".to_string())
+        );
+
+        // T3134: an initialize handshake recorded by the tracker shows up
+        // as "Connected: <name> <version>" on the next status read, and
+        // a tracker start error is projected into `start_error`.
+        let tracker = state.lock().expect("mcp state lock").client_tracker.clone();
+        tracker
+            .lock()
+            .expect("tracker lock")
+            .record_initialize("claude-code", Some("2.1.0"));
+        let connected = app.mcp_sheet_status().expect("status");
+        assert_eq!(
+            crate::agent_connect::connection_label(connected.clients.as_ref()),
+            (true, "Connected: claude-code 2.1.0".to_string())
+        );
+        tracker
+            .lock()
+            .expect("tracker lock")
+            .record_start_error(Some("EADDRINUSE: port 4400".to_string()));
+        let failed = app.mcp_sheet_status().expect("status");
+        assert_eq!(failed.start_error.as_deref(), Some("EADDRINUSE: port 4400"));
+        assert_eq!(
+            failed
+                .clients
+                .as_ref()
+                .map(|clients| clients.initialize_count),
+            Some(1)
         );
     }
 

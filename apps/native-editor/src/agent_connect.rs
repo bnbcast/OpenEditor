@@ -124,17 +124,27 @@ pub fn normalize_test_connection_result(raw: &serde_json::Value) -> McpTestConne
 }
 
 /// One connected MCP client (`OpenReelMcpClientStatus.clients[]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `connected_at_ms` / `last_seen_at_ms` are the tracker's epoch
+/// milliseconds (T3134, `mcp_clients.rs`); the label only reads
+/// `name` / `version`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpClientInfo {
     pub name: String,
     pub version: Option<String>,
+    pub connected_at_ms: u64,
+    pub last_seen_at_ms: u64,
 }
 
-/// The main-side client tracker (`OpenReelMcpClientStatus`).
+/// The main-side client tracker (`OpenReelMcpClientStatus`): the
+/// snapshot `mcp_clients::McpClientTracker::status` produces (T3134).
+/// `initialize_count` counts every non-doctor `initialize` handshake
+/// since start; `start_error` is the server's bind failure, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpClientStatus {
     pub connected: bool,
     pub clients: Vec<McpClientInfo>,
+    pub initialize_count: u64,
+    pub start_error: Option<String>,
 }
 
 /// `(connected, text)` for the status line
@@ -274,7 +284,9 @@ mod tests {
             clients: vec![McpClientInfo {
                 name: "Claude Code".to_string(),
                 version: Some("2.1.0".to_string()),
+                ..Default::default()
             }],
+            ..Default::default()
         };
         assert_eq!(
             connection_label(Some(&one)),
@@ -286,12 +298,15 @@ mod tests {
                 McpClientInfo {
                     name: "Claude Code".to_string(),
                     version: None,
+                    ..Default::default()
                 },
                 McpClientInfo {
                     name: "Other".to_string(),
                     version: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         assert_eq!(
             connection_label(Some(&two)),

@@ -639,7 +639,9 @@ mod tests {
                 clients: vec![McpClientInfo {
                     name: "Claude Code".to_string(),
                     version: Some("2.1.0".to_string()),
+                    ..Default::default()
                 }],
+                ..Default::default()
             }),
             ..status(true, Some(412), Some("/opt/shim.js"))
         };
