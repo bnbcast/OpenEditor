@@ -54,6 +54,7 @@ pub mod mixer;
 pub mod model;
 pub mod onboarding;
 pub mod playback;
+pub mod practice;
 pub mod preview;
 pub mod project_io;
 pub mod reframe;
