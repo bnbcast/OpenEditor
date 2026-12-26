@@ -412,6 +412,50 @@ pub fn lesson_text_to_string(template: &str, keys: &LessonKeys) -> String {
         .collect()
 }
 
+// ---------------------------------------------------------------------
+// AI help for the active lesson (web `learn/explain.ts`, T3138)
+// ---------------------------------------------------------------------
+
+/// The web `isAiConnected` rule (`explain.ts:8`): a base URL and model
+/// are set, and the provider either has an API key or is the key-less
+/// `compatible` kind (local servers). The active lesson bar only
+/// offers "Ask AI to explain" / "Do this step for me" when this holds,
+/// so the buttons never appear when the chat could not send.
+pub fn ai_connected_for_lessons(
+    base_url: &str,
+    model: &str,
+    api_key_set: bool,
+    provider: &str,
+) -> bool {
+    !base_url.trim().is_empty()
+        && !model.trim().is_empty()
+        && (api_key_set || provider == "compatible")
+}
+
+/// `buildExplainPrompt` (`explain.ts:17`): the optional "Ask AI to
+/// explain" prompt. Explain-only: it says so, and it only asks how to
+/// do the step, so a well-behaved model answers in the chat without
+/// calling any editing tool. `keys` resolves the live key labels in
+/// the lesson sentence, exactly like the bar's own copy.
+pub fn build_explain_prompt(lesson: &LessonDef, keys: &LessonKeys) -> String {
+    let step = lesson_text_to_string(lesson.instruction, keys);
+    format!(
+        "I'm learning OpenReel. Please only explain. Do not edit, add, move or delete anything in my project, and do not use any editing tools. In two or three short, plain sentences, tell me {}. The lesson I'm on says: \"{}\"",
+        lesson.explain_topic, step
+    )
+}
+
+/// `buildDoStepPrompt` (`explain.ts:33`): a scoped edit request for
+/// "Do this step for me", or `None` when the lesson has no `do_prompt`
+/// (the export lesson needs the user). The chat shows the change
+/// summary with Undo; the project change itself completes the lesson.
+pub fn build_do_step_prompt(lesson: &LessonDef) -> Option<String> {
+    let do_prompt = lesson.do_prompt?;
+    Some(format!(
+        "I'm learning OpenReel and want you to do just this one step for me, then stop and tell me in one sentence what you changed: {do_prompt} Do not make any other changes."
+    ))
+}
+
 
 // ---------------------------------------------------------------------
 // Learn sheet host state (T3128/T3130, MIGRATION 2.9)
@@ -652,17 +696,49 @@ pub struct LearnSheetOutcome {
     /// The practice-project button was pressed (the app builds and opens
     /// the scratch project).
     pub practice_requested: bool,
+    /// "Ask AI to explain" was pressed on this lesson (web
+    /// `askAiToExplain`): the app opens AI Chat and sends
+    /// [`build_explain_prompt`] for it.
+    pub explain_requested: Option<LessonId>,
+    /// "Do this step for me" was pressed (web `askAiToDoStep`): the app
+    /// opens AI Chat and sends [`build_do_step_prompt`] for it.
+    pub do_step_requested: Option<LessonId>,
+}
+
+/// Screen rects of the active lesson bar's AI help buttons for the
+/// synthetic-pointer test harness (production callers use
+/// [`render_learn_sheet`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LearnSheetRects {
+    pub explain: Option<egui::Rect>,
+    pub do_step: Option<egui::Rect>,
 }
 
 /// Render the Learn sheet: the active lesson bar (instruction, mark
-/// done/skip/exit, success line + next) or the lesson hub, plus the
-/// practice-project entry. Completion is state-based
-/// ([`is_lesson_complete`]), never click-based.
+/// done/skip/exit, success line + next, and when `ai_connected` the
+/// web "Ask AI to explain" / "Do this step for me" buttons) or the
+/// lesson hub, plus the practice-project entry. Completion is
+/// state-based ([`is_lesson_complete`]), never click-based.
 pub fn render_learn_sheet(
     ui: &mut egui::Ui,
     state: &mut LearnSheetState,
     now: &LessonSnapshot,
     keys: &LessonKeys,
+    ai_connected: bool,
+) -> LearnSheetOutcome {
+    render_learn_sheet_tracked(ui, state, now, keys, ai_connected, None)
+}
+
+/// [`render_learn_sheet`] recording the AI help button rects into
+/// `rects` (the tests drive real pointer press/release events at those
+/// centres).
+pub fn render_learn_sheet_tracked(
+    ui: &mut egui::Ui,
+    state: &mut LearnSheetState,
+    now: &LessonSnapshot,
+    keys: &LessonKeys,
+    ai_connected: bool,
+    mut rects: Option<&mut LearnSheetRects>,
 ) -> LearnSheetOutcome {
     let mut outcome = LearnSheetOutcome::default();
     if state.evaluate(now) {
@@ -711,6 +787,30 @@ pub fn render_learn_sheet(
                     state.exit(now);
                 }
             });
+            if ai_connected {
+                // Web `LessonBar.tsx:183-194`: the AI help buttons sit in
+                // the action row only while a connection is configured;
+                // "Do this step for me" is omitted for lessons without a
+                // `do_prompt` (export).
+                ui.horizontal(|ui| {
+                    let explain = ui.button("Ask AI to explain");
+                    if let Some(track) = rects.as_mut() {
+                        track.explain = Some(explain.rect);
+                    }
+                    if explain.clicked() {
+                        outcome.explain_requested = Some(current.id);
+                    }
+                    if build_do_step_prompt(current).is_some() {
+                        let do_step = ui.button("Do this step for me");
+                        if let Some(track) = rects.as_mut() {
+                            track.do_step = Some(do_step.rect);
+                        }
+                        if do_step.clicked() {
+                            outcome.do_step_requested = Some(current.id);
+                        }
+                    }
+                });
+            }
         }
     } else {
         for lesson in LESSONS {
@@ -1097,10 +1197,104 @@ mod tests {
         };
         ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                outcome = render_learn_sheet(ui, state, now, keys);
+                outcome = render_learn_sheet(ui, state, now, keys, false);
             });
         });
         outcome
+    }
+
+    fn run_learn_tracked_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        state: &mut LearnSheetState,
+        now: &LessonSnapshot,
+        keys: &LessonKeys,
+        ai_connected: bool,
+    ) -> (LearnSheetOutcome, LearnSheetRects) {
+        let mut outcome = LearnSheetOutcome::default();
+        let mut rects = LearnSheetRects::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = render_learn_sheet_tracked(
+                    ui,
+                    state,
+                    now,
+                    keys,
+                    ai_connected,
+                    Some(&mut rects),
+                );
+            });
+        });
+        (outcome, rects)
+    }
+
+    /// Real pointer harness for the lesson bar's AI help buttons (same
+    /// settle -> hover -> press -> release sequence as the coach-click
+    /// and pick-footage tests).
+    fn click_learn_button(
+        ctx: &egui::Context,
+        time: &mut f64,
+        state: &mut LearnSheetState,
+        now: &LessonSnapshot,
+        keys: &LessonKeys,
+        ai_connected: bool,
+        pick: fn(&LearnSheetRects) -> Option<egui::Rect>,
+    ) -> (LearnSheetOutcome, LearnSheetRects) {
+        let mut rects = LearnSheetRects::default();
+        for _ in 0..3 {
+            *time += 0.05;
+            rects = run_learn_tracked_frame(ctx, *time, vec![], state, now, keys, ai_connected).1;
+        }
+        let rect = pick(&rects).expect("button rect settled");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0, "rect {rect:?}");
+        assert!(
+            rect.min.x >= 0.0
+                && rect.min.y >= 0.0
+                && rect.max.x <= 800.0
+                && rect.max.y <= 600.0,
+            "button rect {rect:?} must sit inside the 800x600 test screen"
+        );
+        let center = rect.center();
+        for _ in 0..2 {
+            *time += 0.05;
+            let _ = run_learn_tracked_frame(
+                ctx,
+                *time,
+                vec![egui::Event::PointerMoved(center)],
+                state,
+                now,
+                keys,
+                ai_connected,
+            );
+        }
+        let button = |pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        *time += 0.05;
+        let (pressed_outcome, _) = run_learn_tracked_frame(
+            ctx, *time, button(true), state, now, keys, ai_connected,
+        );
+        assert_eq!(pressed_outcome, LearnSheetOutcome::default());
+        *time += 0.05;
+        run_learn_tracked_frame(ctx, *time, button(false), state, now, keys, ai_connected)
     }
 
     #[test]
@@ -1158,6 +1352,206 @@ mod tests {
         let outcome = run_learn_frame(&ctx, &mut state, &sheet_snapshot(0, 1, 0), &keys);
         assert_eq!(outcome.completed, Some(LessonId::Title));
         assert_eq!(state.celebrating, Some(LessonId::Title));
+    }
+
+    #[test]
+    fn ai_connected_rule_matches_web_explain() {
+        // Web `isAiConnected`: baseUrl && model && (apiKey || provider === "compatible").
+        assert!(ai_connected_for_lessons(
+            "http://localhost:11434/v1",
+            "llama3",
+            false,
+            "compatible"
+        ));
+        assert!(ai_connected_for_lessons(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            true,
+            "openai"
+        ));
+        assert!(ai_connected_for_lessons(
+            "https://api.anthropic.com/v1",
+            "claude",
+            true,
+            "anthropic"
+        ));
+        // Blank base URL or model never counts, even with a key.
+        assert!(!ai_connected_for_lessons("", "gpt-4o", true, "openai"));
+        assert!(!ai_connected_for_lessons("   ", "gpt-4o", true, "openai"));
+        assert!(!ai_connected_for_lessons(
+            "https://api.openai.com/v1",
+            "  ",
+            true,
+            "openai"
+        ));
+        // A keyed provider without a key is not connected.
+        assert!(!ai_connected_for_lessons(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            false,
+            "openai"
+        ));
+        assert!(!ai_connected_for_lessons(
+            "https://api.anthropic.com/v1",
+            "claude",
+            false,
+            "anthropic"
+        ));
+    }
+
+    #[test]
+    fn explain_and_do_step_prompts_match_web_explain() {
+        let keys = LessonKeys::from_chords("Ctrl+B", "Del");
+        let split = get_lesson("split").unwrap();
+        assert_eq!(
+            build_explain_prompt(split, &keys),
+            "I'm learning OpenReel. Please only explain. Do not edit, add, move or delete anything in my project, and do not use any editing tools. In two or three short, plain sentences, tell me how to split a clip at the playhead. The lesson I'm on says: \"Move the playhead to where you want to cut, then press Ctrl+B.\""
+        );
+        // Keys resolve inside the quoted step; the prompt stays explain-only.
+        let delete = get_lesson("delete").unwrap();
+        let delete_prompt = build_explain_prompt(delete, &keys);
+        assert!(delete_prompt.contains("The lesson I'm on says: \"Select the piece you don't want and press Del.\""));
+        assert!(delete_prompt.starts_with("I'm learning OpenReel. Please only explain. Do not edit, add, move or delete anything in my project, and do not use any editing tools. "));
+
+        // "Do this step for me": scoped edit request for the lesson's doPrompt.
+        assert_eq!(
+            build_do_step_prompt(split).as_deref(),
+            Some(
+                "I'm learning OpenReel and want you to do just this one step for me, then stop and tell me in one sentence what you changed: Split the clip on the timeline in two at the current playhead position. Do not make any other changes."
+            )
+        );
+        let music = get_lesson("music").unwrap();
+        assert_eq!(
+            build_do_step_prompt(music).as_deref(),
+            Some(
+                "I'm learning OpenReel and want you to do just this one step for me, then stop and tell me in one sentence what you changed: Add the music clip to the timeline on its own audio track and lower its volume so it sits under the picture. Do not make any other changes."
+            )
+        );
+        // Export has no doPrompt: explain still works, do-step is absent.
+        let export = get_lesson("export").unwrap();
+        assert_eq!(build_do_step_prompt(export), None);
+        assert!(build_explain_prompt(export, &keys).contains("tell me how to export my finished video."));
+        for lesson in LESSONS {
+            assert!(!build_explain_prompt(lesson, &keys).is_empty());
+            assert_eq!(build_do_step_prompt(lesson).is_some(), lesson.do_prompt.is_some());
+        }
+    }
+
+    #[test]
+    fn learn_sheet_ai_buttons_appear_only_when_connected_and_click_through() {
+        type PickFn = fn(&LearnSheetRects) -> Option<egui::Rect>;
+        let keys = LessonKeys::from_chords("Ctrl+B", "Del");
+        let empty = LessonSnapshot::default();
+
+        // Connected: active PlaceClip lesson offers both buttons and each
+        // click reports its own request for the current lesson.
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut state = LearnSheetState::default();
+        state.begin(Some(LessonId::PlaceClip), &empty);
+        let (outcome, rects) =
+            run_learn_tracked_frame(&ctx, time, vec![], &mut state, &empty, &keys, true);
+        assert_eq!(outcome, LearnSheetOutcome::default());
+        assert!(rects.explain.is_some());
+        assert!(rects.do_step.is_some());
+
+        let (outcome, _) = click_learn_button(
+            &ctx,
+            &mut time,
+            &mut state,
+            &empty,
+            &keys,
+            true,
+            (|rects: &LearnSheetRects| rects.explain) as PickFn,
+        );
+        assert_eq!(
+            outcome,
+            LearnSheetOutcome {
+                explain_requested: Some(LessonId::PlaceClip),
+                ..Default::default()
+            }
+        );
+        let (outcome, _) = click_learn_button(
+            &ctx,
+            &mut time,
+            &mut state,
+            &empty,
+            &keys,
+            true,
+            (|rects: &LearnSheetRects| rects.do_step) as PickFn,
+        );
+        assert_eq!(
+            outcome,
+            LearnSheetOutcome {
+                do_step_requested: Some(LessonId::PlaceClip),
+                ..Default::default()
+            }
+        );
+        // Neither click changed the lesson state: the bar stays put.
+        assert_eq!(state.current, Some(LessonId::PlaceClip));
+        assert_eq!(state.state_of(LessonId::PlaceClip), LessonState::Todo);
+
+        // Connected + export lesson: explain only (no doPrompt).
+        let mut export_state = LearnSheetState::default();
+        export_state.begin(Some(LessonId::Export), &empty);
+        let (_, rects) = run_learn_tracked_frame(
+            &ctx,
+            time + 1.0,
+            vec![],
+            &mut export_state,
+            &empty,
+            &keys,
+            true,
+        );
+        assert!(rects.explain.is_some());
+        assert!(rects.do_step.is_none());
+        let mut export_time = time + 1.0;
+        let (outcome, _) = click_learn_button(
+            &ctx,
+            &mut export_time,
+            &mut export_state,
+            &empty,
+            &keys,
+            true,
+            (|rects: &LearnSheetRects| rects.explain) as PickFn,
+        );
+        assert_eq!(outcome.explain_requested, Some(LessonId::Export));
+        assert_eq!(outcome.do_step_requested, None);
+
+        // Not connected: the buttons are not rendered at all.
+        let offline_ctx = egui::Context::default();
+        let mut offline_state = LearnSheetState::default();
+        offline_state.begin(Some(LessonId::PlaceClip), &empty);
+        let (outcome, rects) = run_learn_tracked_frame(
+            &offline_ctx,
+            0.0,
+            vec![],
+            &mut offline_state,
+            &empty,
+            &keys,
+            false,
+        );
+        assert_eq!(outcome, LearnSheetOutcome::default());
+        assert!(rects.explain.is_none());
+        assert!(rects.do_step.is_none());
+
+        // Celebrating (success flash) swaps the action row for "Next
+        // lesson": no AI buttons while the success line is up.
+        let mut done_state = LearnSheetState::default();
+        done_state.begin(Some(LessonId::PlaceClip), &empty);
+        let placed = sheet_snapshot(1, 0, 0);
+        let (outcome, rects) = run_learn_tracked_frame(
+            &offline_ctx,
+            0.05,
+            vec![],
+            &mut done_state,
+            &placed,
+            &keys,
+            true,
+        );
+        assert_eq!(outcome.completed, Some(LessonId::PlaceClip));
+        assert!(rects.explain.is_none());
+        assert!(rects.do_step.is_none());
     }
 
     #[test]

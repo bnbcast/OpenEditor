@@ -18835,10 +18835,23 @@ impl NativeEditorApp {
         }
         let keys = crate::lessons::resolve_lesson_keys();
         let now = self.lesson_snapshot();
+        // T3138 (MIGRATION 2.9): the active lesson bar offers the web
+        // "Ask AI to explain" / "Do this step for me" buttons only when
+        // the AI connection is ready (`lessons::ai_connected_for_lessons`
+        // mirrors web `isAiConnected` over the AI settings source the
+        // chat header already reads).
+        let ai_connected = crate::lessons::ai_connected_for_lessons(
+            &self.ai_settings.base_url,
+            &self.ai_settings.model,
+            self.ai_settings.api_key_set,
+            &self.ai_settings.provider,
+        );
         let mut practice_requested = false;
         let mut pick_practice = false;
         let mut pick_own = false;
         let mut pick_back = false;
+        let mut explain_request: Option<crate::lessons::LessonId> = None;
+        let mut do_step_request: Option<crate::lessons::LessonId> = None;
         let mut open = self.learn_open;
         egui::Window::new(self.i18n.t("Learn", &[]))
             .id(egui::Id::new("openeditor.learn"))
@@ -18860,8 +18873,13 @@ impl NativeEditorApp {
                     pick_back = outcome.back_requested;
                     return;
                 }
-                let outcome =
-                    crate::lessons::render_learn_sheet(ui, &mut self.learn_sheet, &now, &keys);
+                let outcome = crate::lessons::render_learn_sheet(
+                    ui,
+                    &mut self.learn_sheet,
+                    &now,
+                    &keys,
+                    ai_connected,
+                );
                 if let Some(id) = outcome.started {
                     self.status_line = format!("Lesson started: {}", id.id());
                 }
@@ -18870,6 +18888,12 @@ impl NativeEditorApp {
                 }
                 if outcome.practice_requested {
                     practice_requested = true;
+                }
+                if let Some(id) = outcome.explain_requested {
+                    explain_request = Some(id);
+                }
+                if let Some(id) = outcome.do_step_requested {
+                    do_step_request = Some(id);
                 }
             });
         self.learn_open = open;
@@ -18892,6 +18916,53 @@ impl NativeEditorApp {
         }
         if pick_own {
             self.run_own_clip_pick();
+        }
+        // T3138: lesson AI requests run after the window render (same
+        // frame, before `ai_chat_window` drains `send_requested`).
+        if let Some(id) = explain_request {
+            self.request_lesson_ai_help(id, true, &keys);
+        }
+        if let Some(id) = do_step_request {
+            self.request_lesson_ai_help(id, false, &keys);
+        }
+    }
+
+    /// T3138 (MIGRATION 2.9): send a lesson AI request from the active
+    /// lesson bar into the AI Chat panel (web `learn/explain.ts`
+    /// `askAiToExplain` / `askAiToDoStep`). Composes the prompt from the
+    /// lesson def (`lessons::build_explain_prompt` /
+    /// `lessons::build_do_step_prompt`), opens the chat window, stages
+    /// the prompt in its draft as a fresh turn (any in-progress message
+    /// edit is abandoned first so the prompt is not applied as a staged
+    /// edit of the last user message) and queues the panel's worker send
+    /// (`ChatState::request_worker_send`, the same call `show_ai_chat`'s
+    /// Send button makes). `ai_chat_window` runs later in the same frame
+    /// and drains `send_requested`, spawning the backend reply from the
+    /// draft. A `None` do-step prompt (export lesson) is a no-op. In a
+    /// non-worker send mode the legacy `send()` path is used so the
+    /// prompt is never left sitting silently in the draft.
+    fn request_lesson_ai_help(
+        &mut self,
+        lesson: crate::lessons::LessonId,
+        explain: bool,
+        keys: &crate::lessons::LessonKeys,
+    ) {
+        let Some(def) = crate::lessons::get_lesson(lesson.id()) else {
+            return;
+        };
+        let prompt = if explain {
+            crate::lessons::build_explain_prompt(def, keys)
+        } else {
+            match crate::lessons::build_do_step_prompt(def) {
+                Some(prompt) => prompt,
+                None => return,
+            }
+        };
+        self.ai_chat_state.editing_last_user = false;
+        self.ai_chat_state.draft = prompt;
+        self.ai_chat_open = true;
+        if !self.ai_chat_state.request_worker_send() {
+            let _ = self.ai_chat_state.send();
         }
     }
 
@@ -80908,5 +80979,76 @@ mod tests {
         assert!(app.project_file.is_none());
         assert!(!app.learn_sheet.active);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lesson_ai_help_opens_chat_with_prompt_and_queues_worker_send() {
+        use crate::lessons::{
+            build_do_step_prompt, build_explain_prompt, get_lesson, LessonId,
+        };
+        let keys = crate::lessons::resolve_lesson_keys();
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.ai_chat_state.send_mode = crate::ai_chat::ChatSendMode::Worker;
+        let split = get_lesson("split").expect("split lesson");
+
+        // Explain: opens the chat, stages a fresh turn (abandoning a
+        // staged edit of the previous message) and queues the worker send.
+        app.ai_chat_state
+            .messages
+            .push(crate::ai_chat::ChatMsg::user("earlier"));
+        app.ai_chat_state.editing_last_user = true;
+        app.ai_chat_state.draft = "half-typed question".to_string();
+        app.request_lesson_ai_help(LessonId::Split, true, &keys);
+        assert!(app.ai_chat_open);
+        assert!(!app.ai_chat_state.editing_last_user);
+        assert_eq!(app.ai_chat_state.draft, build_explain_prompt(split, &keys));
+        assert!(app.ai_chat_state.send_requested);
+        // Draining once is the same hand-off `ai_chat_window` performs
+        // for the panel's Send button; the spawn itself needs a backend
+        // key so only the request queue is asserted here.
+        assert!(app.ai_chat_state.take_send_requested());
+        assert!(!app.ai_chat_state.take_send_requested());
+
+        // Do this step for me: the scoped edit prompt for the lesson.
+        let music = get_lesson("music").expect("music lesson");
+        app.request_lesson_ai_help(LessonId::Music, false, &keys);
+        assert_eq!(
+            app.ai_chat_state.draft,
+            build_do_step_prompt(music).expect("music has a do prompt")
+        );
+        assert!(app.ai_chat_state.send_requested);
+        assert!(app.ai_chat_open);
+        assert!(app.ai_chat_state.take_send_requested());
+
+        // Export has no doPrompt: a do-step request is a no-op (window,
+        // draft and queue untouched), while explain still works.
+        app.ai_chat_open = false;
+        app.ai_chat_state.draft = "keep me".to_string();
+        app.request_lesson_ai_help(LessonId::Export, false, &keys);
+        assert!(!app.ai_chat_open);
+        assert_eq!(app.ai_chat_state.draft, "keep me");
+        assert!(!app.ai_chat_state.send_requested);
+        app.request_lesson_ai_help(LessonId::Export, true, &keys);
+        assert!(app.ai_chat_open);
+        assert_eq!(
+            app.ai_chat_state.draft,
+            build_explain_prompt(get_lesson("export").expect("export lesson"), &keys)
+        );
+        assert!(app.ai_chat_state.send_requested);
+
+        // Legacy-stub send mode (not the app runtime default, but the
+        // chat core's default): the prompt goes through the panel's
+        // synchronous send instead of sitting silently in the draft.
+        let mut legacy = NativeEditorApp::blank(settings::Settings::default());
+        legacy.ai_chat_state.send_mode = crate::ai_chat::ChatSendMode::LegacyStub;
+        legacy.request_lesson_ai_help(LessonId::Title, true, &keys);
+        assert!(legacy.ai_chat_open);
+        assert!(legacy.ai_chat_state.draft.is_empty());
+        assert!(!legacy.ai_chat_state.send_requested);
+        assert!(legacy
+            .ai_chat_state
+            .messages
+            .iter()
+            .any(|m| m.is_user() && m.text.contains("how to add a title")));
     }
 }
